@@ -99,6 +99,20 @@ padding search receives the remaining budget; a cutoff uses the original
 traversal. The single-winner literal lane also uses its actual incumbent as
 the placement limit when there is no finalizer to repay temporary growth.
 
+The packed row mask derives its coefficient from the exact integer
+exponent bounds for `int(10^(row * coefficient))`. The generated width-four
+value retains the existing three-decimal precision and six-digit fixed
+address prefix. This preserves its verified ROM behavior on both integer
+and fractional boundary coordinates; it does not certify other widths.
+
+A squared deviation of a packed fractional digit from an explicit decimal
+constant can use the existing scoring and accumulator ABI. The first
+constant center selects the shared family; other centers retain their
+separate arithmetic. A source-defined builtin or a historical two-argument
+scoring call is not silently rebound to a different center. A top-level
+start choice comparing a named single-digit constant with a digit is
+resolved before input protocol and procedure planning.
+
 Completed joint searches without callbacks are memoized by the complete typed
 artifact, initializer ownership, frozen machine context,
 all frontier limits and preload-completeness contract. A bounded compilation

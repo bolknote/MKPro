@@ -1666,6 +1666,8 @@ int count_expression_calls_in_statement(const V2Statement& statement, const std:
   }
   for (const std::string& arg : statement.args)
     count += count_expression_calls_in_text(arg, callee, statement.line);
+  for (const auto& input : statement.inputs)
+    count += count_expression_calls_in_text(input.expr, callee, input.line);
   if (statement.items.has_value()) {
     for (const DisplayItem& item : *statement.items) {
       if (item.expr.has_value()) {
@@ -1703,6 +1705,17 @@ int count_expression_calls_in_program(const V2Program& program, const std::strin
   for (const V2Rule& rule : program.rules)
     count += count_expression_calls_in_statements(rule.body, callee);
   return count;
+}
+
+bool can_bind_centered_packed_scores(const V2Program& program, const std::string& source) {
+  if (lower_ascii(source).find("sqr") == std::string::npos ||
+      count_expression_calls_in_program(program, "packed_score") != 0)
+    return false;
+  // Initializers may be lists rather than expressions; reject rebinding if
+  // they mention the historical builtin anywhere in their parsed text.
+  return std::none_of(program.state.begin(), program.state.end(), [](const auto& field) {
+    return field.initial && lower_ascii(*field.initial).find("packed_score") != std::string::npos;
+  });
 }
 
 bool expression_preserves_previous_x_as_y_for_stack_analysis(const Expression& expression);
@@ -14789,7 +14802,8 @@ void collect_logical_packed_field_extract_scale_literals_from_statements(
 
 template <typename ValueSet>
 void collect_preload_number_literals(const Expression& expression, ValueSet& values,
-                                     std::map<std::string, int>& occurrences) {
+                                     std::map<std::string, int>& occurrences,
+                                     std::string_view packed_score_center = kLegacyPackedScoreCenter) {
   if (expression.kind == "number") {
     const std::string value = expression.raw.empty() ? expression.text : expression.raw;
     if (guarded_estimate_number_cost(value) > 1)
@@ -14804,20 +14818,20 @@ void collect_preload_number_literals(const Expression& expression, ValueSet& val
     return;
   }
   if (expression.index != nullptr)
-    collect_preload_number_literals(*expression.index, values, occurrences);
+    collect_preload_number_literals(*expression.index, values, occurrences, packed_score_center);
   if (expression.expr != nullptr)
-    collect_preload_number_literals(*expression.expr, values, occurrences);
+    collect_preload_number_literals(*expression.expr, values, occurrences, packed_score_center);
   if (expression.left != nullptr)
-    collect_preload_number_literals(*expression.left, values, occurrences);
+    collect_preload_number_literals(*expression.left, values, occurrences, packed_score_center);
   if (expression.right != nullptr)
-    collect_preload_number_literals(*expression.right, values, occurrences);
+    collect_preload_number_literals(*expression.right, values, occurrences, packed_score_center);
   if (expression.kind == "call") {
     const std::string callee = lower_ascii(expression.callee);
     if (callee == "grid_norm" || callee == "grid_wrap") {
       if (grid_norm_call_width(expression.args).has_value()) {
         if (const std::optional<Expression> macro =
-                packed_grid_expression_macro(callee, expression.args)) {
-          collect_preload_number_literals(*macro, values, occurrences);
+                packed_grid_expression_macro(callee, expression.args, packed_score_center)) {
+          collect_preload_number_literals(*macro, values, occurrences, packed_score_center);
           return;
         }
       }
@@ -14825,29 +14839,32 @@ void collect_preload_number_literals(const Expression& expression, ValueSet& val
     if (const std::optional<std::size_t> arity = packed_grid_macro_arity(callee);
         arity.has_value() && *arity == expression.args.size()) {
       if (const std::optional<Expression> macro =
-              packed_grid_expression_macro(callee, expression.args)) {
-        collect_preload_number_literals(*macro, values, occurrences);
+              packed_grid_expression_macro(callee, expression.args, packed_score_center)) {
+        collect_preload_number_literals(*macro, values, occurrences, packed_score_center);
         return;
       }
     }
     if (callee == "cell_mask" && expression.args.size() == 2U) {
       collect_preload_number_literals(
-          cell_mask_expression(expression.args.at(0), expression.args.at(1)), values, occurrences);
+          cell_mask_expression(expression.args.at(0), expression.args.at(1)), values, occurrences,
+          packed_score_center);
       return;
     }
   }
   for (const Expression& arg : expression.args)
-    collect_preload_number_literals(arg, values, occurrences);
+    collect_preload_number_literals(arg, values, occurrences, packed_score_center);
 }
 
 template <typename ValueSet>
 void collect_preload_number_literals_from_text(const std::optional<std::string>& text,
                                                int source_line, ValueSet& values,
-                                               std::map<std::string, int>& occurrences) {
+                                               std::map<std::string, int>& occurrences,
+                                               std::string_view packed_score_center) {
   if (!text.has_value() || trim_ascii(*text).empty())
     return;
   try {
-    collect_preload_number_literals(parse_expression(*text, source_line), values, occurrences);
+    collect_preload_number_literals(parse_expression(*text, source_line), values, occurrences,
+                                    packed_score_center);
   } catch (const std::exception&) {
   }
 }
@@ -14855,11 +14872,14 @@ void collect_preload_number_literals_from_text(const std::optional<std::string>&
 template <typename ValueSet>
 void collect_preload_number_literals_from_predicate(const std::optional<V2Predicate>& predicate,
                                                     int source_line, ValueSet& values,
-                                                    std::map<std::string, int>& occurrences) {
+                                                    std::map<std::string, int>& occurrences,
+                                                    std::string_view packed_score_center) {
   if (!predicate.has_value())
     return;
-  collect_preload_number_literals_from_text(predicate->left, source_line, values, occurrences);
-  collect_preload_number_literals_from_text(predicate->right, source_line, values, occurrences);
+  collect_preload_number_literals_from_text(predicate->left, source_line, values, occurrences,
+                                            packed_score_center);
+  collect_preload_number_literals_from_text(predicate->right, source_line, values, occurrences,
+                                            packed_score_center);
 }
 
 template <typename ValueSet>
@@ -15010,42 +15030,54 @@ void collect_display_literal_preload_values(const std::string& literal, ValueSet
 template <typename ValueSet>
 void collect_preload_number_literals_from_display_items(const std::vector<DisplayItem>& items,
                                                         ValueSet& values,
-                                                        std::map<std::string, int>& occurrences) {
+                                                        std::map<std::string, int>& occurrences,
+                                                        std::string_view packed_score_center) {
   if (const std::optional<std::string> literal = core::emit::collapse_literal_only_display(items))
     collect_display_literal_preload_values(*literal, values);
   for (const DisplayItem& item : items) {
     if (item.expr.has_value())
-      collect_preload_number_literals(*item.expr, values, occurrences);
+      collect_preload_number_literals(*item.expr, values, occurrences, packed_score_center);
   }
 }
 
 template <typename ValueSet>
 void collect_preload_number_literals_from_statements(const std::vector<V2Statement>& statements,
                                                      ValueSet& values,
-                                                     std::map<std::string, int>& occurrences) {
+                                                     std::map<std::string, int>& occurrences,
+                                                     std::string_view packed_score_center) {
   for (const V2Statement& statement : statements) {
-    collect_preload_number_literals_from_text(statement.expr, statement.line, values, occurrences);
+    collect_preload_number_literals_from_text(statement.expr, statement.line, values, occurrences,
+                                              packed_score_center);
     collect_preload_number_literals_from_text(statement.target, statement.line, values,
-                                              occurrences);
+                                              occurrences, packed_score_center);
     collect_preload_number_literals_from_predicate(statement.predicate, statement.line, values,
-                                                   occurrences);
+                                                   occurrences, packed_score_center);
     if (statement.items.has_value())
-      collect_preload_number_literals_from_display_items(*statement.items, values, occurrences);
+      collect_preload_number_literals_from_display_items(*statement.items, values, occurrences,
+                                                        packed_score_center);
     for (const V2RawInput& input : statement.inputs)
-      collect_preload_number_literals_from_text(input.expr, input.line, values, occurrences);
+      collect_preload_number_literals_from_text(input.expr, input.line, values, occurrences,
+                                                packed_score_center);
     for (const std::string& arg : statement.args)
-      collect_preload_number_literals_from_text(arg, statement.line, values, occurrences);
+      collect_preload_number_literals_from_text(arg, statement.line, values, occurrences,
+                                                packed_score_center);
     for (const V2MatchCase& match_case : statement.cases) {
       for (const std::string& value : match_case.values)
-        collect_preload_number_literals_from_text(value, match_case.line, values, occurrences);
+        collect_preload_number_literals_from_text(value, match_case.line, values, occurrences,
+                                                  packed_score_center);
       if (match_case.action != nullptr)
-        collect_preload_number_literals_from_statements({*match_case.action}, values, occurrences);
+        collect_preload_number_literals_from_statements({*match_case.action}, values, occurrences,
+                                                        packed_score_center);
     }
     if (statement.otherwise != nullptr)
-      collect_preload_number_literals_from_statements({*statement.otherwise}, values, occurrences);
-    collect_preload_number_literals_from_statements(statement.body, values, occurrences);
-    collect_preload_number_literals_from_statements(statement.then_body, values, occurrences);
-    collect_preload_number_literals_from_statements(statement.else_body, values, occurrences);
+      collect_preload_number_literals_from_statements({*statement.otherwise}, values, occurrences,
+                                                      packed_score_center);
+    collect_preload_number_literals_from_statements(statement.body, values, occurrences,
+                                                    packed_score_center);
+    collect_preload_number_literals_from_statements(statement.then_body, values, occurrences,
+                                                    packed_score_center);
+    collect_preload_number_literals_from_statements(statement.else_body, values, occurrences,
+                                                    packed_score_center);
   }
 }
 
@@ -15701,7 +15733,8 @@ std::vector<std::string> collect_preload_constant_values(const LoweringContext& 
     }
   }
 
-  collect_preload_number_literals_from_statements(program.body, values, occurrences);
+  collect_preload_number_literals_from_statements(program.body, values, occurrences,
+                                                  context.packed_score_center);
   collect_domain_random_preload_literals_from_statements(context, program.body, values,
                                                          occurrences);
   collect_derived_preload_number_literals_from_statements(context, program.body, values,
@@ -15709,7 +15742,8 @@ std::vector<std::string> collect_preload_constant_values(const LoweringContext& 
   collect_logical_packed_field_extract_scale_literals_from_statements(program.body, values,
                                                                       occurrences);
   for (const V2Rule& rule : program.rules) {
-    collect_preload_number_literals_from_statements(rule.body, values, occurrences);
+    collect_preload_number_literals_from_statements(rule.body, values, occurrences,
+                                                    context.packed_score_center);
     collect_domain_random_preload_literals_from_statements(context, rule.body, values,
                                                            occurrences);
     collect_derived_preload_number_literals_from_statements(context, rule.body, values,
@@ -24927,7 +24961,8 @@ std::optional<Expression> expression_helper_stack_entry_body(
   Expression body = expression;
   if (expression.kind == "call") {
     if (const std::optional<Expression> expanded =
-            packed_grid_expression_macro(lower_ascii(expression.callee), expression.args)) {
+            packed_grid_expression_macro(lower_ascii(expression.callee), expression.args,
+                                         context.packed_score_center)) {
       body = *expanded;
     }
   }
@@ -25534,7 +25569,7 @@ bool lower_builtin_call_to_x(LoweringContext& context, const Expression& express
         call_expression("sqr", {subtract_expression(frac_expression(divide_expression(
                                                         expression.args.at(0),
                                                         pow10_expression(expression.args.at(1)))),
-                                                    number_expression("0.41200076"))}));
+                                                    number_expression(context.packed_score_center))}));
   }
 
   return false;
@@ -33426,7 +33461,7 @@ bool lower_packed_score_y_stack_update(LoweringContext& context, const V2Stateme
   context.emitter.emit_op(0x14, "X<->Y", "packed-score y-stack digit order", statement.line);
   context.emitter.emit_op(0x13, "/", "packed-score y-stack digit extract", statement.line);
   context.emitter.emit_op(0x35, "К {x}", "packed-score y-stack frac", statement.line);
-  emit_number_or_preload(context, "0.41200076");
+  emit_number_or_preload(context, context.packed_score_center);
   context.emitter.emit_op(0x11, "-", "packed-score y-stack center", statement.line);
   context.emitter.emit_op(0x22, "F x^2", "packed-score y-stack square", statement.line);
   emit_recall(context, score);
@@ -41843,7 +41878,7 @@ void emit_packed_score_inline_body(LoweringContext& context, int line) {
   context.emitter.emit_op(0x15, "F 10^x", "pow10()", line);
   context.emitter.emit_op(0x13, "/", "expr /", line);
   context.emitter.emit_op(0x35, "К {x}", "frac()", line);
-  emit_number_or_preload(context, "0.41200076", std::nullopt, line);
+  emit_number_or_preload(context, context.packed_score_center, std::nullopt, line);
   context.emitter.emit_op(0x11, "-", "expr -", line);
   context.emitter.emit_op(0x22, "F x^2", "sqr()", line);
 }
@@ -45586,7 +45621,7 @@ bool lower_packed_score_helper(LoweringContext& context) {
     context.emitter.emit_op(0x15, "F 10^x", "packed_score helper pow10");
     context.emitter.emit_op(0x13, "/", "packed_score helper divide");
     context.emitter.emit_op(0x35, "К {x}", "packed_score helper frac");
-    emit_number_or_preload(context, "0.41200076");
+    emit_number_or_preload(context, context.packed_score_center);
     context.emitter.emit_op(0x11, "-", "packed_score helper center");
     context.emitter.emit_op(0x22, "F x^2", "packed_score helper square");
     context.emitter.emit_op(0x52, "В/О", "packed_score helper return");
@@ -45603,7 +45638,7 @@ bool lower_packed_score_helper(LoweringContext& context) {
     context.emitter.emit_op(0x15, "F 10^x", "packed_score accumulator helper pow10");
     context.emitter.emit_op(0x13, "/", "packed_score accumulator helper divide");
     context.emitter.emit_op(0x35, "К {x}", "packed_score accumulator helper frac");
-    emit_number_or_preload(context, "0.41200076");
+    emit_number_or_preload(context, context.packed_score_center);
     context.emitter.emit_op(0x11, "-", "packed_score accumulator helper center");
     context.emitter.emit_op(0x22, "F x^2", "packed_score accumulator helper square");
     context.emitter.emit_op(0x10, "+", "packed_score accumulator helper add");
@@ -45621,7 +45656,7 @@ bool lower_packed_score_helper(LoweringContext& context) {
     context.emitter.emit_op(0x15, "F 10^x", "packed_score subtractor helper pow10");
     context.emitter.emit_op(0x13, "/", "packed_score subtractor helper divide");
     context.emitter.emit_op(0x35, "К {x}", "packed_score subtractor helper frac");
-    emit_number_or_preload(context, "0.41200076");
+    emit_number_or_preload(context, context.packed_score_center);
     context.emitter.emit_op(0x11, "-", "packed_score subtractor helper center");
     context.emitter.emit_op(0x22, "F x^2", "packed_score subtractor helper square");
     context.emitter.emit_op(0x11, "-", "packed_score subtractor helper subtract");
@@ -53595,6 +53630,7 @@ CompileResult compile_source_once(std::string source, const CompileOptions& requ
     result.implemented = false;
     return result;
   }
+  (void)core::fold_top_level_constant_choices(*ast.v2);
   lower_small_case_matches(*ast.v2);
   const std::optional<ParametricSiblingSynthesis> parametric_siblings =
       options.synthesize_parametric_siblings
@@ -53777,8 +53813,19 @@ CompileResult compile_source_once(std::string source, const CompileOptions& requ
         toggle_alternating_literal_call_args(*ast.v2, context.optimizations);
       elide_x_param_return_state_fields(*ast.v2, context.optimizations);
       index_constants(context, *ast.v2);
+      const bool recognize_centered_scores = can_bind_centered_packed_scores(*ast.v2, source);
       const core::ConstantFoldResult folded_constants =
-          core::fold_program_constants(*ast.v2, context.constants);
+          core::fold_program_constants(*ast.v2, context.constants,
+              core::ConstantFoldMode::Full, recognize_centered_scores);
+      if (folded_constants.packed_score_center) {
+        context.packed_score_center = *folded_constants.packed_score_center;
+        context.optimizations.push_back(OptimizationReport{
+            .name = "centered-packed-score-shape",
+            .detail = "Recovered " + std::to_string(folded_constants.centered_packed_scores) +
+                      " packed fractional scores at their explicit center " +
+                      context.packed_score_center + " without reassociating the arithmetic.",
+        });
+      }
       if (folded_constants.applied > 0) {
         context.optimizations.push_back(OptimizationReport{
             .name = "expression-constant-folder",
@@ -71148,18 +71195,22 @@ std::vector<std::string> stable_constant_selector_probe_registers() {
   return result;
 }
 
-std::map<std::string, int> runtime_literal_use_counts(const V2Program& program) {
+std::map<std::string, int> runtime_literal_use_counts(const V2Program& program,
+                                                      std::string_view packed_score_center) {
   std::set<std::string> values;
   std::map<std::string, int> occurrences;
-  collect_preload_number_literals_from_statements(program.body, values, occurrences);
+  collect_preload_number_literals_from_statements(program.body, values, occurrences,
+                                                  packed_score_center);
   for (const V2Rule& rule : program.rules)
-    collect_preload_number_literals_from_statements(rule.body, values, occurrences);
+    collect_preload_number_literals_from_statements(rule.body, values, occurrences,
+                                                    packed_score_center);
   return occurrences;
 }
 
 std::vector<FractionalConstantSelectorSource>
 fractional_constant_selector_sources(const CompileResult& result,
-                                     const V2Program* program = nullptr) {
+                                     const V2Program* program,
+                                     std::string_view packed_score_center) {
   std::map<std::string, FractionalConstantSelectorSource> sources;
   for (const PreloadReport& preload : result.preloads) {
     const std::string value = normalize_constant_literal(preload.value);
@@ -71177,7 +71228,7 @@ fractional_constant_selector_sources(const CompileResult& result,
   }
 
   if (program != nullptr) {
-    const std::map<std::string, int> counts = runtime_literal_use_counts(*program);
+    const std::map<std::string, int> counts = runtime_literal_use_counts(*program, packed_score_center);
     for (const auto& [value, use_count] : counts) {
       if (!fractional_selector_candidate_value(value) || sources.contains(value) || use_count == 0)
         continue;
@@ -71202,7 +71253,8 @@ std::vector<FractionalConstantSelectorPlan>
 discover_fractional_constant_selector_plans(const CompileResult& result,
                                             const CompileOptions& options,
                                             const V2Program* program = nullptr,
-                                            bool include_dead_integer_plans = false) {
+                                            bool include_dead_integer_plans = false,
+                                            std::string_view packed_score_center = kLegacyPackedScoreCenter) {
   const std::map<int, DirectFlowTargetStats> target_stats =
       direct_flow_target_stats(result.steps, options);
   if (target_stats.empty())
@@ -71210,7 +71262,7 @@ discover_fractional_constant_selector_plans(const CompileResult& result,
 
   std::vector<FractionalConstantSelectorPlanWithBenefit> plans;
   for (const FractionalConstantSelectorSource& source :
-       fractional_constant_selector_sources(result, program)) {
+       fractional_constant_selector_sources(result, program, packed_score_center)) {
     // The source artifact may still have unencoded logical targets. Do not
     // require an address byte (or an indirect selector value) for those
     // positions before the layout solver has placed their command identities.
@@ -76507,11 +76559,23 @@ CompileResult compile_source_for_optimizer_profile(
   };
 
   std::optional<V2Program> selector_probe_program;
+  std::string selector_probe_score_center{kLegacyPackedScoreCenter};
   try {
     ProgramAst ast = parse_program(source);
     if (ast.v2.has_value()) {
+      (void)core::fold_top_level_constant_choices(*ast.v2);
       lower_small_case_matches(*ast.v2);
       materialize_rule_param_state_fields(*ast.v2);
+      if (can_bind_centered_packed_scores(*ast.v2, source)) {
+        std::map<std::string, Expression> constants;
+        std::vector<Diagnostic> diagnostics;
+        core::index_v2_constants(*ast.v2, constants, diagnostics);
+        if (!has_errors(diagnostics)) {
+          const auto folded = core::fold_program_constants(*ast.v2, constants,
+              core::ConstantFoldMode::Full, true);
+          if (folded.packed_score_center) selector_probe_score_center = *folded.packed_score_center;
+        }
+      }
       selector_probe_program = *ast.v2;
     }
   } catch (const std::exception&) {
@@ -76827,7 +76891,7 @@ CompileResult compile_source_for_optimizer_profile(
         if (emit_plain) {
           std::vector<FractionalConstantSelectorPlan> plain_plans =
               discover_fractional_constant_selector_plans(probe, base_options, selector_program,
-                                                          /*include_dead_integer_plans=*/false);
+                  /*include_dead_integer_plans=*/false, selector_probe_score_center);
           if (plain_plans.size() > limit)
             plain_plans.resize(limit);
           for (const FractionalConstantSelectorPlan& discovered_plan : plain_plans) {
@@ -76905,7 +76969,7 @@ CompileResult compile_source_for_optimizer_profile(
         if (emit_rescue_twins) {
           std::vector<FractionalConstantSelectorPlan> rescue_plans =
               discover_fractional_constant_selector_plans(probe, base_options, selector_program,
-                                                          /*include_dead_integer_plans=*/true);
+                  /*include_dead_integer_plans=*/true, selector_probe_score_center);
           if (rescue_plans.size() > limit)
             rescue_plans.resize(limit);
           for (const FractionalConstantSelectorPlan& plan : rescue_plans) {

@@ -617,6 +617,32 @@ void tic_tac_toe_4x4_source_manual_ui_contract_is_explicit() {
             "retuning the address suffix of a six-digit packed report mask must preserve "
             "the emulator-visible fractional report");
   }
+  require(packed_report("44444.421", "88888834") != packed_report("44444.421", "88888800"),
+          "a packed mask is not freely retunable when its low nibbles are observed");
+
+  const auto mask = [](const std::string& x, const std::string& y, const std::string& coefficient) {
+    emulator::MK61 calc;
+    // The original 40..47 mask calculation, with a terminal stop.
+    require(calc.load_program({0x62, 0x6c, 0x12, 0x15, 0x34, 0x61, 0x15, 0x10, 0x50})
+                .diagnostics.empty(),
+            "row-coefficient probe must fit");
+    calc.set_register("1", x).set_register("2", y).set_register("c", coefficient);
+    calc.press_sequence({"В/О", "С/П"});
+    run_to_stop(calc, "derived row coefficient");
+    return compact(calc.display_text());
+  };
+  const std::array<std::string, 12> coordinates{
+      "1", "2", "3", "4", "0.4", "0.8", "1.2", "1.6", "2.4", "2.8", "3.2", "3.6"};
+  for (const auto& x : {"1", "2.8", "4"})
+    for (const auto& y : coordinates) {
+      const auto expected = mask(x, y, "2.2600029E-1");
+      require(mask(x, y, "0.22600000") == expected && mask(x, y, "0.22600099") == expected,
+              "derived coefficient and both address-suffix extremes must preserve the ROM mask");
+    }
+  for (const auto& x : {"1", "2", "3", "4"})
+    for (const auto& y : {"1", "2", "3", "4"})
+      require(mask(x, y, "0.226") == mask(x, y, "2.2600029E-1"),
+              "all sixteen canonical cells must retain their original mask");
   require(compiled.interaction_protocols.size() == 1U &&
               compiled.interaction_protocols.front().phases.size() == 2U &&
               !compiled.interaction_protocols.front().phases.at(0).admitted_domain.known() &&
@@ -759,6 +785,15 @@ std::string response_contract_ui(const std::string& source) {
                        first_input - loop - std::string("  loop {").size());
 }
 
+std::string response_contract_constants(const std::string& source) {
+  const auto program = source.find("program ");
+  const auto start = source.find('{', program);
+  const auto grid = source.find("  grid:", start);
+  require(start != std::string::npos && grid != std::string::npos,
+          "the fixture must use the game constants declared before its grid");
+  return source.substr(start + 1U, grid - start - 1U);
+}
+
 emulator::MK61 compile_response_contract(const std::string& source,
                                         const std::array<std::string, 4>& banks,
                                         int x, int y, bool occupied) {
@@ -768,7 +803,7 @@ emulator::MK61 compile_response_contract(const std::string& source,
     fields += bank;
   }
   std::string fixture =
-      "program ResponseContract {\n"
+      "program ResponseContract {\n" + response_contract_constants(source) +
       "  grid: board(1..4, 1..4)\n"
       "  state {\n"
       "    expected_mode_only(\"deg\")\n"
@@ -902,6 +937,34 @@ void tic_tac_toe_4x4_source_scores_match_original_listing() {
   const auto root = fixture_root();
   const auto reference = parse_reference_listing(root / "games/logic/tic-tac-toe-4x4.txt");
   const auto source = read_text(root / "examples/pending-optimizer/tic-tac-toe-4x4.mkpro");
+  {
+    constexpr std::string_view mixed_centers = R"(
+program MixedCenters {
+  const CENTER = 0.25
+  state {
+    bank: packed = 15
+    digit: packed = 1
+  }
+  halt(sqr(packed_digit(bank, digit) - CENTER) + sqr(frac(bank / pow10(digit)) - 0.5))
+}
+)";
+    CompileOptions options;
+    options.analysis = true;
+    options.disable_candidate_search = true;
+    const auto mixed = compile_source(std::string(mixed_centers), options);
+    require(mixed.implemented && mixed.diagnostics.empty() &&
+                std::any_of(mixed.optimizations.begin(), mixed.optimizations.end(),
+                    [](const auto& report) { return report.name == "centered-packed-score-shape"; }),
+            "ordinary formulas with a nonhistorical center must recover the compact score shape");
+    emulator::MK61 rom;
+    require(rom.load_program(step_opcodes(mixed.steps)).diagnostics.empty(),
+            "mixed-center regression must fit on ROM");
+    for (const auto& preload : mixed.preloads) rom.set_register(preload.register_name, preload.value);
+    rom.press_sequence({"В/О", "С/П"});
+    run_to_stop(rom, "nonhistorical and mixed score centers");
+    require(compact(rom.display_text()) == "6,25-02",
+            "different centers must not use the same compiled subtraction constant");
+  }
   const std::array<std::array<std::string, 4>, 3> positions = {{
       {"44444.4", "44444.4", "44444.4", "44444.4"},
       {"44444.4", "44444.4", "44543.4", "44543.4"},
@@ -926,7 +989,7 @@ void tic_tac_toe_4x4_source_scores_match_original_listing() {
         require(original.program_counter() == "04", "reference score must return through the UI");
 
         const std::string fixture =
-            "program ScoreContract {\n"
+            "program ScoreContract {\n" + response_contract_constants(source) +
             "  grid: board(1..4, 1..4)\n"
             "  state {\n"
             "    expected_mode_only(\"deg\")\n"
@@ -974,6 +1037,64 @@ void tic_tac_toe_4x4_source_moves_match_original_listing() {
   const auto root = fixture_root();
   const auto reference = parse_reference_listing(root / "games/logic/tic-tac-toe-4x4.txt");
   const auto source = read_text(root / "examples/pending-optimizer/tic-tac-toe-4x4.mkpro");
+  auto original_opening = boot_reference_game(reference);
+  original_opening.set_register("a", "-ГE-2").set_register("0", "1");
+  original_opening.press_sequence({"БП", "0", "7", "С/П"});
+  run_to_stop(original_opening, "original calculator-first opening");
+
+  auto opening_fixture = source;
+  constexpr std::string_view choice = "const COMPUTER_FIRST = 0";
+  const auto flag = opening_fixture.find(choice);
+  const auto loop = opening_fixture.find("  loop {");
+  const auto marking = opening_fixture.rfind("    mark_lines_and_check(1)", loop);
+  const auto selection = opening_fixture.find("  fn choose_calculator_move()", loop);
+  require(flag != std::string::npos && loop != std::string::npos && marking < loop &&
+              selection != std::string::npos,
+          "the port must retain its default-human startup switch and ordinary game loop");
+  opening_fixture[flag + choice.size() - 1U] = '1';
+  {
+    CompileOptions options;
+    options.analysis = true;
+    options.budget = 999;
+    options.disable_candidate_search = true;
+    options.hoist_procs = true;
+    options.x_param_value_functions = true;
+    options.packed_score_accumulator_helpers = true;
+    const auto full = compile_source(opening_fixture, options);
+    require(full.implemented && full.diagnostics.empty() &&
+                full.interaction_protocols.size() == 1U &&
+                full.interaction_protocols.front().phases.size() == 2U,
+            "the full calculator-first port must compile with both original input phases");
+    // Fit the actual startup control, selection and occupancy stage into
+    // ROM; the following marking stage is checked separately below.
+    options.budget = 105;
+    const auto score_phase = opening_fixture.substr(0, marking) +
+        "  }\n\n  preview(y)\n  show(x)\n  halt(occupied)\n\n" + opening_fixture.substr(selection);
+    const auto opening = compile_source(score_phase, options);
+    require(opening.implemented && opening.diagnostics.empty(),
+            "the actual calculator-first opening must compile");
+    emulator::MK61 rom({.angle_mode = "deg"});
+    require(rom.load_program(step_opcodes(opening.steps)).diagnostics.empty(),
+            "the opening selection stage must fit on ROM: " + std::to_string(opening.steps.size()));
+    for (const auto& preload : opening.preloads) rom.set_register(preload.register_name, preload.value);
+    rom.press_sequence({"В/О", "С/П"});
+    run_to_stop(rom, "source calculator-first opening");
+    require(compact(rom.display_text()) == compact(original_opening.display_text()) &&
+                compact(rom.read_register("Y")) == compact(original_opening.read_register("Y")),
+            "calculator-first opening must display the same first move as the original");
+    const int x = display_integer(rom);
+    const int y = read_integer(rom, "Y");
+    rom.press("С/П");
+    run_to_stop(rom, "calculator-first occupancy");
+    require(compact(rom.display_text()) == compact(original_opening.read_register("9")),
+            "calculator-first opening must occupy the same first cell");
+    auto marked = compile_response_contract(source,
+        {"44444.4", "44444.4", "44444.4", "44444.4"}, x, y, false);
+    for (const char bank : {'4', '5', '6', '7'})
+      require(compact(marked.read_register(std::string(1, bank))) ==
+                  compact(original_opening.read_register(std::string(1, bank))),
+              "the opening must mark the same line banks as the original");
+  }
   struct Position {
     std::array<std::string, 4> banks;
     std::string occupied;
@@ -997,7 +1118,7 @@ void tic_tac_toe_4x4_source_moves_match_original_listing() {
     run_to_stop(original, "original move selection");
 
     const std::string fixture =
-        "program MoveContract {\n"
+        "program MoveContract {\n" + response_contract_constants(source) +
         "  grid: board(1..4, 1..4)\n"
         "  state {\n"
         "    expected_mode_only(\"deg\")\n"

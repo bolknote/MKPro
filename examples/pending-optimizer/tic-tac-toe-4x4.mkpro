@@ -5,6 +5,15 @@ reference anvarov_tic_tac_toe_4x4
 // the calculator picks the free cell with the largest squared imbalance sum.
 
 program TicTacToe4x4 {
+  // Set to 1 before compiling for a calculator-first game.
+  const COMPUTER_FIRST = 0
+  const EMPTY_LINE_BANK = 44444.4
+  const OCCUPIED_RESPONSE = -99999999
+  const WIN_REPORT_MASK = 88888834
+  const SCORE_BIAS = 98
+  // Keep the original observable score rounding, including the old tail.
+  const SCORE_CENTER = 0.41200076
+
   grid: board(1..4, 1..4)
 
   state {
@@ -12,7 +21,7 @@ program TicTacToe4x4 {
 
     occupied: packed = 0
     previous_occupied: packed
-    lines: packed[4..7] = [44444.4, 44444.4, 44444.4, 44444.4]
+    lines: packed[4..7] = [EMPTY_LINE_BANK, EMPTY_LINE_BANK, EMPTY_LINE_BANK, EMPTY_LINE_BANK]
 
     // Coordinates also carry raw keyboard input before normalization. Keep
     // the displayed response separate so reports never overwrite a coordinate.
@@ -33,7 +42,14 @@ program TicTacToe4x4 {
   }
 
   fn occupied_cell() {
-    display_x = -99999999
+    display_x = OCCUPIED_RESPONSE
+  }
+
+  if COMPUTER_FIRST == 1 {
+    best_score = 1
+    choose_calculator_move()
+    occupied = bit_or(occupied, line)
+    mark_lines_and_check(1)
   }
 
   loop {
@@ -82,7 +98,7 @@ program TicTacToe4x4 {
     lines[slot] = packed_add(lines[slot], line, best_score / 10)
     // A win records the fractional report but does not interrupt the traversal.
     // The last winning line is reported after all four banks have been updated.
-    report = frac(bit_and(lines[slot], 88888834))
+    report = frac(bit_and(lines[slot], WIN_REPORT_MASK))
     if report != 0 {
       display_x = report
     }
@@ -135,11 +151,11 @@ program TicTacToe4x4 {
   fn candidate_score() {
     // The original starts its accumulator at 98. Keep the same left-to-right
     // additions: eight-digit rounding affects score ties and the chosen move.
-    score = 98 + packed_score(lines[7], x) + packed_score(lines[6], y)
+    score = SCORE_BIAS + sqr(packed_digit(lines[7], x) - SCORE_CENTER) + sqr(packed_digit(lines[6], y) - SCORE_CENTER)
     normalize(x + y)
-    score += packed_score(lines[5], line)
+    score += sqr(packed_digit(lines[5], line) - SCORE_CENTER)
     normalize(x - y)
-    score += packed_score(lines[4], line)
+    score += sqr(packed_digit(lines[4], line) - SCORE_CENTER)
   }
 
   fn normalize(raw_line) {

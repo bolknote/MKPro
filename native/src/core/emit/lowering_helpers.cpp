@@ -5,6 +5,7 @@
 #include <cctype>
 #include <charconv>
 #include <cmath>
+#include <cstdint>
 #include <iomanip>
 #include <regex>
 #include <sstream>
@@ -728,18 +729,70 @@ std::string board_width_literal(int width) {
   return std::to_string(width);
 }
 
+namespace {
+
+constexpr int kRowExponentUnits = 1000;
+
+// The factors are at most nine. Computing the decimal length of n^1000
+// gives floor(1000 * log10(n)) exactly, without a host-float boundary test.
+int floor_scaled_log10(int factor) {
+  constexpr std::uint64_t radix = 1000000000U;
+  std::array<std::uint32_t, (kRowExponentUnits + 8) / 9> limbs{};
+  limbs[0] = 1;
+  std::size_t used = 1;
+  for (int exponent = 0; exponent < kRowExponentUnits; ++exponent) {
+    std::uint64_t carry = 0;
+    for (std::size_t i = 0; i < used; ++i) {
+      const auto product = static_cast<std::uint64_t>(limbs[i]) *
+                           static_cast<std::uint64_t>(factor) + carry;
+      limbs[i] = static_cast<std::uint32_t>(product % radix);
+      carry = product / radix;
+    }
+    if (carry != 0)
+      limbs[used++] = static_cast<std::uint32_t>(carry);
+  }
+  return static_cast<int>((used - 1U) * 9U + std::to_string(limbs[used - 1U]).size() - 1U);
+}
+
+int derive_packed_row_exponent(int rows) {
+  if (rows < 1 || rows > 4)
+    throw std::runtime_error("A packed row bit must fit in one decimal digit.");
+  int lower = 0;
+  int upper = kRowExponentUnits - 1;
+  for (int row = 1; row <= rows; ++row) {
+    const int bit = 1 << (row - 1);
+    // For bit > 1 the exact power is never a power of ten. One extra
+    // whole thousandth below the next-bit threshold leaves room for the
+    // address suffix's contribution to the exponent (at most 0.000004).
+    const int minimum = bit == 1 ? 0 : floor_scaled_log10(bit) + 1;
+    const int maximum = floor_scaled_log10(bit + 1) - 1;
+    lower = std::max(lower, (minimum + row - 1) / row);
+    upper = std::min(upper, maximum / row);
+  }
+  if (lower > upper)
+    throw std::runtime_error("No packed row exponent satisfies all row-bit bounds.");
+  return lower;
+}
+
+int packed_row_exponent_thousandths(int width) {
+  // The solver is width-parametric. Keep the current ROM-verified input
+  // and suffix contract; an integer solution alone does not certify a new
+  // width or the fractional coordinates produced by ROM rounding.
+  if (width != k_default_board_width)
+    throw std::runtime_error("cell_mask is only hardware-verified for board width(s) 4; width " +
+                             std::to_string(width) + " needs a verified fractional constant");
+  static const int exponent = derive_packed_row_exponent(k_default_board_width);
+  return exponent;
+}
+
+} // namespace
+
 std::string cell_mask_row_constant_literal(int width) {
-  if (width == 4)
-    return "0.226";
-  throw std::runtime_error("cell_mask is only hardware-verified for board width(s) 4; width " +
-                           std::to_string(width) + " needs a verified fractional constant");
+  return "0." + std::to_string(kRowExponentUnits + packed_row_exponent_thousandths(width)).substr(1);
 }
 
 double cell_mask_row_constant(int width) {
-  if (width == 4)
-    return 0.226;
-  (void)cell_mask_row_constant_literal(width);
-  return 0.0;
+  return static_cast<double>(packed_row_exponent_thousandths(width)) / kRowExponentUnits;
 }
 
 Expression grid_norm_expression(Expression expression, int width) {
@@ -784,8 +837,11 @@ Expression bit_membership_expression(Expression mask, Expression index) {
 }
 
 Expression cell_mask_expression(Expression x, Expression y, int width) {
-  Expression row_constant = number_expression(cell_mask_row_constant_literal(width));
-  row_constant.retunable_natural_fractional_prefix = "0.226000";
+  const auto literal = cell_mask_row_constant_literal(width);
+  Expression row_constant = number_expression(literal);
+  auto prefix = literal;
+  prefix.resize(8U, '0'); // six fixed fractional digits; two BCD address digits
+  row_constant.retunable_natural_fractional_prefix = std::move(prefix);
   return add_expression(
       pow10_expression(std::move(x)),
       int_expression(pow10_expression(multiply_expression(

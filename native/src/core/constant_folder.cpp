@@ -4,6 +4,7 @@
 #include "mkpro/core/parser.hpp"
 
 #include <algorithm>
+#include <iterator>
 #include <cctype>
 #include <cmath>
 #include <cstdint>
@@ -1072,8 +1073,9 @@ std::optional<Expression> fold_pure_constant_call(const std::string& callee,
 class ConstantFolder {
  public:
   ConstantFolder(bool grd_angle_mode, const std::map<std::string, Expression>& constants,
-                 ConstantFoldMode mode)
-      : grd_angle_mode_(grd_angle_mode), constants_(constants), mode_(mode) {}
+                 ConstantFoldMode mode, bool recognize_centered_packed_scores)
+      : grd_angle_mode_(grd_angle_mode), constants_(constants), mode_(mode),
+        recognize_centered_packed_scores_(recognize_centered_packed_scores) {}
 
   ConstantFoldResult fold_program(V2Program& program) {
     for (V2StateField& field : program.state) {
@@ -1093,11 +1095,59 @@ class ConstantFolder {
   bool grd_angle_mode_ = false;
   const std::map<std::string, Expression>& constants_;
   ConstantFoldMode mode_ = ConstantFoldMode::Full;
+  bool recognize_centered_packed_scores_ = false;
   ConstantFoldResult result_;
 
   Expression folded(Expression expression) {
     ++result_.applied;
     return expression;
+  }
+
+  std::optional<Expression> centered_packed_score(const Expression& expression) {
+    if (!recognize_centered_packed_scores_ || lower_ascii(expression.callee) != "sqr" ||
+        expression.args.size() != 1U)
+      return std::nullopt;
+    const auto& difference = expression.args.front();
+    if (difference.kind != "binary" || difference.op != "-" ||
+        !difference.left || !difference.right)
+      return std::nullopt;
+    const auto& fraction = *difference.left;
+    const Expression* bank = nullptr;
+    const Expression* index = nullptr;
+    if (fraction.kind == "call" && lower_ascii(fraction.callee) == "packed_digit" &&
+        fraction.args.size() == 2U) {
+      bank = &fraction.args[0];
+      index = &fraction.args[1];
+    } else if (fraction.kind == "call" && lower_ascii(fraction.callee) == "frac" &&
+               fraction.args.size() == 1U) {
+      const auto& quotient = fraction.args.front();
+      if (quotient.kind == "binary" && quotient.op == "/" && quotient.left &&
+          quotient.right && quotient.right->kind == "call" &&
+          lower_ascii(quotient.right->callee) == "pow10" && quotient.right->args.size() == 1U) {
+        bank = quotient.left.get();
+        index = &quotient.right->args.front();
+      }
+    }
+    if (!bank || !index) return std::nullopt;
+    const Expression* center = difference.right.get();
+    if (center->kind == "identifier") {
+      const auto at = constants_.find(center->name);
+      if (at == constants_.end()) return std::nullopt;
+      center = &at->second;
+    }
+    const auto exact = decimal_from_expression(*center);
+    if (!exact) return std::nullopt;
+    const auto literal = decimal_number_expression(*exact);
+    if (!literal) return std::nullopt;
+    const auto word = expression_to_source(*literal);
+    // Current shared scoring helpers carry one literal. Unmatched centers
+    // keep their original arithmetic, not the selected helper's center.
+    if (result_.packed_score_center && *result_.packed_score_center != word)
+      return std::nullopt;
+    result_.packed_score_center = word;
+    ++result_.centered_packed_scores;
+    return Expression{.kind = "call", .callee = "packed_score",
+                      .args = {fold_expression(*bank), fold_expression(*index)}};
   }
 
   Expression fold_expression(Expression expression) {
@@ -1131,6 +1181,8 @@ class ConstantFolder {
       return expression;
     }
     if (expression.kind == "call") {
+      if (const auto score = centered_packed_score(expression))
+        return *score;
       for (Expression& arg : expression.args)
         arg = fold_expression(arg);
       const std::string callee = lower_ascii(expression.callee);
@@ -1321,13 +1373,84 @@ class ConstantFolder {
 
 ConstantFoldResult fold_program_constants(V2Program& program,
                                           const std::map<std::string, Expression>& constants,
-                                          ConstantFoldMode mode) {
+                                          ConstantFoldMode mode,
+                                          bool recognize_centered_packed_scores) {
+  // A user definition shadows its builtin. Do not turn it into an
+  // optimized operation merely because the enclosing syntax matches.
+  if (recognize_centered_packed_scores &&
+      std::any_of(program.rules.begin(), program.rules.end(), [](const auto& rule) {
+        const auto name = lower_ascii(rule.name);
+        return name == "packed_score" || name == "packed_digit" ||
+               name == "sqr" || name == "frac" || name == "pow10";
+      }))
+    recognize_centered_packed_scores = false;
   // A setup check is not a promise that the operator will leave the switch
   // unchanged. Only the stronger whole-run contract permits trig folding.
   return ConstantFolder(program.expected_mode.has_value() && program.expected_mode->only &&
                             program.expected_mode->mode == "grd",
-                        constants, mode)
+                        constants, mode,
+                        mode == ConstantFoldMode::Full && recognize_centered_packed_scores)
       .fold_program(program);
+}
+
+int fold_top_level_constant_choices(V2Program& program) {
+  if (program.consts.empty() || std::none_of(program.body.begin(), program.body.end(),
+      [](const auto& statement) { return statement.kind == "v2_if"; }))
+    return 0;
+  const auto digit = [](const Expression& expression) -> std::optional<char> {
+    if (expression.kind != "number") return std::nullopt;
+    const auto& text = expression.raw.empty() ? expression.text : expression.raw;
+    if (text.size() != 1U || text.front() < '0' || text.front() > '9') return std::nullopt;
+    return text.front();
+  };
+  std::map<std::string, char> constants;
+  for (const auto& declaration : program.consts) {
+    try {
+      if (const auto value = digit(parse_expression(declaration.expr, declaration.line)))
+        constants.emplace(declaration.name, *value);
+    } catch (const std::exception&) {
+      // Leave diagnostics to the regular constant resolver.
+    }
+  }
+  if (constants.empty()) return 0;
+  const auto decide = [&](const V2Statement& statement) -> std::optional<bool> {
+    if (statement.kind != "v2_if" || !statement.predicate ||
+        statement.predicate->kind != "v2_compare")
+      return std::nullopt;
+    const auto& predicate = *statement.predicate;
+    if (predicate.op != "==" && predicate.op != "!=") return std::nullopt;
+    try {
+      const auto left = parse_expression(predicate.left, statement.line);
+      const auto right = parse_expression(predicate.right, statement.line);
+      const auto compare = [&](const Expression& name, const Expression& number)
+          -> std::optional<bool> {
+        if (name.kind != "identifier") return std::nullopt;
+        const auto named = constants.find(name.name);
+        const auto literal = digit(number);
+        if (named == constants.end() || !literal) return std::nullopt;
+        return ((named->second == *literal) == (predicate.op == "==")) != statement.negated;
+      };
+      if (const auto value = compare(left, right)) return value;
+      return compare(right, left);
+    } catch (const std::exception&) {
+      return std::nullopt;
+    }
+  };
+  std::vector<V2Statement> body;
+  body.reserve(program.body.size());
+  int folded = 0;
+  for (auto& statement : program.body) {
+    if (const auto choice = decide(statement)) {
+      auto& chosen = *choice ? statement.then_body : statement.else_body;
+      body.insert(body.end(), std::make_move_iterator(chosen.begin()),
+          std::make_move_iterator(chosen.end()));
+      ++folded;
+    } else {
+      body.push_back(std::move(statement));
+    }
+  }
+  program.body = std::move(body);
+  return folded;
 }
 
 }  // namespace mkpro::core

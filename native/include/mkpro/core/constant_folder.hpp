@@ -3,6 +3,7 @@
 #include "mkpro/core/ast.hpp"
 
 #include <map>
+#include <optional>
 #include <string>
 
 namespace mkpro::core {
@@ -15,10 +16,17 @@ enum class ConstantFoldMode {
 struct ConstantFoldResult {
   int applied = 0;
   int grd_angle_assumptions = 0;
+  std::optional<std::string> packed_score_center;
+  int centered_packed_scores = 0;
 };
 
 ConstantFoldResult fold_program_constants(V2Program& program,
                                           const std::map<std::string, Expression>& constants,
-                                          ConstantFoldMode mode = ConstantFoldMode::Full);
+                                          ConstantFoldMode mode = ConstantFoldMode::Full,
+                                          bool recognize_centered_packed_scores = false);
+
+// Before input protocol and call-count planning, splice top-level branches
+// comparing a named single-digit numeric constant with a single digit.
+int fold_top_level_constant_choices(V2Program& program);
 
 }  // namespace mkpro::core

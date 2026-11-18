@@ -36,6 +36,13 @@ hardware cells. The unrestricted-input analysis with budget `999999` was
 measured separately at 122 cells. The 117-cell build still exceeds both the
 stock MK-61 window (105) and the MK-61S Mini expanded window (112).
 
+The default 4x4 build starts with the human player's normal `X PP Y R/S`
+input. To start with the calculator, set `COMPUTER_FIRST = 1` in the source
+before compiling and run the generated setup and program normally. This is
+a build-time configuration; the port does not expose the reference's
+physical register and address shortcuts. Both modes use the same move
+selection, scoring and marking routines.
+
 ## Regression checks and optimization goals
 
 Exact size baselines record achieved results, not desired future reductions.

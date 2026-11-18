@@ -959,7 +959,8 @@ Expression digit_set_expression(Expression value, Expression index, Expression d
 }
 
 std::optional<Expression> packed_grid_expression_macro_impl(const std::string& name,
-                                                            const std::vector<Expression>& args) {
+    const std::vector<Expression>& args,
+    std::string_view packed_score_center = kLegacyPackedScoreCenter) {
   if (is_grid_norm_name(name)) {
     const std::optional<int> width = grid_norm_call_width_impl(args);
     if (!width.has_value())
@@ -1016,7 +1017,7 @@ std::optional<Expression> packed_grid_expression_macro_impl(const std::string& n
     return call_expression(
         "sqr", {subtract_expression(
                    frac_expression(divide_expression(args.at(0), pow10_expression(args.at(1)))),
-                   number_expression("0.41200076"))});
+                   number_expression(std::string(packed_score_center)))});
   }
   return std::nullopt;
 }
@@ -1035,8 +1036,8 @@ std::optional<std::size_t> packed_grid_macro_arity(const std::string& name) {
 }
 
 std::optional<Expression> packed_grid_expression_macro(const std::string& name,
-                                                       const std::vector<Expression>& args) {
-  return packed_grid_expression_macro_impl(name, args);
+    const std::vector<Expression>& args, std::string_view packed_score_center) {
+  return packed_grid_expression_macro_impl(name, args, packed_score_center);
 }
 
 std::optional<int> grid_norm_call_width(const std::vector<Expression>& args) {
@@ -1651,7 +1652,7 @@ std::optional<bool> lower_calculator_builtin_call_to_x(ExpressionEmitApi& api,
   }
 
   if (const std::optional<Expression> macro =
-          packed_grid_expression_macro_impl(callee, expression.args)) {
+          packed_grid_expression_macro_impl(callee, expression.args, context.packed_score_center)) {
     if (!api.lower_expression_to_x_no_constant_fold(*macro))
       return false;
     context.optimizations.push_back(OptimizationReport{

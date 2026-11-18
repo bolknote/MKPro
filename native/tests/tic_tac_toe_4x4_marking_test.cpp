@@ -29,7 +29,10 @@ std::string source_mark_one() {
   require_marking(start != std::string::npos, "mark_one is missing");
   const auto end = source.find("  fn mark_lines_and_check(", start);
   require_marking(end != std::string::npos, "mark_one boundary is missing");
-  return source.substr(start, end - start);
+  const auto mask = source.find("  const WIN_REPORT_MASK = ");
+  require_marking(mask != std::string::npos, "the source must declare its win report mask");
+  return source.substr(mask, source.find('\n', mask) - mask + 1U) +
+         source.substr(start, end - start);
 }
 
 std::string run_marking_source(const std::string& function, const std::string& index,
