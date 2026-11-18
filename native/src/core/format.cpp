@@ -1190,6 +1190,15 @@ std::string format_dot_result(const CompileResult& result) {
 }
 
 std::string format_manual_input_value(const ManualSetupInput& input) {
+  if (!input.allowed_values.empty()) {
+    std::string values = "one of {";
+    for (std::size_t index = 0; index < input.allowed_values.size(); ++index) {
+      if (index != 0)
+        values += ", ";
+      values += std::to_string(input.allowed_values[index]);
+    }
+    return values + "}";
+  }
   if (input.min.has_value() && input.max.has_value()) {
     return "any value " + std::to_string(*input.min) + ".." + std::to_string(*input.max);
   }

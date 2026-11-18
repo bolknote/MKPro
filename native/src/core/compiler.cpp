@@ -2979,16 +2979,33 @@ void validate_startup_stack_input_contracts(const V2Program& program,
                                             std::vector<Diagnostic>& diagnostics) {
   bool uses_deep_visible_stack = false;
   bool uses_x2 = false;
-  auto record_stack_source = [&](const std::string& source) {
-    if (source == "Z" || source == "T" || source == "stack.Z" || source == "stack.T")
+  std::set<std::string> used_slots;
+  auto record_stack_source = [&](const std::string& source, const V2StateField& field) {
+    const std::string slot = source.starts_with("stack.") ? source.substr(6) : source;
+    if (slot == "X" || slot == "Y" || slot == "Z" || slot == "T" || slot == "X2")
+      used_slots.insert(slot);
+    if (slot == "Z" || slot == "T")
       uses_deep_visible_stack = true;
-    if (source == "X2" || source == "stack.X2")
+    if (slot == "X2")
       uses_x2 = true;
+    if (field.min.has_value() && field.max.has_value()) {
+      for (const V2SetupInputDomain& domain : program.setup_input_domains) {
+        if (domain.stack == slot &&
+            std::any_of(domain.values.begin(), domain.values.end(), [&](const int value) {
+              return value < *field.min || value > *field.max;
+            })) {
+          diagnostics.push_back(diagnostic(
+              DiagnosticSeverity::Error, "setup-input",
+              "setup_input stack." + slot + " contains a value outside the range of " +
+                  field.name));
+        }
+      }
+    }
   };
 
   for (const V2StateField& field : program.state) {
     if (field.initial_stack.has_value())
-      record_stack_source(*field.initial_stack);
+      record_stack_source(*field.initial_stack, field);
     if (!field.bank.has_value() || !field.initial.has_value())
       continue;
     const int expected = field.bank->max - field.bank->min + 1;
@@ -2996,8 +3013,19 @@ void validate_startup_stack_input_contracts(const V2Program& program,
         indexed_initializer_list_values(*field.initial, expected);
     if (!values.has_value())
       continue;
-    for (const std::string& value : *values)
-      record_stack_source(trim_ascii(value));
+    for (const std::string& value : *values) {
+      const std::string initial = trim_ascii(value);
+      if (initial.starts_with("stack."))
+        record_stack_source(initial, field);
+    }
+  }
+
+  for (const V2SetupInputDomain& domain : program.setup_input_domains) {
+    if (!used_slots.contains(domain.stack)) {
+      diagnostics.push_back(diagnostic(
+          DiagnosticSeverity::Error, "setup-input",
+          "setup_input stack." + domain.stack + " needs a state initializer using that slot"));
+    }
   }
 
   if (uses_deep_visible_stack && uses_x2) {
@@ -3008,6 +3036,17 @@ void validate_startup_stack_input_contracts(const V2Program& program,
         "stack.X/stack.Y, or use visible stack inputs stack.X/stack.Y/stack.Z/stack.T without "
         "stack.X2."));
   }
+}
+
+const std::vector<int>& setup_input_values(const V2Program& program, std::string_view source) {
+  if (source.starts_with("stack.")) {
+    const std::string_view slot = source.substr(6);
+    for (const V2SetupInputDomain& domain : program.setup_input_domains)
+      if (domain.stack == slot)
+        return domain.values;
+  }
+  static const std::vector<int> unrestricted;
+  return unrestricted;
 }
 
 void suppress_packed_score_inline_rules(LoweringContext& context, const V2Program& program) {
@@ -46356,6 +46395,9 @@ std::vector<PreloadReport> build_preload_reports(const LoweringContext& context,
       continue;
     add_preload(name, register_it->second, std::to_string(address_it->second));
   }
+  if (!program.setup_input_domains.empty())
+    for (PreloadReport& preload : preloads)
+      preload.setup_input_values = setup_input_values(program, preload.value);
   return preloads;
 }
 
@@ -47178,6 +47220,7 @@ collect_manual_setup_inputs(const V2Program& program,
             .stack = *stack,
             .min = field.min,
             .max = field.max,
+            .allowed_values = preload.setup_input_values,
         });
       };
 
@@ -47187,6 +47230,13 @@ collect_manual_setup_inputs(const V2Program& program,
       } else {
         add_field(field.name);
       }
+    }
+    if (!preload.setup_input_values.empty() && preload.setup_target_name.has_value()) {
+      const std::string& name = *preload.setup_target_name;
+      if (seen.insert(name + ":" + *stack).second)
+        inputs.push_back(ManualSetupInput{
+            .name = name, .stack = *stack, .allowed_values = preload.setup_input_values,
+        });
     }
   }
   return inputs;
@@ -55561,6 +55611,9 @@ CompileResult compile_source_once(std::string source, const CompileOptions& requ
         append_optional_string(preload.setup_expression_text);
         append_optional_int(preload.setup_source_line);
         append_optional_string(preload.lowered_data_value);
+        append_field(std::to_string(preload.setup_input_values.size()));
+        for (const int value : preload.setup_input_values)
+          append_field(std::to_string(value));
       }
     };
 
@@ -55646,7 +55699,8 @@ CompileResult compile_source_once(std::string source, const CompileOptions& requ
              left.setup_expression == right.setup_expression &&
              left.setup_expression_text == right.setup_expression_text &&
              left.setup_source_line == right.setup_source_line &&
-             left.lowered_data_value == right.lowered_data_value;
+             left.lowered_data_value == right.lowered_data_value &&
+             left.setup_input_values == right.setup_input_values;
     };
     std::vector<PreloadReport> effective_preloads = build_effective_preloads(false);
     const std::vector<PreloadReport> setup_program_effective_preloads =
@@ -57084,6 +57138,7 @@ CompileResult compile_source_once(std::string source, const CompileOptions& requ
         .value = value,
         .counts_against_program = false,
         .setup_target_name = target_name,
+        .setup_input_values = setup_input_values(*ast.v2, value),
     };
     add_unique_setup_program_preload(preload);
     add_unique_preload(preload);
@@ -57110,6 +57165,20 @@ CompileResult compile_source_once(std::string source, const CompileOptions& requ
             add_stack_setup_program_preload(register_it->second, value, element);
         }
       }
+    }
+  }
+  for (const V2SetupInputDomain& domain : ast.v2->setup_input_domains) {
+    const std::string input_source = "stack." + domain.stack;
+    if (std::none_of(setup_program_preloads.begin(), setup_program_preloads.end(),
+                     [&](const PreloadReport& preload) {
+                       return preload.value == input_source &&
+                              preload.setup_input_values == domain.values;
+                     })) {
+      result.implemented = false;
+      result.diagnostics.push_back(diagnostic(
+          DiagnosticSeverity::Error, "setup-input",
+          "No allocated setup destination for " + input_source));
+      return result;
     }
   }
   result.manual_setup_inputs =
@@ -72524,7 +72593,8 @@ bool identical_preloads(const std::vector<PreloadReport>& left,
                              a.setup_target_name == b.setup_target_name &&
                              a.setup_expression == b.setup_expression &&
                              a.setup_expression_text == b.setup_expression_text &&
-                             a.setup_source_line == b.setup_source_line;
+                             a.setup_source_line == b.setup_source_line &&
+                             a.setup_input_values == b.setup_input_values;
                     });
 }
 

@@ -1,9 +1,11 @@
+#include "mkpro/compiler.hpp"
 #include "mkpro/core/emit/lowering/proc_raw_setup.hpp"
 #include "mkpro/emulator/mk61.hpp"
 
 #include "test_support.hpp"
 
 #include <algorithm>
+#include <array>
 #include <string>
 #include <vector>
 
@@ -273,6 +275,125 @@ void setup_program_matches_typescript_contract() {
             "expanded setup must preserve " + selector + ", not a stock-model alias: expected " +
                 expected_word + ", got " + actual_word);
   }
+}
+
+void setup_input_domains_match_rom() {
+  CompileOptions options;
+  options.disable_candidate_search = true;
+  const auto compiled = compile_source(R"(
+program SetupChoices {
+  state {
+    setup_input stack.X in {0, 4}
+    setup_input stack.Y in {-2, 7}
+    setup_input stack.Z in {11}
+    setup_input stack.T in {23}
+    input_x: packed = stack.X
+    input_y: packed = stack.Y
+    input_z: packed = stack.Z
+    input_t: packed = stack.T
+    marker: packed = 99
+  }
+  halt(input_x + input_y + input_z + input_t + marker)
+}
+)", options);
+  require(compiled.implemented && compiled.diagnostics.empty() && compiled.setup_program,
+          "visible stack input domains must compile into setup");
+  require(compiled.listing.find("one of {-2, 7} in Y") != std::string::npos,
+          "the setup listing must tell the user which values to enter");
+  require(std::any_of(compiled.preloads.begin(), compiled.preloads.end(),
+                      [](const PreloadReport& preload) {
+                        return preload.value == "stack.Y" &&
+                               preload.setup_input_values == std::vector<int>{-2, 7};
+                      }),
+          "the delivered startup facts must retain the exact finite set");
+
+  const auto setup = step_opcodes(compiled.setup_program->steps);
+  const auto game = step_opcodes(compiled.steps);
+  const std::string& marker = compiled.registers.at("marker");
+  const auto run = [&](const std::array<std::string, 4>& words, bool accepted) {
+    emulator::MK61 calc;
+    require(calc.load_program(setup).diagnostics.empty(), "domain guards must fit real ROM memory");
+    calc.set_register("X", words[0])
+        .set_register("Y", words[1])
+        .set_register("Z", words[2])
+        .set_register("T", words[3])
+        .set_register(marker, "77");
+    calc.press_sequence({"В/О", "С/П"});
+    require(calc.run_until_stable(2000, 6).stopped, "setup must reach a definite stop");
+    if (!accepted) {
+      require(calc.read_register(marker) == "77,", "invalid input must stop before other setup");
+      calc.press("С/П");
+      require(calc.run_until_stable(2000, 6).stopped && calc.read_register(marker) == "77,",
+              "resuming the input error must not skip the remaining setup checks");
+      return;
+    }
+    require(calc.read_register(marker) == "99,", "accepted inputs must finish setup");
+    int total = 99;
+    for (const auto& word : words)
+      total += std::stoi(word);
+    require(calc.load_program(game).diagnostics.empty(), "the main probe must fit ROM memory");
+    calc.press_sequence({"В/О", "С/П"});
+    require(calc.run_until_stable(2000, 6).stopped &&
+                calc.display_text() == std::to_string(total) + ",",
+            "all four verified input words must reach the same main program");
+  };
+  run({"0", "-2", "11", "23"}, true);
+  run({"4", "7", "11", "23"}, true);
+  run({"2", "7", "11", "23"}, false);
+  run({"0", "0", "11", "23"}, false);
+  run({"4", "7", "11.1", "23"}, false);
+  run({"4", "7", "11", "22"}, false);
+
+  const auto x2 = compile_source(R"(
+program HiddenSetupChoice {
+  state {
+    setup_input stack.X2 in {
+      0
+    }
+    hidden: packed = stack.X2
+    marker: packed = 99
+  }
+  halt(hidden + marker)
+}
+)", options);
+  require(x2.implemented && x2.diagnostics.empty() && x2.setup_program,
+          "the same declaration must work for stack.X2");
+  emulator::MK61 hidden_calc;
+  require(hidden_calc.load_program(step_opcodes(x2.setup_program->steps)).diagnostics.empty(),
+          "the X2 setup must fit ROM memory");
+  hidden_calc.press_sequence({"В/О", "С/П"});
+  require(hidden_calc.run_until_stable(2000, 6).stopped &&
+              hidden_calc.read_register(x2.registers.at("marker")) == "99,",
+          "a captured zero X2 word must pass its domain check");
+
+  for (const std::string declaration : {
+           "setup_input stack.X in {}",
+           "setup_input stack.X in {1, 1}",
+           "setup_input stack.X in {1,}",
+           "setup_input stack.X in {1.5}",
+           "setup_input stack.X in {100000000}",
+           "setup_input stack.R0 in {1}",
+           "setup_input stack.Y in {1}",
+           "setup_input stack.X in {1}\n    setup_input stack.X in {2}",
+       }) {
+    const auto invalid = compile_source(
+        "program BadSetupChoice {\n  state {\n    " + declaration +
+            "\n    input_x: packed = stack.X\n  }\n  halt(input_x)\n}\n",
+        options);
+    require(!invalid.implemented && !invalid.diagnostics.empty(),
+            "malformed or unused setup input contract must be rejected: " + declaration);
+  }
+  const auto incompatible = compile_source(R"(
+program ConflictingSetupRange {
+  state {
+    setup_input stack.Y in {0, 4}
+    field: counter 0..3 = stack.Y
+  }
+  halt(field)
+}
+)", options);
+  require(!incompatible.implemented && !incompatible.diagnostics.empty(),
+          "the setup domain cannot contradict the destination field's declared range");
 }
 
 } // namespace mkpro::tests

@@ -1,6 +1,7 @@
 #include "mkpro/core/parser.hpp"
 
 #include <algorithm>
+#include <charconv>
 #include <cctype>
 #include <map>
 #include <regex>
@@ -41,6 +42,10 @@ bool ends_with(std::string_view value, std::string_view suffix) {
   return value.size() >= suffix.size() && value.substr(value.size() - suffix.size()) == suffix;
 }
 
+bool is_setup_input_declaration(std::string_view text) {
+  return starts_with(text, "setup_input ") || starts_with(text, "setup_input\t");
+}
+
 std::string strip_comment(const std::string& text) {
   bool quoted = false;
   bool escaped = false;
@@ -74,8 +79,15 @@ std::vector<std::string> tokenize_inline_grammar(const std::string& text) {
   int bracket_depth = 0;
   bool quoted = false;
   bool escaped = false;
+  bool setup_value_set = false;
 
   for (char ch : text) {
+    if (setup_value_set) {
+      token.push_back(ch);
+      if (ch == '}')
+        setup_value_set = false;
+      continue;
+    }
     if (escaped) {
       token.push_back(ch);
       escaped = false;
@@ -119,6 +131,12 @@ std::vector<std::string> tokenize_inline_grammar(const std::string& text) {
       if (!trimmed.empty())
         tokens.push_back(trimmed);
       token.clear();
+      continue;
+    }
+    if (ch == '{' && paren_depth == 0 && bracket_depth == 0 &&
+        is_setup_input_declaration(trim(token))) {
+      token.push_back(ch);
+      setup_value_set = true;
       continue;
     }
     if ((ch == '{' || ch == '}') && paren_depth == 0 && bracket_depth == 0) {
@@ -259,8 +277,11 @@ std::vector<SourceLine> normalize_source(const std::string& source) {
         pending.push_back(' ');
       pending += stripped;
       update_expression_nesting(stripped, paren_depth, bracket_depth);
+      const bool open_setup_value_set = is_setup_input_declaration(pending) &&
+                                        pending.find('{') != std::string::npos &&
+                                        pending.find('}') == std::string::npos;
       if (paren_depth == 0 && bracket_depth == 0 &&
-          !ends_with_expression_continuation(stripped)) {
+          !open_setup_value_set && !ends_with_expression_continuation(stripped)) {
         flush_pending();
       }
     }
@@ -1542,6 +1563,44 @@ private:
     return V2Const{.name = match[1].str(), .expr = trim(match[2].str()), .line = line.line};
   }
 
+  void parse_setup_input_domain(const SourceLine& line, V2Program& program) {
+    static const std::regex syntax(
+        R"(^setup_input\s+stack\.(X2|[XYZT])\s+in\s*\{([^{}]*)\}$)");
+    std::smatch match;
+    if (!std::regex_match(line.text, match, syntax)) {
+      throw ParseError("Setup input must look like 'setup_input stack.X in {0, 4}'",
+                       line.line);
+    }
+    const std::string stack = match[1].str();
+    if (std::any_of(program.setup_input_domains.begin(), program.setup_input_domains.end(),
+                    [&](const V2SetupInputDomain& domain) { return domain.stack == stack; })) {
+      throw ParseError("Duplicate setup_input declaration for stack." + stack, line.line);
+    }
+    const std::string list = match[2].str();
+    std::set<int> values;
+    std::size_t start = 0;
+    while (true) {
+      const std::size_t comma = list.find(',', start);
+      const std::string token = trim(list.substr(start, comma - start));
+      int value = 0;
+      const char* const end = token.data() + token.size();
+      const auto parsed = std::from_chars(token.data(), end, value);
+      if (parsed.ec != std::errc{} || parsed.ptr != end || value < -99999999 ||
+          value > 99999999) {
+        throw ParseError("Setup input needs a nonempty set of integer literals from "
+                         "-99999999 to 99999999", line.line);
+      }
+      if (!values.insert(value).second)
+        throw ParseError("Duplicate value in setup_input for stack." + stack, line.line);
+      if (comma == std::string::npos)
+        break;
+      start = comma + 1U;
+    }
+    program.setup_input_domains.push_back(V2SetupInputDomain{
+        .stack = stack, .values = {values.begin(), values.end()}, .line = line.line,
+    });
+  }
+
   std::vector<V2StateField> parse_state_block(V2Program& program) {
     std::vector<V2StateField> fields;
     while (!done()) {
@@ -1553,6 +1612,11 @@ private:
       if (starts_with(line.text, "expected_mode")) {
         ++index_;
         parse_expected_mode(line, program);
+        continue;
+      }
+      if (is_setup_input_declaration(line.text)) {
+        ++index_;
+        parse_setup_input_domain(line, program);
         continue;
       }
       if (std::regex_match(

@@ -687,6 +687,15 @@ void print_json(const mkpro::CompileResult& result) {
       std::cout << ", \"retunableNaturalFractionalPrefix\": ";
       print_json_string(std::cout, *preload.retunable_natural_fractional_prefix);
     }
+    if (!preload.setup_input_values.empty()) {
+      std::cout << ", \"allowedSetupValues\": [";
+      for (std::size_t i = 0; i < preload.setup_input_values.size(); ++i) {
+        if (i != 0)
+          std::cout << ", ";
+        std::cout << preload.setup_input_values[i];
+      }
+      std::cout << "]";
+    }
     std::cout << "}" << (index + 1U == result.preloads.size() ? "" : ",") << "\n";
   }
   std::cout << "  ]";

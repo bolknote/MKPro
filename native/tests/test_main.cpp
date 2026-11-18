@@ -202,6 +202,7 @@ void callee_hole_boundary_fusion_preserves_stack_and_control();
 void callee_hole_boundary_fusion_final_artifact_contract();
 void segmented_bitplanes_match_typescript_contract();
 void setup_program_matches_typescript_contract();
+void setup_input_domains_match_rom();
 void terminal_report_tail_rewrites_only_with_explicit_proofs();
 void terminal_cyclic_layout_derives_complete_proofs_transactionally();
 void typed_indirect_facts_are_materialized_and_relocated();
@@ -492,6 +493,7 @@ int main(int argc, char** argv) {
       MKPRO_TEST(callee_hole_boundary_fusion_final_artifact_contract),
       MKPRO_TEST(segmented_bitplanes_match_typescript_contract),
       MKPRO_TEST(setup_program_matches_typescript_contract),
+      MKPRO_TEST(setup_input_domains_match_rom),
       MKPRO_TEST(terminal_report_tail_rewrites_only_with_explicit_proofs),
       MKPRO_TEST(terminal_cyclic_layout_derives_complete_proofs_transactionally),
       MKPRO_TEST(typed_indirect_facts_are_materialized_and_relocated),

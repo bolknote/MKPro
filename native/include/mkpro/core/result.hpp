@@ -56,6 +56,9 @@ struct PreloadReport {
   // only exact equality proves that the delivered data preload is unchanged.
   // Missing provenance is unknown, not permission to treat a selector as data.
   std::optional<std::string> lowered_data_value;
+  // A captured startup stack word checked and rewritten to one of these
+  // canonical integers by the generated setup. Empty means unrestricted.
+  std::vector<int> setup_input_values = {};
 };
 
 struct OptimizationReport {
@@ -264,6 +267,7 @@ struct ManualSetupInput {
   std::string stack;
   std::optional<int> min;
   std::optional<int> max;
+  std::vector<int> allowed_values = {};
 };
 
 struct RegisterShare {

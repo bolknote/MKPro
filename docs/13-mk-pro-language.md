@@ -392,6 +392,27 @@ This is a startup convention, not general register binding. Memory registers
 `R0`..`Re` are allocated by the compiler; source code should not name them for
 state placement.
 
+A state block can also declare a finite domain for a startup stack input:
+
+```mkpro
+state {
+  setup_input stack.X in {0, 4}
+  setup_input stack.Y in {-2, 7}
+  opener: packed = stack.X
+  difficulty: packed = stack.Y
+}
+```
+
+Use a nonempty set of distinct integer literals from `-99999999` to `99999999`.
+Each declared slot must feed a state initializer and respect its declared
+numeric range, if any. All five startup slots
+support the declaration, with the same X2 and deep-stack restrictions as
+ordinary startup initializers. After capturing the stack inputs, the setup
+checks the domains before initializing the remaining state. An invalid input
+shows an error and requires a restart of setup. The checks do not occupy main
+program cells and do not restrict later keyboard reads. The setup listing
+shows the allowed values; JSON reports them as `allowedSetupValues`.
+
 For emulator runs and regression tests, use the compiler's setup block instead
 of hand-writing register assignments in source. The source keeps the natural
 state facts above; `mk-pro explain` reports the allocated registers and an

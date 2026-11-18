@@ -540,6 +540,7 @@ set(MKPRO_NATIVE_TEST_NAMES
     callee_hole_boundary_fusion_final_artifact_contract
   segmented_bitplanes_match_typescript_contract
   setup_program_matches_typescript_contract
+  setup_input_domains_match_rom
   terminal_report_tail_rewrites_only_with_explicit_proofs
   terminal_cyclic_layout_derives_complete_proofs_transactionally
   typed_indirect_facts_are_materialized_and_relocated

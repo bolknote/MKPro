@@ -45,6 +45,12 @@ struct V2ExpectedMode {
   bool only = false;
 };
 
+struct V2SetupInputDomain {
+  std::string stack;
+  std::vector<int> values;
+  int line = 0;
+};
+
 struct V2Const {
   std::string kind = "v2_const";
   std::string name;
@@ -172,6 +178,7 @@ struct V2Program {
   std::string name;
   std::vector<V2Const> consts;
   std::optional<V2ExpectedMode> expected_mode;
+  std::vector<V2SetupInputDomain> setup_input_domains;
   std::vector<V2StateField> state;
   std::vector<V2Board> boards;
   std::vector<V2World> worlds;

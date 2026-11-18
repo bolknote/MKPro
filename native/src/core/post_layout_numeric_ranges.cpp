@@ -625,10 +625,16 @@ GuardedRecallRanges guarded_recall_ranges(
   }
   passes::LivenessOptions options;
   options.discover_toggle_projection_signs = preloads != nullptr;
-  if (preloads)
-    for (const auto& preload : *preloads)
-      if (!preload.setup_expression && !preload.setup_target_name && !preload.setup_expression_text)
+  if (preloads) {
+    for (const auto& preload : *preloads) {
+      if (!preload.setup_input_values.empty())
+        options.equal_entry_value_classes.emplace(preload.register_name,
+                                                  "setup-input:" + preload.value);
+      else if (!preload.setup_expression && !preload.setup_target_name &&
+               !preload.setup_expression_text)
         options.equal_entry_value_classes.emplace(preload.register_name, "literal:" + preload.value);
+    }
+  }
   // A cut proves that the word present AFTER an instruction cannot reach any
   // real read before an overwrite. It may therefore close a backward reaching
   // query even when its unconstrained CFG path would otherwise meet Main.
@@ -1220,6 +1226,7 @@ static PostLayoutNumericRangeProof prove_numeric_ranges_on_graph(
   std::vector<std::array<const Fact*, 8>> stable_before_registers;
   std::array<std::optional<Fact>, 8> invariant_register_facts;
   std::array<const PreloadReport*, 15> initial_words{};
+  std::map<std::size_t, Fact> checked_input_facts;
   if (stable.proved) {
     stable_before_x.resize(count);
     stable_after_x.resize(count);
@@ -1228,10 +1235,20 @@ static PostLayoutNumericRangeProof prove_numeric_ranges_on_graph(
   if (preloads) {
     constexpr std::string_view names = "0123456789abcde";
     for (const auto& word : *preloads) {
-      if (word.setup_expression || word.setup_target_name || word.register_name.size() != 1U)
+      if (word.register_name.size() != 1U)
         continue;
       const auto reg = names.find(word.register_name.front());
-      if (reg != std::string_view::npos) initial_words[reg] = &word;
+      if (reg == std::string_view::npos)
+        continue;
+      if (!word.setup_input_values.empty()) {
+        Fact domain;
+        for (const int allowed : word.setup_input_values)
+          domain = merge(domain, decimal(std::to_string(allowed)));
+        checked_input_facts.emplace(reg, std::move(domain));
+        initial_words[reg] = &word;
+      } else if (!word.setup_expression && !word.setup_target_name) {
+        initial_words[reg] = &word;
+      }
     }
   }
   const auto stable_numeric_fact = [&](const std::string& word, const Fact*& cached) {
@@ -1768,8 +1785,11 @@ static PostLayoutNumericRangeProof prove_numeric_ranges_on_graph(
       }
       if (is_main && slot >= 4 &&
           flow.execution_states[state].return_stack.empty()) {
-        if (const auto* preload = initial_words[static_cast<std::size_t>(slot - 4)])
-          value = decimal(preload->value);
+        const auto reg = static_cast<std::size_t>(slot - 4);
+        if (const auto* preload = initial_words[reg]) {
+          value = preload->setup_input_values.empty() ? decimal(preload->value)
+                                                      : checked_input_facts.at(reg);
+        }
       }
     }
     // Exact stable-register interpretation uses the machine's selector

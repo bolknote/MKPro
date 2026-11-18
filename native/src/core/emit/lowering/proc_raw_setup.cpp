@@ -2,6 +2,7 @@
 
 #include "mkpro/core/builtin_stack_effects.hpp"
 #include "mkpro/core/emit/lowering_helpers.hpp"
+#include "mkpro/core/formal_address.hpp"
 #include "mkpro/core/opcodes.hpp"
 #include "mkpro/core/parser.hpp"
 #include "mkpro/core/state_banks.hpp"
@@ -770,6 +771,52 @@ std::string exact_setup_number_entry(const std::string& raw) {
 
 void emit_exact_setup_number(MachineEmitter& setup, const std::string& value) {
   setup.emit_number(exact_setup_number_entry(value));
+}
+
+void emit_setup_input_checks(MachineEmitter& setup, const std::vector<PreloadReport>& preloads,
+                             const std::string& reject,
+                             std::vector<OptimizationReport>& optimizations) {
+  std::map<std::string, std::vector<const PreloadReport*>> inputs;
+  for (const PreloadReport& preload : preloads) {
+    if (!preload.setup_input_values.empty()) {
+      if (!is_stack_preload_value(preload.value) || preload.setup_expression)
+        throw std::invalid_argument("Setup input contract lost its startup stack source");
+      inputs[preload.value].push_back(&preload);
+    }
+  }
+  for (const auto& [source, fields] : inputs) {
+    const PreloadReport& captured = *fields.front();
+    const auto& values = captured.setup_input_values;
+    const std::string done = setup.fresh_label("setup_input_done");
+    std::vector<std::string> matches;
+    for (const int value : values) {
+      matches.push_back(setup.fresh_label("setup_input_match"));
+      emit_setup_recall(setup, captured.register_name, "check captured " + source);
+      if (value != 0) {
+        emit_exact_setup_number(setup, std::to_string(value));
+        setup.emit_op(0x11, "-", "compare setup input", std::nullopt, true);
+        setup.emit_op(0x54, "К НОП", "setup comparison error padding", std::nullopt, true);
+      }
+      setup.emit_jump(0x57, "F x!=0", matches.back(),
+                      source + " matches " + std::to_string(value));
+    }
+    setup.emit_jump(0x51, "БП", reject, "reject " + source);
+    for (std::size_t index = 0; index < values.size(); ++index) {
+      setup.emit_label(matches.at(index), {.hidden = true});
+      emit_exact_setup_number(setup, std::to_string(values.at(index)));
+      std::set<std::string> stored;
+      for (const PreloadReport* field : fields)
+        if (stored.insert(field->register_name).second)
+          emit_setup_store(setup, field->register_name, "checked setup " + setup_target_name(*field));
+      if (index + 1U != values.size())
+        setup.emit_jump(0x51, "БП", done, "continue checked setup");
+    }
+    setup.emit_label(done, {.hidden = true});
+    optimizations.push_back(OptimizationReport{
+        .name = "setup-input-domain-check",
+        .detail = "Checked " + source + " and stored a canonical allowed integer.",
+    });
+  }
 }
 
 std::string js_number_string(double value) {
@@ -2104,6 +2151,12 @@ compile_setup_program_with_preloads(const std::map<std::string, const V2Board*>&
       address_space_model_for_feature_profile(effective_optimizer_feature_profile(options));
   std::vector<OptimizationReport> optimizations;
   std::vector<PreloadReport> preloads = requested_preloads;
+  const bool has_input_contracts =
+      std::any_of(preloads.begin(), preloads.end(), [](const PreloadReport& preload) {
+        return !preload.setup_input_values.empty();
+      });
+  const std::string reject_input =
+      has_input_contracts ? setup.fresh_label("setup_input_rejected") : std::string{};
   for (PreloadReport& preload : preloads) {
     if (preload.setup_expression)
       continue;
@@ -2292,6 +2345,13 @@ compile_setup_program_with_preloads(const std::map<std::string, const V2Board*>&
     numeric_segment.clear();
   };
 
+  bool input_contracts_checked = !has_input_contracts;
+  auto check_setup_inputs = [&] {
+    if (!input_contracts_checked) {
+      emit_setup_input_checks(setup, preloads, reject_input, optimizations);
+      input_contracts_checked = true;
+    }
+  };
   bool expected_mode_guard_emitted = false;
   for (const std::size_t index : preload_order) {
     const PreloadReport& preload = preloads.at(index);
@@ -2302,6 +2362,8 @@ compile_setup_program_with_preloads(const std::map<std::string, const V2Board*>&
     const bool from_stack_x2 = preload.value == "stack.X2";
     const bool from_stack = from_stack_x || from_stack_y || from_stack_z || from_stack_t ||
                             from_stack_x2;
+    if (!from_stack)
+      check_setup_inputs();
     if (expected_mode.has_value() && !expected_mode_guard_emitted && !from_stack) {
       flush_numeric_segment();
       emit_expected_mode_setup_check(setup, optimizations, *expected_mode);
@@ -2576,6 +2638,7 @@ compile_setup_program_with_preloads(const std::map<std::string, const V2Board*>&
     if (from_stack)
       emit_visible_stack_preload_restore(setup, preload);
   }
+  check_setup_inputs();
   flush_numeric_segment();
   if (setup_r0_dirty)
     emit_restore_setup_pointer_r0(setup, preloads, setup_r0_current_value,
@@ -2585,8 +2648,19 @@ compile_setup_program_with_preloads(const std::map<std::string, const V2Board*>&
   if (initialized_random_coord_list && !initialized_segmented_bitplanes)
     setup.emit_number("7");
   setup.emit_op(0x50, "С/П", "setup complete", std::nullopt, true);
+  if (has_input_contracts) {
+    setup.emit_label(reject_input, {.hidden = true});
+    setup.emit_op(0x29, "К √", "invalid setup input", std::nullopt, true);
+    setup.emit_op(0x54, "К НОП", "setup error resume padding", std::nullopt, true);
+    setup.emit_jump(0x51, "БП", reject_input, "restart required after bad setup input");
+  }
 
   const ResolvedProgram resolved = resolve_machine_items(setup.items, options);
+  if (has_input_contracts &&
+      (!resolved.diagnostics.empty() || resolved.steps.size() >
+           static_cast<std::size_t>(official_program_step_limit(setup.address_space_model)))) {
+    throw std::invalid_argument("Setup with input checks does not fit calculator program memory");
+  }
   return SetupProgramReport{
       .steps = resolved.steps,
       .reason = preloads.empty() && expected_mode.has_value()
