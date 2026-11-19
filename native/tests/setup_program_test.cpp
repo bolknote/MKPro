@@ -283,17 +283,14 @@ void setup_input_domains_match_rom() {
   const auto compiled = compile_source(R"(
 program SetupChoices {
   state {
-    setup_input stack.X in {0, 4}
-    setup_input stack.Y in {-2, 7}
-    setup_input stack.Z in {11}
-    setup_input stack.T in {23}
-    input_x: packed = stack.X
-    input_y: packed = stack.Y
-    input_z: packed = stack.Z
-    input_t: packed = stack.T
+    input_x: packed = stack.X in {0, 4}
+    input_y: packed = stack.Y in {-2, 7}
+    input_y_again: packed = stack.Y
+    input_z: packed = stack.Z in {11}
+    input_t: packed = stack.T in {23}
     marker: packed = 99
   }
-  halt(input_x + input_y + input_z + input_t + marker)
+  halt(input_x + input_y + input_y_again + input_z + input_t + marker)
 }
 )", options);
   require(compiled.implemented && compiled.diagnostics.empty() && compiled.setup_program,
@@ -328,14 +325,14 @@ program SetupChoices {
       return;
     }
     require(calc.read_register(marker) == "99,", "accepted inputs must finish setup");
-    int total = 99;
+    int total = 99 + std::stoi(words[1]);
     for (const auto& word : words)
       total += std::stoi(word);
     require(calc.load_program(game).diagnostics.empty(), "the main probe must fit ROM memory");
     calc.press_sequence({"В/О", "С/П"});
     require(calc.run_until_stable(2000, 6).stopped &&
                 calc.display_text() == std::to_string(total) + ",",
-            "all four verified input words must reach the same main program");
+            "all four verified input words and the shared Y alias must reach the main program");
   };
   run({"0", "-2", "11", "23"}, true);
   run({"4", "7", "11", "23"}, true);
@@ -346,11 +343,9 @@ program SetupChoices {
 
   const auto x2 = compile_source(R"(
 program HiddenSetupChoice {
-  state {
-    setup_input stack.X2 in {
+  state { hidden: packed = stack.X2 in {
       0
     }
-    hidden: packed = stack.X2
     marker: packed = 99
   }
   halt(hidden + marker)
@@ -367,18 +362,18 @@ program HiddenSetupChoice {
           "a captured zero X2 word must pass its domain check");
 
   for (const std::string declaration : {
-           "setup_input stack.X in {}",
-           "setup_input stack.X in {1, 1}",
-           "setup_input stack.X in {1,}",
-           "setup_input stack.X in {1.5}",
-           "setup_input stack.X in {100000000}",
-           "setup_input stack.R0 in {1}",
-           "setup_input stack.Y in {1}",
-           "setup_input stack.X in {1}\n    setup_input stack.X in {2}",
+           "input_x: packed = stack.X in {}",
+           "input_x: packed = stack.X in {1, 1}",
+           "input_x: packed = stack.X in {1,}",
+           "input_x: packed = stack.X in {1.5}",
+           "input_x: packed = stack.X in {100000000}",
+           "input_x: packed = stack.R0 in {1}",
+           "input_x: packed = stack.X in {1}\n    other_x: packed = stack.X in {2}",
+           "setup_input stack.X in {1}\n    input_x: packed = stack.X",
        }) {
     const auto invalid = compile_source(
         "program BadSetupChoice {\n  state {\n    " + declaration +
-            "\n    input_x: packed = stack.X\n  }\n  halt(input_x)\n}\n",
+            "\n  }\n  halt(input_x)\n}\n",
         options);
     require(!invalid.implemented && !invalid.diagnostics.empty(),
             "malformed or unused setup input contract must be rejected: " + declaration);
@@ -386,8 +381,7 @@ program HiddenSetupChoice {
   const auto incompatible = compile_source(R"(
 program ConflictingSetupRange {
   state {
-    setup_input stack.Y in {0, 4}
-    field: counter 0..3 = stack.Y
+    field: counter 0..3 = stack.Y in {0, 4}
   }
   halt(field)
 }

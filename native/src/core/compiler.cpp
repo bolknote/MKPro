@@ -2996,7 +2996,7 @@ void validate_startup_stack_input_contracts(const V2Program& program,
             })) {
           diagnostics.push_back(diagnostic(
               DiagnosticSeverity::Error, "setup-input",
-              "setup_input stack." + slot + " contains a value outside the range of " +
+              "Startup domain for stack." + slot + " contains a value outside the range of " +
                   field.name));
         }
       }
@@ -3024,7 +3024,7 @@ void validate_startup_stack_input_contracts(const V2Program& program,
     if (!used_slots.contains(domain.stack)) {
       diagnostics.push_back(diagnostic(
           DiagnosticSeverity::Error, "setup-input",
-          "setup_input stack." + domain.stack + " needs a state initializer using that slot"));
+          "Startup domain for stack." + domain.stack + " needs a state initializer using that slot"));
     }
   }
 

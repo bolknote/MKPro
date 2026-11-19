@@ -169,7 +169,7 @@ contexts:
       scope: variable.other.register.mkpro
     - match: '\bR[abcedABCEDe]\b'
       scope: variable.other.register.mkpro
-    - match: '\bstack\.(X|Y)\b'
+    - match: '\bstack\.(X2|[XYZT])\b'
       captures:
         0: variable.other.register.stack.mkpro
         1: variable.other.register.stack-slot.mkpro

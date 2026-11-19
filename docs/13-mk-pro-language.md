@@ -392,21 +392,20 @@ This is a startup convention, not general register binding. Memory registers
 `R0`..`Re` are allocated by the compiler; source code should not name them for
 state placement.
 
-A state block can also declare a finite domain for a startup stack input:
+A startup stack initializer can also declare its allowed values:
 
 ```mkpro
 state {
-  setup_input stack.X in {0, 4}
-  setup_input stack.Y in {-2, 7}
-  opener: packed = stack.X
-  difficulty: packed = stack.Y
+  opener: packed = stack.X in {0, 4}
+  difficulty: packed = stack.Y in {-2, 7}
 }
 ```
 
 Use a nonempty set of distinct integer literals from `-99999999` to `99999999`.
-Each declared slot must feed a state initializer and respect its declared
-numeric range, if any. All five startup slots
-support the declaration, with the same X2 and deep-stack restrictions as
+The domain applies to every field initialized from that slot and must fit
+each field's declared numeric range, if any. Repeated domains for one slot
+must agree. All five startup slots support domains, with the same X2 and
+deep-stack restrictions as
 ordinary startup initializers. After capturing the stack inputs, the setup
 checks the domains before initializing the remaining state. An invalid input
 shows an error and requires a restart of setup. The checks do not occupy main

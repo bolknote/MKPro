@@ -42,8 +42,12 @@ bool ends_with(std::string_view value, std::string_view suffix) {
   return value.size() >= suffix.size() && value.substr(value.size() - suffix.size()) == suffix;
 }
 
-bool is_setup_input_declaration(std::string_view text) {
-  return starts_with(text, "setup_input ") || starts_with(text, "setup_input\t");
+bool starts_setup_value_set(std::string_view prefix) {
+  if (!ends_with(prefix, "in") || prefix.find("stack.") == std::string_view::npos)
+    return false;
+  static const std::regex inline_prefix(
+      R"(^[A-Za-z_][A-Za-z0-9_]*\s*:[^=]*=\s*stack\.[A-Za-z_][A-Za-z0-9_]*\s+in$)");
+  return std::regex_match(prefix.begin(), prefix.end(), inline_prefix);
 }
 
 std::string strip_comment(const std::string& text) {
@@ -72,7 +76,8 @@ std::string strip_comment(const std::string& text) {
   return text;
 }
 
-std::vector<std::string> tokenize_inline_grammar(const std::string& text) {
+std::vector<std::string> tokenize_inline_grammar(const std::string& text,
+                                                 bool* open_setup_value_set = nullptr) {
   std::vector<std::string> tokens;
   std::string token;
   int paren_depth = 0;
@@ -134,7 +139,7 @@ std::vector<std::string> tokenize_inline_grammar(const std::string& text) {
       continue;
     }
     if (ch == '{' && paren_depth == 0 && bracket_depth == 0 &&
-        is_setup_input_declaration(trim(token))) {
+        starts_setup_value_set(trim(token))) {
       token.push_back(ch);
       setup_value_set = true;
       continue;
@@ -153,7 +158,21 @@ std::vector<std::string> tokenize_inline_grammar(const std::string& text) {
   const std::string trimmed = trim(token);
   if (!trimmed.empty())
     tokens.push_back(trimmed);
+  if (open_setup_value_set != nullptr)
+    *open_setup_value_set = setup_value_set;
   return tokens;
+}
+
+bool has_open_setup_value_set(const std::string& text) {
+  const std::size_t brace = text.rfind('{');
+  if (brace == std::string::npos || text.find('}', brace) != std::string::npos ||
+      text.find("stack.") == std::string::npos) {
+    return false;
+  }
+  // Use the same token boundaries as the parser, including after an inline block opener.
+  bool open = false;
+  (void)tokenize_inline_grammar(text, &open);
+  return open;
 }
 
 std::vector<std::string> tokenize_inline_blocks(const std::string& text) {
@@ -246,7 +265,7 @@ bool ends_with_expression_continuation(const std::string& text) {
       last == '-' || last == '*' || last == '/') {
     return true;
   }
-  return ends_with(value, " in");
+  return ends_with(value, " in") || ends_with(value, "\tin");
 }
 
 std::vector<SourceLine> normalize_source(const std::string& source) {
@@ -277,11 +296,8 @@ std::vector<SourceLine> normalize_source(const std::string& source) {
         pending.push_back(' ');
       pending += stripped;
       update_expression_nesting(stripped, paren_depth, bracket_depth);
-      const bool open_setup_value_set = is_setup_input_declaration(pending) &&
-                                        pending.find('{') != std::string::npos &&
-                                        pending.find('}') == std::string::npos;
       if (paren_depth == 0 && bracket_depth == 0 &&
-          !open_setup_value_set && !ends_with_expression_continuation(stripped)) {
+          !has_open_setup_value_set(pending) && !ends_with_expression_continuation(stripped)) {
         flush_pending();
       }
     }
@@ -1563,20 +1579,8 @@ private:
     return V2Const{.name = match[1].str(), .expr = trim(match[2].str()), .line = line.line};
   }
 
-  void parse_setup_input_domain(const SourceLine& line, V2Program& program) {
-    static const std::regex syntax(
-        R"(^setup_input\s+stack\.(X2|[XYZT])\s+in\s*\{([^{}]*)\}$)");
-    std::smatch match;
-    if (!std::regex_match(line.text, match, syntax)) {
-      throw ParseError("Setup input must look like 'setup_input stack.X in {0, 4}'",
-                       line.line);
-    }
-    const std::string stack = match[1].str();
-    if (std::any_of(program.setup_input_domains.begin(), program.setup_input_domains.end(),
-                    [&](const V2SetupInputDomain& domain) { return domain.stack == stack; })) {
-      throw ParseError("Duplicate setup_input declaration for stack." + stack, line.line);
-    }
-    const std::string list = match[2].str();
+  void add_setup_input_domain(V2Program& program, const std::string& stack,
+                              const std::string& list, int line) {
     std::set<int> values;
     std::size_t start = 0;
     while (true) {
@@ -1588,17 +1592,25 @@ private:
       if (parsed.ec != std::errc{} || parsed.ptr != end || value < -99999999 ||
           value > 99999999) {
         throw ParseError("Setup input needs a nonempty set of integer literals from "
-                         "-99999999 to 99999999", line.line);
+                         "-99999999 to 99999999", line);
       }
       if (!values.insert(value).second)
-        throw ParseError("Duplicate value in setup_input for stack." + stack, line.line);
+        throw ParseError("Duplicate value in setup input domain for stack." + stack, line);
       if (comma == std::string::npos)
         break;
       start = comma + 1U;
     }
-    program.setup_input_domains.push_back(V2SetupInputDomain{
-        .stack = stack, .values = {values.begin(), values.end()}, .line = line.line,
-    });
+    std::vector<int> sorted(values.begin(), values.end());
+    const auto existing = std::find_if(
+        program.setup_input_domains.begin(), program.setup_input_domains.end(),
+        [&](const V2SetupInputDomain& domain) { return domain.stack == stack; });
+    if (existing == program.setup_input_domains.end()) {
+      program.setup_input_domains.push_back(V2SetupInputDomain{
+          .stack = stack, .values = std::move(sorted), .line = line,
+      });
+    } else if (existing->values != sorted) {
+      throw ParseError("Conflicting setup input domains for stack." + stack, line);
+    }
   }
 
   std::vector<V2StateField> parse_state_block(V2Program& program) {
@@ -1614,26 +1626,21 @@ private:
         parse_expected_mode(line, program);
         continue;
       }
-      if (is_setup_input_declaration(line.text)) {
-        ++index_;
-        parse_setup_input_domain(line, program);
-        continue;
-      }
       if (std::regex_match(
               line.text,
               std::regex(
                   R"(^[A-Za-z_][A-Za-z0-9_]*\s*:\s*group\s*\(\s*-?\d+\.\.-?\d+\s*\)\s*\{$)"))) {
-        auto group_fields = parse_state_group();
+        auto group_fields = parse_state_group(program);
         fields.insert(fields.end(), group_fields.begin(), group_fields.end());
         continue;
       }
       ++index_;
-      fields.push_back(parse_state_field(line));
+      fields.push_back(parse_state_field(line, program));
     }
     throw ParseError("Unclosed state block", lines_.empty() ? 1 : lines_.back().line);
   }
 
-  std::vector<V2StateField> parse_state_group() {
+  std::vector<V2StateField> parse_state_group(V2Program& program) {
     const SourceLine header = next();
     static const std::regex group_regex(
         R"(^([A-Za-z_][A-Za-z0-9_]*)\s*:\s*group\s*\(\s*(-?\d+)\.\.(-?\d+)\s*\)\s*\{$)");
@@ -1659,7 +1666,7 @@ private:
         throw ParseError("Nested state groups are not supported", line.line);
       }
       ++index_;
-      V2StateField field = parse_state_field(line);
+      V2StateField field = parse_state_field(line, program);
       if (field.bank.has_value()) {
         throw ParseError("State group members cannot also be indexed arrays", line.line);
       }
@@ -1671,7 +1678,7 @@ private:
     throw ParseError("Unclosed state group", header.line);
   }
 
-  V2StateField parse_state_field(const SourceLine& line) {
+  V2StateField parse_state_field(const SourceLine& line, V2Program& program) {
     static const std::regex field_regex(
         R"(^([A-Za-z_][A-Za-z0-9_]*)\s*:\s*([A-Za-z_][A-Za-z0-9_]*)(?:\[\s*(-?\d+)\.\.(-?\d+)\s*\])?(?:\(([^)]*)\))?(.*)$)");
     std::smatch match;
@@ -1746,20 +1753,19 @@ private:
     }
     if (tail_match[3].matched) {
       const std::string initial = trim(tail_match[3].str());
-      if (initial == "stack.X") {
-        field.initial_stack = "X";
-      } else if (initial == "stack.Y") {
-        field.initial_stack = "Y";
-      } else if (initial == "stack.Z") {
-        field.initial_stack = "Z";
-      } else if (initial == "stack.T") {
-        field.initial_stack = "T";
-      } else if (initial == "stack.X2") {
-        field.initial_stack = "X2";
-      } else if (initial.rfind("stack.", 0) == 0) {
-        throw ParseError(
-            "Use 'stack.X', 'stack.Y', 'stack.Z', 'stack.T', or 'stack.X2' for startup stack values",
-            line.line);
+      if (starts_with(initial, "stack.")) {
+        static const std::regex stack_initializer(
+            R"(^stack\.(X2|[XYZT])(?:\s+in\s*\{([^{}]*)\})?$)");
+        std::smatch stack_match;
+        if (!std::regex_match(initial, stack_match, stack_initializer)) {
+          throw ParseError("Use 'stack.X', 'stack.Y', 'stack.Z', 'stack.T', or 'stack.X2' "
+                           "for startup stack values, optionally followed by 'in {...}'",
+                           line.line);
+        }
+        const std::string stack = stack_match[1].str();
+        field.initial_stack = stack;
+        if (stack_match[2].matched)
+          add_setup_input_domain(program, stack, stack_match[2].str(), line.line);
       } else {
         field.initial = initial;
       }
