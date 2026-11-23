@@ -42,6 +42,11 @@ struct ContextualCopyTransportCandidate {
   // word origins. Never store a label in the register-origin namespace.
   std::map<std::string,int> target_origins = {};
 };
+// Share a straight-line argument prologue between symbolic calls, jumps and
+// physical fallthrough. The ordinary callee label stays AFTER the prologue.
+PassResult shared_fallthrough_call_entry(const std::vector<IrOp>& ops,
+                                        const PassContext& context);
+IrPass shared_fallthrough_call_entry_pass();
 std::vector<ContextualCopyTransportCandidate> contextual_copy_transport_candidates(
     const std::vector<IrOp>& ops, const PassContext& context,
     const ContextualCopyTransportOptions& limits = {});

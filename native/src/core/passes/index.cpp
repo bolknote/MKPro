@@ -9,6 +9,7 @@
 #include "mkpro/core/passes/arithmetic_if.hpp"
 #include "mkpro/core/passes/branch_target_x_reuse.hpp"
 #include "mkpro/core/passes/call_continuation_composition.hpp"
+#include "mkpro/core/passes/contextual_copy_transport.hpp"
 #include "mkpro/core/passes/conditional_branch_trampoline.hpp"
 #include "mkpro/core/passes/constant_folding.hpp"
 #include "mkpro/core/passes/cse_display_block.hpp"
@@ -332,6 +333,7 @@ const std::vector<IrPass>& pass_pipeline() {
       // are still seen on the next fixed-point iteration.
       return_suffix_gadget_pass(),
       call_continuation_composition_pass(),
+      shared_fallthrough_call_entry_pass(),
       tail_call_lowering_pass(),
       tail_branch_inversion_pass(),
       conditional_branch_trampoline_pass(),

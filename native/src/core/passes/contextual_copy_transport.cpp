@@ -641,6 +641,238 @@ PassResult rewrite(const Model& m,const Plan& plan,std::vector<Id>& materialized
   return out;
 }
 } // namespace
+namespace {
+struct EntrySharing {
+  Id landing, length;
+  bool existing;
+  std::vector<Id> transfers;
+  Id saved;
+};
+
+bool symbolic_entry_transfer(const IrOp& op) {
+  return (op.kind==IrKind::Call || op.kind==IrKind::Jump) &&
+      op.opcode==(op.kind==IrKind::Call ? 0x53 : 0x51) &&
+      std::holds_alternative<std::string>(op.target) && !op.meta.raw &&
+      !op.meta.manual_interaction && !op.target_meta.formal_opcode &&
+      op.meta.roles.empty() && op.target_meta.roles.empty();
+}
+
+bool prologue_word(const IrOp& op) {
+  const bool logical=op.kind==IrKind::Plain && op.opcode>=0x37 && op.opcode<=0x39 &&
+      !op.meta.raw && !op.meta.logical_register_analysis && !op.meta.manual_interaction &&
+      !op.procedure_boundary && op.meta.semantic_call_origins.empty();
+  return (direct(op) || logical) && op.meta.roles.empty() && op.target_meta.roles.empty();
+}
+
+bool same_prologue(const std::vector<IrOp>& ops, Id a, Id b, Id n) {
+  for(Id k=0;k<n;++k)
+    if(!prologue_word(ops[a+k]) || !prologue_word(ops[b+k]) ||
+       ops[a+k].opcode!=ops[b+k].opcode) return false;
+  return true;
+}
+
+// Cheap structural demand first. Evaluate the longest *total* saving, not
+// simply the longest match: a shorter prologue can serve more transfers.
+std::vector<EntrySharing> shared_entries(const std::vector<IrOp>& ops) {
+  std::map<std::string,Id> landing;
+  for(Id i=0;i<ops.size();++i) if(ops[i].kind==IrKind::Label) {
+    Id first=i;
+    while(i<ops.size() && ops[i].kind==IrKind::Label) landing.emplace(ops[i++].name,first);
+    --i;
+  }
+  std::map<std::pair<Id,std::vector<int>>,std::vector<Id>> groups;
+  for(Id i=1;i<ops.size();++i) if(symbolic_entry_transfer(ops[i])) {
+    auto dest=landing.find(std::get<std::string>(ops[i].target));
+    if(dest==landing.end()) continue;
+    std::vector<int> suffix;
+    for(Id n=1;n<=i && n<=8 && prologue_word(ops[i-n]);++n) {
+      suffix.push_back(ops[i-n].opcode);
+      groups[{dest->second,suffix}].push_back(i);
+    }
+  }
+  std::vector<EntrySharing> candidates;
+  for(const auto& [key,sites]:groups) {
+    const auto& [entry,words]=key;
+    const Id n=words.size();
+    if(!entry || entry==ops.size()) continue;
+    const bool existing=n<=entry && same_prologue(ops,sites.front()-n,entry-n,n);
+    // Do not push a new prologue into an unrelated fallthrough or resume.
+    const auto& pred=ops[entry-1];
+    if(!existing && pred.kind!=IrKind::Jump && pred.kind!=IrKind::Return &&
+       !(pred.kind==IrKind::Stop && pred.meta.stop_disposition==StopDisposition::Terminal)) continue;
+    const bool inline_tail=ops[sites.back()].kind==IrKind::Jump && sites.back()+1==entry &&
+        ops[sites.back()].meta.semantic_call_origins.empty();
+    const bool has_call=std::any_of(sites.begin(),sites.end(),[&](Id s){return ops[s].kind==IrKind::Call;});
+    // Direct jump threading already handles a lone jump to its successor.
+    if(!has_call || (!existing && sites.size()<2)) continue;
+    const Id saved=(sites.size()-(existing?0U:1U))*n+(inline_tail?2U:0U);
+    if(saved) candidates.push_back({entry,n,existing,sites,saved});
+  }
+  std::stable_sort(candidates.begin(),candidates.end(),[](const auto& a,const auto& b){
+    return a.saved>b.saved;
+  });
+  return candidates;
+}
+
+std::optional<PassResult> share_entry(const Model& m,const EntrySharing& p,
+    const std::vector<bool>& lift,const PostLayoutNumericRangeProof& stack,
+    const PostLayoutRegisterNumericProof& regs) {
+  const auto& ops=m.ops;
+  const Id insert=p.existing?p.landing-p.length:p.landing;
+  if(std::count_if(ops.begin(),ops.begin()+static_cast<std::ptrdiff_t>(insert),
+                   [](const auto& op){return op.kind!=IrKind::Label;})<2) return std::nullopt;
+  std::set<Id> starts(p.transfers.begin(),p.transfers.end());
+  std::vector<Id> before,after;
+  std::set<Id> reached;
+  for(Id s=0;s<m.instruction.size();++s) {
+    const auto i=m.instruction[s];
+    auto t=starts.lower_bound(i);
+    if(t==starts.end() || *t-i>p.length) continue;
+    const Id first=*t-p.length;
+    // In particular, do not absorb the entered() store at a keyboard boundary.
+    if(m.flow.execution_states[s].address<2 || m.entries.external[s] || (i>first && (m.predecessors[s].empty() ||
+       !std::all_of(m.predecessors[s].begin(),m.predecessors[s].end(),
+                   [&](Id q){return m.instruction[q]+1U==i;})))) return std::nullopt;
+    if(i==first) {
+      const auto x=stack.stack_before_state.find(s);
+      if(!lift[s] || x==stack.stack_before_state.end() || !x->second[0].ordinary)
+        return std::nullopt;
+      before.push_back(s);
+    }
+    // A monster recalled with a newly pushed return address can overwrite
+    // that address. A matching opcode is not evidence of an ordinary word.
+    if(ops[i].kind==IrKind::Recall) {
+      auto row=regs.values.find(s);
+      const int r=register_index(ops[i].register_name);
+      if(row==regs.values.end() || !row->second.contains(r) || !row->second.at(r).ordinary)
+        return std::nullopt;
+    }
+    if(ops[i].kind==IrKind::Plain) {
+      const auto in=stack.stack_before_state.find(s);
+      if(in==stack.stack_before_state.end() || !in->second[0].ordinary ||
+         !in->second[1].ordinary || m.flow.execution_successors[s].size()!=1U) return std::nullopt;
+      const auto out=stack.stack_before_state.find(m.flow.execution_successors[s].front());
+      if(out==stack.stack_before_state.end() || !out->second[0].ordinary) return std::nullopt;
+    }
+    if(i==*t) {
+      if(!lift[s] || m.flow.execution_successors[s].size()!=1U) return std::nullopt;
+      after.push_back(m.flow.execution_successors[s].front());
+      reached.insert(i);
+    }
+  }
+  if(reached!=starts) return std::nullopt;
+  std::sort(after.begin(),after.end());
+  after.erase(std::unique(after.begin(),after.end()),after.end());
+  const PostLayoutStackEntryProofOptions options{.refine_runtime_selectors=false,
+      .numeric_entry_closed=true,.transport_closed_entry_through_control=true};
+  const StackValueEqualityState shadow{{true,true,true,true},false,true};
+  // Moving a transfer changes X2 on BOTH sides of the argument sequence.
+  // The removed transfer cannot serve as the witness for the callee proof.
+  if(!prove_post_layout_stack_state_equality(m.items,m.flow,before,shadow,options) ||
+     !prove_post_layout_stack_state_equality(m.items,m.flow,after,shadow,options))
+    return std::nullopt;
+  std::string entry="__shared_call_prologue";
+  std::set<std::string> names;
+  for(const auto& op:ops) if(op.kind==IrKind::Label) names.insert(op.name);
+  while(names.contains(entry)) entry+="_";
+  std::vector<IrOp> out;
+  std::vector<std::optional<Id>> retained(ops.size());
+  for(Id i=0;i<ops.size();++i) {
+    if(i==insert) {
+      out.push_back(IrOp{.kind=IrKind::Label,.name=entry});
+      if(!p.existing) {
+        const Id t=p.transfers.front();
+        out.insert(out.end(),ops.begin()+static_cast<std::ptrdiff_t>(t-p.length),
+                   ops.begin()+static_cast<std::ptrdiff_t>(t));
+      }
+    }
+    auto t=starts.lower_bound(i);
+    if(t!=starts.end() && *t-i<=p.length) {
+      if(i!=*t) continue;
+      if(!p.existing && i+1U==p.landing && ops[i].kind==IrKind::Jump &&
+         ops[i].meta.semantic_call_origins.empty()) continue;
+      auto op=ops[i];op.target=entry;out.push_back(std::move(op));
+    } else {
+      retained[i]=out.size();
+      out.push_back(ops[i]);
+    }
+  }
+  // A preload may encode a target even if this proof never reads its value.
+  // Keep every such command at the same physical address. A consistent CFG
+  // built from symbolic annotations alone cannot prove that a ROM selector
+  // will still land there.
+  std::set<Id> pinned;
+  for(const auto& [use,targets]:m.original.indirect_flow_targets) {
+    (void)use;
+    for(const auto& target:targets) pinned.insert(target.item_index);
+  }
+  std::vector<int> new_pc(out.size());
+  int pc=0;
+  for(Id i=0;i<out.size();++i){new_pc[i]=pc;pc+=cells_per_op(out[i]);}
+  int old_pc=0;
+  for(Id i=0;i<ops.size();++i) {
+    if((pinned.contains(m.item[i]) || ops[i].meta.manual_interaction) &&
+       (!retained[i] || new_pc[*retained[i]]!=old_pc)) return std::nullopt;
+    old_pc+=cells_per_op(ops[i]);
+  }
+  const auto image=lower_ir_to_machine(out);
+  const auto final=build_post_layout_control_flow(image,m.control);
+  if(!final.proved || final.maximum_observed_return_depth!=m.original.maximum_observed_return_depth ||
+     !prove_post_layout_input_boundaries(image,final).proved) return std::nullopt;
+  return PassResult{.ops=std::move(out),.applied=1,.optimizations={{"shared-fallthrough-call-entry",
+      "Shared "+std::to_string(p.length)+" argument cells across "+std::to_string(starts.size())+
+      " symbolic transfers and physical fallthrough; saved "+std::to_string(p.saved)+
+      " cells with the original callee entry and caller continuations intact."}}};
+}
+} // namespace
+
+PassResult shared_fallthrough_call_entry(const std::vector<IrOp>& ops,const PassContext& context) {
+  // This is an ordinary symbolic layout. Never rebase encoded operands, side
+  // entries, selector preloads, executable address words or setup charges here.
+  for(const auto& op:ops) {
+    const bool neutral_roles=std::all_of(op.meta.roles.begin(),op.meta.roles.end(),[&](const auto& role){
+      return detail::is_cell_origin_provenance(role) ||
+             (op.kind==IrKind::Stop && role==kTypedDisplayObservationRole);
+    });
+    if(op.meta.raw || op.meta.logical_register_analysis || op.target_meta.formal_opcode ||
+       !neutral_roles || !descriptive(op.target_meta.roles) ||
+       op.kind==IrKind::OrphanAddress ||
+       ((op.kind==IrKind::IndirectJump || op.kind==IrKind::IndirectCondJump || op.kind==IrKind::IndirectCall) &&
+        (!op.meta.indirect_flow_targets || op.meta.indirect_flow_targets->empty())) ||
+       ((op.kind==IrKind::Call || op.kind==IrKind::Jump || op.kind==IrKind::CondJump ||
+         op.kind==IrKind::Loop) && !std::holds_alternative<std::string>(op.target))) return {.ops=ops};
+  }
+  const auto candidates=shared_entries(ops);
+  if(candidates.empty()) return {.ops=ops};
+  constexpr Id budget=100000;
+  const Model m(ops,context,{});if(!m.valid) return {.ops=ops};
+  const auto lift=analyze_post_layout_automatic_entry_lift_with_indirect_store_facts(m.items,m.flow,budget);
+  if(!lift) return {.ops=ops};
+  std::set<Id> inputs;
+  std::map<Id,std::vector<int>> demands;
+  for(const auto& p:candidates) for(const Id t:p.transfers) {
+    inputs.insert(m.item[t-p.length]);
+    for(Id k=t-p.length;k<t;++k) {
+      if(ops[k].kind==IrKind::Recall) demands[m.item[k]]={register_index(ops[k].register_name)};
+      if(ops[k].kind==IrKind::Plain) {inputs.insert(m.item[k]);inputs.insert(m.item[k+1U]);}
+    }
+  }
+  const auto policy=context.options.ordinary_decimal_keyboard_input?
+      NumericRangeInputPolicy::ValidatedOrdinaryDecimalInput:NumericRangeInputPolicy::Forget;
+  const auto stack=prove_post_layout_stack_numeric_values(m.items,m.flow,*lift,
+      std::vector<Id>(inputs.begin(),inputs.end()),nullptr,budget,policy);
+  if(stack.exhausted) return {.ops=ops};
+  const auto registers=prove_post_layout_register_numeric_values(m.items,m.flow,*lift,demands,nullptr,budget,policy);
+  if(registers.exhausted) return {.ops=ops};
+  for(const auto& p:candidates)
+    if(auto result=share_entry(m,p,*lift,stack,registers)) return std::move(*result);
+  return {.ops=ops};
+}
+
+IrPass shared_fallthrough_call_entry_pass(){
+  return {.name="shared-fallthrough-call-entry",.run=shared_fallthrough_call_entry,.layout_safe=false};
+}
+
 std::vector<ContextualCopyTransportCandidate> contextual_copy_transport_candidates(
     const std::vector<IrOp>& ops,const PassContext& context,const ContextualCopyTransportOptions& limits) {
   std::vector<ContextualCopyTransportCandidate> result;

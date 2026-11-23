@@ -2404,7 +2404,93 @@ void selector_product_identity_returns(){
   }
 }
 
+void shared_call_prologues(){
+  enum class Change { None, Tail, Mask, LiveShadow, UnknownWord, Raw, Pinned, FixedPrefix };
+  const auto make=[](Change change){
+    MachineEmitter e;
+    const int arg=change==Change::UnknownWord?0x67:0x68;
+    const auto prepare=[&]{
+      if(change==Change::Mask){e.emit_op(0x68);e.emit_op(0x38);}
+      e.emit_op(0x42);e.emit_op(arg);
+      if(change==Change::Raw)e.items.back().raw=true;
+    };
+    if(change==Change::FixedPrefix){
+      e.emit_jump(0x51,"initial entry","main");e.emit_label("fixed");e.emit_op(0x68);e.emit_op(0x52);
+      e.emit_label("main");
+    }
+    e.emit_op(0x6e); // Close any entry in progress before entering the first literal.
+    const auto digits=e.items.size();
+    if(change==Change::Pinned || change==Change::FixedPrefix){
+      e.emit_op(4);e.emit_op(2);e.emit_op(0x4e); // Fixed width; bind once the original labels are placed.
+      if(change==Change::FixedPrefix){
+        e.emit_op(0xae);e.items.back().indirect_flow_targets=std::vector<IrTarget>{std::string("fixed")};
+      }
+    }
+    e.emit_number(change==Change::Mask?"8.3":"7");e.emit_op(0x48);
+    e.emit_number(change==Change::Mask?"8.2":"3");e.emit_op(0x46);
+    e.emit_number(change==Change::Mask?"8.5":"4");e.emit_op(0x43);
+    e.emit_op(0x69);e.emit_jump(0x57,"independent caller guard","after_check");
+    e.emit_op(0x63);prepare();e.emit_jump(0x53,"checked caller","apply");e.emit_op(0x44);
+    if(change==Change::Mask){e.emit_op(0x62);e.emit_op(0x4b);}
+    e.emit_label("after_check");
+    e.emit_jump(0x53,"already admitted caller","admitted");e.emit_op(0x45);
+    e.emit_number("3");e.emit_op(0x46);e.emit_op(0x66);
+    if(change==Change::Pinned){
+      e.emit_op(0xae);e.items.back().indirect_flow_targets=std::vector<IrTarget>{std::string("apply")};
+    } else e.emit_jump(0x53,"ordinary callee entry bypasses preparation","apply");
+    e.emit_op(0x4a);
+    e.emit_op(0x65);e.emit_op(0x64);e.emit_stop(StopDisposition::Terminal);
+    e.emit_label("admitted");e.emit_op(0x66);prepare();
+    if(change==Change::Tail)e.emit_jump(0x51,"existing tail edge","apply");
+    e.emit_label("apply");
+    if(change==Change::LiveShadow)e.emit_op(0x0c); // ВП observes hidden X2.
+    e.emit_op(0x68);e.emit_op(0x10);e.emit_op(0x52);
+    if(change==Change::Pinned || change==Change::FixedPrefix){
+      const std::string target=change==Change::Pinned?"apply":"fixed";
+      int pc=0;
+      for(const auto& item:e.items){
+        if(item.kind==MachineItemKind::Label && item.name==target)break;
+        if(item.kind!=MachineItemKind::Label)++pc;
+      }
+      require(pc>0 && pc<100,"test selector must be an official decimal address");
+      for(const auto& [index,code]:{std::pair{digits,pc/10},std::pair{digits+1U,pc%10}}){
+        e.items[index].opcode=code;e.items[index].mnemonic=opcode_by_code(code).name;
+      }
+    }
+    return e.items;
+  };
+  CompileOptions options;options.analysis=true;
+  for(const auto change:{Change::None,Change::Tail,Change::Mask,Change::LiveShadow,Change::UnknownWord,Change::Raw,Change::Pinned,Change::FixedPrefix}){
+    auto original=make(change);
+    const auto result=passes::shared_fallthrough_call_entry(raise_machine_to_ir(original),{options});
+    if(change==Change::None || change==Change::Tail || change==Change::Mask || change==Change::FixedPrefix){
+      require(result.applied==1,change==Change::Tail ?
+          "share the argument prologue with the admitted tail jump" :
+          "share the argument prologue with existing physical fallthrough");
+      const auto compact=lower_ir_to_machine(result.ops);
+      require(cells(original)-cells(compact)==(change==Change::Tail || change==Change::Mask?4:2),
+          "count the physical prologue and only the eliminated tail transfer");
+      std::set<std::string> outcomes;
+      bool saw_partial_union=false;
+      for(const char* guard:{"0","1"}){
+        std::vector<PreloadReport> words{{.register_name="9",.value=guard},{.register_name="4",.value="-77"}};
+        const auto expected=observe({original,words,{}},-1);
+        require(expected==observe({compact,words,{}},-1),
+            "stock ROM: checked/admitted/bypass calls return to three different continuations");
+        outcomes.insert(expected.at(8)); // X/Y/Z/T, then R0..Re: observe R4, not the guard.
+        if(change==Change::Mask){
+          auto value=expected.at(15); // Rb records the checked update before the other path runs.
+          std::replace(value.begin(),value.end(),',','.');
+          saw_partial_union=saw_partial_union || value.find("8.7")!=std::string::npos;
+        }
+      }
+      require(outcomes.size()==2,"the two ROM runs must actually take different guards");
+      if(change==Change::Mask)require(saw_partial_union,"8.3 OR 8.5 must write 8.7 despite their common bit");
+    } else require(!result.applied,"reject unknown BCD, raw cells, live X2 or a displaced preload target");
+  }
+}
 void data_and_rom(){
+  shared_call_prologues();
   selector_product_identity_returns();
   typed_direct_webs_ignore_comment_homes();
   anticipatory_copy_and_literal_loads();
