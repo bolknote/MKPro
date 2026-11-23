@@ -11,6 +11,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <map>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -233,6 +234,59 @@ emulator::MK61 boot_reference_game(const std::vector<int>& reference) {
   preload_reference_game(calc);
   calc.press_sequence({"В/О", "С/П"});
   run_to_stop(calc, "reference UI probe cold start");
+  return calc;
+}
+
+emulator::MK61 boot_reference_calculator_opening(const std::vector<int>& reference) {
+  auto calc = boot_reference_game(reference);
+  calc.set_register("a", "-ГE-2").set_register("0", "1");
+  calc.press_sequence({"БП", "0", "7", "С/П"});
+  run_to_stop(calc, "original calculator-first opening");
+  return calc;
+}
+
+emulator::MK61 run_opening_setup(const CompileResult& compiled, int choice,
+                                emulator::MK61& reference) {
+  require(compiled.setup_program.has_value() && compiled.setup_program->steps.size() <= 105U,
+          "both openings must use loadable setup code");
+  emulator::MK61 calc({.angle_mode = compiled.expected_mode.value_or("deg")});
+  require(calc.load_program(step_opcodes(compiled.setup_program->steps)).diagnostics.empty(),
+          "the generated opening setup must load completely");
+  calc.press_sequence({std::to_string(choice), "В/О", "С/П"});
+  run_to_stop(calc, "generated setup for opening " + std::to_string(choice));
+
+  std::map<std::string, std::string> expected_state{
+      {compiled.registers.at("y"), compact(reference.read_register("Y"))},
+      {compiled.registers.at("display_x"), compact(reference.display_text())},
+      {compiled.registers.at("occupied"), compact(reference.read_register("9"))},
+  };
+  for (const char bank : {'4', '5', '6', '7'}) {
+    const std::string index(1, bank);
+    expected_state.emplace(compiled.registers.at("lines_" + index),
+                           compact(reference.read_register(index)));
+  }
+  require(expected_state.size() == 7U, "the opening needs seven distinct live registers");
+
+  emulator::MK61 expected_literals;
+  for (const auto& preload : compiled.preloads) {
+    std::string expected;
+    const auto dynamic = expected_state.find(preload.register_name);
+    if (dynamic != expected_state.end()) {
+      require(preload.setup_expression || preload.value == "stack.X",
+              "each opening-dependent preload must be generated from the setup input");
+      expected = dynamic->second;
+      expected_state.erase(dynamic);
+    } else {
+      require(!preload.setup_expression && preload.value != "stack.X",
+              "every other preload must remain an exact literal");
+      expected_literals.set_register(preload.register_name, preload.value);
+      expected = compact(expected_literals.read_register(preload.register_name));
+    }
+    require(compact(calc.read_register(preload.register_name)) == expected,
+            "executable setup must install the expected value of R" + preload.register_name +
+                " for opening " + std::to_string(choice));
+  }
+  require(expected_state.empty(), "the setup must initialize the entire opening position");
   return calc;
 }
 
@@ -573,19 +627,12 @@ void tic_tac_toe_4x4_source_manual_ui_contract_is_explicit() {
   }
   require(checked_selector_annotations > 0U,
           "the setup relocation fixture must exercise indirect selector annotations");
-  emulator::MK61 setup({.angle_mode = finalized.expected_mode.value_or("deg")});
-  require(setup.load_program(step_opcodes(finalized.setup_program->steps)).diagnostics.empty(),
-          "regenerated setup must load completely");
-  setup.press_sequence({"В/О", "С/П"});
-  run_to_stop(setup, "final selector setup");
-  emulator::MK61 expected_setup;
-  for (const auto& preload : finalized.preloads) {
-    require(!preload.setup_expression, "this fixture uses exact literal setup values");
-    expected_setup.set_register(preload.register_name, preload.value);
-    require(compact(setup.read_register(preload.register_name)) ==
-                compact(expected_setup.read_register(preload.register_name)),
-            "executable setup must install the final value of R" + preload.register_name);
-  }
+  const auto original_codes =
+      parse_reference_listing(fixture_root() / "games/logic/tic-tac-toe-4x4.txt");
+  auto human_opening = boot_reference_game(original_codes);
+  auto calculator_opening = boot_reference_calculator_opening(original_codes);
+  run_opening_setup(finalized, 0, human_opening);
+  run_opening_setup(finalized, 4, calculator_opening);
   // The playable source's size has its own baseline. This contract checks the
   // original input protocol even when correcting game semantics changes size;
   // frozen structural fixtures retain the older optimization-specific bounds.
@@ -1037,63 +1084,45 @@ void tic_tac_toe_4x4_source_moves_match_original_listing() {
   const auto root = fixture_root();
   const auto reference = parse_reference_listing(root / "games/logic/tic-tac-toe-4x4.txt");
   const auto source = read_text(root / "examples/pending-optimizer/tic-tac-toe-4x4.mkpro");
-  auto original_opening = boot_reference_game(reference);
-  original_opening.set_register("a", "-ГE-2").set_register("0", "1");
-  original_opening.press_sequence({"БП", "0", "7", "С/П"});
-  run_to_stop(original_opening, "original calculator-first opening");
-
-  auto opening_fixture = source;
-  constexpr std::string_view choice = "const COMPUTER_FIRST = 0";
-  const auto flag = opening_fixture.find(choice);
-  const auto loop = opening_fixture.find("  loop {");
-  const auto marking = opening_fixture.rfind("    mark_lines_and_check(1)", loop);
-  const auto selection = opening_fixture.find("  fn choose_calculator_move()", loop);
-  require(flag != std::string::npos && loop != std::string::npos && marking < loop &&
-              selection != std::string::npos,
-          "the port must retain its default-human startup switch and ordinary game loop");
-  opening_fixture[flag + choice.size() - 1U] = '1';
+  const auto loop = source.find("  loop {");
+  const auto input_end = source.find("    // Use the same calculator primitive", loop);
+  require(loop != std::string::npos && input_end != std::string::npos,
+          "the opening probe needs the actual prompt and both input phases");
   {
+    // Exercise the actual source setup, opening display and keyboard pair in
+    // real ROM memory. All banks stay live; later turns are checked below.
+    const auto opening_source = source.substr(0, input_end) +
+        "    preview(y)\n"
+        "    show(x)\n"
+        "    halt(occupied + lines[4] + lines[5] + lines[6] + lines[7])\n"
+        "  }\n"
+        "}\n";
     CompileOptions options;
     options.analysis = true;
-    options.budget = 999;
-    options.disable_candidate_search = true;
-    options.hoist_procs = true;
-    options.x_param_value_functions = true;
-    options.packed_score_accumulator_helpers = true;
-    const auto full = compile_source(opening_fixture, options);
-    require(full.implemented && full.diagnostics.empty() &&
-                full.interaction_protocols.size() == 1U &&
-                full.interaction_protocols.front().phases.size() == 2U,
-            "the full calculator-first port must compile with both original input phases");
-    // Fit the actual startup control, selection and occupancy stage into
-    // ROM; the following marking stage is checked separately below.
     options.budget = 105;
-    const auto score_phase = opening_fixture.substr(0, marking) +
-        "  }\n\n  preview(y)\n  show(x)\n  halt(occupied)\n\n" + opening_fixture.substr(selection);
-    const auto opening = compile_source(score_phase, options);
-    require(opening.implemented && opening.diagnostics.empty(),
-            "the actual calculator-first opening must compile");
-    emulator::MK61 rom({.angle_mode = "deg"});
-    require(rom.load_program(step_opcodes(opening.steps)).diagnostics.empty(),
-            "the opening selection stage must fit on ROM: " + std::to_string(opening.steps.size()));
-    for (const auto& preload : opening.preloads) rom.set_register(preload.register_name, preload.value);
-    rom.press_sequence({"В/О", "С/П"});
-    run_to_stop(rom, "source calculator-first opening");
-    require(compact(rom.display_text()) == compact(original_opening.display_text()) &&
-                compact(rom.read_register("Y")) == compact(original_opening.read_register("Y")),
-            "calculator-first opening must display the same first move as the original");
-    const int x = display_integer(rom);
-    const int y = read_integer(rom, "Y");
-    rom.press("С/П");
-    run_to_stop(rom, "calculator-first occupancy");
-    require(compact(rom.display_text()) == compact(original_opening.read_register("9")),
-            "calculator-first opening must occupy the same first cell");
-    auto marked = compile_response_contract(source,
-        {"44444.4", "44444.4", "44444.4", "44444.4"}, x, y, false);
-    for (const char bank : {'4', '5', '6', '7'})
-      require(compact(marked.read_register(std::string(1, bank))) ==
-                  compact(original_opening.read_register(std::string(1, bank))),
-              "the opening must mark the same line banks as the original");
+    options.disable_candidate_search = true;
+    const auto opening = compile_source(opening_source, options);
+    require(opening.implemented && opening.diagnostics.empty() &&
+                opening.interaction_protocols.size() == 1U &&
+                opening.interaction_protocols.front().phases.size() == 2U,
+            "one opening listing must compile with both original input phases");
+    const auto code = step_opcodes(opening.steps);
+    for (const int choice : {0, 4}) {
+      auto original = choice == 0 ? boot_reference_game(reference)
+                                  : boot_reference_calculator_opening(reference);
+      auto rom = run_opening_setup(opening, choice, original);
+      require(rom.load_program(code).diagnostics.empty(),
+              "the opening display and keyboard probe must fit on ROM");
+      rom.press_sequence({"В/О", "С/П"});
+      run_to_stop(rom, "source opening prompt");
+      require(compact(rom.display_text()) == compact(original.display_text()) &&
+                  compact(rom.read_register("Y")) == compact(original.read_register("Y")),
+              "the opening prompt must match the original in either mode");
+      rom.press_sequence({"2", "ПП", "3", "С/П"});
+      run_to_stop(rom, "keyboard pair after opening");
+      require(display_integer(rom) == 2 && read_integer(rom, "Y") == 3,
+              "both openings must accept the next X PP Y R/S pair");
+    }
   }
   struct Position {
     std::array<std::string, 4> banks;

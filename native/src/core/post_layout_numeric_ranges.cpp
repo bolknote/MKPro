@@ -7,6 +7,7 @@
 #include "mkpro/core/int128.hpp"
 #include "mkpro/core/indirect_addressing.hpp"
 #include "mkpro/core/layout_search_artifact.hpp"
+#include "mkpro/core/parser.hpp"
 #include "mkpro/core/stable_register_value_flow.hpp"
 #include "mkpro/core/passes/liveness_analysis.hpp"
 
@@ -32,6 +33,146 @@ namespace {
 thread_local bool force_sparse_numeric_for_testing = false;
 using Range = std::optional<OrdinaryNumericRange>;
 constexpr std::int64_t limit = 99999999;
+
+struct ExactSetupDecimal {
+  std::int64_t mantissa = 0;
+  int scale = 0;
+};
+
+std::optional<ExactSetupDecimal> normalize_exact_setup_decimal(Int128 value, int scale) {
+  if (scale < 0)
+    return std::nullopt;
+  while (scale > 0 && value != 0 && (value % 10) == 0) {
+    value /= 10;
+    --scale;
+  }
+  if (value == 0)
+    return ExactSetupDecimal{0, 0};
+  const Int128 abs_value = value < 0 ? -value : value;
+  Int128 sig = abs_value;
+  while (sig != 0 && (sig % 10) == 0)
+    sig /= 10;
+  if (sig > 99999999 || abs_value > 99999999 || scale > 7)
+    return std::nullopt;
+  return ExactSetupDecimal{static_cast<std::int64_t>(value), scale};
+}
+
+std::optional<ExactSetupDecimal> parse_exact_setup_decimal(std::string_view text) {
+  while (!text.empty() && text.front() == ' ') text.remove_prefix(1);
+  while (!text.empty() && text.back() == ' ') text.remove_suffix(1);
+  if (text.empty())
+    return std::nullopt;
+  bool negative = false;
+  if (text.front() == '-') {
+    negative = true;
+    text.remove_prefix(1);
+  } else if (text.front() == '+') {
+    text.remove_prefix(1);
+  }
+  if (text.empty())
+    return std::nullopt;
+  Int128 mantissa = 0;
+  int scale = 0;
+  bool saw_dot = false;
+  bool saw_digit = false;
+  for (const char ch : text) {
+    if (ch == '.') {
+      if (saw_dot)
+        return std::nullopt;
+      saw_dot = true;
+      continue;
+    }
+    if (ch < '0' || ch > '9')
+      return std::nullopt;
+    saw_digit = true;
+    if (mantissa > 99999999)
+      return std::nullopt;
+    mantissa = mantissa * 10 + (ch - '0');
+    if (saw_dot)
+      ++scale;
+  }
+  if (!saw_digit)
+    return std::nullopt;
+  return normalize_exact_setup_decimal(negative ? -mantissa : mantissa, scale);
+}
+
+std::string format_exact_setup_decimal(ExactSetupDecimal value) {
+  if (value.mantissa == 0)
+    return "0";
+  const bool negative = value.mantissa < 0;
+  std::string digits = std::to_string(negative ? -value.mantissa : value.mantissa);
+  std::string out = negative ? "-" : "";
+  if (value.scale == 0) {
+    out += digits;
+    return out;
+  }
+  if (static_cast<int>(digits.size()) <= value.scale) {
+    out += "0.";
+    out.append(static_cast<std::size_t>(value.scale) - digits.size(), '0');
+    out += digits;
+    return out;
+  }
+  const std::size_t split = digits.size() - static_cast<std::size_t>(value.scale);
+  out.append(digits, 0, split);
+  out.push_back('.');
+  out.append(digits, split, std::string::npos);
+  return out;
+}
+
+std::optional<ExactSetupDecimal> eval_exact_setup_expression(
+    const Expression& expr, const std::map<std::string, ExactSetupDecimal>& bindings) {
+  if (expr.kind == "number")
+    return parse_exact_setup_decimal(expr.raw.empty() ? expr.text : expr.raw);
+  if (expr.kind == "identifier") {
+    const auto found = bindings.find(expr.name);
+    return found == bindings.end() ? std::nullopt : std::optional{found->second};
+  }
+  if (expr.kind == "unary" && expr.op == "-" && expr.expr != nullptr) {
+    const auto inner = eval_exact_setup_expression(*expr.expr, bindings);
+    if (!inner)
+      return std::nullopt;
+    return normalize_exact_setup_decimal(-Int128(inner->mantissa), inner->scale);
+  }
+  if (expr.kind == "binary" && expr.left != nullptr && expr.right != nullptr) {
+    const auto lhs = eval_exact_setup_expression(*expr.left, bindings);
+    const auto rhs = eval_exact_setup_expression(*expr.right, bindings);
+    if (!lhs || !rhs)
+      return std::nullopt;
+    if (expr.op == "+" || expr.op == "-") {
+      const int target_scale = std::max(lhs->scale, rhs->scale);
+      if (target_scale > 7)
+        return std::nullopt;
+      Int128 a = lhs->mantissa;
+      Int128 b = rhs->mantissa;
+      for (int s = lhs->scale; s < target_scale; ++s) a *= 10;
+      for (int s = rhs->scale; s < target_scale; ++s) b *= 10;
+      return normalize_exact_setup_decimal(expr.op == "+" ? (a + b) : (a - b), target_scale);
+    }
+    if (expr.op == "*") {
+      return normalize_exact_setup_decimal(
+          Int128(lhs->mantissa) * Int128(rhs->mantissa), lhs->scale + rhs->scale);
+    }
+  }
+  return std::nullopt;
+}
+
+bool collect_exact_setup_expr_identifiers(const Expression& expr,
+                                          std::set<std::string>& ids) {
+  if (expr.kind == "number")
+    return true;
+  if (expr.kind == "identifier") {
+    ids.insert(expr.name);
+    return true;
+  }
+  if (expr.kind == "unary" && expr.op == "-" && expr.expr != nullptr)
+    return collect_exact_setup_expr_identifiers(*expr.expr, ids);
+  if (expr.kind == "binary" && expr.left != nullptr && expr.right != nullptr &&
+      (expr.op == "+" || expr.op == "-" || expr.op == "*")) {
+    return collect_exact_setup_expr_identifiers(*expr.left, ids) &&
+           collect_exact_setup_expr_identifiers(*expr.right, ids);
+  }
+  return false;
+}
 
 bool transports_untouched_registers(int code) {
   if (code < 0 || code == 0x1f || code == 0x4f || code == 0x6f ||
@@ -562,6 +703,119 @@ Range bound_ordinary_decimal(std::string_view text) {
                  mantissa % divisor == 0);
 }
 
+std::map<int, std::vector<std::string>> evaluate_exact_finite_setup_preload_values(
+    const std::vector<PreloadReport>& preloads) {
+  std::map<int, std::vector<std::string>> result;
+  constexpr std::string_view names = "0123456789abcde";
+  std::array<std::size_t, 15> preload_counts{};
+  for (const auto& word : preloads) {
+    if (word.register_name.size() != 1U)
+      continue;
+    const auto reg = names.find(word.register_name.front());
+    if (reg != std::string_view::npos)
+      ++preload_counts[reg];
+  }
+  std::map<std::string, std::pair<std::string, std::vector<int>>> input_targets;
+  std::map<std::string, ExactSetupDecimal> literal_targets;
+  for (const auto& word : preloads) {
+    if (word.register_name.size() != 1U)
+      continue;
+    const auto reg = names.find(word.register_name.front());
+    if (reg == std::string_view::npos || preload_counts[reg] != 1U)
+      continue;
+    if (!word.setup_input_values.empty()) {
+      std::vector<std::string> values;
+      values.reserve(word.setup_input_values.size());
+      for (const int allowed : word.setup_input_values)
+        values.push_back(std::to_string(allowed));
+      result.emplace(static_cast<int>(reg), std::move(values));
+      if (word.setup_target_name.has_value())
+        input_targets.emplace(*word.setup_target_name,
+                              std::pair{word.value, word.setup_input_values});
+    } else if (!word.setup_expression && word.setup_target_name.has_value()) {
+      if (const auto parsed = parse_exact_setup_decimal(word.value))
+        literal_targets.emplace(*word.setup_target_name, *parsed);
+    }
+  }
+  for (const auto& word : preloads) {
+    if (!word.setup_expression || word.register_name.size() != 1U)
+      continue;
+    const auto reg = names.find(word.register_name.front());
+    if (reg == std::string_view::npos || preload_counts[reg] != 1U ||
+        result.contains(static_cast<int>(reg)))
+      continue;
+    try {
+      const Expression expr = parse_expression(
+          word.setup_expression_text.value_or(word.value), word.setup_source_line.value_or(0));
+      std::set<std::string> ids;
+      if (!collect_exact_setup_expr_identifiers(expr, ids) || ids.empty())
+        continue;
+      std::map<std::string, std::vector<int>> slots;
+      bool valid = true;
+      for (const std::string& id : ids) {
+        if (literal_targets.contains(id))
+          continue;
+        const auto found = input_targets.find(id);
+        if (found == input_targets.end() || found->second.second.empty()) {
+          valid = false;
+          break;
+        }
+        const auto [it, inserted] = slots.emplace(found->second.first, found->second.second);
+        if (!inserted && it->second != found->second.second) {
+          valid = false;
+          break;
+        }
+      }
+      if (!valid || slots.empty() || slots.size() > 2U)
+        continue;
+      std::size_t combinations = 1U;
+      for (const auto& [slot_name, values] : slots) {
+        (void)slot_name;
+        combinations *= values.size();
+        if (combinations > 16U) {
+          valid = false;
+          break;
+        }
+      }
+      if (!valid)
+        continue;
+      std::vector<std::pair<std::string, std::vector<int>>> ordered_slots(
+          slots.begin(), slots.end());
+      std::map<std::string, int> slot_values;
+      std::vector<std::string> evaluated_values;
+      evaluated_values.reserve(combinations);
+      const auto evaluate_combinations = [&](const auto& self, std::size_t slot_index) -> bool {
+        if (slot_index == ordered_slots.size()) {
+          std::map<std::string, ExactSetupDecimal> bindings = literal_targets;
+          for (const std::string& id : ids) {
+            if (bindings.contains(id))
+              continue;
+            const auto& [slot_name, unused_values] = input_targets.at(id);
+            (void)unused_values;
+            bindings.emplace(id, ExactSetupDecimal{slot_values.at(slot_name), 0});
+          }
+          const auto evaluated = eval_exact_setup_expression(expr, bindings);
+          if (!evaluated)
+            return false;
+          evaluated_values.push_back(format_exact_setup_decimal(*evaluated));
+          return true;
+        }
+        const auto& [slot_name, values] = ordered_slots.at(slot_index);
+        for (const int allowed : values) {
+          slot_values[slot_name] = allowed;
+          if (!self(self, slot_index + 1U))
+            return false;
+        }
+        return true;
+      };
+      if (evaluate_combinations(evaluate_combinations, 0U) && !evaluated_values.empty())
+        result.emplace(static_cast<int>(reg), std::move(evaluated_values));
+    } catch (const std::exception&) {
+    }
+  }
+  return result;
+}
+
 
 namespace {
 struct GuardedRecallRanges {
@@ -625,6 +879,7 @@ GuardedRecallRanges guarded_recall_ranges(
   }
   passes::LivenessOptions options;
   options.discover_toggle_projection_signs = preloads != nullptr;
+  options.runtime_preloads = preloads;
   if (preloads) {
     for (const auto& preload : *preloads) {
       if (!preload.setup_input_values.empty())
@@ -1234,18 +1489,22 @@ static PostLayoutNumericRangeProof prove_numeric_ranges_on_graph(
   }
   if (preloads) {
     constexpr std::string_view names = "0123456789abcde";
+    const auto exact_setup_values = evaluate_exact_finite_setup_preload_values(*preloads);
     for (const auto& word : *preloads) {
       if (word.register_name.size() != 1U)
         continue;
       const auto reg = names.find(word.register_name.front());
       if (reg == std::string_view::npos)
         continue;
-      if (!word.setup_input_values.empty()) {
+      if (const auto found = exact_setup_values.find(static_cast<int>(reg));
+          found != exact_setup_values.end()) {
         Fact domain;
-        for (const int allowed : word.setup_input_values)
-          domain = merge(domain, decimal(std::to_string(allowed)));
-        checked_input_facts.emplace(reg, std::move(domain));
-        initial_words[reg] = &word;
+        for (const std::string& allowed : found->second)
+          domain = merge(domain, decimal(allowed));
+        if (domain.grounded) {
+          checked_input_facts.emplace(reg, std::move(domain));
+          initial_words[reg] = &word;
+        }
       } else if (!word.setup_expression && !word.setup_target_name) {
         initial_words[reg] = &word;
       }
@@ -1787,8 +2046,9 @@ static PostLayoutNumericRangeProof prove_numeric_ranges_on_graph(
           flow.execution_states[state].return_stack.empty()) {
         const auto reg = static_cast<std::size_t>(slot - 4);
         if (const auto* preload = initial_words[reg]) {
-          value = preload->setup_input_values.empty() ? decimal(preload->value)
-                                                      : checked_input_facts.at(reg);
+          const auto checked = checked_input_facts.find(reg);
+          value = checked != checked_input_facts.end() ? checked->second
+                                                       : decimal(preload->value);
         }
       }
     }

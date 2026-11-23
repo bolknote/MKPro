@@ -275,6 +275,21 @@ void liveness_analysis_matches_typescript_contract() {
     require(core::passes::compute_liveness(detached, closed_options)
                 .guarded_disjoint_pairs.empty(),
             "a reachable alternate entry must still prevent complete-program coalescing");
+    auto distinct_entry_options = closed_options;
+    distinct_entry_options.equal_entry_value_classes = {
+        {"a", "owner:a"}, {"b", "literal:0"}};
+    const auto distinct_info =
+        core::passes::compute_liveness(fixture(false), distinct_entry_options);
+    require(distinct_info.guarded_dead_at_entry.contains("b") &&
+                distinct_info.guarded_disjoint_pairs.contains({"a", "b"}) &&
+                !core::passes::build_register_interference_graph(fixture(false), distinct_info)
+                     .interferes("a", "b"),
+            "a register proved dead at closed program entry may coalesce with a distinct-entry peer");
+    const auto distinct_detached =
+        core::passes::compute_liveness(detached, distinct_entry_options);
+    require(!distinct_detached.guarded_dead_at_entry.contains("b") &&
+                !distinct_detached.guarded_disjoint_pairs.contains({"a", "b"}),
+            "a reachable alternate entry into the guarded read must block dead-at-entry coalescing");
     auto pooled = fixture(false);
     pooled.at(3) = recall("e");
     pooled.erase(pooled.begin() + 4);

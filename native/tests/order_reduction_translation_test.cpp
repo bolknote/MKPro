@@ -177,6 +177,31 @@ void bounded_numeric_cache_contracts() {
   miss(f.items, flow, *lift, queries, f.preloads, budget, NumericRangeInputPolicy::Forget);
   miss(f.items, flow, *lift, queries, f.preloads, 1U, policy);
   miss(f.items, flow, *lift, queries, f.preloads, 1U, policy);
+
+  MachineEmitter input;
+  input.emit_op(0x69);
+  input.emit_stop(StopDisposition::Terminal);
+  const auto input_flow = build_post_layout_control_flow(input.items);
+  const auto input_lift = analyze_post_layout_automatic_entry_lift(input.items, input_flow, budget);
+  require(input_flow.proved && input_lift.has_value(), "checked input CFG must close");
+  std::vector<PreloadReport> inputs{
+      {.register_name="2", .value="stack.X", .setup_target_name="mode"},
+      {.register_name="9", .value="2 * mode", .setup_target_name="double_mode",
+       .setup_expression=true, .setup_expression_text="2 * mode"}};
+  const auto check_domain = [&](std::vector<int> domain, int lower, int upper, bool expect_hit) {
+    inputs.front().setup_input_values = std::move(domain);
+    const auto before = bounded_numeric_cache_hits_for_testing();
+    const auto result = prove_post_layout_bounded_stack_numeric_values(
+        input.items, input_flow, *input_lift, {1}, inputs, budget, policy);
+    const auto range = result.x_before.at(1);
+    require(!result.exhausted && range.lower == lower && range.upper == upper &&
+                bounded_numeric_cache_hits_for_testing() - before == (expect_hit ? 1U : 0U),
+            "a cached derived preload must have exactly the requested setup domain");
+  };
+  check_domain({0}, 0, 0, false);
+  check_domain({0, 4}, 0, 8, false);
+  check_domain({4}, 8, 8, false);
+  check_domain({0, 4}, 0, 8, true);
 }
 
 void translation_contracts() {

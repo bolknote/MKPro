@@ -489,18 +489,6 @@ struct OrderReductionLiteralDomain {
 
 using LiteralLayout = passes::DeferredSelectorDataLiteralLayout;
 
-auto joint_preload_fields(const PreloadReport& p) {
-  return std::tie(p.register_name, p.value, p.counts_against_program,
-      p.retunable_natural_fractional_prefix, p.setup_target_name, p.setup_expression,
-      p.setup_expression_text, p.setup_source_line, p.lowered_data_value);
-}
-
-bool same_joint_preloads(const std::vector<PreloadReport>& a, const std::vector<PreloadReport>& b) {
-  return std::equal(a.begin(), a.end(), b.begin(), b.end(), [](const auto& left, const auto& right) {
-    return joint_preload_fields(left) == joint_preload_fields(right);
-  });
-}
-
 std::size_t mix_joint_key(std::size_t seed, std::size_t value) {
   return (seed ^ value) * 1099511628211ULL;
 }
@@ -1936,7 +1924,7 @@ std::optional<LayoutSearchArtifact> close_representation_constraints(
   // preload environment as the equations being solved. If a caller carries
   // a different proof environment, run it without sharing.
   if (&proof.preloads() != &node.artifact.preloads &&
-      !same_joint_preloads(proof.preloads(), node.artifact.preloads))
+      !same_layout_search_preloads(proof.preloads(), node.artifact.preloads))
     return compute(node);
   const auto same_literal = [&](const std::optional<LiteralLayout>& other) {
     return other.has_value() == (literal != nullptr) && (!literal ||
@@ -1954,7 +1942,7 @@ std::optional<LayoutSearchArtifact> close_representation_constraints(
             (!key.result_limit || (result_limit && *result_limit <= *key.result_limit)) &&
             key.domain.has_value() == (domain != nullptr) && (!domain || *key.domain == *domain) &&
             same_literal(key.literal) && same_joint_equations(key.proof, node) &&
-            same_joint_preloads(key.proof.artifact.preloads, node.artifact.preloads) &&
+            same_layout_search_preloads(key.proof.artifact.preloads, node.artifact.preloads) &&
             same_layout_search_items(key.proof.artifact.items, items);
       }, [&] {
         auto certificate = literal ? std::optional{*literal} : std::nullopt;
@@ -2049,11 +2037,16 @@ std::optional<ConstrainedRepresentation> zero_underflow_conditional_return(
     }
     if(!safe || !reached)continue;
     passes::LivenessOptions lifetime;lifetime.discover_toggle_projection_signs=true;
+    lifetime.runtime_preloads=&parent.artifact.preloads;
     // Source provenance reserves ownership; it does not erase an actual literal
     // entry fact. Only generated-word retuning uses joint_literal_word.
-    for(const auto& word:parent.artifact.preloads)if(!word.counts_against_program &&
-        !word.setup_target_name && !word.setup_expression && !word.setup_expression_text)
-      lifetime.equal_entry_value_classes.emplace(word.register_name,"literal:"+word.value);
+    for(const auto& word:parent.artifact.preloads) {
+      if(!word.counts_against_program && !word.setup_input_values.empty())
+        lifetime.equal_entry_value_classes.emplace(word.register_name,"setup-input:"+word.value);
+      else if(!word.counts_against_program &&
+          !word.setup_target_name && !word.setup_expression && !word.setup_expression_text)
+        lifetime.equal_entry_value_classes.emplace(word.register_name,"literal:"+word.value);
+    }
     const passes::GuardedOldWordQuery query{branch,"3"};
     const auto death=passes::analyze_dead_old_words(ops,data,{query},lifetime,400000);
     if(death.exhausted || !death.dead_words.contains(query))continue;
@@ -2191,7 +2184,7 @@ std::shared_ptr<const std::optional<OrderReductionTranslationProof>> prove_order
   }
   return work->order_proofs.get(key, [&](const JointOrderProofKey& entry) {
     return entry.first == first && entry.last == last && entry.policy == policy &&
-        same_joint_preloads(entry.preloads, preloads) &&
+        same_layout_search_preloads(entry.preloads, preloads) &&
         same_order_proof_items(entry.items, input) &&
         (entry.flow == projection || *entry.flow == flow);
   }, [&] { return JointOrderProofKey{input, preloads, projection, policy, first, last}; }, compute);
@@ -5582,7 +5575,8 @@ nullable_callback_projection_layout_transactions(const LayoutSearchArtifact& roo
         [](const auto& role){return role.starts_with("selector-sunk-literal-id:");});
   }
   if(!unit || !literal)return result;
-  const bool trace=std::getenv("MKPRO_NATIVE_TRACE_COPY_TRANSPORT")!=nullptr;
+  const bool trace=std::getenv("MKPRO_NATIVE_TRACE_COPY_TRANSPORT")!=nullptr ||
+      std::getenv("MKPRO_NATIVE_TRACE_ORDER_REDUCTION")!=nullptr;
   if(trace)std::cerr<<"[nullable-root] cells="<<cells(root)
       <<" ordinary="<<options.ordinary_decimal_keyboard_input<<'\n';
   const auto view=representation_view(root,options);if(!view)return result;

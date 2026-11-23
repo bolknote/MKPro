@@ -57,18 +57,7 @@ inline bool same_layout_search_items(const std::vector<MachineItem>& a,
 
 inline bool same_layout_search_preloads(const std::vector<PreloadReport>& a,
                                         const std::vector<PreloadReport>& b) {
-  const auto preload_fields = [](const PreloadReport& preload) {
-    return std::tie(preload.register_name, preload.value,
-                    preload.counts_against_program,
-                    preload.retunable_natural_fractional_prefix,
-                    preload.setup_target_name, preload.setup_expression,
-                    preload.setup_expression_text, preload.setup_source_line,
-                    preload.lowered_data_value);
-  };
-  return std::equal(a.begin(), a.end(), b.begin(), b.end(),
-                    [&](const auto& left, const auto& right) {
-                      return preload_fields(left) == preload_fields(right);
-                    });
+  return a == b;
 }
 
 inline bool same_layout_search_artifact(const LayoutSearchArtifact& a,

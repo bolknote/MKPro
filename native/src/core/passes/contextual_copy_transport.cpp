@@ -567,9 +567,13 @@ Plan redundant_copy_plan(const Model& m,const ContextWordProof& equality,Id stor
       queries.push_back({store,use,plan.destination,state,{}});
     }
     LivenessOptions options;options.discover_toggle_projection_signs=true;
-    for(const auto& word:preloads)
-      if(!word.setup_expression && !word.setup_target_name && !word.setup_expression_text)
+    options.runtime_preloads=&preloads;
+    for(const auto& word:preloads) {
+      if(!word.setup_input_values.empty())
+        options.equal_entry_value_classes[word.register_name]="setup-input:"+word.value;
+      else if(!word.setup_expression && !word.setup_target_name && !word.setup_expression_text)
         options.equal_entry_value_classes[word.register_name]="literal:"+word.value;
+    }
     const auto proof=analyze_unreachable_definition_uses(m.ops,m.flow,queries,options,budget-plan.work);
     plan.work+=proof.work;
     if(proof.exhausted){plan.exhausted=true;return plan;}
@@ -1817,14 +1821,29 @@ std::optional<LazySignPlan> lazy_sign_plan(const Model& m, Id projection,
     if(m.instruction[next]!=store || m.predecessors[next]!=std::vector<Id>{s})return std::nullopt;
     producer_states.insert(next);
     const auto previous=m.predecessors[s].front();
-    const auto& caller=m.ops[m.instruction[previous]];
+    const auto caller_site=m.instruction[previous];
+    const auto& caller=m.ops[caller_site];
     const bool direct_call=caller.kind==IrKind::Call &&
         std::any_of(m.flow.execution_edges[previous].begin(),m.flow.execution_edges[previous].end(),
             [&](const auto& e){return e.target_state==s && e.kind==PostLayoutExecutionEdgeKind::DirectTarget;});
-    auto& roots=direct_call?normalized_after:raw_after;
-    if(direct_call){
+    bool single_indirect_call=caller.kind==IrKind::IndirectCall &&
+        (caller.opcode&15)>=7 && (caller.opcode&15)!=reg &&
+        caller.meta.indirect_flow_targets && caller.meta.indirect_flow_targets->size()==1U &&
+        std::any_of(m.flow.execution_edges[previous].begin(),m.flow.execution_edges[previous].end(),
+            [&](const auto& e){return e.target_state==s && e.kind==PostLayoutExecutionEdgeKind::IndirectTarget;});
+    if(single_indirect_call){
+      for(Id st=0;st<m.instruction.size() && single_indirect_call;++st)if(m.instruction[st]==caller_site){
+        if(m.flow.execution_edges[st].empty())single_indirect_call=false;
+        for(const auto& e:m.flow.execution_edges[st])
+          if(e.kind!=PostLayoutExecutionEdgeKind::IndirectTarget || m.instruction[e.target_state]!=projection)
+            single_indirect_call=false;
+      }
+    }
+    const bool normalized_call=direct_call || single_indirect_call;
+    auto& roots=normalized_call?normalized_after:raw_after;
+    if(normalized_call){
       if(caller.meta.raw||caller.meta.manual_interaction||caller.target_meta.formal_opcode)return std::nullopt;
-      plan.calls.insert(m.instruction[previous]);
+      plan.calls.insert(caller_site);
     }else if((!signs.signs.contains(s)||signs.signs.at(s)!=1) &&
         !ordinary_positive(s))return std::nullopt;
     roots.insert(roots.end(),m.flow.execution_successors[next].begin(),m.flow.execution_successors[next].end());
@@ -2104,8 +2123,13 @@ std::vector<ContextualCopyTransportCandidate> contextual_nullable_callback_proje
         !std::any_of(ops[store].meta.roles.begin(),ops[store].meta.roles.end(),[](const auto& role){return role.starts_with("selector-sunk-literal-id:");}) || ops[store].meta.raw)continue;
     const int selector=ops[store].opcode&15;const auto selector_name=ops[store].register_name;
     LivenessOptions life;life.discover_toggle_projection_signs=true;
-    for(const auto& word:*limits.runtime_preloads)if(!word.setup_expression&&!word.setup_expression_text&&!word.setup_target_name)
-      life.equal_entry_value_classes.emplace(word.register_name,"literal:"+word.value);
+    life.runtime_preloads=limits.runtime_preloads;
+    for(const auto& word:*limits.runtime_preloads){
+      if(!word.setup_input_values.empty())
+        life.equal_entry_value_classes.emplace(word.register_name,"setup-input:"+word.value);
+      else if(!word.setup_expression&&!word.setup_expression_text&&!word.setup_target_name)
+        life.equal_entry_value_classes.emplace(word.register_name,"literal:"+word.value);
+    }
     const GuardedOldWordQuery death{source,selector_name};const auto dead=analyze_dead_old_words(ops,m.flow,{death},life,limits.maximum_work);
     if(dead.exhausted||!dead.dead_words.contains(death))continue;
     std::vector<Id> after;std::set<int> body_reads;bool total=true,reached=false;

@@ -520,8 +520,13 @@ inline PassResult deferred_zero_underflow_literal(
   const auto external=[&](std::size_t s){return std::any_of(flow.external_entries.begin(),flow.external_entries.end(),
       [&](const auto& entry){return post_layout_execution_matches_external_entry(flow.execution_states[s],entry);});};
   LivenessOptions lifetime;lifetime.discover_toggle_projection_signs=true;
-  for(const auto& word:preloads)if(!word.setup_expression && !word.setup_expression_text && !word.setup_target_name)
-    lifetime.equal_entry_value_classes.emplace(word.register_name,"literal:"+word.value);
+  lifetime.runtime_preloads=&preloads;
+  for(const auto& word:preloads){
+    if(!word.setup_input_values.empty())
+      lifetime.equal_entry_value_classes.emplace(word.register_name,"setup-input:"+word.value);
+    else if(!word.setup_expression && !word.setup_expression_text && !word.setup_target_name)
+      lifetime.equal_entry_value_classes.emplace(word.register_name,"literal:"+word.value);
+  }
   std::map<std::size_t,std::vector<IrOp>> replacements;
   for(std::size_t first=2;first+9U<ops.size();++first){
     const std::size_t store=first+9U;const auto& destination=ops[store];

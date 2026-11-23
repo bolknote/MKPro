@@ -102,9 +102,12 @@ struct Model {
         predecessors[next].push_back(s);
       }
     }
+    live.runtime_preloads = &preloads;
     for (const auto& preload : preloads) {
       if (!stock_register(preload.register_name)) return;
-      if (!preload.setup_expression && !preload.setup_target_name && !preload.setup_expression_text)
+      if (!preload.setup_input_values.empty())
+        live.equal_entry_value_classes[preload.register_name] = "setup-input:" + preload.value;
+      else if (!preload.setup_expression && !preload.setup_target_name && !preload.setup_expression_text)
         live.equal_entry_value_classes[preload.register_name] = "literal:" + preload.value;
     }
     valid = true;

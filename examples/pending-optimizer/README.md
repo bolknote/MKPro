@@ -15,7 +15,7 @@ with a raw listing: the goal is to make the high-level source fit.
 
 | File | Current | Target | Gap | Status |
 | --- | ---: | ---: | ---: | --- |
-| `tic-tac-toe-4x4.mkpro` | 117 | 105 | +12 | pending optimizer; ordinary decimal keyboard input |
+| `tic-tac-toe-4x4.mkpro` | 141 | 105 | +36 | pending optimizer; both openings in one listing, ordinary decimal keyboard input |
 | `nekromant.mkpro` | 138 | 105 | +33 | pending optimizer; +3 after correctness fixes |
 | `podvodnaya-lodka-lazarev.mkpro` | 246 | 105 | +141 | pending optimizer; continuous symbolic display |
 
@@ -32,16 +32,17 @@ mk-pro compile examples/pending-optimizer/tic-tac-toe-4x4.mkpro \
 ```
 
 The budget selects the measured search configuration; it does not add
-hardware cells. The unrestricted-input analysis with budget `999999` was
-measured separately at 122 cells. The 117-cell build still exceeds both the
-stock MK-61 window (105) and the MK-61S Mini expanded window (112).
+hardware cells. The current 141-cell listing exceeds both the stock MK-61
+window (105) and the MK-61S Mini expanded window (112). The former 117-cell
+result used a fixed human-first setup; recovering that size with both
+openings is still an optimizer goal.
 
-The default 4x4 build starts with the human player's normal `X PP Y R/S`
-input. To start with the calculator, set `COMPUTER_FIRST = 1` in the source
-before compiling and run the generated setup and program normally. This is
-a build-time configuration; the port does not expose the reference's
-physical register and address shortcuts. Both modes use the same move
-selection, scoring and marking routines.
+Both 4x4 openings use the same setup and main listings. Before running the
+generated setup, enter `0` in display register X to play first, or `4` to
+let the calculator play first. The setup installs the empty board or the
+position after the original's deterministic opening at (4, 4), respectively.
+Load the main listing and start with `В/О С/П`. It shows the opening and
+accepts the next human move with `X ПП Y С/П` in either case.
 
 ## Regression checks and optimization goals
 
@@ -442,5 +443,6 @@ Canonical literal/store elision, complete selector-family allocation and
 reopened shared-tail placement jointly reduce the unchanged 4x4 source from
 123 to 122 cells. Literal deletion alone closes at 123, so the result belongs
 to the combined transaction, not to an asserted local saving. This was the
-unrestricted-input result; the current 117-cell baseline uses the explicit
-decimal keyboard contract above. The 105-cell hardware target is unchanged.
+unrestricted-input result. The later 117-cell human-first baseline used
+the explicit decimal keyboard contract above. The 105-cell hardware target
+is unchanged.

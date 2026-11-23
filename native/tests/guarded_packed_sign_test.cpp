@@ -493,4 +493,52 @@ int historical_main() {
   }
 }
 
-int main(){ try { for(const auto [p,g] : std::vector<std::pair<int,int>>{{0,8},{1,12},{2,8}}){auto f=fixture(p,g); auto e=exclusions(f); require(e.contains(query(f,true)),"packed sign must preserve guarded old-definition exclusion"); require(!e.contains(query(f,false)),"new definition must remain observed"); auto r=optimize(f); compare_rom(f,r); std::cout<<"guarded sign pair="<<p<<","<<g<<" applied="<<r.applied<<"\n";} auto unknown=fixture(0,8); for(auto& op:unknown.ops) if(op.kind==IrKind::Plain && op.opcode==0x38) op.opcode=0x10; require(!exclusions(unknown).contains(query(unknown,true)),"arbitrary arithmetic before Ksign is not a packed certificate"); std::cout<<"guarded sign transport passed\n"; } catch(const std::exception& e){std::cerr<<e.what()<<"\n";return 1;} }
+int main(){ try { for(const auto [p,g] : std::vector<std::pair<int,int>>{{0,8},{1,12},{2,8}}){auto f=fixture(p,g); auto e=exclusions(f); require(e.contains(query(f,true)),"packed sign must preserve guarded old-definition exclusion"); require(!e.contains(query(f,false)),"new definition must remain observed"); auto r=optimize(f); compare_rom(f,r); std::cout<<"guarded sign pair="<<p<<","<<g<<" applied="<<r.applied<<"\n";} auto unknown=fixture(0,8); for(auto& op:unknown.ops) if(op.kind==IrKind::Plain && op.opcode==0x38) op.opcode=0x10; require(!exclusions(unknown).contains(query(unknown,true)),"arbitrary arithmetic before Ksign is not a packed certificate");
+  {
+    MachineEmitter e;
+    e.emit_label("body");
+    e.emit_op(0x69); e.emit_op(0x65); e.emit_op(0x38); e.emit_op(0x49); e.emit_op(0x11);
+    e.emit_jump(0x5e, "changed", "changed");
+    e.emit_stop(StopDisposition::Terminal);
+    e.emit_label("changed");
+    e.emit_op(0x32); e.items.back().roles.push_back(std::string(kUnitProjectionDemandRole));
+    e.emit_op(0x48);
+    e.emit_number("7");
+    e.emit_op(0x40, std::nullopt, "old-def");
+    e.emit_op(0x64); e.emit_op(0x68); e.emit_op(0x36); e.emit_op(0x48); e.emit_op(0x11);
+    e.emit_jump(0x5e, "unequal", "after-write");
+    e.emit_number("4");
+    e.emit_op(0x40, std::nullopt, "new-def");
+    e.emit_label("after-write");
+    e.emit_op(0x68); e.emit_jump(0x5c, "nonnegative", "live-read");
+    e.emit_jump(0x51, "loop", "body");
+    e.emit_label("live-read");
+    e.emit_op(0x60, std::nullopt, "read-payload");
+    e.emit_stop(StopDisposition::Terminal);
+    const auto ops = raise_machine_to_ir(e.items);
+    std::size_t old_def = 0, read_payload = 0;
+    for (std::size_t i = 0; i < ops.size(); ++i) {
+      if (ops[i].meta.comment == "old-def") old_def = i;
+      if (ops[i].meta.comment == "read-payload") read_payload = i;
+    }
+    const auto flow = build_post_layout_control_flow(e.items);
+    const GuardedDefinitionUseQuery q{old_def, read_payload, "0"};
+    const std::vector<PreloadReport> valid_preloads{
+        {.register_name = "2", .value = "stack.X", .setup_target_name = std::string("mode"),
+         .setup_input_values = {0, 1}},
+        {.register_name = "9", .value = "8.0005 * mode", .setup_target_name = std::string("mask"),
+         .setup_expression = true, .setup_expression_text = std::string("8.0005 * mode")},
+    };
+    LivenessOptions valid_opts;
+    valid_opts.runtime_preloads = &valid_preloads;
+    require(analyze_unreachable_definition_uses(ops, flow, {q}, valid_opts).excluded_uses.contains(q),
+            "runtime_preloads must carry checked setup-expression OR seeds into guarded liveness");
+    auto unsafe_preloads = valid_preloads;
+    unsafe_preloads.back().value = "9 * mode";
+    unsafe_preloads.back().setup_expression_text = std::string("9 * mode");
+    LivenessOptions unsafe_opts;
+    unsafe_opts.runtime_preloads = &unsafe_preloads;
+    require(!analyze_unreachable_definition_uses(ops, flow, {q}, unsafe_opts).excluded_uses.contains(q),
+            "unsafe {0, 9} setup-expression OR seed must fail closed in guarded liveness");
+  }
+  std::cout<<"guarded sign transport passed\n"; } catch(const std::exception& e){std::cerr<<e.what()<<"\n";return 1;} }

@@ -4,6 +4,11 @@
 
 #include <compare>
 #include <utility>
+#include <vector>
+
+namespace mkpro {
+struct PreloadReport;
+}
 
 namespace mkpro::core {
 struct AuthoritativePostLayoutControlFlow;
@@ -36,10 +41,14 @@ struct LivenessInfo {
   // before making a clique invents conflicts between unrelated callers.
   bool matched_call_contexts = false;
   std::vector<CallContextLifetime> call_context_lifetimes;
-  // These pairs have equal, compiler-owned entry values and no feasible
-  // read of either old value after a write to the other, before its next
-  // definition. Ordinary live sets deliberately remain conservative unions.
+  // These pairs have equal, compiler-owned entry values (or at least one member
+  // proved dead at program entry) and no feasible read of either old value after
+  // a write to the other, before its next definition. Ordinary live sets
+  // deliberately remain conservative unions.
   std::set<std::pair<std::string, std::string>> guarded_disjoint_pairs = {};
+  // Registers whose entry values are proved unreachable before their first
+  // must-definition under the closed-entry guarded proof.
+  RegisterValueSet guarded_dead_at_entry = {};
 };
 
 struct LivenessOptions {
@@ -59,6 +68,10 @@ struct LivenessOptions {
   // Complete-artifact clients may request independently proved signs of a
   // closed delivered toggle carrier. This is a demand, never a range hint.
   bool discover_toggle_projection_signs = false;
+  // Optional complete preload environment for packed-sign demand proofs
+  // (e.g. checked setup-expression initializers). When null, falls back to
+  // literal entries in equal_entry_value_classes.
+  const std::vector<PreloadReport>* runtime_preloads = nullptr;
 };
 
 // An old-word observation before an operation in exact execution contexts.

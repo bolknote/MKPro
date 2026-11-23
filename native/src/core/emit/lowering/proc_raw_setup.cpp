@@ -789,29 +789,43 @@ void emit_setup_input_checks(MachineEmitter& setup, const std::vector<PreloadRep
     const auto& values = captured.setup_input_values;
     const std::string done = setup.fresh_label("setup_input_done");
     std::vector<std::string> matches;
-    for (const int value : values) {
-      matches.push_back(setup.fresh_label("setup_input_match"));
-      emit_setup_recall(setup, captured.register_name, "check captured " + source);
+    const std::size_t last_index = values.size() - 1U;
+    for (std::size_t index = 0; index < values.size(); ++index) {
+      const int value = values.at(index);
+      const bool already_in_x =
+          index == 0U && value == 0 && !setup.items.empty() &&
+          setup.items.back().kind == MachineItemKind::Op &&
+          setup.items.back().opcode == 0x40 + register_index(captured.register_name);
+      if (!already_in_x)
+        emit_setup_recall(setup, captured.register_name, "check captured " + source);
       if (value != 0) {
         emit_exact_setup_number(setup, std::to_string(value));
         setup.emit_op(0x11, "-", "compare setup input", std::nullopt, true);
         setup.emit_op(0x54, "К НОП", "setup comparison error padding", std::nullopt, true);
       }
-      setup.emit_jump(0x57, "F x!=0", matches.back(),
-                      source + " matches " + std::to_string(value));
+      if (index == last_index) {
+        setup.emit_jump(0x5e, "F x=0", reject, "reject " + source);
+      } else {
+        matches.push_back(setup.fresh_label("setup_input_match"));
+        setup.emit_jump(0x57, "F x!=0", matches.back(),
+                        source + " matches " + std::to_string(value));
+      }
     }
-    setup.emit_jump(0x51, "БП", reject, "reject " + source);
-    for (std::size_t index = 0; index < values.size(); ++index) {
+    emit_exact_setup_number(setup, std::to_string(values.at(last_index)));
+    if (last_index > 0U)
+      setup.emit_jump(0x51, "БП", done, "continue checked setup");
+    for (std::size_t index = 0; index < last_index; ++index) {
       setup.emit_label(matches.at(index), {.hidden = true});
       emit_exact_setup_number(setup, std::to_string(values.at(index)));
-      std::set<std::string> stored;
-      for (const PreloadReport* field : fields)
-        if (stored.insert(field->register_name).second)
-          emit_setup_store(setup, field->register_name, "checked setup " + setup_target_name(*field));
-      if (index + 1U != values.size())
+      if (index + 1U < last_index)
         setup.emit_jump(0x51, "БП", done, "continue checked setup");
     }
     setup.emit_label(done, {.hidden = true});
+    std::set<std::string> stored;
+    for (const PreloadReport* field : fields) {
+      if (stored.insert(field->register_name).second)
+        emit_setup_store(setup, field->register_name, "checked setup " + setup_target_name(*field));
+    }
     optimizations.push_back(OptimizationReport{
         .name = "setup-input-domain-check",
         .detail = "Checked " + source + " and stored a canonical allowed integer.",
@@ -1370,6 +1384,58 @@ void emit_setup_number_or_preload_or_pow10(MachineEmitter& setup,
   emit_setup_number_or_pow10(setup, raw, std::move(comment));
 }
 
+bool setup_expression_contains_any_random(const Expression& expression) {
+  if (expression.kind == "number" || expression.kind == "string" || expression.kind == "identifier")
+    return false;
+  if (expression.kind == "indexed")
+    return expression.index != nullptr && setup_expression_contains_any_random(*expression.index);
+  if (expression.kind == "unary")
+    return expression.expr != nullptr && setup_expression_contains_any_random(*expression.expr);
+  if (expression.kind == "binary") {
+    return (expression.left != nullptr &&
+            setup_expression_contains_any_random(*expression.left)) ||
+           (expression.right != nullptr &&
+            setup_expression_contains_any_random(*expression.right));
+  }
+  if (expression.kind == "call") {
+    const std::string callee = lower_ascii(expression.callee);
+    return callee == "random" ||
+           std::any_of(expression.args.begin(), expression.args.end(),
+                       setup_expression_contains_any_random);
+  }
+  return true;
+}
+
+void collect_setup_expression_identifiers(const Expression& expression,
+                                          std::set<std::string>& identifiers) {
+  if (expression.kind == "identifier") {
+    identifiers.insert(expression.name);
+    return;
+  }
+  if (expression.kind == "indexed") {
+    identifiers.insert(expression.name);
+    if (expression.index != nullptr)
+      collect_setup_expression_identifiers(*expression.index, identifiers);
+    return;
+  }
+  if (expression.kind == "unary") {
+    if (expression.expr != nullptr)
+      collect_setup_expression_identifiers(*expression.expr, identifiers);
+    return;
+  }
+  if (expression.kind == "binary") {
+    if (expression.left != nullptr)
+      collect_setup_expression_identifiers(*expression.left, identifiers);
+    if (expression.right != nullptr)
+      collect_setup_expression_identifiers(*expression.right, identifiers);
+    return;
+  }
+  if (expression.kind == "call") {
+    for (const Expression& arg : expression.args)
+      collect_setup_expression_identifiers(arg, identifiers);
+  }
+}
+
 bool setup_expression_contains_valid_random(const Expression& expression) {
   if (expression.kind == "number" || expression.kind == "string" || expression.kind == "identifier")
     return false;
@@ -1617,6 +1683,16 @@ indexed_setup_preload_group_at(const std::vector<PreloadReport>& preloads,
   group.end = cursor;
   if (group.targets.size() < 3U || group.min_register < 1 || group.max_register > 14)
     return std::nullopt;
+  if (first.setup_expression && group.targets.size() <= 8U) {
+    try {
+      const Expression expression =
+          parse_expression(first.setup_expression_text.value_or(first.value),
+                           first.setup_source_line.value_or(0));
+      if (!setup_expression_contains_any_random(expression))
+        return std::nullopt;
+    } catch (const std::exception&) {
+    }
+  }
   return group;
 }
 
@@ -2353,7 +2429,8 @@ compile_setup_program_with_preloads(const std::map<std::string, const V2Board*>&
     }
   };
   bool expected_mode_guard_emitted = false;
-  for (const std::size_t index : preload_order) {
+  for (std::size_t order_pos = 0; order_pos < preload_order.size(); ++order_pos) {
+    const std::size_t index = preload_order.at(order_pos);
     const PreloadReport& preload = preloads.at(index);
     const bool from_stack_x = preload.value == "stack.X";
     const bool from_stack_y = preload.value == "stack.Y";
@@ -2402,18 +2479,58 @@ compile_setup_program_with_preloads(const std::map<std::string, const V2Board*>&
     }
     if (preload.setup_expression) {
       consumed.insert(index);
+      const std::string expr_text = preload.setup_expression_text.value_or(preload.value);
       const Expression expression =
-          parse_expression(preload.setup_expression_text.value_or(preload.value),
-                           preload.setup_source_line.value_or(0));
+          parse_expression(expr_text, preload.setup_source_line.value_or(0));
       if (lower_setup_expression_to_x(setup, expression, preloads)) {
+        std::vector<std::string> stored_registers;
+        std::set<std::string> seen_registers;
+        seen_registers.insert(preload.register_name);
+        stored_registers.push_back(preload.register_name);
         emit_setup_store(setup, preload.register_name,
                          "setup " +
                              preload.setup_target_name.value_or("R" + preload.register_name));
+        if (!setup_expression_contains_any_random(expression)) {
+          std::set<std::string> referenced_identifiers;
+          collect_setup_expression_identifiers(expression, referenced_identifiers);
+          std::set<std::string> referenced_registers;
+          for (const PreloadReport& candidate : preloads) {
+            if (candidate.setup_target_name.has_value() &&
+                referenced_identifiers.contains(*candidate.setup_target_name)) {
+              referenced_registers.insert(candidate.register_name);
+            }
+          }
+          std::size_t target_count = 1U;
+          for (std::size_t next_pos = order_pos + 1U; next_pos < preload_order.size(); ++next_pos) {
+            const std::size_t other_index = preload_order.at(next_pos);
+            if (consumed.contains(other_index))
+              continue;
+            const PreloadReport& other = preloads.at(other_index);
+            if (referenced_registers.contains(other.register_name))
+              break;
+            if (!other.setup_expression ||
+                other.setup_expression_text.value_or(other.value) != expr_text) {
+              continue;
+            }
+            consumed.insert(other_index);
+            ++target_count;
+            if (seen_registers.insert(other.register_name).second) {
+              stored_registers.push_back(other.register_name);
+              emit_setup_store(setup, other.register_name,
+                               "setup " +
+                                   other.setup_target_name.value_or("R" + other.register_name));
+            }
+          }
+          if (stored_registers.size() > 1U || target_count > 1U) {
+            report_duplicate_preload_store_reuse(optimizations, expr_text, stored_registers,
+                                                 target_count, preload.register_name);
+          }
+        }
       } else {
         throw std::invalid_argument(
             "Cannot lower setup initializer for " +
             preload.setup_target_name.value_or("R" + preload.register_name) + ": " +
-            preload.setup_expression_text.value_or(preload.value));
+            expr_text);
       }
       continue;
     }
@@ -2617,11 +2734,18 @@ compile_setup_program_with_preloads(const std::map<std::string, const V2Board*>&
     std::vector<std::string> stored_registers;
     std::set<std::string> seen_registers;
     std::size_t target_count = 0;
+    const bool defer_checked_stack_stores = from_stack && !preload.setup_input_values.empty();
     for (std::size_t other = index; other < preloads.size(); ++other) {
       if (consumed.contains(other) || preloads.at(other).value != preload.value)
         continue;
+      if (defer_checked_stack_stores &&
+          preloads.at(other).setup_input_values != preload.setup_input_values) {
+        continue;
+      }
       consumed.insert(other);
       ++target_count;
+      if (defer_checked_stack_stores && !seen_registers.empty())
+        continue;
       const std::string& register_name = preloads.at(other).register_name;
       if (seen_registers.contains(register_name))
         continue;

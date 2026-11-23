@@ -77,11 +77,22 @@ MonotoneProgressProof prove_post_layout_monotone_progress(
   std::set<int> carriers;
   std::map<int, std::size_t> preload_counts;
   for (const auto& preload : preloads) ++preload_counts[register_index(preload.register_name)];
+  const auto exact_setup_values = evaluate_exact_finite_setup_preload_values(preloads);
   for (const auto& preload : preloads) {
     const int reg = register_index(preload.register_name);
-    if (reg >= 0 && reg < 15 && preload_counts[reg] == 1U && !preload.setup_expression &&
-        !preload.setup_target_name && bound_ordinary_decimal(preload.value))
+    if (reg < 0 || reg >= 15 || preload_counts[reg] != 1U)
+      continue;
+    if (!preload.setup_expression && !preload.setup_target_name &&
+        bound_ordinary_decimal(preload.value)) {
       carriers.insert(reg);
+    } else if (const auto found = exact_setup_values.find(reg);
+               found != exact_setup_values.end() && !found->second.empty() &&
+               std::all_of(found->second.begin(), found->second.end(),
+                           [](const std::string& value) {
+                             return bound_ordinary_decimal(value).has_value();
+                           })) {
+      carriers.insert(reg);
+    }
   }
   for (const int carrier : carriers) {
     bool legal = true;

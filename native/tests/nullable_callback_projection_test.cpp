@@ -452,11 +452,80 @@ void achieved_game_size() {
         "transport must preserve the selected stock program's command bytes and size");
   }
 }
+void lazy_unit_projection_indirect_call_proof_and_rom() {
+  const auto make_fixture = [](int call_opcode, bool extra_target) {
+    MachineEmitter e;
+    e.emit_op(0x52); // physical 00 empty-stack startup return to 01
+    e.emit_number("-3");
+    e.emit_op(call_opcode, std::nullopt, "indirect caller");
+    if (extra_target) {
+      e.items.back().indirect_flow_targets = std::vector<IrTarget>{"helper", "other"};
+    } else {
+      e.items.back().indirect_flow_targets = std::vector<IrTarget>{"helper"};
+    }
+    e.emit_op(0x43);
+    e.emit_number("5");
+    e.emit_op(0x0e);
+    e.emit_label("helper");
+    e.emit_op(0x32, std::nullopt, "unit projection");
+    e.emit_op(0x48);
+    e.emit_op(0x0d); e.emit_op(0x0e); e.emit_op(0x0e); e.emit_op(0x0e); e.emit_op(0x10);
+    e.emit_op(0x68);
+    e.emit_op(0x44);
+    e.emit_op(0x0d); e.emit_op(0x0e); e.emit_op(0x0e); e.emit_op(0x0e); e.emit_op(0x10);
+    e.emit_op(0x64);
+    e.emit_op(0x52);
+    if (extra_target) {
+      e.emit_label("other");
+      e.emit_op(0x52);
+    }
+    return e.items;
+  };
+  core::PostLayoutControlFlowOptions control;
+  control.empty_return_target = 1;
+  CompileOptions options;
+  const core::passes::PassContext context{options};
+  const auto run_candidates = [&](const std::vector<MachineItem>& items,
+                                  const std::vector<PreloadReport>& words) {
+    std::map<std::string, int> origins;
+    int address = 0;
+    for (const auto& item : items) {
+      if (item.kind == MachineItemKind::Label) origins.emplace(item.name, address);
+      else ++address;
+    }
+    return core::passes::contextual_lazy_unit_projection_candidates(
+        raise_machine_to_ir(items), context,
+        {.maximum_work = 200000, .maximum_candidates = 2, .maximum_copy_sites = 8,
+         .maximum_growth_cells = 4, .control = &control, .encoded_target_origins = &origins,
+         .runtime_preloads = &words});
+  };
+  const auto valid_items = make_fixture(0xae, false);
+  int helper_pc = 0;
+  for (const auto& item : valid_items) {
+    if (item.kind == MachineItemKind::Label && item.name == "helper") break;
+    if (item.kind != MachineItemKind::Label) ++helper_pc;
+  }
+  const std::vector<PreloadReport> stable_preloads{
+      {.register_name = "e", .value = std::to_string(helper_pc)},
+  };
+  const auto valid = run_candidates(valid_items, stable_preloads);
+  require(valid.size() == 1U,
+          "lazy unit projection must accept a single-target stable indirect call");
+  const auto multi = run_candidates(make_fixture(0xae, true), stable_preloads);
+  require(multi.empty(),
+          "lazy unit projection must reject a multi-target indirect call");
+  const std::vector<PreloadReport> mutating_preloads{
+      {.register_name = "1", .value = std::to_string(helper_pc)},
+  };
+  const auto mutating = run_candidates(make_fixture(0xa1, false), mutating_preloads);
+  require(mutating.empty(),
+          "lazy unit projection must reject a mutating R0..R6 indirect call");
+}
 } // namespace
 int main(int argc,char** argv) {
   try {
     if(argc==2 && std::string(argv[1])=="--game"){achieved_game_size();return 0;}
-    zero_entry_proof();final_null_entry_proof();ordinary_leaf_alias_annotations();register_domain_queries();canonical_zero_rom();memory_abi_proof_and_rom();recall_fl_epoch_proof_and_rom();zero_literal_rematerialization_and_rom();
+    zero_entry_proof();final_null_entry_proof();ordinary_leaf_alias_annotations();register_domain_queries();canonical_zero_rom();memory_abi_proof_and_rom();recall_fl_epoch_proof_and_rom();zero_literal_rematerialization_and_rom();lazy_unit_projection_indirect_call_proof_and_rom();
     require(null_callback_rom(false)==null_callback_rom(true),"null callback completion must preserve stack, X1, future numeric entry and exact caller continuation");
     std::cout<<"nullable callback/projection proofs and stock ROM facts passed\n";
   } catch(const std::exception& error){std::cerr<<error.what()<<'\n';return 1;}

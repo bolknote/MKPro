@@ -259,8 +259,9 @@ void example_sizes_match_typescript_baselines() {
       {"podvodnaya-lodka-lazarev", {.cells = 246}},
       // The documented keyboard protocol admits ordinary decimal numbers,
       // without bounds on sign, magnitude or integrality. These options
-      // reproduce the size measurement, not a stock/expanded hardware fit.
-      {"tic-tac-toe-4x4", {.cells = 117, .analysis_budget = 112,
+      // reproduce the size with both openings, not a stock/expanded hardware
+      // fit. The 117-cell result had fixed human-first initial preloads.
+      {"tic-tac-toe-4x4", {.cells = 141, .analysis_budget = 112,
                          .ordinary_decimal_input = true, .output = OutputFormat::Json}},
   };
 

@@ -486,12 +486,17 @@ static PassResult process_register_webs(
   }
   LivenessOptions guarded_options;
   guarded_options.discover_toggle_projection_signs = closed_artifact_precision;
+  guarded_options.runtime_preloads = runtime_preloads;
   for (const auto& [reg, value] : context.options.preloaded_constant_registers)
     guarded_options.equal_entry_value_classes.emplace(reg, "literal:" + value);
   if (runtime_preloads)
-    for (const auto& preload : *runtime_preloads)
-      if (!preload.setup_expression && !preload.setup_target_name && !preload.setup_expression_text)
+    for (const auto& preload : *runtime_preloads) {
+      if (!preload.setup_input_values.empty())
+        guarded_options.equal_entry_value_classes[preload.register_name] =
+            "setup-input:" + preload.value;
+      else if (!preload.setup_expression && !preload.setup_target_name && !preload.setup_expression_text)
         guarded_options.equal_entry_value_classes[preload.register_name] = "literal:" + preload.value;
+    }
   const auto excluded = prove_unreachable_definition_uses(
       ops, flow, {query_set.begin(), query_set.end()}, guarded_options);
   for (const auto& edge : excluded) {

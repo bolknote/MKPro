@@ -7,7 +7,9 @@
 
 #include <algorithm>
 #include <array>
+#include <cstdlib>
 #include <deque>
+#include <iostream>
 #include <set>
 #include <tuple>
 
@@ -329,8 +331,15 @@ static OrderReductionTranslationProof prove_order_reduction_translation_impl(
             const OrdinaryDecimalEnclosure sum{
                 old[shifted_slot].source.lower + increment->lower - 2,
                 old[shifted_slot].source.upper + increment->upper + 2};
-            if (!constrain({.ordinary = true, .enclosure = sum}))
+            if (!constrain({.ordinary = true, .enclosure = sum})) {
+              if (std::getenv("MKPRO_NATIVE_TRACE_ORDER_REDUCTION"))
+                std::cerr << "[order-reduction-detail] seed=" << seed
+                          << " src=[" << old[shifted_slot].source.lower << "," << old[shifted_slot].source.upper << "]"
+                          << " inc=[" << increment->lower << "," << increment->upper << "]"
+                          << " sum=[" << sum.lower << "," << sum.upper << "]"
+                          << " delta=[" << minimum_delta << "," << maximum_delta << "]\n";
               return fail("sum crosses an exponent boundary");
+            }
             output = Cell{Translated, sum};
           }
         } else if (code == 0x11 && old[0] == Translated && old[1] == Translated) {

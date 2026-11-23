@@ -165,7 +165,26 @@ PackedSignInputProof prove_post_layout_packed_sign_inputs(
   if (witness.source_state >= count || witness.target_state >= count) return result;
   if (static_cast<std::size_t>(witness.register_index) >= registers.size()) return result;
   const auto word = words.find(std::string(1, registers[static_cast<std::size_t>(witness.register_index)]));
-  if (word == words.end() || word->second->value != "0" ||
+  const auto or_monotone_seed = [](std::string_view text) {
+    const auto range = bound_ordinary_decimal(text);
+    if (!range) return false;
+    if (range->lower == 0 && range->upper == 0 && range->integral) return true;
+    return range->lower == 8 && (range->upper == 8 || (range->upper == 9 && !range->integral));
+  };
+  bool valid_seed = false;
+  if (word != words.end()) {
+    if (!word->second->setup_expression && !word->second->setup_target_name &&
+        !word->second->setup_expression_text) {
+      valid_seed = or_monotone_seed(word->second->value);
+    } else {
+      const auto exact_setup_values = evaluate_exact_finite_setup_preload_values(*preloads);
+      if (const auto found = exact_setup_values.find(witness.register_index);
+          found != exact_setup_values.end() && !found->second.empty()) {
+        valid_seed = std::all_of(found->second.begin(), found->second.end(), or_monotone_seed);
+      }
+    }
+  }
+  if (!valid_seed ||
       predecessors[witness.source_state].size() != 1U ||
       predecessors[witness.target_state].size() != 1U ||
       predecessors[witness.target_state].front() != witness.source_state)

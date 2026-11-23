@@ -46866,8 +46866,12 @@ build_logical_register_graph_model(const LoweringContext& context, const V2Progr
     model.graph.neighbors.try_emplace(name);
 
   std::set<std::string> entry_exclusive = mandatory_setup_owners;
-  if (!liveness.live_in.empty())
-    entry_exclusive.insert(liveness.live_in.front().begin(), liveness.live_in.front().end());
+  if (!liveness.live_in.empty()) {
+    for (const std::string& name : liveness.live_in.front()) {
+      if (!liveness.guarded_dead_at_entry.contains(name))
+        entry_exclusive.insert(name);
+    }
+  }
   add_register_clique(model.graph, entry_exclusive,
                       mandatory_setup_owner_values);
 
@@ -73772,10 +73776,14 @@ apply_finalization_cell_erasure_to_selected_result(
     const std::optional<std::string> setup_expected_mode =
         options.output == OutputFormat::Mk61s ? std::nullopt
                                               : candidate.expected_mode;
-    candidate.setup_program =
-        core::emit::lowering::compile_setup_program_with_preloads(
-            boards, candidate.registers, candidate.preloads, options,
-            setup_expected_mode);
+    try {
+      candidate.setup_program =
+          core::emit::lowering::compile_setup_program_with_preloads(
+              boards, candidate.registers, candidate.preloads, options,
+              setup_expected_mode);
+    } catch (const std::invalid_argument&) {
+      return std::nullopt;
+    }
     candidate.setup_hex = format_hex_steps(candidate.setup_program->steps, model);
     candidate.setup_listing =
         format_listing_steps(candidate.setup_program->steps, model);
@@ -74435,10 +74443,14 @@ apply_finalization_fallthrough_jump_fold_to_selected_result(
     const std::optional<std::string> setup_expected_mode =
         options.output == OutputFormat::Mk61s ? std::nullopt
                                               : candidate.expected_mode;
-    candidate.setup_program =
-        core::emit::lowering::compile_setup_program_with_preloads(
-            boards, candidate.registers, candidate.preloads, options,
-            setup_expected_mode);
+    try {
+      candidate.setup_program =
+          core::emit::lowering::compile_setup_program_with_preloads(
+              boards, candidate.registers, candidate.preloads, options,
+              setup_expected_mode);
+    } catch (const std::invalid_argument&) {
+      return std::nullopt;
+    }
     candidate.setup_hex =
         format_hex_steps(candidate.setup_program->steps, model);
     candidate.setup_listing =
@@ -74734,10 +74746,14 @@ apply_finalization_empty_return_startup_to_selected_result(
       const std::optional<std::string> setup_expected_mode =
           options.output == OutputFormat::Mk61s ? std::nullopt
                                                 : candidate.expected_mode;
-      candidate.setup_program =
-          core::emit::lowering::compile_setup_program_with_preloads(
-              boards, candidate.registers, candidate.preloads, options,
-              setup_expected_mode);
+      try {
+        candidate.setup_program =
+            core::emit::lowering::compile_setup_program_with_preloads(
+                boards, candidate.registers, candidate.preloads, options,
+                setup_expected_mode);
+      } catch (const std::invalid_argument&) {
+        continue;
+      }
       candidate.setup_hex =
           format_hex_steps(candidate.setup_program->steps, model);
       candidate.setup_listing =
@@ -75523,10 +75539,14 @@ materialize_proved_layout_result(const std::string& source,
     const std::optional<std::string> setup_expected_mode =
         options.output == OutputFormat::Mk61s ? std::nullopt
                                               : candidate.expected_mode;
-    candidate.setup_program =
-        core::emit::lowering::compile_setup_program_with_preloads(
-            boards, candidate.registers, candidate.preloads, options,
-            setup_expected_mode);
+    try {
+      candidate.setup_program =
+          core::emit::lowering::compile_setup_program_with_preloads(
+              boards, candidate.registers, candidate.preloads, options,
+              setup_expected_mode);
+    } catch (const std::invalid_argument&) {
+      return std::nullopt;
+    }
     candidate.setup_hex = format_hex_steps(candidate.setup_program->steps,
                                             address_space_model_for_options(options));
     candidate.setup_listing = format_listing_steps(
@@ -80806,15 +80826,23 @@ CompileResult compile_source_for_optimizer_profile(
       if (logical_probe.implemented &&
           !logical_probe.logical_register_assignments.empty()) {
         std::map<std::string, int> entry_owners_by_register;
+        std::map<std::string, int> assignments_by_register;
         for (const LogicalRegisterAssignment& assignment :
              logical_probe.logical_register_assignments) {
+          ++assignments_by_register[assignment.register_name];
           if (assignment.preload_owner)
             ++entry_owners_by_register[assignment.register_name];
         }
         const bool shares_equal_entry_value =
             std::any_of(entry_owners_by_register.begin(),
                         entry_owners_by_register.end(),
-                        [](const auto& entry) { return entry.second > 1; });
+                        [](const auto& entry) { return entry.second > 1; }) ||
+            std::any_of(assignments_by_register.begin(),
+                        assignments_by_register.end(),
+                        [&](const auto& entry) {
+                          return entry.second > 1 &&
+                                 entry_owners_by_register.contains(entry.first);
+                        });
         if (trace_candidates) {
           std::cerr << "[candidate-trace] equal-entry-logical-probe implemented=yes"
                     << " assignments="

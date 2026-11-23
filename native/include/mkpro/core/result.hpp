@@ -59,6 +59,7 @@ struct PreloadReport {
   // A captured startup stack word checked and rewritten to one of these
   // canonical integers by the generated setup. Empty means unrestricted.
   std::vector<int> setup_input_values = {};
+  bool operator==(const PreloadReport&) const = default;
 };
 
 struct OptimizationReport {

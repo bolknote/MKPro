@@ -455,6 +455,98 @@ void matched_call_contexts() {
               observations(after,called.preloads,"8.0000001"),
           "resource expansion must preserve matched returns and all final machine observations");
 }
+void setup_expression_progress_and_sign_contracts() {
+  // Verify on the real MK-61 ROM that a canonical leading-8 ordinary word
+  // satisfies old - (old OR mask) < 0 whenever old != new, while 9.0 does not.
+  for (const std::string& seed : {"8.0005", "8.9999999"}) {
+    for (unsigned nibble = 0; nibble < 16U; ++nibble) {
+      std::array<unsigned, 7> mask{};
+      mask[3] = nibble;
+      emulator::MK61 calc;
+      require(calc.load_program({0x61, 0x62, 0x38, 0x43, 0x11, 0x32, 0x44, 0x50}).diagnostics.empty(),
+              "leading-8 OR sign ROM fact must load");
+      calc.set_register("1", seed);
+      calc.set_register("2", word(mask));
+      calc.press_sequence({"\u0412/\u041e", "\u0421/\u041f"});
+      require(calc.run_until_stable(2000, 8).stopped, "leading-8 OR sign ROM fact must stop");
+      const double sign = number(calc.read_register("4"));
+      if (calc.read_register("3") == calc.read_register("1")) {
+        require(sign == 0, "unchanged leading-8 OR must yield zero difference");
+      } else {
+        require(sign == -1, "changed leading-8 OR must yield negative old-minus-new sign");
+      }
+    }
+  }
+  {
+    emulator::MK61 calc;
+    require(calc.load_program({0x61, 0x62, 0x38, 0x43, 0x11, 0x32, 0x44, 0x50}).diagnostics.empty(),
+            "9.0 counterexample must load");
+    calc.set_register("1", "9");
+    calc.set_register("2", "0");
+    calc.press_sequence({"\u0412/\u041e", "\u0421/\u041f"});
+    require(calc.run_until_stable(2000, 8).stopped && number(calc.read_register("4")) == 1,
+            "9.0 OR 0 yields positive 9 - 8 = +1 and must be rejected as a negative-sign seed");
+  }
+
+  Fixture f;
+  auto& v = f.items;
+  append(v, {0x45});
+  v.push_back(MachineItem::label("body"));
+  append(v, {0x69, 0x68, 0x38, 0x49, 0x11});
+  target(v, 0x5e, "changed");
+  append(v, {0x67});
+  stop(v);
+  v.push_back(MachineItem::label("changed"));
+  append(v, {0x32, 0x67, 1, 0x10, 0x47});
+  target(v, 0x51, "body");
+  f.preloads = {
+      {.register_name = "7", .value = "3"},
+      {.register_name = "2",
+       .value = "stack.X",
+       .setup_target_name = std::string("mode"),
+       .setup_input_values = {0, 1}},
+      {.register_name = "9",
+       .value = "8.0005 * mode",
+       .setup_target_name = std::string("mask"),
+       .setup_expression = true,
+       .setup_expression_text = std::string("8.0005 * mode")},
+  };
+  const auto evaluated = evaluate_exact_finite_setup_preload_values(f.preloads);
+  require(evaluated.contains(9) && evaluated.at(9) == std::vector<std::string>{"0", "8.0005"},
+          "exact setup preload evaluator must resolve finite checked setup expressions");
+  const auto p = progress(f);
+  require(p.witness && p.witness->register_index == 9 && p.witness->maximum_traversals == 29,
+          "finite ordinary-decimal setup expression must admit monotone OR progress proof");
+  const auto flow = build_post_layout_control_flow(v);
+  const auto lift = analyze_post_layout_automatic_entry_lift(v, flow, 100000);
+  require(lift.has_value(), "setup expression progress fixture lift");
+  std::vector<std::size_t> sign_queries;
+  for (std::size_t s = 0; s < flow.execution_states.size(); ++s)
+    if (v[flow.execution_states[s].item_index].opcode == 0x32) sign_queries.push_back(s);
+  const auto sign = prove_post_layout_packed_sign_inputs(v, flow, *lift, sign_queries, &f.preloads);
+  require(!sign_queries.empty() && sign.signs.size() == sign_queries.size() &&
+              std::all_of(sign.signs.begin(), sign.signs.end(),
+                          [](const auto& row) { return row.second == -1; }),
+          "finite {0, 8.0005} setup expression must certify negative old-minus-new sign");
+
+  auto unsafe_seed = f;
+  unsafe_seed.preloads.back().value = "9 * mode";
+  unsafe_seed.preloads.back().setup_expression_text = std::string("9 * mode");
+  require(progress(unsafe_seed).witness.has_value(),
+          "finite ordinary {0, 9} still obeys the 29-step OR progress bound");
+  require(prove_post_layout_packed_sign_inputs(v, flow, *lift, sign_queries, &unsafe_seed.preloads)
+              .signs.empty(),
+          "finite {0, 9} setup expression must NOT certify negative old-minus-new sign");
+
+  auto unproved = f;
+  unproved.preloads.back().value = "8.0005 * unknown_var";
+  unproved.preloads.back().setup_expression_text = std::string("8.0005 * unknown_var");
+  require(!evaluate_exact_finite_setup_preload_values(unproved.preloads).contains(9) &&
+              !progress(unproved).witness.has_value() &&
+              prove_post_layout_packed_sign_inputs(v, flow, *lift, sign_queries, &unproved.preloads)
+                  .signs.empty(),
+          "unchecked setup expressions must fail closed for both progress and sign proofs");
+}
 }
 int main() {
   try {
@@ -465,6 +557,7 @@ int main() {
     negative_witnesses();
     compiler_composition_and_size();
     matched_call_contexts();
+    setup_expression_progress_and_sign_contracts();
     std::cout<<"finite-resource range compiler and ROM contracts passed\n";
     return 0;
   }catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}

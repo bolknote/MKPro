@@ -132,6 +132,7 @@ void add_clique(RegisterInterferenceGraph& graph, const RegisterValueSet& regist
 // No IR instruction, stack effect or condition is rewritten here.
 struct GuardedLifetimeProof {
   std::set<std::pair<std::string, std::string>> disjoint_pairs;
+  RegisterValueSet dead_at_entry;
   std::set<GuardedDefinitionUseQuery> excluded_uses;
   std::set<GuardedOldWordQuery> dead_words;
   std::size_t work = 0;
@@ -205,7 +206,9 @@ GuardedLifetimeProof guarded_register_lifetimes(
   using Id = std::size_t;
   using Pair = std::pair<std::string, std::string>;
   GuardedLifetimeProof proved;
-  if ((options.equal_entry_value_classes.size() < 2U && queries.empty() && old_queries.empty()) || instructions.empty() ||
+  if ((options.equal_entry_value_classes.size() < 2U && !options.closed_program_entry &&
+       queries.empty() && old_queries.empty()) ||
+      instructions.empty() ||
       std::any_of(effects.begin(), effects.end(), [](const RegisterEffects& effect) {
         return effect.uses_all_registers || effect.may_define_any_register;
       }))
@@ -336,7 +339,35 @@ GuardedLifetimeProof guarded_register_lifetimes(
         pairs.emplace_back(left->first, right->first);
     }
   }
-  if (pairs.empty() && queries.empty() && old_queries.empty())
+  std::vector<std::string> eligible_registers;
+  if (options.closed_program_entry && queries.empty() && old_queries.empty() && !windows.empty()) {
+    RegisterValueSet defined;
+    RegisterValueSet used;
+    RegisterValueSet disqualified;
+    for (Id site = 0; site < ops.size(); ++site) {
+      const auto& effect = effects.at(site);
+      const bool direct_memory =
+          ops.at(site).kind == IrKind::Recall || ops.at(site).kind == IrKind::Store;
+      for (const std::string& reg : effect.must_defs) {
+        defined.insert(reg);
+        if (!direct_memory)
+          disqualified.insert(reg);
+      }
+      for (const std::string& reg : effect.uses) {
+        used.insert(reg);
+        if (!direct_memory)
+          disqualified.insert(reg);
+      }
+      for (const std::string& reg : effect.may_defs)
+        disqualified.insert(reg);
+    }
+    for (const auto& [reg, value_class] : options.equal_entry_value_classes) {
+      (void)value_class;
+      if (defined.contains(reg) && used.contains(reg) && !disqualified.contains(reg))
+        eligible_registers.push_back(reg);
+    }
+  }
+  if (pairs.empty() && eligible_registers.empty() && queries.empty() && old_queries.empty())
     return proved;
 
   enum class Entry { Unknown, Closed, Digits };
@@ -700,6 +731,42 @@ GuardedLifetimeProof guarded_register_lifetimes(
     const RegisterValueSet query{payload};
     return propagate(demand, starts, &slice.relevant, &query, slice.retain);
   };
+  if (!eligible_registers.empty() && options.closed_program_entry) {
+    for (const std::string& candidate : eligible_registers) {
+      if (exhausted)
+        break;
+      Facts entry_without = entry;
+      if (const auto slot = memory_slots.find(candidate); slot != memory_slots.end()) {
+        if (slot->second < GuardedMemory::kInlineSlots)
+          entry_without.memory.kill(GuardedMemory::bit(slot->second), {});
+        else
+          entry_without.memory.kill(0U, {slot->second});
+      }
+      std::vector<Seed> entry_seeds;
+      for (const Id root : roots) {
+        if (root == 0U)
+          entry_seeds.emplace_back(root, entry_without);
+      }
+      if (entry_seeds.empty())
+        continue;
+      const Slice& slice = get_slice(candidate);
+      const RegisterValueSet query{candidate};
+      if (propagate(demand, entry_seeds, &slice.relevant, &query, slice.retain))
+        proved.dead_at_entry.insert(candidate);
+    }
+    if (!proved.dead_at_entry.empty()) {
+      std::set<Pair> seen_pairs(pairs.begin(), pairs.end());
+      for (const std::string& dead : proved.dead_at_entry) {
+        for (const std::string& other : eligible_registers) {
+          if (dead == other)
+            continue;
+          const Pair pair = dead < other ? Pair{dead, other} : Pair{other, dead};
+          if (seen_pairs.insert(pair).second)
+            pairs.push_back(pair);
+        }
+      }
+    }
+  }
   for (const Pair& pair : pairs) {
     if (exhausted)
       break;
@@ -800,6 +867,10 @@ std::optional<LivenessInfo> matched_call_liveness(const std::vector<IrOp>& ops,
                                                  LivenessOptions options) {
   if (ops.empty() ||
       (options.equal_entry_value_classes.size() < 2U &&
+       !(options.closed_program_entry &&
+         std::any_of(ops.begin(), ops.end(), [](const IrOp& op) {
+           return op.kind == IrKind::Plain && op.opcode == 0x36;
+         })) &&
        std::none_of(ops.begin(), ops.end(), [](const IrOp& op) {
         return op.kind == IrKind::Call || op.kind == IrKind::IndirectCall;
       })) ||
@@ -993,8 +1064,10 @@ std::optional<LivenessInfo> matched_call_liveness(const std::vector<IrOp>& ops,
   instructions.reserve(states.size());
   for (const ExecutionState& state : states)
     instructions.push_back(state.instruction);
-  result.guarded_disjoint_pairs = guarded_register_lifetimes(
-      ops, effects, instructions, successors, predecessors, root_states, options).disjoint_pairs;
+  GuardedLifetimeProof guarded = guarded_register_lifetimes(
+      ops, effects, instructions, successors, predecessors, root_states, options);
+  result.guarded_disjoint_pairs = std::move(guarded.disjoint_pairs);
+  result.guarded_dead_at_entry = std::move(guarded.dead_at_entry);
   result.call_context_lifetimes.reserve(states.size());
   for (std::size_t id = 0; id < states.size(); ++id) {
     const std::size_t instruction = states.at(id).instruction;
@@ -1068,11 +1141,15 @@ static GuardedDefinitionUseProof analyze_guarded_lifetime_queries(
   if(!sign_queries.empty()) {
     const auto items=lower_ir_to_machine(ops);
     const auto lift=analyze_post_layout_automatic_entry_lift(items,flow,maximum_work);
-    std::vector<PreloadReport> preloads;
-    for(const auto& [reg,word]:options.equal_entry_value_classes)
-      if(word.starts_with("literal:")) preloads.push_back({.register_name=reg,.value=word.substr(8)});
+    std::vector<PreloadReport> fallback_preloads;
+    const std::vector<PreloadReport>* active_preloads = options.runtime_preloads;
+    if (!active_preloads) {
+      for(const auto& [reg,word]:options.equal_entry_value_classes)
+        if(word.starts_with("literal:")) fallback_preloads.push_back({.register_name=reg,.value=word.substr(8)});
+      active_preloads = &fallback_preloads;
+    }
     if(lift) {
-      auto signs=core::prove_post_layout_packed_sign_inputs(items,flow,*lift,sign_queries,&preloads,maximum_work);
+      auto signs=core::prove_post_layout_packed_sign_inputs(items,flow,*lift,sign_queries,active_preloads,maximum_work);
       sign_work=signs.work; if(signs.exhausted) return {{},sign_work,true};
       sign_facts=std::move(signs.signs);
     }

@@ -5,9 +5,6 @@ reference anvarov_tic_tac_toe_4x4
 // the calculator picks the free cell with the largest squared imbalance sum.
 
 program TicTacToe4x4 {
-  // Set to 1 before compiling for a calculator-first game.
-  const COMPUTER_FIRST = 0
-  const EMPTY_LINE_BANK = 44444.4
   const OCCUPIED_RESPONSE = -99999999
   const WIN_REPORT_MASK = 88888834
   const SCORE_BIAS = 98
@@ -19,15 +16,18 @@ program TicTacToe4x4 {
   state {
     expected_mode_only("deg")
 
-    occupied: packed = 0
+    // Setup takes 0 for a human opening or 4 for the calculator's first
+    // move (4,4). That move sets the 8.0008 mask and adds 1000 to each
+    // line bank. Compute the whole opening in setup, not in the main loop.
+    y: packed = stack.X in {0, 4}
+    occupied: packed = 2.0002 * y
     previous_occupied: packed
-    lines: packed[4..7] = [EMPTY_LINE_BANK, EMPTY_LINE_BANK, EMPTY_LINE_BANK, EMPTY_LINE_BANK]
+    lines: packed[4..7] = 44444.4 + 250 * y
 
     // Coordinates also carry raw keyboard input before normalization. Keep
     // the displayed response separate so reports never overwrite a coordinate.
     x: packed = 0
-    y: packed = 0
-    display_x: packed = 0
+    display_x: packed = stack.X
 
     best_y: packed = 0
     best_score: packed
@@ -43,13 +43,6 @@ program TicTacToe4x4 {
 
   fn occupied_cell() {
     display_x = OCCUPIED_RESPONSE
-  }
-
-  if COMPUTER_FIRST == 1 {
-    best_score = 1
-    choose_calculator_move()
-    occupied = bit_or(occupied, line)
-    mark_lines_and_check(1)
   }
 
   loop {

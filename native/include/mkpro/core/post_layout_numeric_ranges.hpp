@@ -9,6 +9,7 @@
 #include <map>
 #include <optional>
 #include <set>
+#include <string>
 #include <string_view>
 #include <vector>
 
@@ -26,6 +27,14 @@ struct OrdinaryNumericRange {
 };
 
 std::optional<OrdinaryNumericRange> bound_ordinary_decimal(std::string_view value);
+
+// Evaluates exact finite ordinary-decimal initial values for preloads whose
+// setup values are bounded by checked setup input domains (either direct
+// setup_input_values or pure arithmetic setup_expression combinations over
+// checked setup inputs and literal targets). Registers with duplicate preloads
+// or unproved/non-exact expressions are omitted.
+std::map<int, std::vector<std::string>> evaluate_exact_finite_setup_preload_values(
+    const std::vector<PreloadReport>& preloads);
 
 // Outward fixed-point enclosure. This is NOT a lattice or an integrality proof.
 // Every endpoint is measured in millionths; values outside the supported
