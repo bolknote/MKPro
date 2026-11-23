@@ -15,7 +15,7 @@ with a raw listing: the goal is to make the high-level source fit.
 
 | File | Current | Target | Gap | Status |
 | --- | ---: | ---: | ---: | --- |
-| `tic-tac-toe-4x4.mkpro` | 141 | 105 | +36 | pending optimizer; both openings in one listing, ordinary decimal keyboard input |
+| `tic-tac-toe-4x4.mkpro` | 117 | 105 | +12 | pending optimizer; both openings in one listing, ordinary decimal keyboard input |
 | `nekromant.mkpro` | 138 | 105 | +33 | pending optimizer; +3 after correctness fixes |
 | `podvodnaya-lodka-lazarev.mkpro` | 246 | 105 | +141 | pending optimizer; continuous symbolic display |
 
@@ -32,10 +32,12 @@ mk-pro compile examples/pending-optimizer/tic-tac-toe-4x4.mkpro \
 ```
 
 The budget selects the measured search configuration; it does not add
-hardware cells. The current 141-cell listing exceeds both the stock MK-61
-window (105) and the MK-61S Mini expanded window (112). The former 117-cell
-result used a fixed human-first setup; recovering that size with both
-openings is still an optimizer goal.
+hardware cells. Both openings now share a 117-cell main listing on the stock
+profile, without Rf. The separate 91-cell setup reads X (0: human first, 4: calculator
+first). The size regression runs both installations on ROM against the original
+opening states. The main listing is still 12 cells over the stock MK-61 window.
+The expanded-profile search also returns 117, five cells over its 112-cell
+window. The separate unrestricted-keyboard regression measures 122 stock cells.
 
 Both 4x4 openings use the same setup and main listings. Before running the
 generated setup, enter `0` in display register X to play first, or `4` to

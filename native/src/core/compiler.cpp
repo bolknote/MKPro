@@ -49,6 +49,7 @@
 #include "mkpro/core/passes/redundant_literal_reload.hpp"
 #include "mkpro/core/post_layout_indirect_flow.hpp"
 #include "mkpro/core/post_layout_control_flow.hpp"
+#include "mkpro/core/guarded_fallthrough.hpp"
 #include "mkpro/core/shared_helper_wrapper.hpp"
 #include "mkpro/core/shared_helper_dual_mode_layout.hpp"
 #include "mkpro/core/terminal_cyclic_layout.hpp"
@@ -59972,15 +59973,25 @@ bool callee_hole_indirect_call_targets_proved(const std::vector<OptimizationRepo
         }
         // The shared store can also be reached by other proved charges. Only
         // the literal (and an explicit transfer, if retained) is indivisible.
-        for (std::size_t guarded = digit + (explicit_lift ? 0U : 1U);
-             guarded <= transfer_index; ++guarded) {
+        const auto first_guarded = digit + (explicit_lift ? 0U : 1U);
+        bool possible_bypass = false;
+        for (std::size_t guarded = first_guarded;
+             guarded <= transfer_index && !possible_bypass; ++guarded) {
           for (std::size_t source = 0; source < resolved_flow.successors.size(); ++source) {
             const auto& successors = resolved_flow.successors.at(source);
             if (source + 1 != guarded &&
-                std::find(successors.begin(), successors.end(), guarded) != successors.end())
-              return reject("callee-hole repaired charge has a bypassed entry lift");
+                std::find(successors.begin(), successors.end(), guarded) != successors.end()) {
+              possible_bypass = true;
+              break;
+            }
           }
         }
+        // The summary sends an unannotated indirect transfer to every command
+        // and a return to every call continuation. Neither is a witnessed edge.
+        // Discharge that uncertainty only on the fully proved execution graph.
+        if (possible_bypass && !core::post_layout_only_sequential_entries(
+                exact_entry_flow(), steps.at(first_guarded).address, steps.at(transfer_index).address))
+          return reject("callee-hole repaired charge has a bypassed entry lift");
       }
       charged_values[call->register_name][charge->target].insert(charge->value);
       proved_charge_entry_transfers.insert(transfer_index);
@@ -75489,6 +75500,38 @@ materialize_proved_layout_result(const std::string& source,
   CompileResult candidate = selected;
   candidate.items = layout->items;
   candidate.preloads = layout->preloads;
+  // Logical setup expressions refer to source names, not to the physical
+  // homes in the incoming root. Recover the certified transposition exactly
+  // once, including when this is a second publication of the same layout.
+  std::optional<std::pair<std::string, std::string>> setup_swap;
+  std::optional<bool> needs_swap;
+  for (const auto& p : candidate.preloads) {
+    if (!p.transposed_setup_home) continue;
+    if (!candidate.setup_program || !p.setup_target_name) return std::nullopt;
+    auto a = *p.transposed_setup_home, b = p.register_name;
+    const auto binding = candidate.registers.find(*p.setup_target_name);
+    if (a == b || binding == candidate.registers.end() ||
+        (binding->second != a && binding->second != b)) return std::nullopt;
+    const bool old = binding->second == a;
+    if (a > b) std::swap(a, b);
+    const auto pair = std::pair{a, b};
+    if ((setup_swap && *setup_swap != pair) || (needs_swap && *needs_swap != old))
+      return std::nullopt;
+    setup_swap = pair;
+    needs_swap = old;
+  }
+  const auto transpose = [&](std::string& home) {
+    if (home == setup_swap->first) home = setup_swap->second;
+    else if (home == setup_swap->second) home = setup_swap->first;
+  };
+  if (needs_swap.value_or(false)) {
+    for (auto& binding : candidate.registers) transpose(binding.second);
+    for (auto& assignment : candidate.logical_register_assignments) transpose(assignment.register_name);
+    for (auto& share : candidate.coalesce_shares) {
+      transpose(share.free_register);
+      transpose(share.keep_register);
+    }
+  }
   for (const core::passes::AppliedOptimization& optimization : layout->optimizations) {
     candidate.optimizations.push_back(OptimizationReport{
         .name = optimization.name,
@@ -75544,6 +75587,40 @@ materialize_proved_layout_result(const std::string& source,
           core::emit::lowering::compile_setup_program_with_preloads(
               boards, candidate.registers, candidate.preloads, options,
               setup_expected_mode);
+      if (setup_swap) {
+        // Certify the emitted installer, not merely the preload table. This
+        // guarantees identical stack (including X1/X2), branches, rejection of
+        // invalid inputs and order of side effects, also for derived values.
+        auto old_bindings = candidate.registers;
+        for (auto& binding : old_bindings) transpose(binding.second);
+        auto old_words = candidate.preloads;
+        for (auto& p : old_words) { transpose(p.register_name); p.transposed_setup_home.reset(); }
+        const auto original_setup = core::emit::lowering::compile_setup_program_with_preloads(
+            boards, old_bindings, old_words, options, setup_expected_mode);
+        const auto& old = original_setup.steps;
+        const auto& now = candidate.setup_program->steps;
+        if (old.size() != now.size()) return std::nullopt;
+        for (std::size_t i = 0; i < old.size(); ++i) {
+          if (old[i].address != now[i].address || old[i].address_target != now[i].address_target)
+            return std::nullopt;
+          int code = old[i].opcode;
+          if (!old[i].address_target) {
+            if ((code >= 0x70 && code <= 0xef) || low_loop_register_for_opcode(code))
+              return std::nullopt;
+            const int family = code & 0xf0;
+            if (family == 0x40 || family == 0x60) {
+              if ((code & 15) == 15 && !feature_profile_has_rf_register(candidate.feature_profile))
+                return std::nullopt;
+              auto name = core::register_name_for_index(code & 15, candidate.feature_profile);
+              transpose(name);
+              const auto index = std::string_view("0123456789abcdef").find(name);
+              if (name.size() != 1 || index == std::string_view::npos) return std::nullopt;
+              code = family + static_cast<int>(index);
+            }
+          }
+          if (now[i].opcode != code) return std::nullopt;
+        }
+      }
     } catch (const std::invalid_argument&) {
       return std::nullopt;
     }
@@ -82172,6 +82249,80 @@ CompileResult close_final_contextual_layout_roots(
       if(checkpoint.unfrozen_geometry)independent_lifetime_roots.insert(seeds.size());
       seeds.push_back(checkpoint);
     }
+  // A direct-home exchange can be illegal in an already placed program
+  // because a formal entry fetches one of its bytes. Propose the allocation
+  // before lowering instead: fixed homes, interference, instruction classes
+  // and every formal entry must be proved afresh. Do not carry a layout
+  // certificate, or assume that two different initial values are equal.
+  bool allocation_improved = false;
+  const auto captured_home = std::find_if(original.preloads.begin(), original.preloads.end(),
+      [](const auto& p) {
+        return p.register_name == "3" && p.setup_target_name &&
+            (!p.setup_input_values.empty() || p.setup_expression);
+      });
+  if (captured_home != original.preloads.end() &&
+      !has_optimization_named(original.optimizations,"source-home-allocation-replay") &&
+      std::any_of(original.items.begin(),original.items.end(),[](const auto& item){
+        return item.kind==MachineItemKind::Op && !item.raw && item.opcode==0xd3;
+      })) {
+    const bool has_entered = lower_ascii(source).find("entered") != std::string::npos;
+    auto assignments = lowering_options.forced_logical_register_assignments;
+    if (assignments.empty()) {
+      auto probe = lowering_options;
+      probe.collect_logical_register_allocation = true;
+      assignments = compile_source_once(source,probe,has_entered,false,false).logical_register_assignments;
+    }
+    const auto anchor = std::find_if(assignments.begin(),assignments.end(),[&](const auto& a){
+      return a.name == *captured_home->setup_target_name;
+    });
+    if (anchor != assignments.end() && anchor->register_name=="3") {
+      std::set<std::string> read, written, pinned;
+      for (const auto& p : original.preloads) pinned.insert(p.register_name);
+      for (const auto& item : original.items) if (item.kind == MachineItemKind::Op) {
+        const int family = item.opcode & 0xf0;
+        if (family == 0x60 || family == 0x40 || (family >= 0x70 && family <= 0xe0)) {
+          if ((item.opcode & 15) == 15) continue;
+          const auto reg = core::register_name_for_index(item.opcode & 15);
+          if (family == 0x60) read.insert(reg);
+          else if (family == 0x40) written.insert(reg);
+          else pinned.insert(reg);
+        }
+        if (item.indirect_memory_targets)
+          for (int target : *item.indirect_memory_targets)
+            if (target >= 0 && target < 15) pinned.insert(core::register_name_for_index(target));
+      }
+      for (const auto& dest : read) {
+        if (!written.contains(dest) || pinned.contains(dest) || dest.size()!=1 ||
+            std::string_view("789abcde").find(dest)==std::string_view::npos) continue;
+        auto replay = lowering_options;
+        replay.forced_register_shares.clear();
+        replay.collect_logical_register_allocation = false;
+        replay.forced_logical_register_assignments = assignments;
+        for (auto& a : replay.forced_logical_register_assignments) {
+          if (a.register_name == "3") a.register_name = dest;
+          else if (a.register_name == dest) a.register_name = "3";
+        }
+        replay.analysis = true; replay.budget = 999999;
+        auto candidate = compile_source_once(source,replay,has_entered,true,true);
+        if (!candidate.implemented || !candidate.registers.contains(*captured_home->setup_target_name) ||
+            candidate.registers.at(*captured_home->setup_target_name)!=dest) continue;
+        candidate = apply_finalization_fixed_point_to_selected_result(
+            source,std::move(candidate),replay,comparison_options);
+        if (!candidate.implemented || (candidate_needs_static_proof_gate(replay) &&
+            optimizer_static_gate_rejection_reason(replay,candidate))) continue;
+        if (std::getenv("MKPRO_NATIVE_TRACE_CANDIDATES"))
+          std::cerr << "[source-home-regeneration] R3/R" << dest << " cells=" << candidate.steps.size() << '\n';
+        candidate.optimizations.push_back({"source-home-allocation-replay",
+            "Rebuilt a different direct-home allocation before placement; verified source lifetimes, "
+            "regenerated the original checked installer and rebound all formal entries."});
+        if (candidate_beats_best(candidate,best,comparison_options)) {
+          best = candidate; allocation_improved = true;
+        }
+        independent_lifetime_roots.insert(seeds.size());
+        seeds.push_back({std::move(candidate),std::move(replay)});
+      }
+    }
+  }
   // A changed source ABI must not inherit a prior sharing proof. Keep the
   // original roots intact, then independently regenerate the finite-state ABI
   // with singleton physical preferences. The normal regenerated interference
@@ -82317,7 +82468,7 @@ CompileResult close_final_contextual_layout_roots(
     std::string options;
   };
   std::vector<Seen> seen;
-  bool improved = false;
+  bool improved = allocation_improved;
   std::size_t added_winners = 0;
   constexpr std::size_t maximum_added_winners = 8;
   std::size_t added_enabling = 0;

@@ -369,7 +369,8 @@ inline PassResult rematerialize_zero_underflow_constant(
 // This neutral enabling transaction may release the old pool's data role.
 inline PassResult permuted_zero_underflow_constant(
     const std::vector<IrOp>& ops, const std::vector<PreloadReport>& preloads,
-    const PostLayoutControlFlowOptions& control, std::size_t maximum_work = 400000U) {
+    const PostLayoutControlFlowOptions& control, std::size_t maximum_work = 400000U,
+    bool transport_source_homes = false) {
   const auto unchanged = [&] { return PassResult{.ops=ops}; };
   std::map<std::string, const PreloadReport*> owners;
   std::map<std::string, std::string> words;
@@ -380,7 +381,9 @@ inline PassResult permuted_zero_underflow_constant(
   }
   // An existing R3 initializer remains owned. This lane never moves it by
   // silently overwriting a reserved entry value or changing a data constant.
-  if (owners.contains("3")) return unchanged();
+  if (owners.contains("3") && !transport_source_homes) return unchanged();
+  if (std::any_of(preloads.begin(), preloads.end(),
+          [](const auto& p) { return p.transposed_setup_home.has_value(); })) return unchanged();
   std::set<int> protocols;
   for (const auto& op : ops)
     if (op.meta.manual_interaction &&
@@ -404,7 +407,7 @@ inline PassResult permuted_zero_underflow_constant(
   if (!deaths.proved) return unchanged();
   std::vector<std::size_t> mains;
   for (std::size_t state=0;state<entries->main.size();++state) if(entries->main[state]) {
-    if (!deaths.before_state[state].contains("3")) return unchanged();
+    if (!owners.contains("3") && !deaths.before_state[state].contains("3")) return unchanged();
     mains.push_back(state);
   }
   if (mains.empty()) return unchanged();
@@ -450,7 +453,39 @@ inline PassResult permuted_zero_underflow_constant(
       }
     if(!safe)continue;
     std::vector<PreloadReport> added;
-    if(const auto owner=owners.find(name);owner!=owners.end()) {
+    std::optional<std::vector<PreloadReport>> transported;
+    auto renamed_words = words;
+    const auto source_anchor = [&](const std::string& home) {
+      const auto it = owners.find(home);
+      return it != owners.end() && it->second->setup_target_name &&
+          (it->second->setup_expression || !it->second->setup_input_values.empty());
+    };
+    if (transport_source_homes && (source_anchor(name) || source_anchor("3"))) {
+      // All physical accesses to the pair are direct. Preserve initializer
+      // order, logical dependencies, input domains and data provenance. A
+      // later materializer must also certify the actual executable setup.
+      for (const std::string& home : {name, std::string("3")}) {
+        if (const auto it = owners.find(home); it != owners.end()) {
+          if (it->second->counts_against_program || it->second->retunable_natural_fractional_prefix)
+            safe = false;
+        } else {
+          for (const auto state : mains) if (!deaths.before_state[state].contains(home)) safe = false;
+        }
+      }
+      if (!safe) continue;
+      transported = preloads;
+      renamed_words.clear();
+      for (auto& p : *transported) {
+        if (p.register_name == name || p.register_name == "3") {
+          if (source_anchor(p.register_name)) p.transposed_setup_home = p.register_name;
+          p.register_name = p.register_name == name ? "3" : name;
+        }
+        if (!p.setup_expression && !p.setup_expression_text && !p.setup_target_name)
+          renamed_words.emplace(p.register_name, p.value);
+      }
+    } else if (owners.contains("3")) {
+      continue;
+    } else if(const auto owner=owners.find(name);owner!=owners.end()) {
       const auto& old=*owner->second;
       if(old.setup_expression || old.setup_expression_text || old.setup_target_name ||
           old.counts_against_program || old.retunable_natural_fractional_prefix)continue;
@@ -474,10 +509,15 @@ inline PassResult permuted_zero_underflow_constant(
     }
     const auto renamed_flow=build_post_layout_control_flow(lower_ir_to_machine(renamed),control);
     if(!renamed_flow.proved || renamed_flow.maximum_observed_return_depth!=flow.maximum_observed_return_depth)continue;
-    auto result=rematerialize_zero_underflow_constant(renamed,words,
+    auto result=rematerialize_zero_underflow_constant(renamed,renamed_words,
         control.address_space_model,&renamed_flow);
     if(result.applied<=0)continue;
     result.preloads=std::move(added);
+    result.transposed_preloads=std::move(transported);
+    if (result.transposed_preloads)
+      result.optimizations.push_back({"source-owned-preload-transposition",
+          "Transported the complete entry environment through R3/R"+name+
+          "; logical source identities and startup domains are retained for executable installer conjugacy."});
     result.optimizations.push_back({"direct-home-permutation-materialization",
         "Permuted direct-only R3 and R"+name+" as a whole-program word bijection; "
         "excluded loop/selector classes, all indirect aliases, public bank observations "

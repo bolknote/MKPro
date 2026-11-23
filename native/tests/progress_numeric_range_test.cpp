@@ -514,6 +514,23 @@ void setup_expression_progress_and_sign_contracts() {
   const auto evaluated = evaluate_exact_finite_setup_preload_values(f.preloads);
   require(evaluated.contains(9) && evaluated.at(9) == std::vector<std::string>{"0", "8.0005"},
           "exact setup preload evaluator must resolve finite checked setup expressions");
+  auto grouped = f.preloads;
+  grouped.push_back({.register_name="3", .value="stack.X", .setup_target_name="copy",
+                     .setup_input_values={0,1}});
+  auto cases = finite_setup_proof_environments(grouped);
+  require(cases.size() == 2 && cases[0][1].value == cases[0][3].value &&
+              cases[1][1].value == cases[1][3].value &&
+              cases[0][2].value == "0" && cases[1][2].value == "8.0005",
+          "each proof row fixes all aliases and derived words from one actual startup slot");
+  grouped.back().value = "stack.Y";
+  cases = finite_setup_proof_environments(grouped);
+  require(cases.size() == 4 && std::any_of(cases.begin(), cases.end(), [](const auto& row) {
+            return row[1].value != row[3].value;
+          }), "independent startup slots require their Cartesian product");
+  grouped.back().value = "stack.X";
+  grouped.back().setup_input_values = {0,2};
+  require(finite_setup_proof_environments(grouped).empty(),
+          "contradictory declarations must not produce a narrowed proof");
   const auto p = progress(f);
   require(p.witness && p.witness->register_index == 9 && p.witness->maximum_traversals == 29,
           "finite ordinary-decimal setup expression must admit monotone OR progress proof");

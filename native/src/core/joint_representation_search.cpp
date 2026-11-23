@@ -184,6 +184,10 @@ std::optional<LayoutSearchArtifact> apply(const LayoutSearchArtifact& parent,
     return std::nullopt;
   LayoutSearchArtifact child = parent;
   child.items = lower_ir_to_machine(result.ops);
+  if (result.transposed_preloads) {
+    if (!result.preloads.empty()) return std::nullopt;
+    child.preloads = std::move(*result.transposed_preloads);
+  }
   for (auto& preload : result.preloads) {
     const auto found = std::find_if(child.preloads.begin(), child.preloads.end(),
         [&](const auto& old) { return old.register_name == preload.register_name; });
@@ -271,24 +275,40 @@ std::optional<LayoutSearchArtifact> transport_layout_search_artifact(
       before.maximum_observed_return_depth != after.maximum_observed_return_depth)
     return reject("memory models disagree on exact execution or return contexts");
 
-  for (const auto& preload : artifact.preloads) {
+  const auto same_flow_word = [&](const std::string& reg, const std::string& word) {
+    const auto a = evaluate_indirect_address(reg, word, IndirectOperationKind::Flow, source_model);
+    const auto b = evaluate_indirect_address(reg, word, IndirectOperationKind::Flow, target_model);
+    return a && b && a->actual_flow_target && a->actual_flow_target == b->actual_flow_target &&
+        a->flow_target == b->flow_target && a->result_value == b->result_value;
+  };
+  std::optional<std::vector<std::vector<PreloadReport>>> startup_cases;
+  for (std::size_t i = 0; i < artifact.preloads.size(); ++i) {
+    const auto& preload = artifact.preloads[i];
     const int reg = reg_index(preload.register_name);
     const bool used = std::any_of(before.indirect_flow_targets.begin(),
         before.indirect_flow_targets.end(), [&](const auto& entry) {
           return ((*normalized)[entry.first].opcode & 0xf) == reg;
         });
     if (!used) continue;
-    if (preload.setup_expression || preload.setup_target_name ||
-        preload.setup_expression_text)
-      return reject("generated flow preload needs a cross-model value proof");
-    const auto old_value = evaluate_indirect_address(
-        preload.register_name, preload.value, IndirectOperationKind::Flow, source_model);
-    const auto new_value = evaluate_indirect_address(
-        preload.register_name, preload.value, IndirectOperationKind::Flow, target_model);
-    if (!old_value || !new_value ||
-        old_value->actual_flow_target != new_value->actual_flow_target ||
-        old_value->result_value != new_value->result_value)
+    if (preload.setup_expression || preload.setup_target_name || preload.setup_expression_text ||
+        !preload.setup_input_values.empty()) {
+      // The installer rewrites a checked stack capture with the selected
+      // canonical integer. A derived numeric enclosure does not certify the
+      // delivered MK-61 word spelling (including its selector writeback).
+      if (!preload.setup_target_name || preload.setup_expression || preload.setup_expression_text ||
+          preload.setup_input_values.empty() ||
+          std::any_of(preload.setup_input_values.begin(),preload.setup_input_values.end(),
+              [](int value) { return value < -99999999 || value > 99999999; }))
+        return reject("generated flow preload needs a cross-model value proof");
+      if (!startup_cases) startup_cases = finite_setup_proof_environments(artifact.preloads);
+      if (startup_cases->empty() ||
+          !std::all_of(startup_cases->begin(), startup_cases->end(), [&](const auto& row) {
+            return !row[i].setup_target_name && same_flow_word(preload.register_name, row[i].value);
+          }))
+        return reject("checked flow preload lacks identical target and writeback in every setup case");
+    } else if (!same_flow_word(preload.register_name, preload.value)) {
       return reject("preloaded flow word changes target or selector writeback");
+    }
   }
   auto result = artifact;
   result.items = std::move(*normalized);
@@ -2167,9 +2187,27 @@ std::shared_ptr<const std::optional<OrderReductionTranslationProof>> prove_order
     std::vector<std::size_t> queries;
     for (std::size_t at = 0; at < input.size(); ++at)
       if (input[at].kind == MachineItemKind::Op) queries.push_back(at);
-    const auto bounds = prove_post_layout_bounded_stack_numeric_values(
-        input, flow, *lift, queries, preloads, 2000000, policy);
-    return prove_order_reduction_translation(input, flow, *lift, bounds, first, last);
+    const auto prove = [&](const std::vector<PreloadReport>& environment) {
+      const auto bounds = prove_post_layout_bounded_stack_numeric_values(
+          input, flow, *lift, queries, environment, 2000000, policy);
+      return prove_order_reduction_translation(input, flow, *lift, bounds, first, last);
+    };
+    auto joined = prove(preloads);
+    if (joined.proved) return joined;
+    const auto cases = finite_setup_proof_environments(preloads);
+    if (cases.empty()) return joined;
+    std::optional<OrderReductionTranslationProof> common;
+    for (const auto& row : cases) {
+      auto next = prove(row);
+      if (!next.proved) return joined;
+      if (!common) common = std::move(next);
+      else {
+        common->minimum_seed = std::max(common->minimum_seed, next.minimum_seed);
+        common->maximum_seed = std::min(common->maximum_seed, next.maximum_seed);
+        if (common->minimum_seed > common->maximum_seed) return joined;
+      }
+    }
+    return common;
   };
   // Retain only the compact relational answer, not the bounded-product graph
   // or its numeric facts. Own the immutable input as long as it is cached.
@@ -2582,7 +2620,7 @@ TransactionSearchResult<LayoutSearchArtifact> search_joint_representation_constr
                   control_options.address_space_model, flow.get()),
               "pooled-constant-materialization-equations");
           add(passes::permuted_zero_underflow_constant(ops, parent.artifact.preloads,
-                  control_options), "direct-home-materialization-equations");
+                  control_options, 400000U, true), "direct-home-materialization-equations");
         }
       }
       for (auto& transported : passes::contextual_copy_transport_candidates(
@@ -4016,7 +4054,7 @@ TransactionSearchResult<LayoutSearchArtifact> close_quantized_return_composition
   if(!refresh_constraint_targets(initial))return result;
   std::vector<ConstrainedRepresentation> seeds{initial};
   if(auto permuted=apply(initial.artifact,passes::permuted_zero_underflow_constant(
-      *view,root.preloads,control))){
+      *view,root.preloads,control,400000U,true))){
     auto child=initial;child.artifact=std::move(*permuted);
     if(refresh_constraint_targets(child))seeds.push_back(std::move(child));
   }

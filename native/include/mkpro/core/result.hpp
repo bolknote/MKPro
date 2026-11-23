@@ -59,6 +59,10 @@ struct PreloadReport {
   // A captured startup stack word checked and rewritten to one of these
   // canonical integers by the generated setup. Empty means unrestricted.
   std::vector<int> setup_input_values = {};
+  // A source-owned initializer moved by a proved direct-home transposition.
+  // register_name is its destination; setup_target_name anchors the logical
+  // owner across intermediate layouts and repeated publication callbacks.
+  std::optional<std::string> transposed_setup_home;
   bool operator==(const PreloadReport&) const = default;
 };
 

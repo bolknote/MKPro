@@ -2,6 +2,7 @@
 
 #include "test_support.hpp"
 #include "example_selection.hpp"
+#include "tic_tac_toe_4x4_opening_reference.hpp"
 
 #include <algorithm>
 #include <array>
@@ -260,8 +261,8 @@ void example_sizes_match_typescript_baselines() {
       // The documented keyboard protocol admits ordinary decimal numbers,
       // without bounds on sign, magnitude or integrality. These options
       // reproduce the size with both openings, not a stock/expanded hardware
-      // fit. The 117-cell result had fixed human-first initial preloads.
-      {"tic-tac-toe-4x4", {.cells = 141, .analysis_budget = 112,
+      // fit. Both opening installations are exercised on ROM below.
+      {"tic-tac-toe-4x4", {.cells = 117, .analysis_budget = 112,
                          .ordinary_decimal_input = true, .output = OutputFormat::Json}},
   };
 
@@ -568,6 +569,8 @@ void example_sizes_match_typescript_baselines() {
     options.output = expected.output;
     const CompileResult result = compile_example(path, options);
     record_size_mismatch("pending example", name, expected.cells, result.steps.size());
+    if (name == "tic-tac-toe-4x4")
+      require_4x4_openings_on_rom(result);
     if (expected.ordinary_decimal_input)
       require(has_optimization(result, "ordinary-decimal-keyboard-input-contract"),
               "pending example must report its measured decimal keyboard contract: " + name);

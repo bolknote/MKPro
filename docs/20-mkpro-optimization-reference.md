@@ -213,6 +213,31 @@ the MK-Pro language reference keeps only the source-level optimizer contract.
 
 The translator runs on MK-Pro source and emits MK-61 program bytes. Optimizations are selected only when semantics are preserved under the selected MK-61 exact-machine profile. If an optimization is skipped, it is usually because the prerequisite constraints, control-flow shape, or machine feature preconditions were not met.
 
+### Register placement across setup and main
+
+A value supplied by the installer does not necessarily pin its physical register
+in the main program. When a checked or derived initializer occupies a scratch
+register needed for an indirect store, the compiler can rerun allocation with a
+different assignment and submit the resulting code to the ordinary layout search.
+The original allocation remains a candidate. A machine-level swap must carry the
+initializer and its logical owner together; the rebuilt installer must differ only
+by the same register renaming. An unproved alias or physical register observation
+blocks the swap.
+
+For range proofs the compiler can split small, finite setup domains. Two reads of
+the same setup slot share one choice; independent slots have independent choices.
+A rewrite must hold in every case. Splitting proofs neither specializes the
+executable installer nor narrows the keyboard input accepted by the main program.
+To transport a checked indirect-flow selector between hardware profiles, each
+canonical startup word must give the same target and selector writeback on both;
+numeric bounds alone do not establish this for arbitrary computed words.
+
+When an indirect transfer or return appears to enter the middle of a selector's
+decimal literal, the verifier can consult the final execution graph. All entries
+into each protected cell must then be ordinary fallthrough from the preceding
+cell. A real branch, an external entry, or an unresolved graph cannot discharge
+the check. Different callers may still reach the shared store after the digits.
+
 ### Resumable input and immutable constants
 
 `resumable-input-constant-reuse` lowers a one-digit nonzero literal immediately

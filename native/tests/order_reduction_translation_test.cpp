@@ -454,6 +454,33 @@ void read_only_word_contract() {
             "ROM confirms complete scientific-word preservation and both real writer aliases");
   }
 }
+void independent_enclosures_preserve_sign() {
+  const auto compiled = compile_source(R"(program RemainderInterval {
+    state { v: packed }
+    show(0)
+    v = entered()
+    halt((frac(frac(v) - 1) + 1) * 6)
+  })", {.analysis=true,.disable_candidate_search=true});
+  require(compiled.implemented, "interval fixture must compile");
+  const auto flow = build_post_layout_control_flow(compiled.items);
+  const auto lift = analyze_post_layout_automatic_entry_lift(compiled.items,flow,100000);
+  require(flow.proved && lift, "interval fixture needs a complete typed ROM protocol");
+  std::vector<std::size_t> terminal;
+  for (std::size_t i=0; i<compiled.items.size(); ++i)
+    if (compiled.items[i].stop_disposition==StopDisposition::Terminal) terminal.push_back(i);
+  require(!terminal.empty(),"must observe the final product");
+  const auto proof=prove_post_layout_bounded_stack_numeric_values(compiled.items,flow,*lift,terminal,
+      compiled.preloads,200000,NumericRangeInputPolicy::ValidatedOrdinaryDecimalInput);
+  bool observed=false;
+  for (const auto& [s,row]:proof.stack_before_state)
+    if (std::find(terminal.begin(),terminal.end(),flow.execution_states[s].item_index)!=terminal.end()) {
+      require(row[0].ordinary && row[0].enclosure && row[0].enclosure->lower>=0 &&
+                  row[0].enclosure->upper<=6*OrdinaryDecimalEnclosure::scale,
+              "fixed-point padding cannot introduce a positive fractional part of a nonpositive value");
+      observed=true;
+    }
+  require(observed && !proof.exhausted,"terminal enclosure must be established");
+}
 void negative_divisor_enclosure() {
   MachineEmitter e;
   e.emit_op(0x63); e.emit_jump(0x57, "unknown choice", "other");
@@ -511,7 +538,7 @@ int main(int argc, char** argv) {
       pending_decimal_size_baseline(); return 0;
     }
     bounded_numeric_cache_contracts(); translation_contracts(); rounding_and_ties(); indirect_store_literal_contract(); input_contract(); selector_class_contract(); read_only_word_contract();
-    negative_divisor_enclosure();
+    negative_divisor_enclosure(); independent_enclosures_preserve_sign();
     std::cout << "order-only reduction translation compiler and ROM contracts passed\n";
     return 0;
   } catch (const std::exception& e) { std::cerr << e.what() << '\n'; return 1; }

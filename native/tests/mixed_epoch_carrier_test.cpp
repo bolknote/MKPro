@@ -1,5 +1,6 @@
 #include "mkpro/core/callee_hole_boundary_normalization.hpp"
 #include "mkpro/core/emit/machine_emitter.hpp"
+#include "mkpro/core/emit/lowering/proc_raw_setup.hpp"
 #include "mkpro/core/joint_representation_search.hpp"
 #include "mkpro/core/indirect_addressing.hpp"
 #include "mkpro/core/passes/finite_mode_representation.hpp"
@@ -1413,6 +1414,53 @@ void permuted_pooled_materialization_contracts() {
   auto reserved=words;reserved.push_back({.register_name="3",.value="0"});
   require(passes::permuted_zero_underflow_constant(raise_machine_to_ir(source),reserved,control).applied==0,
       "a reserved initializer cannot be silently taken over");
+
+  auto runtime_words = words;
+  runtime_words[1] = {.register_name="8", .value="stack.X", .setup_target_name="mode",
+                      .setup_input_values={2,7}};
+  runtime_words.push_back({.register_name="3", .value="2 * mode", .setup_target_name="twice",
+                           .setup_expression=true, .setup_expression_text="2 * mode"});
+  const auto moved = passes::permuted_zero_underflow_constant(
+      raise_machine_to_ir(source), runtime_words, control, 400000U, true);
+  require(moved.applied == 1 && moved.preloads.empty() && moved.transposed_preloads &&
+          moved.transposed_preloads->size() == runtime_words.size(),
+          "a source-owned transposition moves both initializers rather than cloning either word");
+  const auto& delivered_words = *moved.transposed_preloads;
+  require(delivered_words[1].register_name == "3" && delivered_words[1].transposed_setup_home == "8" &&
+          delivered_words[1].setup_input_values == std::vector<int>{2,7} &&
+          delivered_words.back().register_name == "8" && delivered_words.back().transposed_setup_home == "3" &&
+          delivered_words.back().setup_expression_text == "2 * mode",
+          "both source owners, checked domains and dependencies follow the bijection");
+  const auto run = [&](const std::vector<MachineItem>& main, const std::vector<PreloadReport>& environment,
+                       const std::string& home, const std::string& other, int choice) {
+    emulator::MK61 calc;
+    const auto installer = emit::lowering::compile_setup_program_with_preloads(
+        {}, {{"mode", home}, {"twice", other}}, environment, {});
+    const auto load = [&](const std::vector<ResolvedStep>& steps) {
+      std::vector<int> code;
+      for (const auto& step : steps) code.push_back(step.opcode);
+      require(calc.load_program(code).diagnostics.empty(), "both ROM fixture programs must fit");
+    };
+    load(installer.steps);
+    calc.press_sequence({std::to_string(choice), "В/О", "С/П"});
+    require(calc.run_until_stable(12000, 8).stopped, "transposed installer must stop");
+    std::vector<std::string> observed{calc.read_register(home), calc.read_register(other)};
+    require(observed[0] != observed[1], "two distinct words are live at setup handoff");
+    for (const char* reg : {"X","Y","Z","T","X1"}) observed.push_back(calc.read_register(reg));
+    load(resolve_machine_items(main).steps);
+    calc.press_sequence({"В/О","С/П"});
+    require(calc.run_until_stable(12000, 8).stopped, "transposed main must stop");
+    for (const auto& reg : std::vector<std::string>{"X","Y","Z","T","X1","0","2",home,other})
+      observed.push_back(calc.read_register(reg));
+    return observed;
+  };
+  for (int choice : {2,7})
+    require(run(source,runtime_words,"8","3",choice) ==
+                run(lower_ir_to_machine(moved.ops),delivered_words,"3","8",choice),
+            "original and transposed installers and mains must agree for each actual ROM input");
+  require(!passes::permuted_zero_underflow_constant(
+              raise_machine_to_ir(alias), runtime_words, control, 400000U, true).transposed_preloads,
+          "source ownership does not excuse indirect aliases of either moved physical word");
 }
 
 void pooled_materialization_contracts() {

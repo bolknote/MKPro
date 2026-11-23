@@ -29,6 +29,9 @@ struct PassResult {
   int applied = 0;
   std::vector<AppliedOptimization> optimizations;
   std::vector<PreloadReport> preloads;
+  // A complete bijective entry environment, never an append or an overwrite.
+  // Only complete-layout consumers may request this kind of result.
+  std::optional<std::vector<PreloadReport>> transposed_preloads;
 };
 
 using IrPassFn = PassResult (*)(const std::vector<IrOp>& ops, const PassContext& context);

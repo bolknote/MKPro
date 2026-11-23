@@ -4,6 +4,7 @@
 #include "mkpro/emulator/mk61.hpp"
 
 #include "test_support.hpp"
+#include "tic_tac_toe_4x4_opening_reference.hpp"
 
 #include <algorithm>
 #include <array>
@@ -583,6 +584,14 @@ void tic_tac_toe_4x4_manual_ui_contract_probe_matches_emulator() {
                           "zero boundary normalized-alias retry");
 }
 
+void require_4x4_openings_on_rom(const CompileResult& compiled) {
+  const auto reference = parse_reference_listing(fixture_root() / "games/logic/tic-tac-toe-4x4.txt");
+  auto human = boot_reference_game(reference);
+  auto calculator = boot_reference_calculator_opening(reference);
+  run_opening_setup(compiled, 0, human);
+  run_opening_setup(compiled, 4, calculator);
+}
+
 void tic_tac_toe_4x4_source_manual_ui_contract_is_explicit() {
   const std::filesystem::path source =
       fixture_root() / "examples" / "pending-optimizer" / "tic-tac-toe-4x4.mkpro";
@@ -627,12 +636,7 @@ void tic_tac_toe_4x4_source_manual_ui_contract_is_explicit() {
   }
   require(checked_selector_annotations > 0U,
           "the setup relocation fixture must exercise indirect selector annotations");
-  const auto original_codes =
-      parse_reference_listing(fixture_root() / "games/logic/tic-tac-toe-4x4.txt");
-  auto human_opening = boot_reference_game(original_codes);
-  auto calculator_opening = boot_reference_calculator_opening(original_codes);
-  run_opening_setup(finalized, 0, human_opening);
-  run_opening_setup(finalized, 4, calculator_opening);
+  require_4x4_openings_on_rom(finalized);
   // The playable source's size has its own baseline. This contract checks the
   // original input protocol even when correcting game semantics changes size;
   // frozen structural fixtures retain the older optimization-specific bounds.

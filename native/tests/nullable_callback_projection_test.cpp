@@ -1,5 +1,6 @@
 #include "mkpro/compiler.hpp"
 #include "mkpro/core/compiler_static_proof_gate.hpp"
+#include "mkpro/core/guarded_fallthrough.hpp"
 #include "mkpro/core/emit/machine_emitter.hpp"
 #include "mkpro/core/indirect_addressing.hpp"
 #include "mkpro/core/opcodes.hpp"
@@ -356,6 +357,29 @@ void zero_literal_rematerialization_and_rom() {
       AddressSpaceModel::Standard,&aliased).applied==0,
       "a possible write into the pool must invalidate its immutability certificate");
 }
+void guarded_decimal_entry_contract() {
+  using namespace mkpro::core;
+  std::vector<MachineItem> items{MachineItem::op(0x7a,"conditional indirect"),
+      MachineItem::op(4,"4"), MachineItem::label("units"), MachineItem::op(2,"2"),
+      MachineItem::op(0x41,"store"), MachineItem::label("done"), MachineItem::op(0x50,"stop")};
+  items.back().stop_disposition = StopDisposition::Terminal;
+  items.front().indirect_flow_targets = std::vector<IrTarget>{std::string("done")};
+  const auto safe = build_post_layout_control_flow(items);
+  require(post_layout_only_sequential_entries(safe,2,3),
+      "an indirect edge to a different command does not enter the guarded literal");
+  auto external = safe;
+  external.external_entries.front().entry.address = 2;
+  require(!post_layout_only_sequential_entries(external,2,3),
+      "an external entry in the middle of the literal is a real bypass");
+  items.front().indirect_flow_targets = std::vector<IrTarget>{std::string("units")};
+  const auto unsafe = build_post_layout_control_flow(items);
+  require(unsafe.proved && !post_layout_only_sequential_entries(unsafe,2,3),
+      "a proved indirect transfer to the second digit must still be rejected");
+  items.front().indirect_flow_targets.reset();
+  require(!post_layout_only_sequential_entries(build_post_layout_control_flow(items),2,3),
+      "unknown indirect targets cannot certify a guarded entry");
+}
+
 void achieved_game_size() {
   const std::string path=std::string(MKPRO_CALLBACK_REPO_ROOT)+"/examples/pending-optimizer/tic-tac-toe-4x4.mkpro";
   std::ifstream stream(path);require(stream.good(),"actual unchanged game source must be available");
@@ -363,7 +387,9 @@ void achieved_game_size() {
   CompileOptions options;options.analysis=true;options.budget=999999;options.ordinary_decimal_keyboard_input=true;
   const auto result=compile_source(source,options);
   require(result.implemented && result.diagnostics.empty(),"actual game must compile without diagnostics");
-  std::cout<<"4x4 stock ordinary-decimal: "<<result.steps.size()<<" cells\n";
+  require(result.setup_program.has_value(),"the playable artifact must include its opening installer");
+  std::cout<<"4x4 stock ordinary-decimal: "<<result.steps.size()<<" main, "
+           <<result.setup_program->steps.size()<<" setup cells\n";
   if(const auto* dump=std::getenv("MKPRO_NATIVE_CALLBACK_ARTIFACT_DUMP")){
     std::ofstream out(dump);out<<"{\"items\":"<<machine_items_to_json(result.items)<<",\"preloads\":[";
     bool first=true;
@@ -524,6 +550,7 @@ void lazy_unit_projection_indirect_call_proof_and_rom() {
 } // namespace
 int main(int argc,char** argv) {
   try {
+    guarded_decimal_entry_contract();
     if(argc==2 && std::string(argv[1])=="--game"){achieved_game_size();return 0;}
     zero_entry_proof();final_null_entry_proof();ordinary_leaf_alias_annotations();register_domain_queries();canonical_zero_rom();memory_abi_proof_and_rom();recall_fl_epoch_proof_and_rom();zero_literal_rematerialization_and_rom();lazy_unit_projection_indirect_call_proof_and_rom();
     require(null_callback_rom(false)==null_callback_rom(true),"null callback completion must preserve stack, X1, future numeric entry and exact caller continuation");

@@ -1916,6 +1916,25 @@ void checkpoint_model_transport_contracts() {
   generated.preloads.front().setup_expression_text = "generated flow";
   require(!transport_layout_search_artifact(generated, stock, expanded),
           "setup expression requires its own model-compatible value proof");
+  LayoutSearchArtifact checked;
+  emit(checked.items, {0x87, 0x54});
+  checked.items.front().indirect_flow_targets = std::vector<IrTarget>{2, 4};
+  emit(checked.items, {0x50}); checked.items.back().stop_disposition = StopDisposition::Terminal;
+  emit(checked.items, {0x54, 0x50}); checked.items.back().stop_disposition = StopDisposition::Terminal;
+  checked.preloads = {{.register_name = "7", .value = "stack.Y", .setup_target_name = "destination",
+                       .setup_input_values = {2, 4}}};
+  const auto moved = transport_layout_search_artifact(checked, stock, expanded, &reason);
+  require(moved && moved->preloads == checked.preloads,
+          "transport every canonical selector value without specializing the installer: " + reason);
+  auto unknown = checked;
+  unknown.preloads.front().setup_input_values.clear();
+  require(!transport_layout_search_artifact(unknown, stock, expanded),
+          "an unchecked keyboard selector supplies no cross-model word certificate");
+  auto inconsistent = checked;
+  inconsistent.preloads.push_back({.register_name="8", .value="stack.Y", .setup_target_name="copy",
+                                   .setup_input_values={2}});
+  require(!transport_layout_search_artifact(inconsistent, stock, expanded),
+          "copies of a single stack word cannot assert different checked domains");
   auto ambiguous = original;
   ambiguous.preloads.push_back(ambiguous.preloads.front());
   require(!transport_layout_search_artifact(ambiguous, stock, expanded),

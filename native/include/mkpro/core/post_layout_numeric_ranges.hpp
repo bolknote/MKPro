@@ -36,6 +36,12 @@ std::optional<OrdinaryNumericRange> bound_ordinary_decimal(std::string_view valu
 std::map<int, std::vector<std::string>> evaluate_exact_finite_setup_preload_values(
     const std::vector<PreloadReport>& preloads);
 
+// Proof environments only. Each row fixes one valuation of every checked
+// startup slot; fields reading the same slot are correlated. Unknown setup
+// expressions stay opaque. An empty result means no exhaustive partition.
+std::vector<std::vector<PreloadReport>> finite_setup_proof_environments(
+    const std::vector<PreloadReport>& preloads);
+
 // Outward fixed-point enclosure. This is NOT a lattice or an integrality proof.
 // Every endpoint is measured in millionths; values outside the supported
 // magnitude domain are unknown, never saturated into a smaller interval.

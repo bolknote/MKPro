@@ -433,6 +433,14 @@ Enclosure range_enclosure(const Range& r) {
   return r ? enclosure(Int128(r->lower) * enclosure_scale,
                        Int128(r->upper) * enclosure_scale) : Enclosure{};
 }
+// The integer enclosure and the outward-rounded fixed-point enclosure are
+// independent certificates about the same normal result. Roundoff padding
+// must not reintroduce a sign or exponent excluded by the integer bound.
+Enclosure meet_numeric_enclosures(const Range& r, const Enclosure& e) {
+  if (!r || !e) return e;
+  return enclosure(std::max<Int128>(Int128(r->lower) * enclosure_scale, e->lower),
+                   std::min<Int128>(Int128(r->upper) * enclosure_scale, e->upper));
+}
 Enclosure quantum_enclosure(const Quantum& q) {
   return q ? enclosure(enclosure_floor(Int128(q->lower) * enclosure_scale, q->denominator),
                        enclosure_ceil(Int128(q->upper) * enclosure_scale, q->denominator)) : Enclosure{};
@@ -816,6 +824,56 @@ std::map<int, std::vector<std::string>> evaluate_exact_finite_setup_preload_valu
   return result;
 }
 
+
+std::vector<std::vector<PreloadReport>> finite_setup_proof_environments(
+    const std::vector<PreloadReport>& preloads) {
+  std::map<std::string, std::vector<int>> slots;
+  std::set<std::string> homes;
+  constexpr std::size_t maximum_startup_cases = 16;
+  std::size_t count = 1;
+  for (const auto& p : preloads) {
+    if (!homes.insert(p.register_name).second) return {};
+    if (p.setup_input_values.empty()) continue;
+    if (p.setup_expression || !p.setup_target_name ||
+        (p.value != "stack.X" && p.value != "stack.Y" && p.value != "stack.Z" &&
+         p.value != "stack.T" && p.value != "stack.X2")) return {};
+    auto values = p.setup_input_values;
+    std::sort(values.begin(), values.end());
+    values.erase(std::unique(values.begin(), values.end()), values.end());
+    const auto [at, added] = slots.emplace(p.value, values);
+    if (!added && at->second != values) return {};
+    if (added) {
+      if (values.size() > maximum_startup_cases / count) return {};
+      count *= values.size();
+    }
+  }
+  if (slots.empty()) return {};
+  std::vector<std::vector<PreloadReport>> result;
+  for (std::size_t index = 0; index < count; ++index) {
+    auto row = preloads;
+    auto ordinal = index;
+    for (const auto& [slot, values] : slots) {
+      const int value = values[ordinal % values.size()];
+      ordinal /= values.size();
+      for (auto& p : row)
+        if (!p.setup_input_values.empty() && p.value == slot) p.setup_input_values = {value};
+    }
+    const auto exact = evaluate_exact_finite_setup_preload_values(row);
+    for (auto& p : row) {
+      if (p.register_name.size() != 1) continue;
+      const auto reg = std::string_view("0123456789abcde").find(p.register_name.front());
+      if (reg == std::string_view::npos) continue;
+      const auto it = exact.find(static_cast<int>(reg));
+      if (it == exact.end() || it->second.size() != 1) continue;
+      p.value = it->second.front();
+      p.setup_expression = false;
+      p.setup_expression_text.reset(); p.setup_target_name.reset();
+      p.setup_input_values.clear(); p.transposed_setup_home.reset();
+    }
+    result.push_back(std::move(row));
+  }
+  return result;
+}
 
 namespace {
 struct GuardedRecallRanges {
@@ -2103,6 +2161,8 @@ static PostLayoutNumericRangeProof prove_numeric_ranges_on_graph(
           break;
       }
     evaluating.reset();
+    if (precise_memory_values && value.enclosure && value.range)
+      value.enclosure = meet_numeric_enclosures(value.range, value.enclosure);
     value = merge(previous, value);
     if (value == previous)
       continue;
