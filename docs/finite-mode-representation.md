@@ -7,6 +7,14 @@ through `sign(mode)` can store those signs directly. Constant arithmetic
 projections are also eligible when the exact decimal evaluator accepts every
 definition.
 
+A conditional may observe the sign or zero status of a stored value without
+requiring the original decimal word. This includes a one-cell indirect test
+through a *different*, stable R7..Re selector with a single symbolic target.
+The pass preserves the branch instruction, its selector word and the target's
+address. It checks both successors: a later display or store of the undecoded
+value still forbids the rewrite. A counter selector, a self-addressed test or
+a noncanonical entry does not qualify.
+
 The transformation runs before shared-region extraction in the independently
 regenerated `defer_return_suffix_until_callee_hole` candidate. The ordinary
 candidate remains available to final-layout selection. A local cell saving is

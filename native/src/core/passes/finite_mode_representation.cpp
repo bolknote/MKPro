@@ -1197,17 +1197,42 @@ struct StateTransition {
   Projection function;
 };
 
-// A branch observes a predicate, not necessarily the complete carrier word.
-// Do not include FL (a destructive register operation), indirect selectors or
-// a branch with an independently addressed interior in this observation.
+// Map only stable indirect conditionals. The predicate is about X; the
+// selector is a different, unchanged machine word. Low registers have
+// counter writeback and do not belong to this theorem.
+std::optional<int> ordinary_test_opcode(int opcode) {
+  switch (opcode) {
+    case 0x57: case 0x59: case 0x5c: case 0x5e: return opcode;
+    default: break;
+  }
+  if ((opcode & 15) < 7 || (opcode & 15) > 14) return std::nullopt;
+  switch (opcode & 0xf0) {
+    case 0x70: return 0x57;
+    case 0x90: return 0x59;
+    case 0xc0: return 0x5c;
+    case 0xe0: return 0x5e;
+    default: return std::nullopt;
+  }
+}
+
 std::optional<int> predicate_after(const std::vector<IrOp>& ops, std::size_t read) {
   if (read + 1U >= ops.size() || !ordinary(ops[read]) ||
-      !ordinary(ops[read + 1U]) || ops[read + 1U].kind != IrKind::CondJump)
+      !ordinary(ops[read + 1U]))
     return std::nullopt;
-  const int opcode = ops[read + 1U].opcode;
-  if (opcode == 0x57 || opcode == 0x59 || opcode == 0x5c || opcode == 0x5e)
-    return opcode;
-  return std::nullopt;
+  const auto& branch = ops[read + 1U];
+  const auto test = ordinary_test_opcode(branch.opcode);
+  if (!test) return std::nullopt;
+  if (*test == branch.opcode)
+    return branch.kind == IrKind::CondJump ? test : std::nullopt;
+  const auto& targets = branch.meta.indirect_flow_targets;
+  if (branch.kind != IrKind::IndirectCondJump || ops[read].kind != IrKind::Recall ||
+      (branch.opcode & 15) == (ops[read].opcode & 15) ||
+      !targets || targets->size() != 1U || !std::holds_alternative<std::string>(targets->front()) ||
+      branch.meta.indirect_flow_formal_targets || branch.meta.borrowed_entry_phase_selector)
+    return std::nullopt;
+  // The branch stays in the IR. Its original target is pinned along with
+  // all other untouched indirect uses when the representation is placed.
+  return test;
 }
 
 std::optional<bool> ordinary_predicate(int opcode, const std::string& word) {
@@ -3074,13 +3099,15 @@ std::optional<FiniteEpochGraph> finite_epoch_graph(
         input = unknown;
       }
       if (macro.predicate_observation && row != unknown) {
+        const auto test = ordinary_test_opcode(item.opcode);
+        if (!test) return std::nullopt;
         if (row == nonnegative_word) {
           // Sign proves ordering only. Zero remains possible, and a raw
           // mantissa never acquires a nonzero/ordinary-decimal certificate.
-          if (item.opcode == 0x59) predicate = true;
-          if (item.opcode == 0x5c) predicate = false;
+          if (*test == 0x59) predicate = true;
+          if (*test == 0x5c) predicate = false;
         } else {
-          predicate = ordinary_predicate(item.opcode,
+          predicate = ordinary_predicate(*test,
               row == positive ? "1" : plan.finite_values[static_cast<std::size_t>(row)]);
         }
       }
@@ -3104,10 +3131,12 @@ std::optional<FiniteEpochGraph> finite_epoch_graph(
     }
     for (auto edge : flow.execution_edges[original]) {
       if (predicate) {
+        const auto taken = item.opcode >= 0x70 ? PostLayoutExecutionEdgeKind::IndirectTarget
+                                               : PostLayoutExecutionEdgeKind::DirectTarget;
         if (edge.kind != PostLayoutExecutionEdgeKind::Fallthrough &&
-            edge.kind != PostLayoutExecutionEdgeKind::DirectTarget)
+            edge.kind != taken)
           return std::nullopt;
-        // True skips the address operand; false jumps to that address.
+        // Both hardware forms fall through on true and transfer on false.
         if ((edge.kind == PostLayoutExecutionEdgeKind::Fallthrough) != *predicate) {
           ++result.pruned_edges;
           continue;

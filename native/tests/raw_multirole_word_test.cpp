@@ -131,6 +131,73 @@ void complete_rom_direct_selector_domain() {
   }
 }
 
+// A nonzero suffix survives as a mutating memory selector. It is NOT covered
+// by the exact raw product law above, even when rounding at the addition hides
+// the difference. Compare machine outputs rather than parsing display words.
+void fractional_selector_product_observations() {
+  for (const bool negative : {false, true}) {
+    const std::string sign = negative ? "-" : "";
+    const auto word = [&](int suffix) {
+      return sign + "D.000000" + std::to_string(suffix) + "E-2";
+    };
+    require(!core::evaluate_raw_right_decimal_scale(word(8)) &&
+                !core::evaluate_raw_right_power10_product(4, word(8)),
+            "a mutating suffix must not inherit the exact scalar-product proof");
+    for (const bool large_accumulator : {false, true}) {
+      emulator::MK61 raw, reference;
+      for (auto* calc : {&raw, &reference}) {
+        calc->set_register("0", word(8));
+        calc->set_register("8", sign + "0.1");
+        calc->set_register("9", "10000");
+        calc->set_register("a", large_accumulator ? "44444.4" : "1");
+      }
+      for (int suffix = 8; suffix >= 5; --suffix) {
+        const std::string destination = std::to_string(suffix - 1);
+        for (auto* calc : {&raw, &reference}) {
+          // Accumulator + 10000 * coefficient; save the unrounded-by-addition
+          // product separately, and write the sum through the evolving R0.
+          calc->load_program({0x6a, 0x69, calc == &raw ? 0x60 : 0x68,
+                              0x12, 0x4b, 0x10, 0xb0, 0x50});
+          calc->press_sequence({"В/О", "С/П"});
+          require(calc->run_until_stable(600, 4).stopped,
+                  "fractional selector product must stop");
+          calc->set_register("c", word(suffix - 1));
+          require(calc->read_register("0") == calc->read_register("c") &&
+                      calc->read_register(destination) == calc->read_register("x"),
+                  "selector must update exactly one suffix digit and address its register");
+        }
+        require(raw.read_register("b") != reference.read_register("b"),
+                "a nonzero suffix changes the separately observable product");
+        require((raw.read_register(destination) == reference.read_register(destination)) ==
+                    large_accumulator,
+                "only the larger accumulator hides this product difference");
+      }
+    }
+  }
+  for (const auto& [digit, after_tangent] :
+       std::vector<std::pair<char, std::string>>{{'B', "31"}, {'C', "60"}, {'D', "90"}}) {
+    for (const bool negative : {false, true}) {
+      const auto word = std::string(negative ? "-" : "") + digit + ".0000008E-2";
+      for (const bool tangent : {false, true}) {
+        emulator::MK61 calc({.extended = true, .angle_mode = "deg"});
+        // Enter away from every destination; each target contains a stop.
+        std::vector<int> program(105, 0x50);
+        std::size_t pc = 16;
+        program.at(pc++) = 0x6a;
+        if (tangent) program.at(pc++) = 0x1e;
+        program.at(pc++) = 0x4c;
+        program.at(pc) = 0x8c;
+        calc.load_program(program);
+        calc.set_register("a", word);
+        calc.press_sequence({"БП", "1", "6", "С/П"});
+        require(calc.run_until_stable(600, 4).stopped &&
+                    calc.program_counter() == (tangent ? after_tangent : "09"),
+                "stable flow consumes the exact selector digits in each projection");
+      }
+    }
+  }
+}
+
 core::RawWordSynthesisRequest request_for(int coefficient_exponent,
                                         const std::vector<int>& destinations) {
   core::RawWordSynthesisRequest request;
@@ -209,6 +276,7 @@ int main() {
   try {
     complete_rom_product_domain();
     complete_rom_direct_selector_domain();
+    fractional_selector_product_observations();
     synthesis_is_joint_and_independently_checked();
     std::cout << "raw_multirole_word_test: ok\n";
     return 0;

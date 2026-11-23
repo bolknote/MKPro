@@ -221,6 +221,47 @@ void negative_contracts() {
 }
 
 void predicate_epoch_contracts() {
+  // Keep the indirect destination outside the resized region. The pass has
+  // no right to retune the selector just because the data codec got smaller.
+  const auto indirect_fixture = [](int direct, int indirect, Variant variant) {
+    auto body = fixture(variant, 8, 1, 2, direct);
+    std::vector<MachineItem> code;
+    target(code, 0x51, "entry");
+    code.push_back(MachineItem::label("stub"));
+    target(code, 0x51, "predicate-taken");
+    code.push_back(MachineItem::label("entry"));
+    for (std::size_t i = 0; i < body.size(); ++i) {
+      if (i + 1U < body.size() && body[i].kind == MachineItemKind::Op &&
+          body[i].opcode == direct && body[i+1U].kind == MachineItemKind::Address &&
+          body[i+1U].target == IrTarget{std::string("predicate-taken")}) {
+        append(code, {indirect});
+        code.back().indirect_flow_targets = std::vector<IrTarget>{"stub"};
+        ++i;
+      } else code.push_back(body[i]);
+    }
+    return code;
+  };
+  const std::vector<PreloadReport> selector{{.register_name="7", .value="2"}};
+  for (const auto [direct, indirect] : std::array<std::pair<int,int>,4>{{
+      {0x57,0x77}, {0x59,0x97}, {0x5c,0xc7}, {0x5e,0xe7}}}) {
+    const auto source = indirect_fixture(direct, indirect, Variant::Normal);
+    const auto results = candidates(source, &selector);
+    const auto found = std::find_if(results.begin(), results.end(), mixed);
+    require(found != results.end(), "independent stable predicate must not end the finite web");
+    const auto after = lower_ir_to_machine(found->ops);
+    require(cells(after) == cells(source)-7, "indirect predicate must retain the seven-cell saving");
+    for (const auto* input : {"-7","0","13"})
+      require(observe(source,input,&selector)==observe(after,input,&selector),
+              "indirect predicate must preserve the ROM continuation, registers and stack");
+  }
+  for (int indirect : {0x98,0x93}) {
+    const auto results = candidates(indirect_fixture(0x59,indirect,Variant::Normal), &selector);
+    require(std::none_of(results.begin(),results.end(),mixed),
+            "a self-addressed or mutating predicate is not a separate stable observation");
+  }
+  const auto exposed = candidates(indirect_fixture(0x59,0x97,Variant::PredicateValue), &selector);
+  require(std::none_of(exposed.begin(),exposed.end(),mixed),
+          "a stable selector does not hide an observed encoded X");
   for (const int reg : {2, 8})
     for (const int predicate : {0x57, 0x59, 0x5c, 0x5e})
       for (const int seed : {1, 4}) {
