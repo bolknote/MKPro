@@ -170,6 +170,44 @@ std::string repeated_packed_digit(unsigned digit) {
   return value;
 }
 
+void require_single_bit_union_guard_fact() {
+  // Observe the actual conditional branches, not host arithmetic or a
+  // comparison of display strings: K OR retains the old operand in Y.
+  const auto guards = [](const std::string& value, const std::string& mask) {
+    emulator::MK61 calc;
+    const auto loaded = calc.load_program({
+        0x61, 0x62, 0x37, 0x35,                    // frac(value AND mask)
+        0x5e, 0x09, 0, 0x51, 0x10, 1, 0x43,       // R3 = result != 0
+        0x61, 0x62, 0x38, 0x11,                    // value - (value OR mask)
+        0x5e, 0x20, 0, 0x51, 0x21, 1, 0x44, 0x50}); // R4 = result != 0
+    require(loaded.diagnostics.empty(), "union guard probe must load");
+    calc.set_register("1", value);
+    calc.set_register("2", mask);
+    calc.press_sequence({"В/О", "С/П"});
+    require(calc.run_until_stable(1000, 4).stopped && calc.program_counter() == "23",
+            "union guard probe must reach its final stop for " + value + "/" + mask);
+    return std::pair{display_integer(calc.read_register("3")),
+                     display_integer(calc.read_register("4"))};
+  };
+
+  for (unsigned nibble = 0; nibble < 16; ++nibble) {
+    const auto value = repeated_packed_digit(nibble);
+    for (std::size_t position = 0; position < 7U; ++position) {
+      for (const unsigned bit : {1U, 2U, 4U, 8U}) {
+        std::string mask = "8.0000000";
+        mask[2U + position] = static_cast<char>('0' + bit);
+        const int present = (nibble & bit) != 0U ? 1 : 0;
+        require(guards(value, mask) == std::pair{present, 1 - present},
+                "single-bit membership and union change disagree for " + value + "/" + mask);
+      }
+    }
+  }
+  require(guards("8.1000000", "8.3000000") == std::pair{1, 1},
+          "a partially present mask can intersect and still change the union");
+  require(guards("8.1000000", "8.0000000") == std::pair{0, 0},
+          "an empty mask can be disjoint and still leave the union unchanged");
+}
+
 void require_intersection_clear_nibble_fact() {
   // Native K AND/K XOR retain Y and normalize their leading digit to 8.
   // Check every nibble pair in all seven payload positions, against an
@@ -291,6 +329,7 @@ program ConditionalIntersection {
 } // namespace
 
 void emulator_bitmask_facts_match_typescript_contract() {
+  require_single_bit_union_guard_fact();
   require_intersection_clear_nibble_fact();
   require_intersection_clear_compiler_contract();
   const CompileResult membership = compile_probe_source(kMembershipProgram);
