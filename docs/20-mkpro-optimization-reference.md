@@ -1,5 +1,39 @@
 # MK-Pro Optimization and Lowering Strategy Reference
 
+## Reusing a checked bitmap processor
+
+`guarded-tuple-processor` offers an alternative when a checked bitmap union
+and a later unchecked union call the same continuation with different literal
+arguments. It does not change the user's first test into an intersection test:
+an empty or partially present multi-bit mask would make that substitution wrong.
+
+The second entry must carry the saved bit index or both cell coordinates from one successful admission
+test against the same version of the bitmap. A bounded, path-sensitive scan
+keeps paths without a capture separate, follows ordinary procedure calls and
+accounts for the MK-61's special ordering of zero in `Кmax`. It rejects
+incomplete tuples, stale masks, opaque effects and any returning path with no
+witness. Only integral, single-bit mask coordinates qualify. Snapshot reads
+outside the original check and continuations which change either comparison
+operand also prevent sharing. The alternative is priced as machine code; being
+able to prove admission is not evidence of a size saving.
+
+When the rejection arm always halts, it moves into the shared processor and
+the caller needs no second comparison. Each additional unchecked entry needs
+its own witness for the current bitmap, not just one from an earlier update.
+
+Binary operators and builtins protect an independently reloadable scalar when the other
+operand is a pure arithmetic expression needing all four hardware stack slots.
+`full-stack-late-operand` evaluates the deep operand first and restores the
+native X/Y order before the opcode. A non-reloadable operand is saved before
+evaluating the other expression. This also applies to ordinary arithmetic
+inside `max`; it is not a special case for bitmap membership.
+
+The X2 evaluator memoizes completed numeric and shape queries separately.
+For a serialized expression, every operand is a strictly shorter substring.
+An existing recursion guard containing a key no longer than the query bypasses
+the memo; neither an unrestricted hit nor a cached miss can override a cut.
+Memory limits evict facts from the cache, never from the proof itself.
+
 ## Joint scalar domains, allocation and continuation placement
 
 Non-adjacent copies, including shared callee argument stores, can be discovered

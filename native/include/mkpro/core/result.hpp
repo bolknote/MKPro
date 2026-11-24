@@ -463,6 +463,7 @@ struct CompileOptions {
   bool compact_bit_mask_helper_body = false;
   bool signed_abs_match_pairs = false;
   bool synthesize_parametric_siblings = false;
+  bool witnessed_bitmap_processors = false;
   bool pack_counter_stripes = false;
   bool sentinel_decimal_pack = false;
   // Pack simultaneously-live bounded scalars into fixed-width decimal fields.

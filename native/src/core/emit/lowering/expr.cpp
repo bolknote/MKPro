@@ -41,6 +41,41 @@ bool lower_isolated_binary(ExpressionEmitApi& api, LoweringContext& context,
   return true;
 }
 
+// Peak of the ordinary left-to-right arithmetic evaluation on X/Y/Z/T.
+// Recognize pure numeric subtrees only. In particular a callback, a random
+// draw or an indexed/destructive operand is not a license to delay a read.
+// An optional absent bound means "do not use this scheduling alternative".
+std::optional<unsigned> pure_numeric_stack_peak(const Expression& e) {
+  if (e.kind == "number" || e.kind == "identifier")
+    return 1U;
+  if (e.kind == "unary" && e.expr)
+    return pure_numeric_stack_peak(*e.expr);
+  const Expression* first = nullptr;
+  const Expression* second = nullptr;
+  if (e.kind == "binary" && e.left && e.right &&
+      (e.op == "+" || e.op == "-" || e.op == "*" || e.op == "/")) {
+    first = e.left.get();
+    second = e.right.get();
+  } else if (e.kind == "call") {
+    if (e.args.size() == 1 &&
+        (e.callee == "int" || e.callee == "frac" || e.callee == "pow10" || e.callee == "sqr" ||
+         e.callee == "abs" || e.callee == "sign" || e.callee == "inv"))
+      return pure_numeric_stack_peak(e.args[0]);
+    if (e.callee == "bit_mask" && e.args.size() == 1 && e.args[0].kind == "identifier")
+      return pure_numeric_stack_peak(bit_mask_expression(e.args[0]));
+    if (e.callee != "pow" || e.args.size() != 2)
+      return std::nullopt;
+    // F x^y takes the base in X and the exponent in Y.
+    first = &e.args[1];
+    second = &e.args[0];
+  } else
+    return std::nullopt;
+  const auto a = pure_numeric_stack_peak(*first), b = pure_numeric_stack_peak(*second);
+  if (!a || !b)
+    return std::nullopt;
+  return std::max(*a, std::min(4U, 1U + *b));
+}
+
 std::string trim_ascii(std::string value) {
   while (!value.empty() && std::isspace(static_cast<unsigned char>(value.front())) != 0)
     value.erase(value.begin());
@@ -449,14 +484,47 @@ void emit_current_x_unary_steps(ExpressionEmitApi& api,
 bool lower_binary_operand_above_x(ExpressionEmitApi& api, LoweringContext& context,
                                   const Expression& expression) {
   const auto chain = peel_current_x_unary_chain(expression);
-  if (!chain.has_value() || chain->terminal == nullptr ||
-      chain->terminal->kind != "identifier" ||
+  if (!chain.has_value() || chain->terminal == nullptr || chain->terminal->kind != "identifier" ||
       !current_x_holds_name(api, chain->terminal->name))
     return api.lower_expression_to_x(expression);
 
   api.emitter.emit_op(0x0e, "В↑", "preserve shared binary operand");
   context.current_y_variable.reset();
   emit_current_x_unary_steps(api, chain->steps, "shared binary operand transform");
+  return true;
+}
+
+std::optional<bool> lower_full_stack_binary(ExpressionEmitApi& api, LoweringContext& context,
+                                            const Expression& first, const Expression& second,
+                                            int opcode, const std::string& display) {
+  if (pure_numeric_stack_peak(second).value_or(0) < 4U ||
+      numeric_value_of_expression(second, context.constants).has_value())
+    return std::nullopt;
+  // Do not defer a stack-only parameter or a computation. The existing
+  // isolated ABI saves it before the right operand can destroy it.
+  const bool reloadable = first.kind == "number" ||
+                          (first.kind == "identifier" &&
+                           ((context.constants.contains(first.name) &&
+                             numeric_value_of_expression(first, context.constants).has_value()) ||
+                            (context.registers.contains(first.name) &&
+                             !context.stack_only_state_fields.contains(first.name) &&
+                             (!current_x_holds_name(api, first.name) ||
+                              context.current_x_memory_aliases.contains(first.name)))));
+  if (!reloadable)
+    return lower_isolated_binary(api, context, first, second, opcode, display);
+  if (!api.lower_expression_to_x(second) || !lower_binary_operand_above_x(api, context, first))
+    return false;
+  api.emitter.emit_op(0x14, "<->", "restore operands after full-stack expression");
+  api.emitter.emit_op(opcode, display, "expression " + display);
+  api.emitter.current_x_variable.reset();
+  api.emitter.current_x_aliases.clear();
+  api.emitter.current_x_expression.reset();
+  api.emitter.current_x_known_zero = false;
+  context.current_x_memory_aliases.clear();
+  context.current_y_variable.reset();
+  context.optimizations.push_back(OptimizationReport{
+      .name = "full-stack-late-operand",
+      .detail = "Rematerialized a scalar after a pure expression using all four stack levels."});
   return true;
 }
 
@@ -1235,8 +1303,15 @@ bool lower_binary_expression_to_x(ExpressionEmitApi& api, LoweringContext& conte
       opcode != arithmetic_opcodes.end() &&
       BuiltinStackEffects(&context.rules, context.isolate_pending_user_call_operands)
           .clobbers_pending_operands(*expression.right))
-    return lower_isolated_binary(api, context, *expression.left, *expression.right,
-                                 opcode->second, expression.op);
+    return lower_isolated_binary(api, context, *expression.left, *expression.right, opcode->second,
+                                 expression.op);
+
+  if (const auto opcode = arithmetic_opcodes.find(expression.op);
+      opcode != arithmetic_opcodes.end()) {
+    if (auto handled = lower_full_stack_binary(api, context, *expression.left, *expression.right,
+                                               opcode->second, expression.op))
+      return *handled;
+  }
 
   if (const auto opcode = arithmetic_opcodes.find(expression.op);
       opcode != arithmetic_opcodes.end() &&
@@ -1893,8 +1968,11 @@ std::optional<bool> lower_calculator_builtin_call_to_x(ExpressionEmitApi& api,
     const Expression& second = expression.args.at(callee == "pow" ? 0 : 1);
     if (BuiltinStackEffects(&context.rules, context.isolate_pending_user_call_operands)
             .clobbers_pending_operands(second))
-      return lower_isolated_binary(api, context, first, second,
-                                   binary_it->second.first, binary_it->second.second);
+      return lower_isolated_binary(api, context, first, second, binary_it->second.first,
+                                   binary_it->second.second);
+    if (auto handled = lower_full_stack_binary(api, context, first, second, binary_it->second.first,
+                                               binary_it->second.second))
+      return *handled;
     if ((callee == "bit_and" || callee == "bit_or" || callee == "bit_xor") &&
         lower_cached_expression_operand(api, context, expression.args.at(0), expression.args.at(1),
                                         binary_it->second.first, binary_it->second.second, true))

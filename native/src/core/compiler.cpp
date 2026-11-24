@@ -1,4 +1,5 @@
 #include "mkpro/core/callee_hole_boundary_normalization.hpp"
+#include "mkpro/core/guarded_tuple_witness.hpp"
 #include "mkpro/core/passes/selector_charge_literal_sinking.hpp"
 #include "mkpro/core/compiler.hpp"
 #include "mkpro/core/finalization_direct_flow.hpp"
@@ -53687,6 +53688,8 @@ CompileResult compile_source_once(std::string source, const CompileOptions& requ
   }
   (void)core::fold_top_level_constant_choices(*ast.v2);
   lower_small_case_matches(*ast.v2);
+  const bool factored_witnessed_processor = options.witnessed_bitmap_processors &&
+      core::factor_witnessed_bitmap_processors(*ast.v2, options.ordinary_decimal_keyboard_input);
   const std::optional<ParametricSiblingSynthesis> parametric_siblings =
       options.synthesize_parametric_siblings
           ? synthesize_parametric_sibling_functions(*ast.v2)
@@ -53751,6 +53754,11 @@ CompileResult compile_source_once(std::string source, const CompileOptions& requ
   context.indirect_underflow_decrement = options.indirect_underflow_decrement;
   context.recall_stored_input_after_decrement = options.recall_stored_input_after_decrement;
   context.dead_source_residual_temp_reuse = options.dead_source_residual_temp_reuse;
+  if (factored_witnessed_processor) {
+    context.optimizations.push_back(OptimizationReport{
+        .name="guarded-tuple-processor",
+        .detail="Shared a checked bitmap update with an entry proven to carry the complete admitted tuple on every returning path."});
+  }
   if (parametric_siblings.has_value()) {
     context.optimizations.push_back(OptimizationReport{
         .name = "parametric-sibling-function",
@@ -57265,7 +57273,7 @@ bool has_explicit_lowering_variant(const CompileOptions& options) {
          options.share_random_cell || options.startup_aware_constant_preloads ||
          options.guarded_prologue_gadgets || options.shared_bit_mask_helper_calls ||
          options.compact_bit_mask_helper_body || options.signed_abs_match_pairs ||
-         options.synthesize_parametric_siblings || options.pack_counter_stripes ||
+         options.synthesize_parametric_siblings || options.witnessed_bitmap_processors || options.pack_counter_stripes ||
          options.sentinel_decimal_pack || options.bounded_decimal_tuple_pack ||
          options.trig_fractional_pack || options.sign_pack_state ||
          options.packed_score_accumulator_helpers ||
@@ -58172,6 +58180,7 @@ std::string reclaim_base_key(const CompileOptions& options) {
       << ";compact_bit_mask_helper_body=" << options.compact_bit_mask_helper_body
       << ";signed_abs_match_pairs=" << options.signed_abs_match_pairs
       << ";synthesize_parametric_siblings=" << options.synthesize_parametric_siblings
+      << ";witnessed_bitmap_processors=" << options.witnessed_bitmap_processors
       << ";pack_counter_stripes=" << options.pack_counter_stripes
       << ";sentinel_decimal_pack=" << options.sentinel_decimal_pack
       << ";bounded_decimal_tuple_pack=" << options.bounded_decimal_tuple_pack
@@ -76726,12 +76735,18 @@ CompileResult compile_source_for_optimizer_profile(
   };
 
   std::optional<V2Program> selector_probe_program;
+  bool may_share_witnessed_processor=false;
   std::string selector_probe_score_center{kLegacyPackedScoreCenter};
   try {
     ProgramAst ast = parse_program(source);
     if (ast.v2.has_value()) {
       (void)core::fold_top_level_constant_choices(*ast.v2);
       lower_small_case_matches(*ast.v2);
+      {
+        auto witness_probe=*ast.v2;
+        may_share_witnessed_processor=core::factor_witnessed_bitmap_processors(
+            witness_probe,options.ordinary_decimal_keyboard_input);
+      }
       materialize_rule_param_state_fields(*ast.v2);
       if (can_bind_centered_packed_scores(*ast.v2, source)) {
         std::map<std::string, Expression> constants;
@@ -77767,6 +77782,10 @@ CompileResult compile_source_for_optimizer_profile(
       },
       "signed-abs-shared-bit-helper-hoisted-proc-layout",
       "Combined signed match-pair lowering with hoisted shared bit-mask helpers and procedures");
+  if(may_share_witnessed_processor) {
+    add_candidate([](CompileOptions& o) {o.witnessed_bitmap_processors=true;},
+        "guarded-tuple-processor","Priced a shared processor for checked and witnessed bitmap updates");
+  }
   add_parametric_sibling_candidates();
   add_candidate(
       [](CompileOptions& candidate_options) { candidate_options.pack_counter_stripes = true; },

@@ -33,6 +33,7 @@ add_library(mkpro_core STATIC
   src/core/passes/selector_charge_literal_sinking.cpp
   src/core/compiler.cpp
   src/core/constant_folder.cpp
+  src/core/guarded_tuple_witness.cpp
   src/core/constant_synthesis.cpp
   src/core/multirole_word_synthesis.cpp
   src/core/passes/idempotent_entry_prologue.cpp
@@ -1056,6 +1057,12 @@ target_compile_definitions(mkpro_nullable_callback_projection_tests PRIVATE
   MKPRO_CALLBACK_REPO_ROOT="${CMAKE_CURRENT_SOURCE_DIR}/..")
 add_test(NAME mkpro.nullable_callback_projection_compiler_and_rom
   COMMAND mkpro_nullable_callback_projection_tests)
+add_executable(mkpro_guarded_tuple_witness_tests tests/guarded_tuple_witness_test.cpp)
+target_link_libraries(mkpro_guarded_tuple_witness_tests PRIVATE mkpro_debug)
+mkpro_configure_target(mkpro_guarded_tuple_witness_tests)
+target_compile_definitions(mkpro_guarded_tuple_witness_tests PRIVATE
+  MKPRO_WITNESS_REPO_ROOT="${CMAKE_CURRENT_SOURCE_DIR}/..")
+add_test(NAME mkpro.guarded_tuple_witness_compiler_and_rom COMMAND mkpro_guarded_tuple_witness_tests)
 add_test(NAME mkpro.nullable_callback_projection_achieved_4x4_size
   COMMAND mkpro_nullable_callback_projection_tests --game)
 
