@@ -501,6 +501,51 @@ void selector_graph_write_contract(){
         "different callback identities cannot have the same encoded origin");
   }
 }
+void padded_decimal_placement_is_not_a_size_bound() {
+  const auto fixture = [](bool reference, bool observe_selector) {
+    MachineEmitter e;
+    for (const auto& [opcode, label] :
+         std::vector<std::pair<int, std::string>>{{0xab, "short"}, {0xac, "fixed"}}) {
+      e.emit_op(opcode);
+      e.items.back().indirect_flow_targets = std::vector<IrTarget>{label};
+    }
+    e.emit_jump(0x53, "call", "spare");
+    e.emit_op(0x6c); e.emit_op(0x47); // The complete word in Rc is observable.
+    if (observe_selector) { e.emit_op(0x6b); e.emit_op(0x46); }
+    while (e.items.size() < 93U) e.emit_op(0x54);
+    e.emit_stop(StopDisposition::Terminal);
+    e.emit_label("short"); e.emit_op(0x62); e.emit_op(0x44); e.emit_op(0x52);
+    const auto fixed = [&] { e.emit_label("fixed"); e.emit_op(0x45); e.emit_op(0x52); };
+    if (reference) { e.emit_op(0x54); fixed(); } // Rb=94; Rc always addresses 98.
+    e.emit_label("spare"); e.emit_op(0x60); e.emit_op(0x41); e.emit_op(0x62); e.emit_op(0x52);
+    if (!reference) fixed();
+    return LayoutSearchArtifact{e.items, {{.register_name="b", .value="94"},
+        {.register_name="c", .value="12345698"}, {.register_name="2", .value="17"},
+        {.register_name="0", .value="23"}}, {}};
+  };
+  CompileOptions options;
+  PostLayoutControlFlowOptions control;
+  const auto close = [&](bool observed, std::optional<int> limit) {
+    return joint_closure_for_testing(fixture(false, observed), options, control,
+        true, false, true, {{"b",94}, {"c",98}}, nullptr, limit);
+  };
+  const auto work = detail::make_joint_layout_work();
+  const detail::JointLayoutWorkScope scope(work);
+  const auto winner = close(false, std::nullopt);
+  require(winner && cells(winner->items) == 103, "the gapless official layout beats 104 decimal cells");
+  require(winner->preloads[0].value == "A0" && winner->preloads[1].value == "12345698",
+          "only the address-only selector may take the stock machine's physical cell 100");
+  const auto tighter = close(false, 104);
+  require(tighter && same_layout_search_artifact(*winner, *tighter) && !close(false, 103),
+          "cached and uncapped placement must respect the same strict size boundary");
+  require(observe(fixture(true, false), 11) == observe(*winner, 11),
+          "both physical layouts preserve the stack, data and return from all three calls on ROM");
+  const auto pinned = close(true, 105);
+  require(pinned && cells(pinned->items) == 104 && pinned->preloads[0].value == "94" &&
+      !close(true, 104) && observe(fixture(true, true), -1) == observe(*pinned, -1),
+      "reading the selector as data keeps the padded incumbent and forbids the short layout");
+}
+
 void strict_joint_closure_size_contract(){
   MachineEmitter e;
   e.emit_op(0x52); e.emit_label("main");
@@ -2490,6 +2535,7 @@ void shared_call_prologues(){
   }
 }
 void data_and_rom(){
+  padded_decimal_placement_is_not_a_size_bound();
   shared_call_prologues();
   selector_product_identity_returns();
   typed_direct_webs_ignore_comment_homes();

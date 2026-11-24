@@ -1,10 +1,12 @@
 #include "mkpro/core/callee_hole_boundary_normalization.hpp"
+#include "mkpro/core/detail/post_layout_proof_cache.hpp"
 #include "mkpro/core/emit/machine_emitter.hpp"
 #include "mkpro/core/opcodes.hpp"
 #include "mkpro/core/post_layout_control_flow.hpp"
 #include "mkpro/emulator/mk61.hpp"
 #include "test_support.hpp"
 
+#include <algorithm>
 #include <exception>
 #include <iostream>
 #include <map>
@@ -90,6 +92,86 @@ void contract(bool known, int entry_closer = 0x0d, bool raw_digit = false) {
           "ROM must execute the selected helpers in caller order");
 }
 
+void conditional_zero_charge(bool zero_falls_through, bool indirect) {
+  MachineEmitter e;
+  e.emit_label("null"); e.emit_op(0x52);
+  e.emit_op(0x61); e.emit_op(0x62);
+  const auto producer = e.items.size();
+  e.emit_op(0x11); e.emit_op(0x44);
+  e.emit_label("guard");
+  const auto guard = e.items.size();
+  const auto test_opcode = [&](bool fallthrough) {
+    return indirect ? (fallthrough ? 0xe7 : 0x77) : (fallthrough ? 0x5e : 0x57);
+  };
+  const std::string destination=zero_falls_through ? "charge" : "dispatch";
+  if (indirect) {
+    e.emit_op(test_opcode(zero_falls_through));
+    e.items.back().indirect_flow_targets=std::vector<IrTarget>{destination};
+  } else {
+    e.emit_jump(test_opcode(zero_falls_through),"test",destination);
+  }
+  const auto charge = [&] {
+    e.emit_label("charge"); e.emit_op(0x0d); e.emit_op(3); e.emit_op(1);
+  };
+  if (!zero_falls_through) charge();
+  e.emit_label("dispatch"); e.emit_op(0x4b); e.emit_op(0xab);
+  e.items.back().indirect_flow_targets = std::vector<IrTarget>{"null","numeric"};
+  e.emit_op(0x66); e.emit_stop(StopDisposition::Terminal);
+  if (zero_falls_through) { charge(); e.emit_jump(0x51,"join","dispatch"); }
+  while (std::count_if(e.items.begin(),e.items.end(),[](const auto& item) {
+           return item.kind != MachineItemKind::Label;
+         }) < 31) e.emit_op(0x54);
+  e.emit_label("numeric"); e.emit_op(0x65); e.emit_op(0x46); e.emit_op(0x52);
+  PostLayoutControlFlowOptions ctl; ctl.empty_return_target = 1;
+  const auto cache = detail::make_post_layout_proof_cache();
+  const detail::PostLayoutProofCacheScope scope(cache);
+  const auto successors = [&](const auto& items) {
+    const auto f = build_post_layout_control_flow(items,ctl);
+    const auto p = build_selector_consistent_execution_graph(items,f);
+    require(f.proved && p.proved,"selector proof needs an intact source graph");
+    std::set<int> targets;
+    for (std::size_t s=0;s<p.original_states.size();++s) {
+      if (f.execution_states[p.original_states[s]].item_index != guard) continue;
+      for (const auto& edge:p.execution_edges[s]) {
+        if (edge.kind != (zero_falls_through ? PostLayoutExecutionEdgeKind::Fallthrough :
+            indirect ? PostLayoutExecutionEdgeKind::IndirectTarget : PostLayoutExecutionEdgeKind::DirectTarget)) continue;
+        for (auto call:p.successors[edge.target_state])
+          for (auto target:p.successors[call])
+            targets.insert(f.execution_states[p.original_states[target]].address);
+      }
+    }
+    return targets;
+  };
+  const std::set<int> zero{0}, unknown{0,31};
+  require(successors(e.items)==zero,"only the null callback is reachable on the normalized zero edge");
+  auto changed=e.items; changed[producer].opcode=0x10;
+  require(successors(changed)==unknown,"cached subtraction is not proof for a different producer");
+  changed=e.items; changed[producer].raw=true;
+  require(successors(changed)==unknown,"an opaque producer cannot establish canonical zero");
+  changed=e.items; changed[guard].opcode=test_opcode(!zero_falls_through);
+  require(successors(changed)==unknown,"the opposite edge must not inherit a cached zero");
+  require(successors(e.items)==zero,"revisiting the proved program must retain its original edge");
+  const auto assembled=resolve_machine_items(e.items);
+  require(assembled.diagnostics.empty(),"null and nonzero callbacks must resolve");
+  std::vector<int> bytes; for (const auto& step:assembled.steps) bytes.push_back(step.opcode);
+  int branch_address=0;
+  for (const auto& item:e.items) {
+    if (item.kind==MachineItemKind::Label && item.name==destination) break;
+    if (item.kind!=MachineItemKind::Label) ++branch_address;
+  }
+  for (bool equal:{false,true}) {
+    emulator::MK61 machine;
+    require(machine.load_program(bytes).diagnostics.empty(),"zero-charge fixture fits stock ROM");
+    machine.set_register("1","4.5").set_register("2",equal ? "4.5" : "3.5");
+    if (indirect) machine.set_register("7",std::to_string(branch_address));
+    machine.set_register("5","6.75").set_register("6","8.125");
+    machine.press_sequence({"В/О","С/П"});
+    require(machine.run_until_stable(5000,8).stopped &&
+            machine.read_register("6").starts_with(equal ? "8,125" : "6,75"),
+            "ROM preserves the numeric value on a null call and executes the numeric callback otherwise");
+  }
+}
+
 void transported_prefix_contract(bool marked, bool raw_digit, bool open_entry) {
   MachineEmitter e;
   for (int call = 0; call < 2; ++call) {
@@ -163,6 +245,10 @@ int main() {
     contract(true, 0x0e);
     contract(true, 0x0d, true);
     contract(false);
+    for (bool indirect:{false,true}) {
+      conditional_zero_charge(false,indirect);
+      conditional_zero_charge(true,indirect);
+    }
     transported_prefix_contract(true, false, false);
     transported_prefix_contract(false, false, false);
     transported_prefix_contract(true, true, false);

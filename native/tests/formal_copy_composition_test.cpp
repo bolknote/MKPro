@@ -848,10 +848,15 @@ void shared_joint_proof_work() {
   const detail::JointLayoutWorkScope scope(work);
   // Use independent search threads so a hit cannot come from the caller's
   // older thread-local completed ledger.
-  const auto run_search = [&](Outcome& result, const LayoutSearchArtifact& input) {
+  const auto run_search = [&](Outcome& result, const LayoutSearchArtifact& input, bool pure = false) {
     std::thread worker([&] {
       const detail::JointLayoutWorkScope inherit(work);
-      result = search_joint_representation_constraints(input, options, {}, limits, true);
+      // A caller finalizer bypasses the outer result cache. The search must
+      // actually enter its child proof stages for their reuse to be tested.
+      JointRepresentationFinalizer finalize;
+      if (!pure) finalize = [](const LayoutSearchArtifact& candidate)
+          -> std::optional<LayoutSearchArtifact> { return candidate; };
+      result = search_joint_representation_constraints(input, options, finalize, limits, true);
     });
     worker.join();
   };
@@ -875,6 +880,21 @@ void shared_joint_proof_work() {
           same_layout_search_artifact(*first.incumbent, *changed.incumbent) &&
           run(root.items, root.preloads) == run(changed.incumbent->items, changed.incumbent->preloads),
       "shared proof stages must preserve the current report prefix and ROM state");
+  Outcome pure_first, pure_hit;
+  run_search(pure_first, root, true);
+  const auto pure_before = detail::joint_layout_work_stats(*work);
+  run_search(pure_hit, root, true);
+  const auto pure_after = detail::joint_layout_work_stats(*work);
+  require(pure_after.frontiers.hits > pure_before.frontiers.hits &&
+          pure_after.variants.hits == pure_before.variants.hits &&
+          pure_after.closures.hits == pure_before.closures.hits &&
+          pure_first.incumbent && pure_hit.incumbent &&
+          same_layout_search_artifact(*first.incumbent,*pure_first.incumbent) &&
+          same_layout_search_artifact(*pure_first.incumbent,*pure_hit.incumbent) &&
+          pure_first.expanded == pure_hit.expanded && pure_first.admitted == pure_hit.admitted &&
+          pure_first.rejected == pure_hit.rejected && pure_first.duplicate == pure_hit.duplicate &&
+          pure_first.budget_exhausted == pure_hit.budget_exhausted,
+      "a pure cross-thread hit returns the same proved frontier without replaying child proofs");
 }
 
 void completed_search_cache() {

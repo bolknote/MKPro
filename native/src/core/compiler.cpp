@@ -75681,6 +75681,17 @@ apply_contextual_copy_layout_to_selected_result(
                std::make_move_iterator(transported.end()));
   auto projected = core::nullable_callback_projection_layout_transactions(
       {selected.items, selected.preloads, {}}, options);
+  auto eager = core::eager_unit_projection_layout_transactions(
+      {selected.items, selected.preloads, {}}, options);
+  // A newly closed callback ABI can itself expose the opposite projection
+  // direction: price that combination without recursively replaying search.
+  for (const auto& seed : projected) {
+    auto compound = core::eager_unit_projection_layout_transactions(seed.node, options);
+    eager.insert(eager.end(), std::make_move_iterator(compound.begin()),
+                 std::make_move_iterator(compound.end()));
+  }
+  edges.insert(edges.end(), std::make_move_iterator(eager.begin()),
+               std::make_move_iterator(eager.end()));
   edges.insert(edges.end(), std::make_move_iterator(projected.begin()),
                std::make_move_iterator(projected.end()));
   std::vector<std::size_t> unique_edges;

@@ -6816,3 +6816,34 @@ finite coefficient table and retains the multiplication itself, including its
 rounding order. `K sign` transports grounded sign facts across exact caller
 contexts; it cannot ground a sign, preserve the complete input word, or act
 as a transparent command in the subtraction-orientation proof.
+
+### Padding and official selector addresses
+
+For a setup preload used only as a stable jump/call address, the joint layout
+search compares a padded decimal placement with a smaller placement that uses
+the model's remaining official addresses (A0 through A4 on the stock MK-61).
+A strict size limit applies to the final placement, not just to the first
+decimal solution. An unpadded winner does not trigger another search. Runtime
+two-digit selector charges still stop at 99; observable data words still need
+their own value-preservation proof. A shorter placement that fails the final
+binding or control-flow checks cannot displace a valid decimal placement.
+
+### Choosing where to compute a sign
+
+A shared callee need not keep an entire physical register in one representation.
+The compiler prices a single sign at an argument store against signs at individual
+callers and reads. A later store starts a different lifetime: a fractional score
+read from the same register must remain fractional. To move a sign to a producer,
+the compiler checks entry into each removed pair, then proves the inverse on the
+candidate's matched return graph. The inverse must recover exactly the same call
+sites and reads, including the stack, last-X and decimal-entry obligations.
+Only a smaller final placement wins; an instruction saved before a fixed address
+is not necessarily a cell saved in the published program.
+
+A normalized subtraction has a canonical zero on the equality edge. When the
+edge feeds a stable selector store, that particular invocation can call address
+00 without also calling the nonzero alternatives of a different invocation.
+This is inferred from actual instructions, not from an annotation or a numeric
+zero read from an arbitrary machine word. Side entries, raw instructions and
+the opposite branch supply no such evidence. Deferred placements still have
+to rebind every actual target and preserve the return frames.

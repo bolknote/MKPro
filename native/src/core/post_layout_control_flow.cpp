@@ -1214,7 +1214,11 @@ int proof_key_opcode(const MachineItem& item, ProofOpcodeProjection projection) 
   // Narrow classes of identical selector transfers AND fresh-entry effects.
   // No tracked store/read, typed literal, or opaque command is merged. The
   // independently checked control graph still owns every branch and operand.
-  if (is_direct_conditional_opcode(code)) return 0x57;
+  // The selector product also proves an ordinary zero on a specific edge
+  // of an equality test after subtraction. Neither another arithmetic
+  // operation nor a comparison with the opposite polarity has that transfer.
+  if (code == 0x11 || code == 0x57 || code == 0x5e) return code;
+  if (is_direct_conditional_opcode(code)) return 0x59;
   if (code >= 0x40 && code <= 0x46) return 0x40; // Retain the X literal.
   if (((code >= 0x10 && code <= 0x13) || code == 0x15 || code == 0x22 ||
        code == 0x31 || code == 0x32 || code == 0x34 || code == 0x35 ||
@@ -1396,6 +1400,7 @@ struct ControlItemKey {
   std::optional<std::vector<int>> indirect_formal;
   std::optional<std::vector<int>> indirect_memory;
   bool executable_operand;
+  bool selector_boundary;
 
   explicit ControlItemKey(const MachineItem& item, ProofOpcodeProjection projection)
       : kind(item.kind), opcode(proof_key_opcode(item, projection)), raw(item.raw),
@@ -1403,7 +1408,8 @@ struct ControlItemKey {
         stop(item.stop_disposition), manual(item.manual_interaction), formal(item.formal_opcode),
         name(item.name), target(item.target), indirect_flow(item.indirect_flow_targets),
         indirect_formal(item.indirect_flow_formal_targets), indirect_memory(item.indirect_memory_targets),
-        executable_operand(execution_operand(item)) {}
+        executable_operand(execution_operand(item)),
+        selector_boundary(projection == ProofOpcodeProjection::Selector && item.procedure_boundary.has_value()) {}
 
   bool matches(const MachineItem& item, ProofOpcodeProjection projection) const {
     return kind == item.kind && opcode == proof_key_opcode(item, projection) && raw == item.raw &&
@@ -1411,7 +1417,8 @@ struct ControlItemKey {
         stop == item.stop_disposition && manual == item.manual_interaction &&
         formal == item.formal_opcode && name == item.name && target == item.target &&
         indirect_flow == item.indirect_flow_targets && indirect_formal == item.indirect_flow_formal_targets &&
-        indirect_memory == item.indirect_memory_targets && executable_operand == execution_operand(item);
+        indirect_memory == item.indirect_memory_targets && executable_operand == execution_operand(item) &&
+        selector_boundary == (projection == ProofOpcodeProjection::Selector && item.procedure_boundary.has_value());
   }
 };
 
@@ -1965,6 +1972,63 @@ static SelectorConsistentExecutionGraph build_selector_execution_graph_impl(
     }
   }
 
+  // A zero comparison alone does not identify the stored machine word.
+  // In contrast, subtraction normalizes its zero, and uninterrupted direct
+  // stores preserve X. Prove the producer on the original graph: pruning a
+  // callback may not provide evidence for pruning that same callback.
+  const auto equality_edge = [](int code) -> std::optional<PostLayoutExecutionEdgeKind> {
+    if (code == 0x57) return PostLayoutExecutionEdgeKind::DirectTarget;
+    if (code >= 0x70 && code <= 0x7e) return PostLayoutExecutionEdgeKind::IndirectTarget;
+    if (code == 0x5e || (code >= 0xe0 && code <= 0xee))
+      return PostLayoutExecutionEdgeKind::Fallthrough;
+    return std::nullopt;
+  };
+  std::vector<std::optional<PostLayoutExecutionEdgeKind>> zero_charge(count);
+  const auto transparent = [&](std::size_t s) {
+    const auto& state = control.execution_states[s];
+    const auto& item = items[state.item_index];
+    return item.kind == MachineItemKind::Op && !item.raw && !item.manual_interaction &&
+           !item.procedure_boundary;
+  };
+  for (std::size_t s = 0; s < count; ++s) {
+    const auto& guard = control.execution_states[s];
+    const int opcode = items[guard.item_index].opcode;
+    const auto edge_kind = equality_edge(opcode);
+    if (!edge_kind || !transparent(s)) continue;
+    if (guard.operand_item_index) {
+      // A normal two-cell F test fetches its adjacent address. Do not infer
+      // the same certificate at a side-space operand discontinuity.
+      const auto operand = *guard.operand_item_index;
+      if ((opcode != 0x57 && opcode != 0x5e) || operand != guard.item_index + 1U ||
+          operand >= items.size() || items[operand].kind != MachineItemKind::Address ||
+          items[operand].raw || items[operand].manual_interaction || items[operand].procedure_boundary ||
+          items[operand].formal_opcode || has_noncanonical_post_layout_counter(guard, control.address_space_model))
+        continue;
+    }
+    // Demand-driven: do not add numeric rows to unrelated branches.
+    if (std::none_of(control.execution_edges[s].begin(), control.execution_edges[s].end(),
+        [&](const auto& edge) {
+          const int sink = items[control.execution_states[edge.target_state].item_index].opcode;
+          return edge.kind == *edge_kind && sink >= 0x47 && sink <= 0x4e &&
+              tracked[static_cast<std::size_t>(sink - 0x47)] && transparent(edge.target_state) &&
+              !control.execution_states[edge.target_state].operand_item_index;
+        })) continue;
+    for (auto cursor = s; !external_items.contains(control.execution_states[cursor].item_index) &&
+                           predecessors[cursor].size() == 1U;) {
+      const auto prev = predecessors[cursor].front();
+      const auto& before = control.execution_states[prev];
+      if (!transparent(prev) || before.operand_item_index ||
+          before.address + 1 != control.execution_states[cursor].address ||
+          control.execution_edges[prev].size() != 1U ||
+          control.execution_edges[prev].front().kind != PostLayoutExecutionEdgeKind::Fallthrough)
+        break;
+      const int code = items[before.item_index].opcode;
+      if (code == 0x11) { zero_charge[s] = edge_kind; break; }
+      if (code < 0x40 || code > 0x4e) break;
+      cursor = prev;
+    }
+  }
+
   struct ProductState {
     std::size_t original = 0;
     std::array<std::optional<Choice>, 8> choices;
@@ -2081,6 +2145,7 @@ static SelectorConsistentExecutionGraph build_selector_execution_graph_impl(
     for (const auto& edge : control.execution_edges[input.original]) {
       ProductState next{.original = edge.target_state, .choices = after,
                         .literals = literals, .x_literal = x_literal};
+      if (zero_charge[input.original] == edge.kind) next.x_literal = 0;
       if (edge.kind == PostLayoutExecutionEdgeKind::Resume) {
         next.choices = {};
         next.literals = {};

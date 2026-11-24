@@ -3,6 +3,7 @@
 #include "mkpro/core/guarded_fallthrough.hpp"
 #include "mkpro/core/emit/machine_emitter.hpp"
 #include "mkpro/core/indirect_addressing.hpp"
+#include "mkpro/core/joint_representation_search.hpp"
 #include "mkpro/core/opcodes.hpp"
 #include "mkpro/core/callee_hole_boundary_normalization.hpp"
 #include "mkpro/core/passes/contextual_copy_transport.hpp"
@@ -478,6 +479,74 @@ void achieved_game_size() {
         "transport must preserve the selected stock program's command bytes and size");
   }
 }
+void shared_unit_definition_and_numeric_epoch() {
+  using namespace mkpro::core;
+  MachineEmitter e;
+  const auto flush = [&] { e.emit_op(0x0d); for(int i=0;i<3;++i)e.emit_op(0x0e); e.emit_op(0x10); };
+  e.emit_op(0x52); e.emit_op(0x0d); e.emit_number("-3");
+  e.emit_jump(0x53,"signed caller","worker"); e.emit_op(0x44);
+  e.emit_jump(0x53,"plain caller","outer"); e.emit_op(0x45);
+  // Reuse the exact same register for a fractional value, including an
+  // independent sign observation. Neither belongs to the earlier definition.
+  e.emit_op(0x62); e.emit_op(0x48); e.emit_op(0x68); e.emit_op(0x46);
+  e.emit_op(0x68); e.emit_op(0x32); e.emit_op(0x47); e.emit_op(0x66);
+  e.emit_stop(StopDisposition::Terminal);
+  e.emit_label("outer"); e.emit_number("5"); e.emit_op(0x0e);
+  e.emit_label("worker"); e.emit_op(0x32); e.emit_op(0x48); flush();
+  e.emit_op(0x68); e.emit_op(0x43); flush(); e.emit_op(0x63); e.emit_op(0x52);
+  const std::vector<PreloadReport> words{{.register_name="2",.value="6.75"}};
+  CompileOptions o; o.coalesce_copies=true; o.defer_return_suffix_until_callee_hole=true;
+  PostLayoutControlFlowOptions ctl; ctl.empty_return_target=1;
+  const auto proposals = [&](const auto& items, bool eager) {
+    std::map<std::string,int> origins; int pc=0;
+    for(const auto& item:items) {
+      if(item.kind==MachineItemKind::Label) origins.emplace(item.name,pc); else ++pc;
+    }
+    const passes::ContextualCopyTransportOptions limits{.maximum_work=400000,
+        .control=&ctl,.encoded_target_origins=&origins,.runtime_preloads=&words};
+    const auto ops=raise_machine_to_ir(items);
+    return eager ? passes::contextual_eager_unit_projection_candidates(ops,{o},limits) :
+                   passes::contextual_lazy_unit_projection_candidates(ops,{o},limits);
+  };
+  const auto lazy=proposals(e.items,false);
+  require(lazy.size()==1U,"construct the independently proved caller-side representation");
+  const auto distributed=lower_ir_to_machine(lazy.front().transformation.ops);
+  const auto eager=proposals(distributed,true);
+  require(eager.size()==1U,"one live definition can be shared despite the unrelated numeric epoch");
+  const auto closed=eager_unit_projection_layout_transactions({distributed,words,{}},o);
+  require(!closed.empty(),"the smaller definition-side representation must survive actual placement");
+  const auto run = [&](const auto& items) {
+    const auto code=resolve_machine_items(items); std::vector<int> bytes;
+    require(code.diagnostics.empty(),"mixed-epoch layout must resolve");
+    for(const auto& step:code.steps)bytes.push_back(step.opcode);
+    emulator::MK61 calc; require(calc.load_program(bytes).diagnostics.empty(),"fixture fits stock ROM");
+    calc.set_register("2","6.75"); calc.press_sequence({"В/О","С/П"});
+    require(calc.run_until_stable(5000,8).stopped,"both invocations must return");
+    require(compact(calc.read_register("4"))=="-1." && compact(calc.read_register("5"))=="1." &&
+        compact(calc.read_register("6"))=="6.75" && compact(calc.read_register("7"))=="1.",
+        "both signed phases and the full later numeric observation must be preserved");
+    std::vector<std::string> values;
+    for(const auto* reg:{"X","Y","Z","T","X1","3","4","5","6","7","8"})values.push_back(calc.read_register(reg));
+    calc.press("7"); values.push_back(calc.display_text()); return values;
+  };
+  const auto expected=run(distributed);
+  for(const auto& edge:closed) {
+    require(resolve_machine_items(edge.node.items).steps.size()<resolve_machine_items(distributed).steps.size(),
+        "only a smaller physical image may be published");
+    require(run(edge.node.items)==expected,"full ROM observations and the next numeric entry must match");
+  }
+  auto observed=distributed;
+  auto worker=std::find_if(observed.begin(),observed.end(),[](const auto& i) {
+    return i.kind==MachineItemKind::Label && i.name=="worker";
+  });
+  auto decoder=std::find_if(worker,observed.end(),[](const auto& i) {
+    return i.kind==MachineItemKind::Op && i.opcode==0x68;
+  });
+  require(decoder!=observed.end(),"raw caller has a physical read");
+  observed.insert(decoder,{MachineItem::op(0x68,"exact observer"),MachineItem::op(0x49,"save raw word")});
+  require(proposals(observed,true).empty(),"an exact read of the same live definition forbids normalizing it");
+}
+
 void lazy_unit_projection_indirect_call_proof_and_rom() {
   const auto make_fixture = [](int call_opcode, bool extra_target) {
     MachineEmitter e;
@@ -552,6 +621,7 @@ int main(int argc,char** argv) {
   try {
     guarded_decimal_entry_contract();
     if(argc==2 && std::string(argv[1])=="--game"){achieved_game_size();return 0;}
+    shared_unit_definition_and_numeric_epoch();
     zero_entry_proof();final_null_entry_proof();ordinary_leaf_alias_annotations();register_domain_queries();canonical_zero_rom();memory_abi_proof_and_rom();recall_fl_epoch_proof_and_rom();zero_literal_rematerialization_and_rom();lazy_unit_projection_indirect_call_proof_and_rom();
     require(null_callback_rom(false)==null_callback_rom(true),"null callback completion must preserve stack, X1, future numeric entry and exact caller continuation");
     std::cout<<"nullable callback/projection proofs and stock ROM facts passed\n";

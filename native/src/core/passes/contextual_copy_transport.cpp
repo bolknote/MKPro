@@ -2004,7 +2004,7 @@ struct LazySignPlan {
   std::set<Id> calls, reads;
 };
 std::optional<LazySignPlan> lazy_sign_plan(const Model& m, Id projection,
-    const ContextualCopyTransportOptions& limits) {
+    const ContextualCopyTransportOptions& limits, const std::set<Id>* requested_calls = nullptr) {
   const auto trace = [&](std::string_view stage) {
     if (std::getenv("MKPRO_NATIVE_TRACE_COPY_TRANSPORT"))
       std::cerr << "[lazy-unit-projection] at=" << projection << ' ' << stage << '\n';
@@ -2040,7 +2040,10 @@ std::optional<LazySignPlan> lazy_sign_plan(const Model& m, Id projection,
         (value.enclosure && value.enclosure->lower > 0));
   };
   std::vector<Id> raw_after,normalized_after;
-  std::set<Id> producer_states;
+  std::map<Id,std::vector<Id>> call_inputs, call_after;
+  const auto positive = [&](Id s) {
+    return (signs.signs.contains(s) && signs.signs.at(s) == 1) || ordinary_positive(s);
+  };
   for(const auto s:states){
     if (std::getenv("MKPRO_NATIVE_TRACE_COPY_TRANSPORT"))
       std::cerr << "[lazy-unit-projection] state=" << s << " external=" << m.entries.external[s]
@@ -2051,7 +2054,6 @@ std::optional<LazySignPlan> lazy_sign_plan(const Model& m, Id projection,
         m.flow.execution_successors[s].size()!=1U)return std::nullopt;
     const auto next=m.flow.execution_successors[s].front();
     if(m.instruction[next]!=store || m.predecessors[next]!=std::vector<Id>{s})return std::nullopt;
-    producer_states.insert(next);
     const auto previous=m.predecessors[s].front();
     const auto caller_site=m.instruction[previous];
     const auto& caller=m.ops[caller_site];
@@ -2071,14 +2073,32 @@ std::optional<LazySignPlan> lazy_sign_plan(const Model& m, Id projection,
             single_indirect_call=false;
       }
     }
-    const bool normalized_call=direct_call || single_indirect_call;
-    auto& roots=normalized_call?normalized_after:raw_after;
+    const bool normalized_call=(direct_call || single_indirect_call) &&
+        (!requested_calls || requested_calls->contains(caller_site));
+    auto& roots=normalized_call?call_after[caller_site]:raw_after;
     if(normalized_call){
       if(caller.meta.raw||caller.meta.manual_interaction||caller.target_meta.formal_opcode)return std::nullopt;
       plan.calls.insert(caller_site);
-    }else if((!signs.signs.contains(s)||signs.signs.at(s)!=1) &&
-        !ordinary_positive(s))return std::nullopt;
+      call_inputs[caller_site].push_back(s);
+    }else if(!positive(s))return std::nullopt;
     roots.insert(roots.end(),m.flow.execution_successors[next].begin(),m.flow.execution_successors[next].end());
+  }
+  // A stable/direct call is eligible for normalization, not obliged to
+  // perform it. If all entries are calls, one site's *entire* set of input
+  // contexts may instead supply positive raw words. Its reads and every
+  // hidden-state change still go through the original raw-path proof below.
+  if (!requested_calls && raw_after.empty() && plan.calls.size() > 1U) {
+    for (const auto& [site, inputs] : call_inputs) {
+      if (std::all_of(inputs.begin(),inputs.end(),positive)) {
+        plan.calls.erase(site);
+        raw_after = call_after.at(site);
+        break;
+      }
+    }
+  }
+  for (const auto site : plan.calls) {
+    const auto& roots = call_after.at(site);
+    normalized_after.insert(normalized_after.end(),roots.begin(),roots.end());
   }
   if(raw_after.empty()||plan.calls.empty())return std::nullopt;
   trace("raw and normalized caller classes proved");
@@ -2304,6 +2324,139 @@ std::vector<ContextualCopyTransportCandidate> contextual_lazy_unit_projection_ca
         "stack/X1/X2 proofs of the compound nullable law. Every affected recall decodes "
         "the original unit; all existing selector and placement equations remain pending."});
     result.push_back(std::move(candidate));
+  }
+  return result;
+}
+
+std::vector<ContextualCopyTransportCandidate> contextual_eager_unit_projection_candidates(
+    const std::vector<IrOp>& ops, const PassContext& context,
+    const ContextualCopyTransportOptions& limits) {
+  std::vector<ContextualCopyTransportCandidate> result;
+  if (!limits.runtime_preloads || !limits.control || !limits.encoded_target_origins ||
+      !limits.maximum_work || !limits.maximum_copy_sites || !limits.maximum_candidates)
+    return result;
+  const auto sign = [](const IrOp& op) {
+    return op.kind == IrKind::Plain && op.opcode == 0x32 && !op.meta.raw &&
+        !op.meta.manual_interaction && !op.procedure_boundary && !op.meta.tactic &&
+        !op.meta.logical_register_analysis && op.meta.semantic_call_origins.empty() &&
+        descriptive(op.meta.roles) && descriptive(op.target_meta.roles);
+  };
+  const auto call = [](const IrOp& op) {
+    return op.kind == IrKind::Call || op.kind == IrKind::IndirectCall;
+  };
+  std::set<std::string> homes;
+  bool signed_call = false;
+  for (Id i = 1; i < ops.size(); ++i) {
+    if (sign(ops[i]) && direct(ops[i-1]) && ops[i-1].kind == IrKind::Recall)
+      homes.insert(ops[i-1].register_name);
+    if (sign(ops[i-1]) && call(ops[i])) signed_call = true;
+  }
+  if (!signed_call || homes.empty()) return result;
+  Model m(ops, context, limits);
+  if (!m.valid) return result;
+  std::vector<std::vector<Id>> states(ops.size());
+  for (Id s = 0; s < m.instruction.size(); ++s) states[m.instruction[s]].push_back(s);
+  // Every direct entry, including formal callers and manual resumes, must
+  // execute the erased pair together. A byte adjacent on paper is not enough.
+  const auto pair = [&](Id a, Id b) {
+    if (states[a].empty() || states[b].empty()) return false;
+    for (const auto s : states[a]) {
+      const auto& edges = m.flow.execution_edges[s];
+      if (edges.size() != 1U || edges.front().kind != PostLayoutExecutionEdgeKind::Fallthrough ||
+          m.instruction[edges.front().target_state] != b ||
+          has_noncanonical_post_layout_counter(m.flow.execution_states[s], m.control.address_space_model))
+        return false;
+    }
+    for (const auto s : states[b])
+      if (m.entries.external[s] || m.predecessors[s].empty() ||
+          has_noncanonical_post_layout_counter(m.flow.execution_states[s], m.control.address_space_model) ||
+          !std::all_of(m.predecessors[s].begin(), m.predecessors[s].end(),
+              [&](Id p) { return m.instruction[p] == a; })) return false;
+    return true;
+  };
+  Id work = 0, trials = 0;
+  for (Id store = 0; store < ops.size(); ++store) {
+    const auto& target = ops[store];
+    if (target.kind != IrKind::Store || !direct(target) || !homes.contains(target.register_name))
+      continue;
+    std::set<Id> calls, reads;
+    std::vector<Id> pending;
+    bool eligible = true;
+    for (const auto s : states[store]) {
+      if (++work > limits.maximum_work) return result;
+      if (m.entries.external[s] || m.predecessors[s].empty() ||
+          has_noncanonical_post_layout_counter(m.flow.execution_states[s], m.control.address_space_model)) {
+        eligible = false; break;
+      }
+      for (const auto p : m.predecessors[s]) {
+        const auto site = m.instruction[p];
+        if (call(ops[site]) && site && sign(ops[site-1])) {
+          if (!pair(site-1,site)) { eligible = false; break; }
+          calls.insert(site);
+        } else {
+          const auto& successors = m.flow.execution_successors[s];
+          pending.insert(pending.end(), successors.begin(), successors.end());
+        }
+      }
+      if (!eligible) break;
+    }
+    if (!eligible || calls.empty() || pending.empty()) continue;
+    // Discover only this definition's raw consumers; an ordinary definition
+    // and its readers in the same physical register are not part of this edit.
+    std::vector<bool> seen(m.instruction.size());
+    while (!pending.empty() && eligible) {
+      const auto s = pending.back(); pending.pop_back();
+      if (seen[s]) continue;
+      seen[s] = true;
+      if (++work > limits.maximum_work) return result;
+      const Id i = m.instruction[s];
+      if (ops[i].kind == IrKind::Store && ops[i].register_name == target.register_name)
+        continue;
+      if (ops[i].kind == IrKind::Recall && ops[i].register_name == target.register_name) {
+        if (i+1 >= ops.size() || !direct(ops[i]) || !sign(ops[i+1]) || !pair(i,i+1))
+          eligible = false;
+        else reads.insert(i);
+      }
+      const auto& successors = m.flow.execution_successors[s];
+      pending.insert(pending.end(), successors.begin(), successors.end());
+    }
+    if (!eligible || reads.empty()) continue;
+    std::set<Id> removed;
+    for (auto i : calls) removed.insert(i-1);
+    for (auto i : reads) removed.insert(i+1);
+    if (removed.size() != calls.size() + reads.size()) continue;
+    if (++trials > limits.maximum_copy_sites) break;
+    ContextualCopyTransportCandidate candidate;
+    auto& out = candidate.transformation;
+    std::set<Id> inverse_calls, inverse_reads;
+    Id projection = 0;
+    for (Id i = 0; i < ops.size(); ++i) {
+      if (removed.contains(i)) continue;
+      if (i == store) {
+        projection = out.ops.size();
+        IrOp op; op.kind = IrKind::Plain; op.opcode = 0x32;
+        op.meta.mnemonic = opcode_by_code(op.opcode).name;
+        out.ops.push_back(std::move(op));
+      }
+      if (calls.contains(i)) inverse_calls.insert(out.ops.size());
+      if (reads.contains(i)) inverse_reads.insert(out.ops.size());
+      out.ops.push_back(ops[i]);
+    }
+    // The inverse must restore exactly the deleted operations at exactly
+    // these identities, not just another program of the same length. This
+    // reuses the packed-word, memory-alias, full stack/X1/X2 and caller proof.
+    const Model inverse(out.ops, context, limits);
+    if (!inverse.valid) continue;
+    auto proof_limits = limits;
+    proof_limits.maximum_work -= work;
+    const auto plan = lazy_sign_plan(inverse, projection, proof_limits, &inverse_calls);
+    if (!plan || plan->calls != inverse_calls || plan->reads != inverse_reads) continue;
+    out.applied = 1;
+    out.optimizations.push_back({"contextual-eager-unit-projection",
+        "Shared a unit projection at one reaching definition. Replayed the complete inverse "
+        "caller/recall, alias and stack proof; independent numeric definitions remain unchanged."});
+    result.push_back(std::move(candidate));
+    if (result.size() >= limits.maximum_candidates) break;
   }
   return result;
 }

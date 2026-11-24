@@ -1756,11 +1756,17 @@ std::optional<LayoutSearchArtifact> close_representation_constraints_uncached(
   auto placed = passes::layout_symbolic_regions(
       neutral_ops, fixed, context, 4096, &control_options, true,
       projection ? &*projection : nullptr);
-  bool widened_preload_domain = false;
-  if (!placed && complete_preloads) {
-    // Retain the historical geometry and tie order. Only after it fails,
-    // retry with independently certified official BCD preload destinations.
-    // A typed runtime charge to the same identity still intersects at 99.
+  // A decimal-only solution can be valid but padded. It is not a lower bound
+  // on layouts using the remaining official BCD addresses. Do not spend a
+  // second search on a gapless incumbent or on code too short to use A0.
+  const int unpadded = projected_widths
+      ? std::accumulate(projected_widths->begin(), projected_widths->end(), 0)
+      : machine_cell_count(input);
+  const bool can_improve = placed && placed->projected_cells > unpadded &&
+      placed->projected_cells > 101 &&
+      (!exclusive_result_limit || unpadded < *exclusive_result_limit);
+  std::optional<passes::SymbolicRegionLayout> official;
+  if (complete_preloads && (!placed || can_improve)) {
     auto wider = projection.value_or(passes::SymbolicRegionProjection{});
     if (wider.cell_widths.empty())
       for (const auto& op : neutral_ops)
@@ -1784,135 +1790,143 @@ std::optional<LayoutSearchArtifact> close_representation_constraints_uncached(
         }
       }
     }
-    if (changed) {
-      placed = passes::layout_symbolic_regions(
+    if (changed)
+      official = passes::layout_symbolic_regions(
           neutral_ops, fixed, context, 4096, &control_options, true, &wider);
-      widened_preload_domain = placed.has_value();
-    }
   }
-  if (!placed) {
-    if(std::getenv("MKPRO_NATIVE_TRACE_COPY_TRANSPORT")) {
-      std::cerr<<"[copy-transport-layout] no placement; fixed="<<fixed.size()<<" selectors="<<selectors.size();
-      for(const auto& [label,word]:fixed)std::cerr<<" "<<label<<"="<<word;
-      std::cerr<<"\n";
+  if (!placed && !official) {
+    if (std::getenv("MKPRO_NATIVE_TRACE_COPY_TRANSPORT")) {
+      std::cerr << "[copy-transport-layout] no placement; fixed=" << fixed.size()
+                << " selectors=" << selectors.size();
+      for (const auto& [label, word] : fixed) std::cerr << " " << label << "=" << word;
+      std::cerr << '\n';
     }
     return std::nullopt;
   }
-  // Do not cap the geometry solver itself: a valid padded placement stops
-  // the old solver before its widened-domain retry. Reject only that chosen
-  // result, in lanes that would already reject it before any continuation.
-  if (proved_layout_width) *proved_layout_width = placed->projected_cells;
-  if (exclusive_result_limit && placed->projected_cells >= *exclusive_result_limit)
-    return std::nullopt;
-  LayoutSearchArtifact output = node.artifact;
-  output.items = lower_ir_to_machine(placed->ops);
-  std::optional<passes::DeferredSelectorDataLiteralLayout> selected_literal;
-  if (literal_domain) {
-    const auto address = placed->projected_targets.find(pending_literal->target_label);
-    if (address == placed->projected_targets.end() ||
-        address->second < literal_domain->minimum_seed ||
-        address->second > literal_domain->maximum_seed) return std::nullopt;
-    selected_literal = *pending_literal;
-    selected_literal->literal_value = address->second;
-    const std::string identity = "selector-sunk-literal-id:" + literal_domain->family_id;
-    const std::string old_value = "selector-sunk-literal-value:" +
-        std::to_string(literal_domain->original_seed);
-    std::size_t owners = 0;
-    for (auto& item : output.items) {
-      if (std::find(item.roles.begin(), item.roles.end(), identity) == item.roles.end()) continue;
-      const auto value = std::find(item.roles.begin(), item.roles.end(), old_value);
-      if (value == item.roles.end() || ++owners != 1U) return std::nullopt;
-      *value = "selector-sunk-literal-value:" + std::to_string(address->second);
-      if (std::find(item.roles.begin(), item.roles.end(), "order-only-reduction-rebased") ==
-          item.roles.end()) item.roles.push_back("order-only-reduction-rebased");
-    }
-    if (owners != 1U) return std::nullopt;
-    // All later geometry/data checks use the chosen value, not the origin.
-    pending_literal = &*selected_literal;
-    output.optimizations.push_back({"joint-parametric-order-reduction-layout",
-        "Selected private reduction seed " + std::to_string(address->second) +
-        " from the freshly proved interval " + std::to_string(literal_domain->minimum_seed) +
-        ".." + std::to_string(literal_domain->maximum_seed) +
-        " in the same minimum-cell layout that places its callback. Original seed " +
-        std::to_string(literal_domain->original_seed) +
-        "; retained all rounding, tie, future-read and complete-family obligations. "
-        "The strict final checker must still prove the selected data/address equality."});
-  }
-  if (widened_preload_domain)
-    output.optimizations.push_back({"joint-official-selector-domain",
-        "Solved placement with certified BCD address-only preloads through " +
-        format_official_address(official_program_last_address(control_options.address_space_model),
-                                control_options.address_space_model) +
-        "; runtime decimal charges remain bounded by 99 and stock memory is not extended."});
-  if (preparation) {
-    std::map<std::string, int> encoded_targets;
-    for (const auto& [name, selector] : selectors)
-      encoded_targets.emplace(name, selector.old_target);
-    const auto merged = finalize_shared_helper_dual_mode_layout(
-        *preparation, output.items, output.preloads,
-        *shared_post_layout_control_flow(output.items, control_options),
-        control_options.address_space_model, &encoded_targets);
-    if (!merged.proof.proved || merged.applied <= 0) return std::nullopt;
-    output.items = merged.items;
-    output.preloads = merged.preloads;
-    if (cells(output) != placed->projected_cells ||
-        constraint_positions(output.items) !=
-            std::optional{placed->projected_targets})
+
+  // Binding a particular word, validating a shared tail and proving the final
+  // CFG can still reject the geometric winner. Finalize each choice in
+  // isolation; never discard an independently usable incumbent on that basis.
+  const auto finish = [&](const passes::SymbolicRegionLayout& layout, bool widened_preload_domain)
+      -> std::optional<LayoutSearchArtifact> {
+    if (exclusive_result_limit && layout.projected_cells >= *exclusive_result_limit)
       return std::nullopt;
-    for (const auto& report : merged.optimizations)
-      output.optimizations.push_back({report.name, report.detail});
-    output.optimizations.push_back({"joint-projected-tail-layout",
-        "Solved selector bindings and component order in certified final cell widths; "
-        "kept neutral command-identity CFG transport separate, then checked the actual "
-        "tail rewrite, every projected label, selector data use and hardware return."});
-  }
-  const auto final_positions = constraint_positions(output.items);
-  if (!final_positions)
-    return std::nullopt;
-  for (const auto& [name, selector] : selectors) {
-    if (!selector.flexible || preparation)
-      continue;
-    std::optional<int> address;
-    for (const auto& label : selector.labels) {
-      const auto found = final_positions->find(label);
-      if (found == final_positions->end() || (address && *address != found->second))
+    const LiteralLayout* bound_literal = pending_literal;
+    LayoutSearchArtifact output = node.artifact;
+    output.items = lower_ir_to_machine(layout.ops);
+    std::optional<passes::DeferredSelectorDataLiteralLayout> selected_literal;
+    if (literal_domain) {
+      const auto address = layout.projected_targets.find(bound_literal->target_label);
+      if (address == layout.projected_targets.end() ||
+          address->second < literal_domain->minimum_seed ||
+          address->second > literal_domain->maximum_seed) return std::nullopt;
+      selected_literal = *bound_literal;
+      selected_literal->literal_value = address->second;
+      const std::string identity = "selector-sunk-literal-id:" + literal_domain->family_id;
+      const std::string old_value = "selector-sunk-literal-value:" +
+          std::to_string(literal_domain->original_seed);
+      std::size_t owners = 0;
+      for (auto& item : output.items) {
+        if (std::find(item.roles.begin(), item.roles.end(), identity) == item.roles.end()) continue;
+        const auto value = std::find(item.roles.begin(), item.roles.end(), old_value);
+        if (value == item.roles.end() || ++owners != 1U) return std::nullopt;
+        *value = "selector-sunk-literal-value:" + std::to_string(address->second);
+        if (std::find(item.roles.begin(), item.roles.end(), "order-only-reduction-rebased") ==
+            item.roles.end()) item.roles.push_back("order-only-reduction-rebased");
+      }
+      if (owners != 1U) return std::nullopt;
+      // All later geometry/data checks use the chosen value, not the origin.
+      bound_literal = &*selected_literal;
+      output.optimizations.push_back({"joint-parametric-order-reduction-layout",
+          "Selected private reduction seed " + std::to_string(address->second) +
+          " from the freshly proved interval " + std::to_string(literal_domain->minimum_seed) +
+          ".." + std::to_string(literal_domain->maximum_seed) +
+          " in the same minimum-cell layout that places its callback. Original seed " +
+          std::to_string(literal_domain->original_seed) +
+          "; retained all rounding, tie, future-read and complete-family obligations. "
+          "The strict final checker must still prove the selected data/address equality."});
+    }
+    if (widened_preload_domain)
+      output.optimizations.push_back({"joint-official-selector-domain",
+          "Solved placement with certified BCD address-only preloads through " +
+          format_official_address(official_program_last_address(control_options.address_space_model),
+                                  control_options.address_space_model) +
+          "; runtime decimal charges remain bounded by 99 and stock memory is not extended."});
+    if (preparation) {
+      std::map<std::string, int> encoded_targets;
+      for (const auto& [name, selector] : selectors)
+        encoded_targets.emplace(name, selector.old_target);
+      const auto merged = finalize_shared_helper_dual_mode_layout(
+          *preparation, output.items, output.preloads,
+          *shared_post_layout_control_flow(output.items, control_options),
+          control_options.address_space_model, &encoded_targets);
+      if (!merged.proof.proved || merged.applied <= 0) return std::nullopt;
+      output.items = merged.items;
+      output.preloads = merged.preloads;
+      if (cells(output) != layout.projected_cells ||
+          constraint_positions(output.items) !=
+              std::optional{layout.projected_targets})
         return std::nullopt;
-      address = found->second;
+      for (const auto& report : merged.optimizations)
+        output.optimizations.push_back({report.name, report.detail});
+      output.optimizations.push_back({"joint-projected-tail-layout",
+          "Solved selector bindings and component order in certified final cell widths; "
+          "kept neutral command-identity CFG transport separate, then checked the actual "
+          "tail rewrite, every projected label, selector data use and hardware return."});
     }
-    if (!address)
+    const auto final_positions = constraint_positions(output.items);
+    if (!final_positions)
       return std::nullopt;
-    auto& preload = output.preloads[preload_by_register.at(name)];
-    const auto value = proof_input.rebind_selector(preload,selector.old_target,*address);
-    if (!value)
-      return std::nullopt;
-    if (preload.value != *value) {
-      output.optimizations.push_back({"joint-selector-constraint-synthesis",
-          "Solved R" + name + " with placement: " + preload.value + " -> " +
-          *value + "; certified all data uses and exact selector writeback."});
-      preload.value = *value;
+    for (const auto& [name, selector] : selectors) {
+      if (!selector.flexible || preparation)
+        continue;
+      std::optional<int> address;
+      for (const auto& label : selector.labels) {
+        const auto found = final_positions->find(label);
+        if (found == final_positions->end() || (address && *address != found->second))
+          return std::nullopt;
+        address = found->second;
+      }
+      if (!address)
+        return std::nullopt;
+      auto& preload = output.preloads[preload_by_register.at(name)];
+      const auto value = proof_input.rebind_selector(preload,selector.old_target,*address);
+      if (!value)
+        return std::nullopt;
+      if (preload.value != *value) {
+        output.optimizations.push_back({"joint-selector-constraint-synthesis",
+            "Solved R" + name + " with placement: " + preload.value + " -> " +
+            *value + "; certified all data uses and exact selector writeback."});
+        preload.value = *value;
+      }
     }
+    auto rebound = rebind_layout_search_artifact(std::move(output));
+    // This matched, rooted graph proves return depth and continuations including
+    // the explicit hardware empty-return contract. Do not follow it with the
+    // legacy symbolic walk, which rejects every empty return even under that
+    // independently established contract.
+    if (!rebound) return std::nullopt;
+    const auto final_flow = shared_post_layout_control_flow(rebound->items, control_options);
+    if (!final_flow->proved || (bound_literal &&
+        !passes::prove_deferred_selector_data_literal_layout(
+            *bound_literal, rebound->items, *final_flow)))
+      return std::nullopt;
+    if (preparation && (cells(*rebound) != layout.projected_cells ||
+        constraint_positions(rebound->items) != std::optional{layout.projected_targets}))
+      return std::nullopt;
+    if (bound_literal)
+      rebound->optimizations.push_back({"joint-data-control-literal-layout",
+          "Solved a compiler-owned literal/address equality together with selector allocation "
+          "and pending tail widths; removed " + std::to_string(bound_literal->removed_cells) +
+          " literal cells and re-proved every final charge, entry, alias and stack/X1/X2 "
+          "continuation. The independent historical search retains its complete budget."});
+    if (proved_layout_width) *proved_layout_width = layout.projected_cells;
+    return rebound;
+  };
+  if (official && (!placed || official->projected_cells < placed->projected_cells)) {
+    if (auto candidate = finish(*official, true)) return candidate;
   }
-  auto rebound = rebind_layout_search_artifact(std::move(output));
-  // This matched, rooted graph proves return depth and continuations including
-  // the explicit hardware empty-return contract. Do not follow it with the
-  // legacy symbolic walk, which rejects every empty return even under that
-  // independently established contract.
-  if (!rebound) return std::nullopt;
-  const auto final_flow = shared_post_layout_control_flow(rebound->items, control_options);
-  if (!final_flow->proved || (pending_literal &&
-      !passes::prove_deferred_selector_data_literal_layout(
-          *pending_literal, rebound->items, *final_flow)))
-    return std::nullopt;
-  if (preparation && (cells(*rebound) != placed->projected_cells ||
-      constraint_positions(rebound->items) != std::optional{placed->projected_targets}))
-    return std::nullopt;
-  if (pending_literal)
-    rebound->optimizations.push_back({"joint-data-control-literal-layout",
-        "Solved a compiler-owned literal/address equality together with selector allocation "
-        "and pending tail widths; removed " + std::to_string(pending_literal->removed_cells) +
-        " literal cells and re-proved every final charge, entry, alias and stack/X1/X2 "
-        "continuation. The independent historical search retains its complete budget."});
-  return rebound;
+  return placed ? finish(*placed, false) : std::nullopt;
 }
 
 std::optional<LayoutSearchArtifact> close_representation_constraints(
@@ -2642,6 +2656,11 @@ TransactionSearchResult<LayoutSearchArtifact> search_joint_representation_constr
           {.maximum_work=100000,.maximum_candidates=2,.control=&control_options,
            .encoded_target_origins=&*data_origins,.runtime_preloads=&parent.artifact.preloads,.preserve_formal_execution_frames=contextual_formal_frames}))
         add(std::move(returned.transformation),"coupled-finite-return-selector",nullptr,&returned.selector_origins);
+      for (auto& eager : passes::contextual_eager_unit_projection_candidates(ops, context,
+          {.maximum_work=200000,.maximum_candidates=2,.control=&control_options,
+           .encoded_target_origins=&*data_origins,.runtime_preloads=&parent.artifact.preloads,
+           .preserve_formal_execution_frames=contextual_formal_frames}))
+        add(std::move(eager.transformation),"coupled-eager-unit-projection");
       for(auto& nullable:passes::contextual_nullable_callback_projection_candidates(ops,context,
           {.maximum_work=200000,.maximum_candidates=2,.maximum_copy_sites=8,.control=&control_options,
            .encoded_target_origins=&*data_origins,.runtime_preloads=&parent.artifact.preloads,
@@ -5585,6 +5604,71 @@ order_reduction_selector_layout_transactions(const LayoutSearchArtifact& root,
   return result;
 }
 
+
+std::vector<ProvedSearchTransition<LayoutSearchArtifact>>
+eager_unit_projection_layout_transactions(const LayoutSearchArtifact& root,
+                                         const CompileOptions& options) {
+  std::vector<ProvedSearchTransition<LayoutSearchArtifact>> result;
+  // Cheap admission before constructing a whole-program proof.
+  bool decoder = false, caller = false;
+  int previous = -1;
+  for (const auto& item : root.items) {
+    if (item.kind == MachineItemKind::Label) continue;
+    const int code = item.kind == MachineItemKind::Op && !item.raw ? item.opcode : -1;
+    decoder |= previous >= 0x60 && previous <= 0x6e && code == 0x32;
+    caller |= previous == 0x32 && (code == 0x53 || (code >= 0xa7 && code <= 0xae));
+    previous = code;
+  }
+  if (!decoder || !caller) return result;
+  const auto view = representation_view(root, options);
+  if (!view) return result;
+  auto items = lower_ir_to_machine(*view);
+  const auto origins = constraint_positions(items);
+  if (!origins) return result;
+  ConstrainedRepresentation source{{std::move(items), root.preloads, root.optimizations}, *origins, {}};
+  if (!refresh_constraint_targets(source)) return result;
+  const auto encoded = detail::joint_target_origins(source.artifact.items, source.targets, source.encoded_selectors);
+  if (!encoded) return result;
+  auto configured = options;
+  configured.defer_return_suffix_until_callee_hole = true;
+  const passes::PassContext context{configured};
+  PostLayoutControlFlowOptions control; control.empty_return_target = 1;
+  control.address_space_model = address_space_model_for_feature_profile(effective_optimizer_feature_profile(options));
+  const int incumbent = cells(root);
+  for (auto& proposal : passes::contextual_eager_unit_projection_candidates(*view, context,
+           {.maximum_work=400000, .maximum_candidates=2, .control=&control,
+            .encoded_target_origins=&*encoded, .runtime_preloads=&root.preloads,
+            .preserve_formal_execution_frames=true})) {
+    auto image = apply(source.artifact, std::move(proposal.transformation));
+    if (!image) continue;
+    ConstrainedRepresentation next{std::move(*image),source.targets,source.encoded_selectors};
+    if (!refresh_constraint_targets(next)) continue;
+    const auto retain = [&](LayoutSearchArtifact candidate) {
+      if (cells(candidate) >= incumbent ||
+          shared_helper_dual_mode_closure_rejection_reason(candidate.items, control.address_space_model))
+        return;
+      auto bound = rebind_layout_search_artifact(std::move(candidate));
+      if (!bound || !build_post_layout_control_flow(bound->items, control).proved ||
+          std::any_of(result.begin(), result.end(), [&](const auto& old) {
+            return same_layout_search_artifact(old.node, *bound);
+          })) return;
+      result.push_back({std::move(*bound),"eager-unit-projection-layout",true});
+    };
+    PreparedJointProofInput proof(BorrowedJointProofInput{next.artifact.items, next.artifact.preloads}, control);
+    if (auto plain = close_representation_constraints(next, context, control, true, false,
+            nullptr, proof, true, nullptr, incumbent))
+      retain(std::move(*plain));
+    if (has_shared_helper_continuation_shape(next.artifact.items))
+      if (auto folded = close_representation_constraints(next, context, control, true, true,
+              nullptr, proof, true, nullptr, incumbent))
+        retain(std::move(*folded));
+    // Reprice data-bearing literal charges, rather than treating the old
+    // scalar and hence its coincident address as an immutable layout choice.
+    for (auto& translated : parametric_order_reduction_layout_transactions(next, configured, control, incumbent))
+      retain(std::move(translated.node));
+  }
+  return result;
+}
 
 // One compound edge: reopen independently certified sharing, then compose
 // value representation and ignored-return work before choosing any geometry.

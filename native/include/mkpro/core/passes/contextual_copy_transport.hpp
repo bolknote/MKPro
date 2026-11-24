@@ -120,6 +120,13 @@ std::vector<ContextualCopyTransportCandidate> contextual_lazy_unit_projection_ca
     const std::vector<IrOp>& ops, const PassContext& context,
     const ContextualCopyTransportOptions& limits = {});
 
+// Inverse choice: share a sign operation at a producer instead of at a
+// caller and at reads. Certify the exact inverse edits on the pending CFG;
+// a different definition of the same physical register is not rewritten.
+std::vector<ContextualCopyTransportCandidate> contextual_eager_unit_projection_candidates(
+    const std::vector<IrOp>& ops, const PassContext& context,
+    const ContextualCopyTransportOptions& limits = {});
+
 // Conditional compound alternative. Sink a sign projection only in epochs
 // observed exclusively through that projection, retaining normalization in
 // callers with ordinary data observations. Reuse a canonical-zero private

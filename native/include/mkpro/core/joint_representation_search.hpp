@@ -29,6 +29,12 @@ std::vector<ProvedSearchTransition<LayoutSearchArtifact>>
 nullable_callback_projection_layout_transactions(
     const LayoutSearchArtifact& artifact, const CompileOptions& options);
 
+// Reprice a producer-side sign representation together with selector/data
+// placement. The unchanged delivered representation remains an incumbent.
+std::vector<ProvedSearchTransition<LayoutSearchArtifact>>
+eager_unit_projection_layout_transactions(
+    const LayoutSearchArtifact& artifact, const CompileOptions& options);
+
 // Preserve an already proved checkpoint across memory-model search roots only
 // when opcode effects, selectors and exact execution/return contexts agree.
 // This is not a relocation or permission to reinterpret short-side aliases.
