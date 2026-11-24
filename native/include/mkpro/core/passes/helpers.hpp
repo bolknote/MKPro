@@ -253,6 +253,7 @@ std::string x2_structural_hex_binary_debug(int opcode, const X2ValueSet& y, cons
                                            const X2ShapeSet& direct_y_shape, const X2ShapeSet& direct_x_shape);
 
 // Session A.3 + A.4 (decimal concrete-eval + stable/opaque expression-key) isolation test hook.
+X2ValueSet x2_stable_subexpression_debug(const std::string& key,std::set<std::string> blocked);
 std::string x2_stable_expression_debug(int opcode, bool has_producer, int producer_index,
                                        const X2ValueSet& x, const X2ValueSet& y, const X2ShapeSet& x_shape,
                                        const X2ShapeSet& y_shape, const X2ShapeSet& direct_x_shape,

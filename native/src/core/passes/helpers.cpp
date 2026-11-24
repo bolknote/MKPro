@@ -8108,6 +8108,46 @@ std::set<X2ShapeFact> stable_expression_key_shape_set_for_operand(int opcode, co
   return stable_expression_key_shape_set_for_evaluation(key, seen);
 }
 
+// Value and shape reconstruction are mutually recursive. Every recursive
+// operand is literally a proper substring of the parsed key, including the
+// signed-word case. Ancestors longer than this key therefore cannot cut its
+// evaluation. Any other ancestry uses the original, uncached cycle guard.
+// Opcode-specific structural filtering stays outside these two pure queries.
+struct StableSubexpressionCache {
+  std::unordered_map<std::string, std::set<std::string>> answers;
+  std::size_t bytes = 0;
+};
+struct StableExpressionTreeMemo {
+  StableSubexpressionCache values, shapes;
+};
+thread_local StableExpressionTreeMemo stable_expression_tree_memo;
+template <class Compute>
+std::set<std::string>
+memoize_stable_subexpression(StableSubexpressionCache StableExpressionTreeMemo::* member,
+                             const std::string& key, const std::set<std::string>& seen,
+                             Compute compute) {
+  if (!key.starts_with("expr-key:") || key.size() > 8192U ||
+      std::any_of(seen.begin(), seen.end(),
+                  [&](const auto& ancestor) { return ancestor.size() <= key.size(); }))
+    return compute();
+  auto& cache = stable_expression_tree_memo.*member;
+  if (const auto found = cache.answers.find(key); found != cache.answers.end())
+    return found->second;
+  auto answer = compute(); // Never publish partial/in-progress evidence.
+  std::size_t bytes = key.size() + 96U;
+  for (const auto& fact : answer)
+    bytes += fact.size() + 64U;
+  if (bytes <= 16384U) {
+    if (cache.answers.size() >= 2048U || cache.bytes + bytes > 1024U * 1024U) {
+      cache.answers.clear();
+      cache.bytes = 0;
+    }
+    if (cache.answers.emplace(key, answer).second)
+      cache.bytes += bytes;
+  }
+  return answer;
+}
+
 std::set<X2ValueFact> stable_expression_key_value_set_for_evaluation(const std::string& key,
                                                                      std::set<std::string>& seen) {
   std::set<X2ValueFact> values;
@@ -8116,22 +8156,26 @@ std::set<X2ValueFact> stable_expression_key_value_set_for_evaluation(const std::
     values.insert(decimal_value_fact(*decimal, "normalized"));
     return values;
   }
-  std::set<X2ShapeFact> restored = x2_restored_display_shape_facts_from_source_key(key);
-  for (const std::string& visible : x2_shape_set_restored_visible_decimals(&restored))
-    values.insert(decimal_value_fact(visible, "normalized"));
-  for (const std::string& result : stable_expression_key_concrete_decimal_values(key, seen))
-    values.insert(decimal_value_fact(result, "normalized"));
-  return values;
+  return memoize_stable_subexpression(&StableExpressionTreeMemo::values, key, seen, [&] {
+    std::set<X2ShapeFact> restored = x2_restored_display_shape_facts_from_source_key(key);
+    for (const std::string& visible : x2_shape_set_restored_visible_decimals(&restored))
+      values.insert(decimal_value_fact(visible, "normalized"));
+    for (const std::string& result : stable_expression_key_concrete_decimal_values(key, seen))
+      values.insert(decimal_value_fact(result, "normalized"));
+    return values;
+  });
 }
 
 std::set<X2ShapeFact> stable_expression_key_shape_set_for_evaluation(const std::string& key,
                                                                      std::set<std::string>& seen) {
-  std::set<X2ShapeFact> shapes;
-  for (const X2ShapeFact& fact : x2_restored_display_shape_facts_from_source_key(key))
-    shapes.insert(fact);
-  for (const X2ShapeFact& fact : stable_expression_key_concrete_shape_facts(key, seen))
-    shapes.insert(fact);
-  return shapes;
+  return memoize_stable_subexpression(&StableExpressionTreeMemo::shapes, key, seen, [&] {
+    std::set<X2ShapeFact> shapes;
+    for (const X2ShapeFact& fact : x2_restored_display_shape_facts_from_source_key(key))
+      shapes.insert(fact);
+    for (const X2ShapeFact& fact : stable_expression_key_concrete_shape_facts(key, seen))
+      shapes.insert(fact);
+    return shapes;
+  });
 }
 
 std::set<std::string> stable_sign_change_expression_decimal_values(const std::string& operand,
@@ -17524,14 +17568,21 @@ std::string x2_structural_unary_debug(int opcode, const X2ShapeFact& fact) {
 }
 
 std::string x2_structural_bitwise_binary_debug(int opcode, const X2ValueSet& y, const X2ValueSet& x,
-                                              const X2ShapeSet& y_shape, const X2ShapeSet& x_shape) {
+                                               const X2ShapeSet& y_shape,
+                                               const X2ShapeSet& x_shape) {
   return x2eval::structural_bitwise_binary_debug(opcode, y, x, y_shape, x_shape);
 }
 
 std::string x2_structural_hex_binary_debug(int opcode, const X2ValueSet& y, const X2ValueSet& x,
-                                          const X2ShapeSet& y_shape, const X2ShapeSet& x_shape,
-                                          const X2ShapeSet& direct_y_shape, const X2ShapeSet& direct_x_shape) {
-  return x2eval::structural_hex_binary_debug(opcode, y, x, y_shape, x_shape, direct_y_shape, direct_x_shape);
+                                           const X2ShapeSet& y_shape, const X2ShapeSet& x_shape,
+                                           const X2ShapeSet& direct_y_shape,
+                                           const X2ShapeSet& direct_x_shape) {
+  return x2eval::structural_hex_binary_debug(opcode, y, x, y_shape, x_shape, direct_y_shape,
+                                             direct_x_shape);
+}
+
+X2ValueSet x2_stable_subexpression_debug(const std::string& key, std::set<std::string> blocked) {
+  return x2eval::stable_expression_key_value_set_for_evaluation(key, blocked);
 }
 
 std::string x2_stable_expression_debug(int opcode, bool has_producer, int producer_index,

@@ -32,6 +32,15 @@ void expect(int opcode, bool has_producer, int producer, const std::vector<std::
 }  // namespace
 
 void x2_stable_expression_matches_typescript_contract() {
+  const std::string inner="expr-key:10(decimal:2:normalized,decimal:3:normalized)";
+  const std::string outer="expr-key:22("+inner+")";
+  const auto nested=[&](const std::set<std::string>& blocked){
+    return mkpro::core::passes::x2_stable_subexpression_debug(outer,blocked);
+  };
+  require(!nested({inner}).contains("decimal:25:normalized"),"a cut operand cannot supply a numeric witness");
+  require(nested({}).contains("decimal:25:normalized"),"a recursion cut must not poison the unrestricted cache");
+  require(!nested({inner}).contains("decimal:25:normalized") && !nested({outer}).contains("decimal:25:normalized"),
+          "a cached ancestor must not bypass a cut on the query or its operand");
   expect(0x21, true, 2, {"reg:0"}, {}, {}, {}, {}, {}, "v=expr-key:21(reg:0),expr:2|s=_");
   expect(0x16, true, 5, {"reg:0"}, {}, {}, {}, {}, {}, "v=expr-key:16(reg:0),expr:5|s=_");
   expect(0x21, false, 0, {"reg:1"}, {}, {}, {}, {}, {}, "v=expr-key:21(reg:1)|s=_");
