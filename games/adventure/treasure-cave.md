@@ -87,4 +87,4 @@ Set the `Р-ГРД-Г` switch to `Р`.
 
 This folder holds the **original** 1987 listing from the KEI article. Serge
 Anvarov’s modified demonstration (different listing, auto-generated maze) is
-in [`treasure-cave-demo.txt`](treasure-cave-demo.txt).
+in [`treasure-cave-demo-modern.txt`](treasure-cave-demo-modern.txt).

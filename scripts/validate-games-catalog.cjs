@@ -155,6 +155,9 @@ function validate() {
     const rowNumber = index + 2;
     const programPath = validateRelativePath(row.program, '.txt', rowNumber, 'program');
     const descriptionPath = validateRelativePath(row.description, '.md', rowNumber, 'description');
+    if (index > 0 && rows[index - 1].program.slice(0, -4) > row.program.slice(0, -4)) {
+      report(`manifest row ${rowNumber} is out of alphabetical order: ${row.program}`);
+    }
 
     for (const [field, value, seen] of [
       ['program', row.program, programPaths],

@@ -9,26 +9,26 @@ const BASE = 'https://sergeanvarov.github.io/russian/mk61';
 const OUT = path.resolve(process.argv[2] || path.join(__dirname, '../tmp/imports/anvarov'));
 
 const CATALOG = [
-  { slug: 'game-100-pig', section: 'games', rel: '100/100.html' },
-  { slug: 'treasure-hunter-2', section: 'games', rel: 'кладоискатель/Кладоискатель-2.html' },
-  { slug: 'tic-tac-toe-4x4', section: 'games', rel: 'крестики-нолики 4x4/крестики-нолики 4x4.html' },
-  { slug: 'coop-cafe', section: 'games', rel: 'кооперативное кафе/кооперативное кафе.html' },
-  { slug: 'coop-cafe-2', section: 'games', rel: 'кооперативное кафе 2/кооперативное кафе 2.html' },
+  { slug: 'game-100-pig-modern', section: 'games', rel: '100/100.html' },
+  { slug: 'treasure-hunter-2-modern', section: 'games', rel: 'кладоискатель/Кладоискатель-2.html' },
+  { slug: 'tic-tac-toe-4x4-modern', section: 'games', rel: 'крестики-нолики 4x4/крестики-нолики 4x4.html' },
+  { slug: 'kooperativnoe-kafe-modern', section: 'games', rel: 'кооперативное кафе/кооперативное кафе.html' },
+  { slug: 'kooperativnoe-kafe-2-modern', section: 'games', rel: 'кооперативное кафе 2/кооперативное кафе 2.html' },
   { slug: 'labyrinth777', section: 'games', rel: 'лабиринт777/лабиринт777.html' },
-  { slug: 'lunolot-1', section: 'games', rel: 'лунолёт-1/лунолёт-1.html' },
-  { slug: 'sea-battle', section: 'games', rel: 'морской бой/морской бой.html' },
-  { slug: 'necromancer', section: 'games', rel: 'некромант/некромант.html' },
+  { slug: 'lunolyot-1-modern', section: 'games', rel: 'лунолёт-1/лунолёт-1.html' },
+  { slug: 'sea-battle-modern', section: 'games', rel: 'морской бой/морской бой.html' },
+  { slug: 'nekromant-modern', section: 'games', rel: 'некромант/некромант.html' },
   { slug: 'dangerous-loading', section: 'games', rel: 'опасная погрузка/опасная погрузка.html' },
-  { slug: 'fox-hunt', section: 'games', rel: 'охота на лис/охота на лис.html' },
-  { slug: 'fox-hunt-38', section: 'games', rel: 'охота на лис 38/охота на лис 38.html' },
-  { slug: 'fox-hunt-100', section: 'games', rel: 'охота на лис 100/охота на лис 100.html' },
+  { slug: 'okhota-na-lis-modern', section: 'games', rel: 'охота на лис/охота на лис.html' },
+  { slug: 'okhota-na-lis-38-modern', section: 'games', rel: 'охота на лис 38/охота на лис 38.html' },
+  { slug: 'fox-hunt-100-modern', section: 'games', rel: 'охота на лис 100/охота на лис 100.html' },
   { slug: 'raja-yoga', section: 'games', rel: 'раджа-йога/раджа-йога.html' },
-  { slug: 'minesweeper-9x9', section: 'games', rel: 'сапёр 9x9/сапёр 9x9.html' },
+  { slug: 'minesweeper-9x9-modern', section: 'games', rel: 'сапёр 9x9/сапёр 9x9.html' },
   { slug: 'teleport', section: 'games', rel: 'телепорт/телепорт.html' },
-  { slug: 'tom-and-jerry-3', section: 'games', rel: 'том и джерри 3/том и джерри 3.html' },
-  { slug: 'chess-rook-mate', section: 'games', rel: 'шахматы/мат ладьёй/мат ладьёй.html' },
-  { slug: 'queens-placement', section: 'other', rel: 'расстановка ферзей/расстановка ферзей.html' },
-  { slug: 'e-94-digits', section: 'other', rel: '94 цифры числа e/94 цифры числа e.html' },
+  { slug: 'tom-i-dzherri-3-modern', section: 'games', rel: 'том и джерри 3/том и джерри 3.html' },
+  { slug: 'shakhmaty-mat-ladyoy-modern', section: 'games', rel: 'шахматы/мат ладьёй/мат ладьёй.html' },
+  { slug: 'rasstanovka-ferzey-modern', section: 'other', rel: 'расстановка ферзей/расстановка ферзей.html' },
+  { slug: 'e-94-digits-modern', section: 'other', rel: '94 цифры числа e/94 цифры числа e.html' },
 ];
 
 const { normalizeLordBssCommand } = require('../tests/emulator/lordbss.cjs');
@@ -257,9 +257,15 @@ async function fetchText(url) {
 
 async function main() {
   fs.mkdirSync(OUT, { recursive: true });
+  const demo = 'treasure-cave-demo-modern';
+  for (const ext of ['txt', 'md']) {
+    const name = `${demo}.${ext}`;
+    const staged = path.join(OUT, name);
+    if (!fs.existsSync(staged)) fs.copyFileSync(path.join(__dirname, '../games/adventure', name), staged);
+  }
   const manifestRows = [
     'program\tdescription\ttitle\tauthor\tsource_url',
-    'treasure-cave-demo.txt\ttreasure-cave-demo.md\tTreasure Cave Demo\tSerge Anvarov\thttps://sergeanvarov.github.io/russian/mk61/uf/demo.html',
+    `${demo}.txt\t${demo}.md\tTreasure Cave Demo\tSerge Anvarov\t${BASE}/uf/demo.html`,
   ];
 
   for (const entry of CATALOG) {

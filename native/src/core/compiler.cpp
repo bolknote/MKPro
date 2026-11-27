@@ -58476,7 +58476,15 @@ std::optional<int> resolve_reference_span(const std::string& reference_name) {
       }
     }
 
+    // Reference IDs predate provenance suffixes in catalog filenames. Prefer
+    // the exact entry if an original and a later edition share a name.
+    constexpr std::string_view old_modern_suffix = "-modernized";
+    const auto modern_base =
+        slug.ends_with(old_modern_suffix) ? slug.substr(0, slug.size() - old_modern_suffix.size()) : slug;
+    const std::array<std::string, 4> edition_names = {
+        slug + "-port.txt", slug + "-adapt.txt", slug + "-recon.txt", modern_base + "-modern.txt"};
     const std::string reference_source_id = lower_ascii(slug);
+    std::vector<std::string> editions;
     while (std::getline(manifest, row)) {
       const std::vector<std::string> cells = split_tab_row(row);
       if (program_column >= cells.size())
@@ -58490,14 +58498,14 @@ std::optional<int> resolve_reference_span(const std::string& reference_name) {
       std::smatch source_match;
       const bool source_matches = std::regex_search(source, source_match, source_pattern) &&
                                   source_match[1].str() == reference_source_id;
-      const bool program_matches =
-          program == program_file ||
-          std::filesystem::path(program).filename() == program_file;
-      if (program_matches || source_matches) {
-        program_file = program;
-        break;
-      }
+      const std::string filename = std::filesystem::path(program).filename().string();
+      if (filename == program_file || source_matches)
+        return read_reference_listing_span(games_dir / program);
+      if (std::ranges::find(edition_names, filename) != edition_names.end())
+        editions.push_back(program);
     }
+    if (editions.size() == 1)
+      program_file = editions.front();
   }
 
   const std::filesystem::path program_path = games_dir / program_file;

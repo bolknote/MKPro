@@ -6,7 +6,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { MK61, parseProgramText } = require('./mk61.cjs');
 
-const base = path.resolve(__dirname, '../../games/logic/ili-ili-csakany-1981');
+const base = path.resolve(__dirname, '../../games/logic/ili-ili-csakany-1981-adapt');
 const listing = fs.readFileSync(`${base}.txt`, 'utf8');
 const card = fs.readFileSync(`${base}.md`, 'utf8');
 const parsed = parseProgramText(listing);

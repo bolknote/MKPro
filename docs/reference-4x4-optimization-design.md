@@ -2,8 +2,8 @@
 
 ## Scope and measured starting point
 
-The reference is `games/logic/tic-tac-toe-4x4.txt`, with its user interface
-documented in `games/logic/tic-tac-toe-4x4.md`. The high-level port is
+The reference is `games/logic/tic-tac-toe-4x4-modern.txt`, with its user interface
+documented in `games/logic/tic-tac-toe-4x4-modern.md`. The high-level port is
 `examples/pending-optimizer/tic-tac-toe-4x4.mkpro`.
 
 The last measured automatic compilation occupies **137 cells**. The reference

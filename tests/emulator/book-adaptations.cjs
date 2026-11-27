@@ -78,9 +78,9 @@ function prepare(data, middle = '', angleMode = 'rad') {
 
 const only = process.argv[2];
 assert.ok(!only || ['solitaire', 'hamurabi', 'trek'].includes(only));
-const solitaire = game('logic/solitaire-classen-1983');
-const hamurabi = game('simulation/hamurabi-poloczek-1983');
-const trek = game('simulation/star-trek-classen-1983');
+const solitaire = game('logic/solitaire-classen-1983-port');
+const hamurabi = game('simulation/hamurabi-poloczek-1983-port');
+const trek = game('simulation/star-trek-classen-1983-port');
 assert.equal(solitaire.blocks.length, 2);
 assert.equal(hamurabi.blocks.length, 2);
 assert.equal(trek.blocks.length, 3);

@@ -24,9 +24,9 @@
 
 | Запись | Команд | Статус |
 | --- | ---: | --- |
-| [Угадай число — Woodstock](../games/logic/ugaday-chislo-woodstock.md) | 15 | Неизменённый код МК-61. Реальный диапазон 0–99, хотя статья говорит 0–100. Проверены ответы −1/1/0, полные партии с двоичным поиском и повторный запуск |
-| [Игра Баше — eBoshe](../games/logic/igra-bashe-eboshe.md) | 50 | Девять камней, два человека, ходы 1–3, последний выигрывает. Исправлены дробные ходы и перебор камней; исходные байты и точная область исправления сохранены в фикстуре |
-| [Восемь ферзей — поиск решения Тарасова](../games/logic/vosem-ferzey-tarasov.md) | 67 | Автоматический решатель, `kind=utility`, а не игра с соперником. Отличается от прежнего 49-командного решателя. Полный расчёт даёт a8 b4 c1 d3 e6 f2 g7 h5; отсутствие общих диагоналей проверено отдельно |
+| [Угадай число — Woodstock](../games/logic/ugaday-chislo-woodstock-modern.md) | 15 | Неизменённый код МК-61. Реальный диапазон 0–99, хотя статья говорит 0–100. Проверены ответы −1/1/0, полные партии с двоичным поиском и повторный запуск |
+| [Игра Баше — eBoshe](../games/logic/igra-bashe-eboshe-modern.md) | 50 | Девять камней, два человека, ходы 1–3, последний выигрывает. Исправлены дробные ходы и перебор камней; исходные байты и точная область исправления сохранены в фикстуре |
+| [Восемь ферзей — поиск решения Тарасова](../games/logic/vosem-ferzey-tarasov-modern.md) | 67 | Автоматический решатель, `kind=utility`, а не игра с соперником. Отличается от прежнего 49-командного решателя. Полный расчёт даёт a8 b4 c1 d3 e6 f2 g7 h5; отсутствие общих диагоналей проверено отдельно |
 
 Для eBoshe исходное уведомление об авторстве сохранено в карточке, а текст
 Apache License 2.0 — в [LICENSES/Apache-2.0.txt](../LICENSES/Apache-2.0.txt).
@@ -65,7 +65,7 @@ Java-модель содержит физические страницы пам�
 | Удалённая запись | Основная запись |
 | --- | --- |
 | `logic/bulls-and-cows-2` | [Быки и коровы-2](../games/logic/byki-i-korovy.md) |
-| `educational/memory-training-1m` | [Тренировка памяти-1М](../games/educational/trenirovka-pamyati.md) |
+| `educational/memory-training-1m` | [Тренировка памяти-1М](../games/educational/trenirovka-pamyati-modern.md) |
 | `strategy/tank-battle-math-variant` | [Математический бой](../games/strategy/tankovaya-bataliya-matematicheskiy-boy.md) |
 | `strategy/tank-battle-realistic-variant` | [Реальный бой](../games/strategy/tankovaya-bataliya-realnyy-boy.md) |
 

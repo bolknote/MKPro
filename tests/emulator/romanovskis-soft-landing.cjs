@@ -7,7 +7,7 @@ const path = require('node:path');
 const { MK61, parseProgramText } = require('./mk61.cjs');
 
 const base = path.resolve(__dirname,
-  '../../games/simulation/myagkaya-posadka-romanovskis-1987');
+  '../../games/simulation/myagkaya-posadka-romanovskis-1987-adapt');
 const listing = fs.readFileSync(`${base}.txt`, 'utf8');
 const card = fs.readFileSync(`${base}.md`, 'utf8');
 const parsed = parseProgramText(listing);

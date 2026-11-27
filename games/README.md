@@ -13,6 +13,24 @@ Themes, provenance, and series are metadata rather than additional directory
 levels. The full taxonomy and field rules are documented in
 [Game Catalog Organization](../docs/22-game-catalog-organization.md).
 
+## Суффиксы имён файлов
+
+Метка относится к конкретному листингу. Ставим её в конце имени, после
+названия, автора, года или номера версии, перед `.txt` и `.md`. Так обе части
+пары сортируются по названию игры. Заголовок в карточке сохраняет авторское название.
+
+| Суффикс | Когда ставим | Пример |
+| --- | --- | --- |
+| Без суффикса | Сохранился исторический листинг для МК-61, МК-52 или родственной модели. | [Качели](logic/kacheli-romanovskis-1987.md) |
+| `-port` | Перенесли программу с другой платформы, например с TI-59. | [Солитер](logic/solitaire-classen-1983-port.md) |
+| `-adapt` | Переработали для МК-61 команды родственного калькулятора или реализовали книжные правила калькуляторной игры. | [Асим](logic/asim-trokhimenko-lyubich-1985-adapt.md) |
+| `-recon` | Воссоздали утраченный листинг по воспоминаниям, описанию или другим свидетельствам. | [Подводная лодка](simulation/podvodnaya-lodka-lazarev-recon.md) |
+| `-modern` | Автор в наше время написал игру для МК-61/52 или выпустил собственную переработку старой игры. | [Wumpus](adventure/wumpus-modern.md) |
+
+Выбираем один суффикс по происхождению версии. Для перепечатки или оцифровки
+учитываем происхождение самого листинга. Если его ещё предстоит установить,
+оставляем имя без метки.
+
 ## Manifest
 
 [manifest.tsv](./manifest.tsv) is the authoritative catalog index. Its columns
@@ -32,6 +50,7 @@ a catalog path from a basename: read it from the manifest.
    command. For emulator saves, distinguish required setup from incidental
    saved state.
 4. Add one manifest row with the same section in both paths and in `section`.
+   Keep rows in alphabetical order by section and filename stem.
 5. Keep tags sorted and use source or collection metadata for provenance.
 6. Run:
 

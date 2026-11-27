@@ -134,7 +134,7 @@
       "length": 98
     },
     {
-      "stem": "logic/chet-nechet-3",
+      "stem": "logic/chet-nechet-3-modern",
       "hex": "526A6B0212106C0412104DDD5E22539202231034514632490F021334573569011051455392041201113269103132496B4C6A4B68031512504A5769011157696801114851516A69506A691122021201116810486A02120111DD10BD526E0C091D1A070712354E0E5454",
       "sha256": "8f415db7bc0db1ef33e48a5f27dc6105a40661a3db1e1840db5cf17bfa476fc7",
       "source_url": "https://davaite-poigraem.1c-umi.ru/filemanager/download/345/",
@@ -200,7 +200,7 @@
       "length": 99
     },
     {
-      "stem": "logic/okhota-na-lis-3-hramov",
+      "stem": "logic/okhota-na-lis-3-hramov-modern",
       "hex": "0E0C091D1A070712350215123443010440084142630704126E13346E1263070412141143011101001322B05B200D4550430D44D5010440084163D059A021115E79600110400BB058742762092351470F3463341157991057990E0C010F133101115EA0D45B57645147",
       "sha256": "b4634409d5bd0801fd15d75ac92f588e471adfde310235c0e3f2a8a43c39aa5c",
       "source_url": "https://davaite-poigraem.1c-umi.ru/filemanager/download/346/",
@@ -222,7 +222,7 @@
       "length": 105
     },
     {
-      "stem": "logic/okhota-na-lis-4-hramov",
+      "stem": "logic/okhota-na-lis-4-hramov-modern",
       "hex": "450842410746650C091D1A071235450215123401001322B65B060746074363416644D4D6140FD40F1157015B375A300D4550430D44D50746084163D659A021115E79660111460BB6587527620923870F3463341157991057990E0C010F133101115EA0D45B586487",
       "sha256": "1bbffec1e1e606688099b58545621076bca205c172ae51208ee068c6848772cd",
       "source_url": "https://davaite-poigraem.1c-umi.ru/filemanager/download/346/",
@@ -295,7 +295,7 @@
       "length": 70
     },
     {
-      "stem": "simulation/posadka-na-lunu-2",
+      "stem": "simulation/posadka-na-lunu-2-modern",
       "hex": "020540010000004A0500004C0105004B010A06024D0D506B6A5043D0605C322763316C14115C440D436C51454C03151302106314136D14116B104B6A14114A5C230B6B31100110344901001159800949606909231050",
       "sha256": "74daba525c0d6f37287dbadb9d587cd994cbdf6b2a7dea1bda418b77d72539ab",
       "source_url": "https://davaite-poigraem.1c-umi.ru/filemanager/download/349/",
@@ -317,7 +317,7 @@
       "length": 86
     },
     {
-      "stem": "simulation/uchebnyy-polyot-modernized",
+      "stem": "simulation/uchebnyy-polyot-modern",
       "hex": "6E01104E236B6B0105106B0F114B05071309001D572559292525254B14141C0F1D050000140F126C10344C25126D10344D599053966B53966C53966057866CD0115C72600110408AD00E326D1211598127600111EA406DCA6B506057880323500E0E0E0E0E0E0E0E52",
       "sha256": "bfc80f1a4e7f86b83e17f9863cc914d0f71c0cad5f00a68e54cc4cd484bd66bd",
       "source_url": "https://davaite-poigraem.1c-umi.ru/filemanager/download/355/",
@@ -390,7 +390,7 @@
       "length": 105
     },
     {
-      "stem": "educational/trenirovka-pamyati",
+      "stem": "educational/trenirovka-pamyati-modern",
       "hex": "4D0D454601474849034006446D0C091D1A070712354DD4151234604E14BE5D1202006566101157A46550610E0E0E0E0E0E6C620E0E0E0E0E0E6C630E0E0E0E0E0E6C50631131146211311014611131105785D65132D56D031207104ADA0713345EA2DA0110BA510827",
       "sha256": "beebba8d2d77babaf8f22cade9b723b6d3987438416f91296f4e00147c7ab928",
       "source_url": "https://davaite-poigraem.1c-umi.ru/filemanager/download/360/",
@@ -434,7 +434,7 @@
       "length": 105
     },
     {
-      "stem": "logic/kaufsten-light",
+      "stem": "logic/kaufsten-light-modern",
       "hex": "52504561125C0902130BAD664068651048504301121445100BAD213B0317119C14CB2050683B02120111671209129E6810313448031740673B041711CA66500217601040D43B1267123440671411470911216562136711041334210F6710473B09120E631269103449",
       "sha256": "2d873334a6b6a7079c814638ae7fa33f808d84d8a7cdfcad379ab04c6378158e",
       "source_url": "https://davaite-poigraem.1c-umi.ru/filemanager/download/343/",
@@ -474,7 +474,7 @@
       "length": 105
     },
     {
-      "stem": "logic/okhota-na-lis-3-poli",
+      "stem": "logic/okhota-na-lis-3-poli-modern",
       "hex": "0E0C091D1A070712350215123443010440084142630704126E13346E1263070412141143011101001322B05B200D4550430D44D5010440084163D059A021115E7954545454545458742762092351470F3463341157991057990E0C010F133101115EA0D45B57645147",
       "sha256": "3f1abd5ba6b95feffe6b1dcd58fea7ab92bccac72b2587e84c8cde18828ab542",
       "source_url": "https://davaite-poigraem.1c-umi.ru/filemanager/download/346/",
@@ -495,7 +495,7 @@
       "length": 105
     },
     {
-      "stem": "logic/okhota-na-lis-4-poli",
+      "stem": "logic/okhota-na-lis-4-poli-modern",
       "hex": "450842410746650C091D1A071235450215123401001322B65B060746074363416644D4D6140FD40F1157015B375A300D4550430D44D50746084163D659A021115E79545454545454587527620923870F3463341157991057990E0C010F133101115EA0D45B586487",
       "sha256": "a333e74c43ef62a9ac5ab62a8dcc13c8b041babcd921fdfbc3a9db8ee14ae875",
       "source_url": "https://davaite-poigraem.1c-umi.ru/filemanager/download/346/",
@@ -516,7 +516,7 @@
       "length": 104
     },
     {
-      "stem": "logic/ugaday-chislo-woodstock",
+      "stem": "logic/ugaday-chislo-woodstock-modern",
       "hex": "3B02151234400D500E601132505108",
       "sha256": "110b7e58644ee65ba63be2c67e386626dd7a4b03cca2ed05710e546a42075457",
       "source_url": "https://www.silicium.org/index.php/telechargements/4-la-gazette-des-pocketicaires?download=26:la-gazette-des-pocketicaires-n-2",
@@ -538,7 +538,7 @@
       "length": 15
     },
     {
-      "stem": "logic/igra-bashe-eboshe",
+      "stem": "logic/igra-bashe-eboshe-modern",
       "hex": "090E01110E01104050410E01115941610E04115C41613461115E416061115941573651070100000050010E00135000000000",
       "sha256": "f3c792bca41de8a4deafccae4e8f1932ceac1e3cef3185dea59d8d2a13075b6a",
       "source_url": "https://github.com/sergiuchuckmisha/mk61-eBoshe/blob/fbe2130115dd8755285b8fd15a2e032769cef3a1/src/eBoshe.mk61",
@@ -573,7 +573,7 @@
       "length": 98
     },
     {
-      "stem": "logic/vosem-ferzey-tarasov",
+      "stem": "logic/vosem-ferzey-tarasov-modern",
       "hex": "0D4B09400DB0605E044C6C01104C08BC6B01104B6C4D6D0111575659564DDCDD115742316C6D11115E22004BDC0111BC5E226C01114C51446B01115E166C08115E1050",
       "sha256": "e2a830ddeb5d34b0e40d0004fcc5ae1b3e6814f563253c1c6a8f252f2eba6540",
       "source_url": "https://github.com/sergev/mk-61/blob/296d766ea0861d19f7b85b624b38757307c17288/programs/queens.pmk",
@@ -607,7 +607,7 @@
   ],
   "deduplicated": {
     "logic/bulls-and-cows-2": "logic/byki-i-korovy",
-    "educational/memory-training-1m": "educational/trenirovka-pamyati",
+    "educational/memory-training-1m": "educational/trenirovka-pamyati-modern",
     "strategy/tank-battle-math-variant": "strategy/tankovaya-bataliya-matematicheskiy-boy",
     "strategy/tank-battle-realistic-variant": "strategy/tankovaya-bataliya-realnyy-boy"
   },
