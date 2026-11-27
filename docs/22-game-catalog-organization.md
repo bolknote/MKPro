@@ -83,7 +83,8 @@ Every entry receives exactly one primary section:
 `uncategorized/` may be used only as a temporary migration staging directory.
 It must be empty before the migration is considered complete.
 
-Program and description filenames remain stable inside a section:
+Programs and descriptions share a basename, including the edition suffix
+listed in the [catalog naming guide](../games/README.md#суффиксы-имён-файлов).
 
 ```text
 games/

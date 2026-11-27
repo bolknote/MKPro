@@ -32,10 +32,10 @@ std::string trim_ascii(std::string value) {
 
 std::filesystem::path fixture_root() {
   const std::filesystem::path current = std::filesystem::current_path();
-  if (std::filesystem::exists(current / "games" / "logic" / "zagaday-tsifru-hs-on.txt"))
+  if (std::filesystem::exists(current / "games" / "logic" / "zagaday-tsifru-hs-on-modern.txt"))
     return current;
   if (std::filesystem::exists(current.parent_path() / "games" / "logic" /
-                              "zagaday-tsifru-hs-on.txt"))
+                              "zagaday-tsifru-hs-on-modern.txt"))
     return current.parent_path();
   throw std::runtime_error("cannot locate Zagaday Tsifru fixtures from " + current.string());
 }
@@ -354,7 +354,7 @@ program IndependentPackedThreshold {
 void emulator_zagaday_tsifru_corrected_revision_preserves_history_and_ui() {
   const std::filesystem::path root = fixture_root();
   const std::vector<int> listing =
-      parse_final_listing(root / "games" / "logic" / "zagaday-tsifru-hs-on.txt");
+      parse_final_listing(root / "games" / "logic" / "zagaday-tsifru-hs-on-modern.txt");
 
   require(listing.at(0) == 0x52 && listing.at(1) == 0x00 && listing.at(2) == 0x4c,
           "corrected listing should start with V/O, 0, X->Rc");

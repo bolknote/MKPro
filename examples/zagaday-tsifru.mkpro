@@ -2,7 +2,7 @@
 // "МК61 / МК52 / МК85" on 2026-07-14.
 //
 // Semantic counterpart of Sergey Anvarov's corrected 105-cell handwritten
-// revision in games/logic/zagaday-tsifru-hs-on.txt. Seven previous octal digits
+// revision in games/logic/zagaday-tsifru-hs-on-modern.txt. Seven previous octal digits
 // form 21 binary inputs. Three binary threshold neurons predict bits 4, 2, and 1.
 
 program ZagadayTsifru {

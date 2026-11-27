@@ -109,7 +109,7 @@ function near(actual, expected, relative = 0.000002) {
 }
 
 function testNewGames() {
-  const guess = 'logic/ugaday-chislo-woodstock';
+  const guess = 'logic/ugaday-chislo-woodstock-modern';
   for (const angle of ['rad', 'deg', 'grad']) {
     const c = prepare(guess, { angle });
     for (let game = 0; game < 2; game++) {
@@ -128,7 +128,7 @@ function testNewGames() {
       assert.equal(input(c, secret), 0, 'a zero answer does not silently start a new game');
     }
   }
-  const stem = 'logic/igra-bashe-eboshe';
+  const stem = 'logic/igra-bashe-eboshe-modern';
   const p = programs.get(stem);
   const original = [...Buffer.from(p.original_hex, 'hex')];
   for (let i = 0; i < original.length; i++) if (original[i] !== p.codes[i]) {
@@ -208,7 +208,7 @@ function testIsland() {
 }
 
 function testParity() {
-  for (const stem of ['logic/odd-even-1', 'logic/chet-nechet-3', 'logic/odd-even-who-can-outsmart-who']) {
+  for (const stem of ['logic/odd-even-1', 'logic/chet-nechet-3-modern', 'logic/odd-even-who-can-outsmart-who']) {
     for (const win of [true, false]) {
       const c = prepare(stem); assert.equal(begin(c), 0);
       let score = 0;
@@ -265,7 +265,7 @@ function testArithmetic() {
 }
 
 function testMemory() {
-  for (const stem of ['educational/memory-training', 'educational/trenirovka-pamyati']) {
+  for (const stem of ['educational/memory-training', 'educational/trenirovka-pamyati-modern']) {
     const c = prepare(stem); assert.equal(begin(c), 0);
     let score = 0, previous = null;
     for (let attempt = 0; attempt < 20; attempt++) {
@@ -289,7 +289,7 @@ function testMemory() {
 
 function testFox() {
   for (const n of [2, 3, 4]) for (const poli of n === 2 ? [false] : [false, true]) {
-    const stem = n === 2 ? 'logic/okhota-na-lis-lordbss' : `logic/okhota-na-lis-${n}-${poli ? 'poli' : 'hramov'}`;
+    const stem = n === 2 ? 'logic/okhota-na-lis-lordbss' : `logic/okhota-na-lis-${n}-${poli ? 'poli' : 'hramov'}-modern`;
     const c = prepare(stem); assert.equal(begin(c), 0);
     const registers = n === 4 ? [...'89abcde0'] : [...'6789abcd'];
     const board = registers.map(r => Math.round(Math.sqrt(reg(c, r)) * 10))
@@ -321,7 +321,7 @@ function testFox() {
 
 function testLanding() {
   for (const n of [1,2]) {
-    const c = prepare(`simulation/posadka-na-lunu-${n}`);
+    const c = prepare(n === 1 ? 'simulation/posadka-na-lunu-1' : 'simulation/posadka-na-lunu-2-modern');
     assert.equal(begin(c), 0); assert.equal(resume(c), 1000);
     let h = 1000, v = 150, fuel = 500, oxygen = 25;
     for (const proposal of [0, 0, 100, 100, 100, 999, ...(n === 2 ? [-10] : [0])]) {
@@ -342,7 +342,7 @@ function testLanding() {
     }
     assert.ok(landed);
   }
-  const c = prepare('simulation/posadka-na-lunu-2'); begin(c);
+  const c = prepare('simulation/posadka-na-lunu-2-modern'); begin(c);
   keyboard(c, '1.2 хПa 0 хПb'); assert.equal(resume(c), 1.2);
   input(c, 3); near(input(c, 3), 1.1111111);
   console.log('Landing OK: analytical height/velocity/fuel model, oxygen, excess and negative thrust, crashes and a soft landing');
@@ -377,7 +377,7 @@ function testTank() {
 
 function testKaufsten() {
   for (const mode of ['heavy', 'light']) {
-    const stem = 'logic/kaufsten-' + mode, c = prepare(stem);
+    const c = prepare(mode === 'light' ? 'logic/kaufsten-light-modern' : 'logic/kaufsten-heavy');
     assert.equal(c.readRegister('d'), '-1,');
     c.press('Cx'); assert.equal(begin(c), 0);
     const price = mode === 'light' ? 10 : 12, initial = mode === 'light' ? 15000 : 20000;
@@ -451,7 +451,7 @@ function testCompatibility() {
 }
 
 function testQueens() {
-  const c = prepare('logic/vosem-ferzey-tarasov'); c.pressSequence(['В/О', 'С/П']);
+  const c = prepare('logic/vosem-ferzey-tarasov-modern'); c.pressSequence(['В/О', 'С/П']);
   assert.equal(stop(c, 30000), 0);
   const solution = [...'12345678'].map(r => reg(c, r));
   assert.deepEqual(solution, [8,4,1,3,6,2,7,5]);
@@ -466,7 +466,7 @@ function testQueens() {
 }
 
 function testFlight() {
-  const stem = 'simulation/uchebnyy-polyot-modernized';
+  const stem = 'simulation/uchebnyy-polyot-modern';
   const c = prepare(stem); c.pressSequence(['В/О', 'С/П']);
   let distance = 0, height = 0;
   for (const [mode, clock, angle] of [[11,3,30], [12,5,30], [10,7,0]]) {

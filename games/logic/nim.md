@@ -14,4 +14,4 @@
 
 This listing is kept as a separate source variant because its opcode sequence does not match the existing local listing by exact hash or by seven-command page set.
 
-Nearest existing listing during import audit: `games/nim-s-odnoy-kuchey.txt` (61% similarity, edit distance 41).
+Nearest existing listing during import audit: `games/logic/nim-s-odnoy-kuchey-modern.txt` (61% similarity, edit distance 41).

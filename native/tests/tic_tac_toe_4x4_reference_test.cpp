@@ -210,10 +210,10 @@ std::string read_text(const std::filesystem::path& path) {
 
 std::filesystem::path fixture_root() {
   const std::filesystem::path current = std::filesystem::current_path();
-  if (std::filesystem::exists(current / "games" / "logic" / "tic-tac-toe-4x4.txt"))
+  if (std::filesystem::exists(current / "games" / "logic" / "tic-tac-toe-4x4-modern.txt"))
     return current;
   if (std::filesystem::exists(current.parent_path() / "games" / "logic" /
-                              "tic-tac-toe-4x4.txt"))
+                              "tic-tac-toe-4x4-modern.txt"))
     return current.parent_path();
   throw std::runtime_error("cannot locate the MK-Pro fixture root from " + current.string());
 }
@@ -398,7 +398,7 @@ void enter_manual_probe_pair(emulator::MK61& calc, const ManualProbeLayout& layo
 void tic_tac_toe_4x4_reference_transcript_matches_original_listing() {
   const std::filesystem::path root = fixture_root();
   const std::vector<int> reference =
-      parse_reference_listing(root / "games" / "logic" / "tic-tac-toe-4x4.txt");
+      parse_reference_listing(root / "games" / "logic" / "tic-tac-toe-4x4-modern.txt");
 
   emulator::MK61 calc({.extended = true, .angle_mode = "deg"});
   const emulator::ProgramLoadResult loaded = calc.load_program(reference);
@@ -457,7 +457,7 @@ void tic_tac_toe_4x4_reference_transcript_matches_original_listing() {
 void tic_tac_toe_4x4_reference_ui_normalizes_coordinates() {
   const std::filesystem::path root = fixture_root();
   const std::vector<int> reference =
-      parse_reference_listing(root / "games" / "logic" / "tic-tac-toe-4x4.txt");
+      parse_reference_listing(root / "games" / "logic" / "tic-tac-toe-4x4-modern.txt");
 
   const UiObservation one_one = play_reference_first_move(reference, "1", "1");
   for (const std::string& alias : {std::string("5"), std::string("9"), std::string("1.9")}) {
@@ -665,7 +665,7 @@ void tic_tac_toe_4x4_source_manual_ui_contract_is_explicit() {
   require(guard_start != std::string::npos && guard_end != std::string::npos,
           "input phase must retain its occupied-cell guard");
   const std::string update_and_guard = text.substr(mask_assignment, guard_end - mask_assignment);
-  const auto original_listing = parse_reference_listing(fixture_root() / "games/logic/tic-tac-toe-4x4.txt");
+  const auto original_listing = parse_reference_listing(fixture_root() / "games/logic/tic-tac-toe-4x4-modern.txt");
   std::vector<int> original_update(original_listing.begin() + 39, original_listing.begin() + 52);
   original_update.push_back(0x50);
   struct Query { std::string x; std::string y; std::string occupied; int expected; };
@@ -820,7 +820,7 @@ emulator::MK61 compile_response_contract(const std::string& source,
 
 void tic_tac_toe_4x4_source_responses_match_original_listing() {
   const auto root = fixture_root();
-  const auto reference = parse_reference_listing(root / "games/logic/tic-tac-toe-4x4.txt");
+  const auto reference = parse_reference_listing(root / "games/logic/tic-tac-toe-4x4-modern.txt");
   const auto source = read_text(root / "examples/pending-optimizer/tic-tac-toe-4x4.mkpro");
 
   const std::array<std::array<std::string, 4>, 2> positions = {{
@@ -900,7 +900,7 @@ void tic_tac_toe_4x4_source_responses_match_original_listing() {
 
 void tic_tac_toe_4x4_source_scores_match_original_listing() {
   const auto root = fixture_root();
-  const auto reference = parse_reference_listing(root / "games/logic/tic-tac-toe-4x4.txt");
+  const auto reference = parse_reference_listing(root / "games/logic/tic-tac-toe-4x4-modern.txt");
   const auto source = read_text(root / "examples/pending-optimizer/tic-tac-toe-4x4.mkpro");
   const std::array<std::array<std::string, 4>, 3> positions = {{
       {"44444.4", "44444.4", "44444.4", "44444.4"},
@@ -972,7 +972,7 @@ void tic_tac_toe_4x4_source_scores_match_original_listing() {
 
 void tic_tac_toe_4x4_source_moves_match_original_listing() {
   const auto root = fixture_root();
-  const auto reference = parse_reference_listing(root / "games/logic/tic-tac-toe-4x4.txt");
+  const auto reference = parse_reference_listing(root / "games/logic/tic-tac-toe-4x4-modern.txt");
   const auto source = read_text(root / "examples/pending-optimizer/tic-tac-toe-4x4.mkpro");
   struct Position {
     std::array<std::string, 4> banks;

@@ -6,7 +6,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { MK61, parseProgramText } = require('./mk61.cjs');
 
-const game = path.resolve(__dirname, '../../games/simulation/podvodnaya-lodka-lazarev');
+const game = path.resolve(__dirname, '../../games/simulation/podvodnaya-lodka-lazarev-recon');
 const parsed = parseProgramText(fs.readFileSync(`${game}.txt`, 'utf8'));
 const description = fs.readFileSync(`${game}.md`, 'utf8');
 const preparation = description.split('## Подготовка\n')[1]?.split('## Экран\n')[0];

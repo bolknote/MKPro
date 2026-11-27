@@ -106,7 +106,7 @@ The high-level Lazarev submarine port uses `preview(frame(...))` for its live
 indicator and `random(min, max, seed)` for explicit generator input. Its separate
 setup program takes 46 cells. The 246-cell main program is not loadable on a
 standard MK-61 yet; the original 105-cell listing and Russian game instructions
-remain in `games/simulation/podvodnaya-lodka-lazarev.*`.
+remain in `games/simulation/podvodnaya-lodka-lazarev-recon.*`.
 
 The earlier 125-cell 4x4 and 133-cell Nekromant results are invalidated by
 correctness fixes: logical over-window operands must not be decoded from
