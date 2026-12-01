@@ -146,14 +146,24 @@ void run() {
       require(repeated != again.end() && cells(lower_ir_to_machine(repeated->ops)) == cells(after),
               "decoder selection must be deterministic");
     }
+    const auto taken = fixture(carrier, false, false, true);
+    const auto taken_choices = candidates(taken);
+    const auto taken_choice = std::find_if(taken_choices.begin(), taken_choices.end(), decoded_exit);
+    require(taken_choice != taken_choices.end(), "a taken predicate admits a numerical sign decoder");
+    const auto shorter = lower_ir_to_machine(taken_choice->ops);
+    require(cells(shorter) < cells(taken) && build_post_layout_control_flow(shorter).proved,
+            "taken-edge decoding must pay for its entire placed body");
+    for (const auto* input : {"0", "-2", "7", "12345678"})
+      require(observe(taken, input, carrier) == observe(shorter, input, carrier),
+              "taken arithmetic must preserve ROM registers, prompt and decimal continuation");
     for (const auto& unsupported : {
-        fixture(carrier, false, true), fixture(carrier, false, false, true),
+        fixture(carrier, false, true), fixture(carrier, true, false, true),
         fixture(carrier, false, false, false, true),
         fixture(carrier, false, false, false, false, true),
         fixture(carrier, true, false, false, false, false, true)}) {
       const auto choices = candidates(unsupported);
       require(std::none_of(choices.begin(), choices.end(), decoded_exit),
-              "unknown rows, taken shadows, memory aliases, resumes and open exponent entry reject");
+              "unknown rows, observable taken last-X, aliases, resumes and open exponent entry reject");
     }
   }
 }

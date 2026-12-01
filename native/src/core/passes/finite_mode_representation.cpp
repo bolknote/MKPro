@@ -5,6 +5,7 @@
 #include "mkpro/core/constant_synthesis.hpp"
 #include "mkpro/core/multirole_word_synthesis.hpp"
 #include "mkpro/core/raw_bcd_word.hpp"
+#include "mkpro/core/raw_bcd_unary_selector.hpp"
 #include "mkpro/core/passes/semantic_region_folding.hpp"
 #include "mkpro/core/passes/liveness_analysis.hpp"
 #include "mkpro/core/indirect_addressing.hpp"
@@ -3192,7 +3193,9 @@ std::map<std::size_t, ExitRecovery> finite_exit_recoveries(
       predicate_ends.insert(machine[macro.end - 1U]);
   }
   std::map<std::size_t, std::set<int>> rows;
-  std::set<std::size_t> rejected, literal_rejected;
+  // Arithmetic reads the live X on either predicate edge. Entry-editing
+  // instructions (VP and /-/) additionally depend on the taken-edge shadow.
+  std::set<std::size_t> rejected, edit_rejected, literal_rejected;
   for (std::size_t state = 0; state < graph.rows.size(); ++state)
     if (graph.rows[state] < 0 || !graph.entry_lift[state])
       literal_rejected.insert(graph.flow.execution_states[state].item_index);
@@ -3253,11 +3256,14 @@ std::map<std::size_t, ExitRecovery> finite_exit_recoveries(
       rows[item].insert(graph.rows[state]);
     for (const auto& edge : graph.flow.execution_edges[state]) {
       const auto next = graph.flow.execution_states[edge.target_state].item_index;
-      // VP after a taken branch can edit a stale mantissa. An extra store
-      // is not a universal repair for that entry context either.
+      const auto kind = edge.kind;
       if (!predicate_ends.contains(item) ||
-          edge.kind != PostLayoutExecutionEdgeKind::Fallthrough)
+          (kind != PostLayoutExecutionEdgeKind::Fallthrough &&
+           kind != PostLayoutExecutionEdgeKind::DirectTarget &&
+           kind != PostLayoutExecutionEdgeKind::IndirectTarget))
         rejected.insert(next);
+      if (kind != PostLayoutExecutionEdgeKind::Fallthrough)
+        edit_rejected.insert(next);
     }
   }
   std::map<std::size_t, ExitRecovery> result;
@@ -3267,7 +3273,8 @@ std::map<std::size_t, ExitRecovery> finite_exit_recoveries(
       continue;
     if (!rejected.contains(machine[i])) {
       const auto& admitted = rows.at(machine[i]);
-      if (auto code = exponent_exit_decoder(plan, admitted)) {
+      const bool closed_fallthrough = !edit_rejected.contains(machine[i]);
+      if (auto code = closed_fallthrough ? exponent_exit_decoder(plan, admitted) : std::nullopt) {
         // Removing the recovery store also removes the entry closer. Without
         // an original store here a following digit would extend the exponent,
         // not start a fresh mantissa. This is not numeric-value equivalence.
@@ -3283,6 +3290,7 @@ std::map<std::size_t, ExitRecovery> finite_exit_recoveries(
         // A finite truth table certifies only the decoded value. The product
         // proof below separately checks every changed stack/X1/X2 continuation.
         for (const int code : {0x0b, 0x32, 0x34, 0x35}) {
+          if (code == 0x0b && !closed_fallthrough) continue;
           const bool exact = std::all_of(admitted.begin(), admitted.end(), [&](int row) {
             const auto at = static_cast<std::size_t>(row);
             const auto value = exact_projection(code, plan.finite_encoding.at(at), std::nullopt);
@@ -3292,7 +3300,7 @@ std::map<std::size_t, ExitRecovery> finite_exit_recoveries(
             observations->emplace_back(i, ExitRecovery{ExitRecoveryKind::UnaryObservation, {code}});
             // Restore the physical carrier too. Unlike value-only decoding,
             // this closes its relation before later ordinary consumers. The
-            // same exact-row/fallthrough requirement applies; the relational
+            // same exact-row and entry requirements apply; the relational
             // proof still owns last-X, X2, deep stack and all future reads.
             if (!(ops[i].kind == IrKind::Store && ops[i].opcode == 0x40 + plan.reg) &&
                 needs_carrier(machine[i]))
@@ -3463,6 +3471,7 @@ static bool normalized_power10_product_input(
 }
 
 static constexpr std::string_view kPhaseSelectorCopy = "finite-phase-selector-copy:";
+static constexpr std::string_view kPhaseTangentCopy = "finite-phase-tangent-copy:";
 
 struct PhaseSelectorCopy {
   std::size_t transition = 0;
@@ -3499,11 +3508,11 @@ static bool stable_selector_target_orbit(std::string word, int selector, int tar
 
 static bool phase_selector_is_address_only(
     const std::vector<MachineItem>& items, const AuthoritativePostLayoutControlFlow& flow,
-    int selector, int address) {
+    int selector, int address, const std::set<std::size_t>* certified_raw = nullptr) {
   bool referenced = false;
   for (std::size_t at = 0; at < items.size(); ++at) {
     const auto& item = items[at];
-    if (item.raw) return false;
+    if (item.raw && !(certified_raw && certified_raw->contains(at))) return false;
     if (item.kind != MachineItemKind::Op) continue;
     const int family = item.opcode & 0xf0;
     if (item.opcode == 0x60 + selector ||
@@ -3524,6 +3533,16 @@ static bool phase_selector_is_address_only(
   return referenced;
 }
 
+// Both the formal counter on first use and the write-back orbit matter.
+// The tangent is applied to a copy; do not normalize the coefficient itself.
+static bool tangent_copy_reaches(const std::string& seed, int selector, int address,
+                                 AddressSpaceModel model) {
+  const auto value = evaluate_raw_bcd_unary_indirect_selector(mk61_trig::AngleMode::Deg,
+      mk61_trig::Function::Tg, seed, register_name_for_index(selector), model);
+  return value && value->actual_flow_target == address &&
+      stable_selector_target_orbit(value->raw_result, selector, address, model);
+}
+
 static std::vector<PhaseSelectorCopy> discover_phase_selector_copies(
     const std::vector<IrOp>& ops, const std::vector<std::size_t>& machine,
     const AuthoritativePostLayoutControlFlow& flow, int carrier,
@@ -3534,7 +3553,7 @@ static std::vector<PhaseSelectorCopy> discover_phase_selector_copies(
   // The publication check requires its marker.
   if (std::any_of(code.begin(), code.end(), [](const auto& item) {
         return std::any_of(item.roles.begin(), item.roles.end(), [](const auto& role) {
-          return role.starts_with(kPhaseSelectorCopy);
+          return role.starts_with(kPhaseSelectorCopy) || role.starts_with(kPhaseTangentCopy);
         });
       }))
     return copies;
@@ -3574,7 +3593,8 @@ static bool closed_raw_numeric_layout_domain(
     const std::vector<MachineItem>& items, const std::vector<PreloadReport>& delivered,
     const std::vector<PreloadReport>& original_environment, int carrier,
     FeatureProfile profile, const PostLayoutControlFlowOptions& options,
-    std::string* failure = nullptr) {
+    std::string* failure = nullptr, bool fixed_degree_mode = false,
+    std::set<std::size_t>* certified_raw = nullptr) {
   const auto reject = [&](std::string reason) {
     if (failure) *failure=std::move(reason);
     return false;
@@ -3635,6 +3655,13 @@ static bool closed_raw_numeric_layout_domain(
         !code[at+2U].procedure_boundary) {
       covered[at+1U] = true; covered[at+2U] = true;
       if (plain(at+3U,0x32)) covered[at+3U] = true;
+      if (fixed_degree_mode && plain(at+3U, 0x1e)) {
+        const auto& roles = code[at+2U].meta.roles;
+        if (std::none_of(roles.begin(), roles.end(), [](const auto& role) {
+              return role.starts_with(kPhaseTangentCopy) && role.size() > kPhaseTangentCopy.size();
+            })) return reject("unowned tangent of a raw carrier");
+        covered[at+3U] = true;
+      }
     } else if (plain(at+1U,0x32)) {
       covered[at+1U] = true;
     } else if (plain(at+1U,0x12) && normalized_power10_product_input(code,flow,machine,at)) {
@@ -3644,6 +3671,7 @@ static bool closed_raw_numeric_layout_domain(
   for (std::size_t at = 0; at < code.size(); ++at) {
     const auto& op = code[at];
     if (op.meta.raw && !covered[at]) return reject("foreign raw opcode");
+    if (certified_raw && op.meta.raw) certified_raw->insert(machine[at]);
     if (covered[at]) continue;
     const auto effects = register_effects(op);
     if (effects.may_define_any_register || effects.must_defs.contains(name) ||
@@ -3842,8 +3870,16 @@ static std::vector<Plan> discover_preloaded_inline_carriers(
               std::all_of(encoding.words.begin(),encoding.words.end(),[&](const auto& word){
                 const auto law=evaluate_raw_right_decimal_scale(word);
                 return law && law->exponent==exponent;
-              }))
+              })) {
             alternatives.push_back({encoding.words,true});
+            if (options.fixed_degree_mode) for (const auto& copy : copies) {
+              if (std::all_of(encoding.words.begin(), encoding.words.end(), [&](const auto& seed) {
+                    return tangent_copy_reaches(seed, copy.selector, copy.target,
+                                                flow.address_space_model);
+                  }))
+                alternatives.push_back({encoding.words, true, &copy});
+            }
+          }
       }
     }
     for(const auto& encoding:alternatives){
@@ -3948,7 +3984,8 @@ static std::vector<Plan> discover_preloaded_inline_carriers(
           transition.end += 2U;
           transition.copied_selector_store = encoding.copy->store;
           transition.copied_selector_target = encoding.copy->label;
-          plan.saved_cells += 2;
+          if (encoding.raw) transition.post_store_projection = {0x1e};
+          plan.saved_cells += encoding.raw ? 1 : 2;
         }
         plan.macros.emplace(read,std::move(transition));
       }
@@ -4062,29 +4099,6 @@ static std::vector<DeferredFiniteModeRepresentation> finite_mode_candidates_impl
       formal_frame_ir.insert(found->second);
     }
   }
-  // Use the complete graph before conditional pruning. Intersect all exact
-  // caller contexts: one invocation cannot authorize a different invocation.
-  std::map<std::size_t, RegisterValueSet> overwritten_before_manual;
-  if (std::any_of(items.begin(), items.end(), [](const auto& item) {
-        return item.manual_interaction.has_value();
-      })) {
-    const auto deaths = prove_post_layout_register_deadness(ops, flow, kMaximumProofStates);
-    if (deaths.proved)
-      for (std::size_t state = 0; state < flow.execution_states.size(); ++state) {
-        const auto at = flow.execution_states[state].item_index;
-        if (!items[at].manual_interaction)
-          continue;
-        const auto& values = deaths.before_state[state];
-        const auto [found, fresh] = overwritten_before_manual.emplace(at, values);
-        if (!fresh) {
-          RegisterValueSet common;
-          std::set_intersection(found->second.begin(), found->second.end(),
-                                values.begin(), values.end(),
-                                std::inserter(common, common.end()));
-          found->second = std::move(common);
-        }
-      }
-  }
   // This product is a conditional data-proof view, never the relocation CFG.
   // Physical positions may select callbacks only when all assumed bindings
   // are already closed. Otherwise use the separately proved encoded origins;
@@ -4106,6 +4120,30 @@ static std::vector<DeferredFiniteModeRepresentation> finite_mode_candidates_impl
       flow.execution_states.push_back(original[state]);
     flow.execution_successors = selector_graph.successors;
     flow.execution_edges = selector_graph.execution_edges;
+  }
+  // Query deaths on the same proved callback contexts used by the data
+  // product. The union CFG can invent a read in a callback whose selector
+  // was never installed. Intersect all remaining invocations at each prompt;
+  // if selector refinement failed the graph here is still the full CFG.
+  std::map<std::size_t, RegisterValueSet> overwritten_before_manual;
+  if (std::any_of(items.begin(), items.end(), [](const auto& item) {
+        return item.manual_interaction.has_value();
+      })) {
+    const auto deaths = prove_post_layout_register_deadness(ops, flow, kMaximumProofStates);
+    if (deaths.proved)
+      for (std::size_t state = 0; state < flow.execution_states.size(); ++state) {
+        const auto at = flow.execution_states[state].item_index;
+        if (!items[at].manual_interaction) continue;
+        const auto& values = deaths.before_state[state];
+        const auto [found, fresh] = overwritten_before_manual.emplace(at, values);
+        if (!fresh) {
+          RegisterValueSet common;
+          std::set_intersection(found->second.begin(), found->second.end(),
+                                values.begin(), values.end(),
+                                std::inserter(common, common.end()));
+          found->second = std::move(common);
+        }
+      }
   }
   const auto automatic_entry_lift = candidate_options.precise_entry_facts
       ? analyze_post_layout_automatic_entry_lift_with_indirect_store_facts(items, flow, kMaximumProofStates)
@@ -4204,13 +4242,11 @@ static std::vector<DeferredFiniteModeRepresentation> finite_mode_candidates_impl
   // A decoder with one more local cell can release a separate charge or
   // compose with a different placement. Give the best such proof one slot
   // without changing the older local frontier or spending its capacity.
-  const bool has_selector_copy = std::any_of(
-      proved_plans.begin(), proved_plans.end(), carries_selector_copy);
   std::size_t ordinary_candidates = 0;
-  bool kept_selector_copy = false;
+  std::array<bool, 2> kept_selector_copy{};
   for (const auto& plan : proved_plans) {
     const bool selector_copy = carries_selector_copy(plan);
-    if (selector_copy ? kept_selector_copy
+    if (selector_copy ? kept_selector_copy[plan.raw_coefficient ? 1U : 0U]
                       : ordinary_candidates >= candidate_options.maximum_candidates)
       continue;
     std::vector<IrOp> rewritten;
@@ -4298,7 +4334,8 @@ static std::vector<DeferredFiniteModeRepresentation> finite_mode_candidates_impl
         if (macro.transition) {
           if (macro.copied_selector_store) {
             auto store = ops[i + 2U];
-            store.meta.roles.push_back(std::string(kPhaseSelectorCopy) +
+            store.meta.roles.push_back(std::string(plan.raw_coefficient ?
+                kPhaseTangentCopy : kPhaseSelectorCopy) +
                 macro.copied_selector_target);
             rewritten.push_back(std::move(store));
           } else {
@@ -4482,9 +4519,13 @@ static std::vector<DeferredFiniteModeRepresentation> finite_mode_candidates_impl
     if (selector_copy) {
       alternatives.back().transformation.optimizations.push_back({
           "phase-coefficient-selector-copy",
-          "Synthesized one ordinary signed phase word: its fractional part supplies the "
-          "coefficient, and its copy charges the stable address-only selector. Reproved "
-          "the repeated writeback orbit, exact continuation and final target identity."});
+          plan.raw_coefficient
+              ? "The signed phase word supplies the right-hand decimal scale. DEG tangent of "
+                "its copy charges the address-only selector for both signs; checked the stored "
+                "word, repeated writeback, continuation and final target independently."
+              : "Synthesized one ordinary signed phase word: its fractional part supplies the "
+                "coefficient, and its copy charges the stable address-only selector. Reproved "
+                "the repeated writeback orbit, exact continuation and final target identity."});
     }
     if (plan.raw_coefficient && plan.preload_replacement && plan.flow_reads.empty() &&
         plan.preloads.empty() && candidate_options.runtime_preloads) {
@@ -4496,9 +4537,11 @@ static std::vector<DeferredFiniteModeRepresentation> finite_mode_candidates_impl
           {.preloads={*owner}}, {.preloads={plan.preload_replacement->before}})) {
         *owner = plan.preload_replacement->after;
         const auto profile = effective_optimizer_feature_profile(context.options);
-        const auto verify = [environment, carrier=plan.reg, profile, options](
+        const auto verify = [environment, carrier=plan.reg, profile, options,
+                             degrees=candidate_options.fixed_degree_mode](
             const auto& current, const auto& preloads) {
-          return closed_raw_numeric_layout_domain(current,preloads,environment,carrier,profile,options);
+          return closed_raw_numeric_layout_domain(current,preloads,environment,carrier,profile,options,
+                                                  nullptr, degrees);
         };
         if (verify(lower_ir_to_machine(alternatives.back().transformation.ops), environment)) {
           alternatives.back().numeric_layout_certificate =
@@ -4511,7 +4554,7 @@ static std::vector<DeferredFiniteModeRepresentation> finite_mode_candidates_impl
         } else if (std::getenv("MKPRO_NATIVE_TRACE_JOINT_COMPOSITION")) {
           std::string failure;
           closed_raw_numeric_layout_domain(lower_ir_to_machine(alternatives.back().transformation.ops),
-              environment,environment,plan.reg,profile,options,&failure);
+              environment,environment,plan.reg,profile,options,&failure,candidate_options.fixed_degree_mode);
           std::cerr<<"[joint-composition] numeric-domain R"<<register_name_for_index(plan.reg)
                    <<" rejected: "<<failure<<'\n';
         }
@@ -4537,7 +4580,7 @@ static std::vector<DeferredFiniteModeRepresentation> finite_mode_candidates_impl
           "Decoded " + std::to_string(observation_recoveries) +
               " finite predicate exits in X only. The carrier remains encoded until its "
               "independent overwrite or non-observation proof; no store or physical-register "
-              "equality is invented. Certified every finite row, exact true-fallthrough "
+              "equality is invented. Certified every finite row, predicate edge "
               "context and stack/X1/X2 continuation; retained the complete historical "
               "restoration search as an independent incumbent."});
     const auto literal_recoveries = std::count_if(
@@ -4580,20 +4623,18 @@ static std::vector<DeferredFiniteModeRepresentation> finite_mode_candidates_impl
           "encoded command origins, not speculative physical addresses; retained every "
           "unchanged destination equation for independent final layout and return proof."});
     if (selector_copy)
-      kept_selector_copy = true;
+      kept_selector_copy[plan.raw_coefficient ? 1U : 0U] = true;
     else
       ++ordinary_candidates;
-    if (ordinary_candidates >= candidate_options.maximum_candidates &&
-        (!has_selector_copy || kept_selector_copy))
-      break;
   }
   return alternatives;
 }
 
 std::optional<std::string> phase_selector_copy_rejection(
     const std::vector<MachineItem>& items, const std::vector<PreloadReport>& preloads,
-    AddressSpaceModel model, bool required) {
+    AddressSpaceModel model, bool required, bool fixed_degree_mode) {
   std::map<std::size_t, std::string> copies;
+  std::set<std::size_t> tangent_sites;
   std::map<std::string, int> labels;
   std::set<std::string> duplicate_labels;
   int address = 0;
@@ -4605,8 +4646,12 @@ std::optional<std::string> phase_selector_copy_rejection(
       ++address;
     }
     for (const auto& role : item.roles) {
-      if (!role.starts_with(kPhaseSelectorCopy)) continue;
-      if (!copies.emplace(i, role.substr(kPhaseSelectorCopy.size())).second)
+      const auto derived = role.starts_with(kPhaseTangentCopy);
+      if (!derived && !role.starts_with(kPhaseSelectorCopy)) continue;
+      if (derived && !fixed_degree_mode) return "phase tangent requires fixed DEG mode";
+      if (derived) tangent_sites.insert(i);
+      if (!copies.emplace(i, role.substr(derived ? kPhaseTangentCopy.size() :
+                                                  kPhaseSelectorCopy.size())).second)
         return "ambiguous finite phase selector copy";
     }
   }
@@ -4620,6 +4665,15 @@ std::optional<std::string> phase_selector_copy_rejection(
   const auto cfg = shared_post_layout_control_flow(items, control);
   if (!cfg->proved || !prove_post_layout_input_boundaries(items, *cfg).proved)
     return "phase selector copy has no complete input and control-flow proof";
+  std::set<std::size_t> certified_raw;
+  for (const auto site : tangent_sites) {
+    if (items[site].kind != MachineItemKind::Op || items[site].opcode < 0x47 ||
+        items[site].opcode > 0x4e ||
+        !closed_raw_numeric_layout_domain(items, preloads, preloads, items[site].opcode - 0x40,
+            model == AddressSpaceModel::Standard ? FeatureProfile::Standard : FeatureProfile::Mk61SMiniExpanded,
+            control, nullptr, fixed_degree_mode, &certified_raw))
+      return "phase tangent has no closed raw arithmetic domain";
+  }
   const auto preceding = [&](std::size_t i) -> std::optional<std::size_t> {
     while (i != 0) {
       --i;
@@ -4629,7 +4683,7 @@ std::optional<std::string> phase_selector_copy_rejection(
   };
   const auto plain = [&](std::size_t i, int opcode) {
     return items[i].kind == MachineItemKind::Op && items[i].opcode == opcode &&
-        !items[i].raw && !items[i].manual_interaction;
+        (!items[i].raw || certified_raw.contains(i)) && !items[i].manual_interaction;
   };
   std::map<std::size_t, std::size_t> required_predecessors;
   std::map<std::size_t, std::size_t> required_successors;
@@ -4643,11 +4697,21 @@ std::optional<std::string> phase_selector_copy_rejection(
     const int carrier = items[site].opcode - 0x40;
     auto store = site + 1U;
     while (store < items.size() && items[store].kind == MachineItemKind::Label) ++store;
+    const bool tangent = tangent_sites.contains(site);
+    std::size_t producer = site;
+    if (tangent) {
+      if (store == items.size() || !plain(store, 0x1e))
+        return "missing degree tangent of the encoded phase";
+      producer = store++;
+      required_successors.emplace(site, producer);
+      required_predecessors.emplace(producer, site);
+      while (store < items.size() && items[store].kind == MachineItemKind::Label) ++store;
+    }
     if (store == items.size() || items[store].opcode < 0x47 || items[store].opcode > 0x4e ||
         !plain(store, items[store].opcode) || items[store].opcode == items[site].opcode)
       return "phase selector copy no longer feeds its address-only store";
     const int selector = items[store].opcode - 0x40;
-    if (!phase_selector_is_address_only(items, *cfg, selector, target->second))
+    if (!phase_selector_is_address_only(items, *cfg, selector, target->second, &certified_raw))
       return "phase selector copy has an observed data word or lost its target";
     auto seed = carrier_seeds.find(carrier);
     if (seed == carrier_seeds.end()) {
@@ -4656,19 +4720,25 @@ std::optional<std::string> phase_selector_copy_rejection(
         return preload.register_name == name;
       });
       if (word == preloads.end() || word->counts_against_program || word->setup_expression ||
-          word->setup_target_name || word->setup_expression_text || !encode_decimal(word->value) ||
+          word->setup_target_name || word->setup_expression_text ||
+          (tangent ? !decode_raw_single_hex_word(word->value).has_value() : !encode_decimal(word->value)) ||
           std::any_of(word + 1, preloads.end(), [&](const auto& other) {
             return other.register_name == name;
           }))
         return "phase selector copy has no unique literal Main initializer";
       seed = carrier_seeds.emplace(carrier, word->value).first;
     }
-    const auto negative = exact_projection(0x0b, seed->second, std::nullopt);
-    if (!negative ||
-        !stable_selector_target_orbit(seed->second, selector, target->second, model) ||
-        !stable_selector_target_orbit(*negative, selector, target->second, model))
+    const auto negative = tangent
+        ? std::optional<std::string>{seed->second.starts_with('-') ?
+              seed->second.substr(1) : "-" + seed->second}
+        : exact_projection(0x0b, seed->second, std::nullopt);
+    const auto reaches = [&](const std::string& value) {
+      return tangent ? tangent_copy_reaches(value, selector, target->second, model)
+                     : stable_selector_target_orbit(value, selector, target->second, model);
+    };
+    if (!negative || !reaches(seed->second) || !reaches(*negative))
       return "phase selector copy no longer decodes to its placed destination";
-    required_successors.emplace(site, store);
+    required_successors.emplace(producer, store);
   }
   // Recheck that every definition, not just the marked copy, belongs to the
   // same two-value orbit. No opcode may observe or mutate this word indirectly.
@@ -4715,7 +4785,7 @@ std::optional<std::string> phase_selector_copy_rejection(
         return "side entry bypasses a phase transition";
     }
   }
-  if (reached.size() != copies.size()) return "unreachable finite phase selector copy";
+  if (reached.size() != required_successors.size()) return "unreachable finite phase selector copy";
   return std::nullopt;
 }
 

@@ -90,11 +90,12 @@ auto candidates(const Fixture& f) {
   CompileOptions options; options.analysis = true; options.defer_return_suffix_until_callee_hole = true;
   return preloaded_finite_state_layout_transactions({f.items, f.preloads, {}}, options);
 }
-std::vector<std::string> observe(const LayoutSearchArtifact& artifact, int carrier, bool interactive) {
+std::vector<std::string> observe(const LayoutSearchArtifact& artifact, int carrier, bool interactive,
+                                 bool fixed_degrees = false) {
   const auto resolved = resolve_machine_items(artifact.items);
   require(resolved.diagnostics.empty(), "fixture must resolve");
   std::vector<int> code; for (const auto& step : resolved.steps) code.push_back(step.opcode);
-  emulator::MK61 calc;
+  emulator::MK61 calc({.angle_mode = fixed_degrees ? "deg" : "rad"});
   require(calc.command_limit() == 105 && calc.load_program(code).diagnostics.empty(), "fixture must fit stock ROM");
   for (const auto& preload : artifact.preloads) calc.set_register(preload.register_name, preload.value);
   calc.set_register("X", "17"); calc.set_register("Y", "23"); calc.set_register("Z", "31");
@@ -162,12 +163,18 @@ void negatives() {
       "IR-only clients cannot silently replace an owned initialization");
 }
 
-void phase_coefficient_and_selector_share_one_word() {
+void phase_coefficient_and_selector_share_one_word(bool tangent = false) {
   MachineEmitter e;
+  const int destination = tangent ? 29 : 12;
+  const auto tangent_site = [](const MachineItem& item) {
+    return std::any_of(item.roles.begin(), item.roles.end(), [](const auto& role) {
+      return role.starts_with("finite-phase-tangent-copy:");
+    });
+  };
   e.emit_jump(0x51, "jump", "main");
   // The helper precedes the changing region. Its two-digit ordinal is
   // chosen by the fixture geometry, not supplied to the numeric solver.
-  for (int i = 0; i < 10; ++i) e.emit_op(0x54);
+  for (int i = 2; i < destination; ++i) e.emit_op(0x54);
   e.emit_label("leaf");
   e.emit_number("1");
   e.emit_op(0x4e);
@@ -176,10 +183,10 @@ void phase_coefficient_and_selector_share_one_word() {
   e.emit_op(0x68);
   e.emit_op(0x0b);
   e.emit_op(0x48);
-  e.emit_op(0x01);
+  e.emit_op(destination / 10);
   e.items.back().roles.push_back(make_late_bound_decimal_selector_role(
       LateBoundDecimalSelectorPart::High, "leaf"));
-  e.emit_op(0x02);
+  e.emit_op(destination % 10);
   e.items.back().roles.push_back(make_late_bound_decimal_selector_role(
       LateBoundDecimalSelectorPart::Low, "leaf"));
   e.emit_label("selector_store");
@@ -219,9 +226,12 @@ void phase_coefficient_and_selector_share_one_word() {
       auto variants = passes::deferred_finite_mode_representation_candidates(
           raise_machine_to_ir(items), {options}, {.maximum_candidates = 12,
             .allow_target_relayout = true, .runtime_preloads = &words,
-            .preserve_compiler_selector_charges = true, .encode_preloaded_state = true});
-      std::erase_if(variants, [](const auto& variant) {
-        return std::none_of(variant.transformation.optimizations.begin(),
+            .preserve_compiler_selector_charges = true, .encode_preloaded_state = true,
+            .fixed_degree_mode = tangent});
+      std::erase_if(variants, [&](const auto& variant) {
+        const auto image = lower_ir_to_machine(variant.transformation.ops);
+        return std::any_of(image.begin(), image.end(), tangent_site) != tangent ||
+            std::none_of(variant.transformation.optimizations.begin(),
             variant.transformation.optimizations.end(), [](const auto& report) {
               return report.name == "phase-coefficient-selector-copy";
             });
@@ -230,31 +240,58 @@ void phase_coefficient_and_selector_share_one_word() {
     };
     const auto proved = candidates(e.items);
     require(!proved.empty(), "finite phase must synthesize and copy a combined coefficient/address");
-    const auto placed = preloaded_finite_state_layout_transactions({e.items, words, {}}, options);
-    require(std::any_of(placed.begin(), placed.end(), [](const auto& candidate) {
-      return std::any_of(candidate.node.optimizations.begin(), candidate.node.optimizations.end(),
+    const auto placed = preloaded_finite_state_layout_transactions({e.items, words, {}}, options, tangent);
+    require(std::any_of(placed.begin(), placed.end(), [&](const auto& candidate) {
+      return std::any_of(candidate.node.items.begin(), candidate.node.items.end(), tangent_site) == tangent &&
+          std::any_of(candidate.node.optimizations.begin(), candidate.node.optimizations.end(),
           [](const auto& report) { return report.name == "phase-coefficient-selector-copy"; });
     }), "a locally dearer shared word must retain an independent production layout slot");
     const auto& plan = proved.front();
-    require(plan.required_target_addresses.at("leaf") == 12 &&
+    require(plan.required_target_addresses.at("leaf") == destination &&
                 plan.preload_replacements.size() == 1,
             "the encoded selector must constrain the displaced command identity");
     LayoutSearchArtifact after{lower_ir_to_machine(plan.transformation.ops), words, {}};
     after.preloads[2] = plan.preload_replacements.front().after;
-    require(cells(after.items) + 11 == cells(e.items),
-            "save the two charge digits and three cells at each signed product");
+    require(cells(after.items) + (tangent ? 13 : 11) == cells(e.items),
+            "charge the actual opcode count for address generation and all three products");
     require(!passes::phase_selector_copy_rejection(after.items, after.preloads,
-                AddressSpaceModel::Standard, true),
+                AddressSpaceModel::Standard, true, tangent),
             "publication must reprove both signs and repeated indirect calls");
-    require(observe({e.items, words, {}}, 8, false) == observe(after, 8, false),
+    require(observe({e.items, words, {}}, 8, false, tangent) == observe(after, 8, false, tangent),
             "the ROM must preserve products, calls and observable state over all transitions");
+    if (tangent) {
+      require(passes::phase_selector_copy_rejection(after.items, after.preloads,
+                  AddressSpaceModel::Standard, true).has_value(), "DEG must be contractual");
+      auto changed = after;
+      const auto site = std::find_if(changed.items.begin(), changed.items.end(), tangent_site);
+      require(site != changed.items.end() && site + 1 != changed.items.end() &&
+                  (site + 1)->opcode == 0x1e, "typed phase must feed the real tangent opcode");
+      (site + 1)->opcode = 0x1d;
+      require(passes::phase_selector_copy_rejection(changed.items, changed.preloads,
+                  AddressSpaceModel::Standard, true, true).has_value(), "changed decoder must reject");
+      auto wrong_seed = after.preloads;
+      wrong_seed[2].value = "DE-2";
+      wrong_seed[2].lowered_data_value = wrong_seed[2].value;
+      require(passes::phase_selector_copy_rejection(after.items, wrong_seed,
+                  AddressSpaceModel::Standard, true, true).has_value(),
+              "the same decimal scale with a different callback address is not interchangeable");
+      auto foreign = after.items;
+      foreign[0].raw = true;
+      require(passes::phase_selector_copy_rejection(foreign, after.preloads,
+                  AddressSpaceModel::Standard, true, true).has_value(),
+              "a finite raw orbit does not make arbitrary raw instructions eligible");
+      const auto unpinned = preloaded_finite_state_layout_transactions({e.items, words, {}}, options);
+      require(std::none_of(unpinned.begin(), unpinned.end(), [&](const auto& candidate) {
+            return std::any_of(candidate.node.items.begin(), candidate.node.items.end(), tangent_site);
+          }), "the production search must not generate a DEG charge without the source contract");
+    }
     auto shifted = after;
     const auto label = std::find_if(shifted.items.begin(), shifted.items.end(), [](const auto& item) {
       return item.kind == MachineItemKind::Label && item.name == "leaf";
     });
     shifted.items.insert(label, MachineItem::op(0x54, "displaced destination"));
     require(passes::phase_selector_copy_rejection(shifted.items, shifted.preloads,
-                AddressSpaceModel::Standard, true).has_value(),
+                AddressSpaceModel::Standard, true, tangent).has_value(),
             "a stale copied selector may not survive target motion");
     auto observed = e.items;
     observed.insert(observed.end() - 1, MachineItem::op(0x6a, "address observed as data"));
@@ -326,6 +363,15 @@ void raw_coefficient_alternatives(){
 }
 
 void compiler_contract() {
+  for (const bool fixed : {false, true}) {
+    const std::string mode = fixed ? "expected_mode_only" : "expected_mode";
+    const auto source = "program AngleContract {\n  state {\n    " + mode +
+        "(\"deg\")\n    n: packed = 2\n  }\n  halt(n)\n}\n";
+    const auto compiled = compile_source(source, {});
+    require(compiled.implemented && compiled.expected_mode == "deg" &&
+                compiled.runtime_angle_fixed == fixed,
+            "a setup check must not authorize run-time angle-dependent dispatch");
+  }
   const std::string source = R"MKPRO(
 program AlternatingProducts {
   state {
@@ -396,6 +442,7 @@ int main() {
       }
     raw_coefficient_alternatives();
     phase_coefficient_and_selector_share_one_word();
+    phase_coefficient_and_selector_share_one_word(true);
     negatives(); compiler_contract();
     std::cout << "preloaded finite state compiler/ROM contracts passed\n";
     return 0;

@@ -21,13 +21,13 @@ namespace mkpro::core::passes {
 // Opaque max boundaries require restoration instead of an ordering assumption:
 // a singleton finite integer may be rematerialized at a proved fresh-entry
 // boundary, with its code cost and all changed stack/X1/X2 slots accounted for.
-// At a proved true predicate exit, the decoded X may be restored independently
-// of the carrier. Exponent adjustment preserves last-X; exact unary decoders
-// must prove their changed last-X/X2 unobserved. The encoded carrier relation
-// may also end at an exact unary/store recovery on a true predicate exit:
+// At a proved predicate exit, the decoded X may be restored independently
+// of the carrier. VP and sign editing require a true fallthrough. Arithmetic
+// sign/integer/fraction decoders can read live X on either edge, but must
+// prove their changed last-X/X2 unobserved. The encoded carrier relation
+// may also end at an exact unary/store recovery on an admitted predicate edge:
 // subsequent opaque arithmetic receives the original register value. Raw
 // coefficient epochs still require their separate, closed observation proof.
-// stays live until an independently proved overwrite or private exit.
 // Other unsupported or unprojected observations fail closed. Calls retain their exact
 // return contexts; aliases, external entries and hidden stack state are proof
 // obligations, not assumptions based on source names.
@@ -69,6 +69,9 @@ struct FiniteModeCandidateOptions {
   // explicit address equation while allowing data-proved canonical bodies.
   // Legacy clients keep the stronger whole-frame freeze above.
   bool relocate_canonical_formal_frames = false;
+  // Supplied only by an owner of a whole-program expected_mode_only("deg")
+  // contract. A DEG emulator default or a numeric seed is not a contract.
+  bool fixed_degree_mode = false;
 };
 
 struct FiniteModePreloadReplacement {
@@ -92,7 +95,7 @@ struct DeferredFiniteModeRepresentation {
 // A moved or removed required charge must not silently lose its fixed target.
 std::optional<std::string> phase_selector_copy_rejection(
     const std::vector<MachineItem>& items, const std::vector<PreloadReport>& preloads,
-    AddressSpaceModel model, bool required = false);
+    AddressSpaceModel model, bool required = false, bool fixed_degree_mode = false);
 
 // The relational data/stack proof is complete, but placement is deliberately
 // NOT performed. This type is not an executable artifact. Only a joint-search

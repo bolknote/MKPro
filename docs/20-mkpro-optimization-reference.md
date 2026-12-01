@@ -5595,6 +5595,24 @@ or unsupported edge. Cx/Enter remain value-only certificates, not automatic lift
 The shared closer table additionally records `K sign`; 25 ROM entry-prefix/sign
 cases pin its next-digit lift, visible stack, last-X and decimal-entry shadow.
 
+### Using a finite phase as both coefficient and callback address
+
+Finite coefficients can also supply a callback address. With
+`expected_mode_only("deg")`, the compiler may replace a two-digit selector charge after a phase
+toggle with one `F tg`. The stored signed word remains the right operand of
+multiplication; only its copy is used as an address. Both signs must produce
+the requested entry on the first *and subsequent* indirect calls. Final
+placement rechecks the label, selector ownership, raw-word operations, callback
+edges and the angle contract. A different word with the same decimal scale
+does not necessarily reach the same address. Without a DEG contract only the
+angle-independent alternatives compete.
+
+At finite predicate exits, arithmetic sign, integer and fractional extraction
+read the live X on either edge. Entry-editing operations such as `VP` and
+`/-/` still require a fallthrough proof. A numeric match does not establish
+equality of last-X or the entry shadow. Private-register death at an input
+boundary is checked across all selected callback contexts.
+
 ## Context-exact external-entry facts
 
 External entry is identified by command identity, encoded PC and the complete

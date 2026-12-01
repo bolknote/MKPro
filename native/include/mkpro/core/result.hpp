@@ -613,6 +613,8 @@ struct CompileResult {
   std::vector<CandidateReport> rejected_candidates;
   std::optional<SetupProgramReport> setup_program;
   std::optional<std::string> expected_mode;
+  // A setup check alone does not constrain the angle switch after startup.
+  bool runtime_angle_fixed = false;
   std::vector<RegisterShare> coalesce_shares;
   std::vector<LogicalRegisterAssignment> logical_register_assignments;
   std::string hex;

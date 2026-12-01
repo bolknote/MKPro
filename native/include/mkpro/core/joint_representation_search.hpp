@@ -59,7 +59,8 @@ contextual_copy_transport_layout_transactions(const LayoutSearchArtifact& artifa
 // obligations atomically. Existing initializer ownership must match exactly.
 std::vector<ProvedSearchTransition<LayoutSearchArtifact>>
 preloaded_finite_state_layout_transactions(const LayoutSearchArtifact& artifact,
-                                         const CompileOptions& options);
+                                         const CompileOptions& options,
+                                         bool fixed_degree_mode = false);
 
 // Reusable proof-valid edges; the compiler's existing complete-artifact
 // finalizer, not a local cell delta, decides whether to publish a candidate.

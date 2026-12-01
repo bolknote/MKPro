@@ -3906,7 +3906,8 @@ zero_underflow_conditional_return_layout_transactions(
 
 std::vector<ProvedSearchTransition<LayoutSearchArtifact>>
 preloaded_finite_state_layout_transactions(const LayoutSearchArtifact& artifact,
-                                         const CompileOptions& options) {
+                                         const CompileOptions& options,
+                                         bool fixed_degree_mode) {
   // No return-context construction for artifacts without a delivered toggle.
   bool demand = false;
   for (std::size_t at = 2; at < artifact.items.size() && !demand; ++at) {
@@ -3937,7 +3938,8 @@ preloaded_finite_state_layout_transactions(const LayoutSearchArtifact& artifact,
                .runtime_preloads = &artifact.preloads,
                .preserve_compiler_selector_charges = true,
                .encode_preloaded_state = true, .precise_entry_facts = true,
-               .preserve_formal_execution_frames = true,.relocate_canonical_formal_frames = true})) {
+               .preserve_formal_execution_frames = true,.relocate_canonical_formal_frames = true,
+               .fixed_degree_mode = fixed_degree_mode})) {
     if (proposal.preload_replacements.empty()) continue;
     auto child = apply(artifact, std::move(proposal.transformation));
     if (!child) continue;
@@ -3967,7 +3969,7 @@ preloaded_finite_state_layout_transactions(const LayoutSearchArtifact& artifact,
     if (closed && std::any_of(closed->optimizations.begin(), closed->optimizations.end(),
             [](const auto& report) { return report.name == "phase-coefficient-selector-copy"; }) &&
         passes::phase_selector_copy_rejection(closed->items, closed->preloads,
-            control.address_space_model, true))
+            control.address_space_model, true, fixed_degree_mode))
       continue;
     if (closed && build_post_layout_control_flow(closed->items, control).proved)
       result.push_back({std::move(*closed), "preloaded-finite-state-layout", true});

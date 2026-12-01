@@ -57200,6 +57200,7 @@ CompileResult compile_source_once(std::string source, const CompileOptions& requ
   if (ast.v2->expected_mode.has_value())
     expected_mode = ast.v2->expected_mode->mode;
   result.expected_mode = expected_mode;
+  result.runtime_angle_fixed = ast.v2->expected_mode && ast.v2->expected_mode->only;
   const std::optional<std::string> setup_program_expected_mode =
       options.output == OutputFormat::Mk61s ? std::nullopt : expected_mode;
   if ((setup_program_expected_mode.has_value() || !setup_program_preloads.empty()) &&
@@ -58029,7 +58030,8 @@ std::optional<std::string> optimizer_static_gate_rejection_reason(
   if (std::any_of(result.optimizations.begin(), result.optimizations.end(),
           [](const auto& report) { return report.name == "phase-coefficient-selector-copy"; })) {
     if (const auto reason = core::passes::phase_selector_copy_rejection(
-            result.items, result.preloads, address_space_model_for_options(candidate_options), true))
+            result.items, result.preloads, address_space_model_for_options(candidate_options), true,
+            result.runtime_angle_fixed && result.expected_mode == "deg"))
       return reason;
   }
   if (const auto reason = core::shared_helper_dual_mode_closure_rejection_reason(
@@ -75680,7 +75682,8 @@ apply_contextual_copy_layout_to_selected_result(
   auto edges = core::contextual_copy_layout_transactions(
       {selected.items, selected.preloads, {}}, options);
   auto finite = core::preloaded_finite_state_layout_transactions(
-      {selected.items, selected.preloads, {}}, options);
+      {selected.items, selected.preloads, {}}, options,
+      selected.runtime_angle_fixed && selected.expected_mode == "deg");
   edges.insert(edges.end(), std::make_move_iterator(finite.begin()),
                std::make_move_iterator(finite.end()));
   auto transported = core::contextual_copy_transport_layout_transactions(
