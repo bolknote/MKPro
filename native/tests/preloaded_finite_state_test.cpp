@@ -168,7 +168,7 @@ void phase_coefficient_and_selector_share_one_word(bool tangent = false) {
   const int destination = tangent ? 29 : 12;
   const auto tangent_site = [](const MachineItem& item) {
     return std::any_of(item.roles.begin(), item.roles.end(), [](const auto& role) {
-      return role.starts_with("finite-phase-tangent-copy:");
+      return role.starts_with("finite-phase-tangent-copy:") || role.starts_with("finite-relocated-phase-tangent-copy:");
     });
   };
   e.emit_jump(0x51, "jump", "main");
@@ -260,6 +260,56 @@ void phase_coefficient_and_selector_share_one_word(bool tangent = false) {
     require(observe({e.items, words, {}}, 8, false, tangent) == observe(after, 8, false, tangent),
             "the ROM must preserve products, calls and observable state over all transitions");
     if (tangent) {
+      // Start the leaf at 30, which no signed raw word of this scale
+      // addresses. The closed one-cell island before it can move elsewhere.
+      auto displaced = e.items;
+      auto leaf = std::find_if(displaced.begin(), displaced.end(), [](const auto& item) {
+        return item.kind == MachineItemKind::Label && item.name == "leaf";
+      });
+      *(leaf - 1) = MachineItem::op(0x52, "closed prefix");
+      displaced.insert(leaf, {MachineItem::label("independent_island"),
+                              MachineItem::op(0x52, "independent return")});
+      const auto rebound = rebind_late_bound_decimal_selectors(displaced);
+      require(rebound.diagnostics.empty(), "the original marked digits must charge the displaced leaf");
+      displaced = rebound.items;
+      const auto moved = [](const auto& image) {
+        return std::any_of(image.begin(), image.end(), [](const auto& item) {
+          return std::any_of(item.roles.begin(), item.roles.end(),
+              [](const auto& role) { return role.starts_with("finite-relocated-phase-tangent-copy:"); });
+        });
+      };
+      const auto placed_elsewhere = preloaded_finite_state_layout_transactions(
+          {displaced, words, {}}, options, true);
+      const auto moved_leaf = std::find_if(placed_elsewhere.begin(), placed_elsewhere.end(),
+          [&](const auto& candidate) { return moved(candidate.node.items); });
+      require(moved_leaf != placed_elsewhere.end(), "select the handler address together with the phase word");
+      require(cells(moved_leaf->node.items) < cells(displaced) &&
+          !passes::phase_selector_copy_rejection(moved_leaf->node.items, moved_leaf->node.preloads,
+              AddressSpaceModel::Standard, true, true) &&
+          observe({displaced, words, {}}, 8, false, true) == observe(moved_leaf->node, 8, false, true),
+          "the shorter placed program must preserve both phase and callback behavior on stock ROM");
+      auto changed_charge = moved_leaf->node;
+      const auto pair = std::adjacent_find(changed_charge.items.begin(), changed_charge.items.end(),
+          [](const auto& a, const auto& b) { return a.opcode == 0x67 && b.opcode == 0x67; });
+      require(pair != changed_charge.items.end(), "fixture must retain the independent recalls");
+      *(pair + 1) = MachineItem::op(0x4a, "stale selector definition");
+      require(passes::phase_selector_copy_rejection(changed_charge.items, changed_charge.preloads,
+                  AddressSpaceModel::Standard, true, true).has_value(),
+              "unchanged addresses alone cannot certify a new selector writer after placement");
+      // A call before the first certified write can still use the old preload.
+      auto bypass = displaced;
+      const auto main = std::find_if(bypass.begin(), bypass.end(), [](const auto& item) {
+        return item.kind == MachineItemKind::Label && item.name == "main";
+      });
+      auto early = MachineItem::op(0xaa, "external preload call");
+      early.indirect_flow_targets = std::vector<IrTarget>{std::string("leaf")};
+      bypass.insert(main + 1, early);
+      auto precharged = words;
+      precharged.push_back({.register_name = "a", .value = "30"});
+      const auto unsafe = preloaded_finite_state_layout_transactions({bypass, precharged, {}}, options, true);
+      require(std::none_of(unsafe.begin(), unsafe.end(), [&](const auto& candidate) {
+                return moved(candidate.node.items);
+              }), "a surviving old selector definition must pin the leaf");
       require(passes::phase_selector_copy_rejection(after.items, after.preloads,
                   AddressSpaceModel::Standard, true).has_value(), "DEG must be contractual");
       auto changed = after;
@@ -297,6 +347,49 @@ void phase_coefficient_and_selector_share_one_word(bool tangent = false) {
     observed.insert(observed.end() - 1, MachineItem::op(0x6a, "address observed as data"));
     require(candidates(observed).empty(),
             "a data read must block replacement of the original selector word");
+  }
+}
+
+void copied_phase_product() {
+  const auto image = [](bool alternate_writer) {
+    MachineEmitter e;
+    e.emit_label("again");
+    e.emit_op(0x68); e.emit_op(0x0b); e.emit_op(0x48); e.emit_op(0x43);
+    if (alternate_writer) {
+      e.emit_op(0x62); // No R2 initializer: either path must be safe.
+      e.emit_jump(0x5e, "conditional copy overwrite", "products");
+      e.emit_op(0x69); e.emit_op(0x43);
+      e.emit_label("products");
+    }
+    for (int i = 0; i < 3; ++i) {
+      e.emit_number(std::to_string(i + 1)); e.emit_op(0x15); e.emit_op(0x63);
+      e.emit_number("10"); e.emit_op(0x13); e.emit_op(0x12); e.emit_op(0x44 + i);
+    }
+    e.emit_jump(0x5d, "three transitions", "again");
+    for (int i = 0; i < 5; ++i) e.emit_op(0x67);
+    e.emit_op(0x22); e.emit_stop(StopDisposition::Terminal);
+    return e.items;
+  };
+  CompileOptions options;
+  options.analysis = true;
+  const auto routed = [](const auto& candidate) {
+    return std::any_of(candidate.node.optimizations.begin(), candidate.node.optimizations.end(),
+        [](const auto& report) { return report.name == "finite-copy-recall-forwarding"; });
+  };
+  for (const std::string phase : {"1", "-1"}) {
+    const std::vector<PreloadReport> words{{.register_name = "0", .value = "3"},
+        {.register_name = "7", .value = "2"}, {.register_name = "8", .value = phase},
+        {.register_name = "9", .value = "17"}};
+    const LayoutSearchArtifact before{image(false), words, {}};
+    const auto variants = preloaded_finite_state_layout_transactions(before, options);
+    const auto after = std::find_if(variants.begin(), variants.end(), routed);
+    require(after != variants.end() && cells(after->node.items) < cells(before.items),
+        "a projected copy must expose a cheaper coefficient encoding after placement");
+    require(observe(before, 8, false) == observe(after->node, 8, false),
+        "forwarding through a phase must preserve the observable copy, products and stack on ROM");
+    const auto ambiguous = preloaded_finite_state_layout_transactions({image(true), words, {}}, options);
+    require(std::none_of(ambiguous.begin(), ambiguous.end(), routed),
+        "one path overwriting the copied register must block the redirection");
   }
 }
 
@@ -443,6 +536,7 @@ int main() {
     raw_coefficient_alternatives();
     phase_coefficient_and_selector_share_one_word();
     phase_coefficient_and_selector_share_one_word(true);
+    copied_phase_product();
     negatives(); compiler_contract();
     std::cout << "preloaded finite state compiler/ROM contracts passed\n";
     return 0;

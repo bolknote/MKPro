@@ -380,6 +380,7 @@ struct Plan {
   std::string encoding_summary;
   std::set<std::size_t> flow_reads;
   std::map<std::string, int> fixed_targets;
+  std::optional<std::pair<int, std::string>> moved_phase_target;
   std::size_t transition_count = 0;
   std::optional<int> coefficient_reg;
   bool raw_coefficient = false;
@@ -3472,6 +3473,7 @@ static bool normalized_power10_product_input(
 
 static constexpr std::string_view kPhaseSelectorCopy = "finite-phase-selector-copy:";
 static constexpr std::string_view kPhaseTangentCopy = "finite-phase-tangent-copy:";
+static constexpr std::string_view kMovedPhaseTarget = "finite-relocated-phase-tangent-copy:";
 
 struct PhaseSelectorCopy {
   std::size_t transition = 0;
@@ -3479,6 +3481,7 @@ struct PhaseSelectorCopy {
   std::string label;
   int target = 0;
   int selector = 0;
+  bool moved = false;
 };
 
 // It is the COPY that is consumed by the indirect instruction. Its first
@@ -3543,6 +3546,82 @@ static bool tangent_copy_reaches(const std::string& seed, int selector, int addr
       stable_selector_target_orbit(value->raw_result, selector, address, model);
 }
 
+// May we change the physical address represented by this particular charge?
+// A target annotation alone is not an ownership proof: the same call can
+// also be reached with an old preload, or through another initializer.
+static bool owns_phase_target(const std::vector<MachineItem>& code,
+    const AuthoritativePostLayoutControlFlow& flow, const std::vector<PreloadReport>& words,
+    std::size_t producer, std::size_t store, int selector, const std::string& label,
+    int old_address, int new_address) {
+  const auto entries = resolve_post_layout_external_entry_contexts(flow);
+  if (!flow.proved || !entries || std::any_of(flow.execution_states.begin(),
+        flow.execution_states.end(), [&](const auto& state) {
+          return code[state.item_index].kind != MachineItemKind::Op;
+        })) return false;
+  std::set<std::size_t> readers;
+  std::set<int> independent;
+  for (const auto& [at, targets] : flow.indirect_flow_targets) {
+    const auto& op = code[at];
+    for (const auto& target : targets) {
+      if (target.address == old_address) {
+        if ((op.opcode & 15) != selector || op.indirect_flow_formal_targets ||
+            !op.indirect_flow_targets ||
+            std::find(op.indirect_flow_targets->begin(), op.indirect_flow_targets->end(),
+                      IrTarget{label}) == op.indirect_flow_targets->end()) return false;
+        readers.insert(at);
+      } else if ((op.opcode & 15) == selector && target.address != new_address) {
+        independent.insert(target.address);
+      }
+    }
+  }
+  if (readers.empty()) return false;
+  std::optional<StableRegisterValueFlow> values;
+  const auto other_word = [&](std::size_t from) {
+    if (independent.empty()) return false;
+    if (!values) values = analyze_stable_register_value_flow(code, words, flow, flow.address_space_model);
+    if (!values->proved || !values->x_after_state[from]) return false;
+    const auto& word = *values->x_after_state[from];
+    const auto dest = evaluate_indirect_address(register_name_for_index(selector), word,
+        IndirectOperationKind::Flow, flow.address_space_model);
+    return dest && dest->actual_flow_target && independent.contains(*dest->actual_flow_target) &&
+        stable_selector_target_orbit(word, selector, *dest->actual_flow_target, flow.address_space_model);
+  };
+  const auto n = flow.execution_states.size();
+  std::vector<bool> unsafe_write(n), incoming(n), reached(n);
+  for (std::size_t from = 0; from < n; ++from) {
+    for (const auto& edge : flow.execution_edges[from]) {
+      const auto to = edge.target_state;
+      const auto at = flow.execution_states[to].item_index;
+      if (code[at].opcode != 0x40 + selector) continue;
+      incoming[to] = true;
+      if (at == store && edge.kind == PostLayoutExecutionEdgeKind::Fallthrough &&
+          flow.execution_states[from].item_index == producer) continue;
+      if (edge.kind == PostLayoutExecutionEdgeKind::Resume || !other_word(from))
+        unsafe_write[to] = true;
+    }
+  }
+  // Follow every path carrying an uncontrolled definition until its next
+  // overwrite. This includes the first invocation and manual entry roots.
+  std::deque<std::size_t> pending;
+  const auto enqueue = [&](std::size_t state) {
+    if (!reached[state]) { reached[state] = true; pending.push_back(state); }
+  };
+  for (std::size_t s = 0; s < n; ++s) {
+    if (entries->external[s]) enqueue(s);
+    if (code[flow.execution_states[s].item_index].opcode == 0x40 + selector &&
+        (entries->external[s] || unsafe_write[s] || !incoming[s]))
+      for (const auto next : flow.execution_successors[s]) enqueue(next);
+  }
+  while (!pending.empty()) {
+    const auto s = pending.front(); pending.pop_front();
+    const auto at = flow.execution_states[s].item_index;
+    if (readers.contains(at)) return false;
+    if (code[at].opcode == 0x40 + selector) continue;
+    for (const auto next : flow.execution_successors[s]) enqueue(next);
+  }
+  return true;
+}
+
 static std::vector<PhaseSelectorCopy> discover_phase_selector_copies(
     const std::vector<IrOp>& ops, const std::vector<std::size_t>& machine,
     const AuthoritativePostLayoutControlFlow& flow, int carrier,
@@ -3553,7 +3632,8 @@ static std::vector<PhaseSelectorCopy> discover_phase_selector_copies(
   // The publication check requires its marker.
   if (std::any_of(code.begin(), code.end(), [](const auto& item) {
         return std::any_of(item.roles.begin(), item.roles.end(), [](const auto& role) {
-          return role.starts_with(kPhaseSelectorCopy) || role.starts_with(kPhaseTangentCopy);
+          return role.starts_with(kPhaseSelectorCopy) || role.starts_with(kPhaseTangentCopy) ||
+              role.starts_with(kMovedPhaseTarget);
         });
       }))
     return copies;
@@ -3658,7 +3738,8 @@ static bool closed_raw_numeric_layout_domain(
       if (fixed_degree_mode && plain(at+3U, 0x1e)) {
         const auto& roles = code[at+2U].meta.roles;
         if (std::none_of(roles.begin(), roles.end(), [](const auto& role) {
-              return role.starts_with(kPhaseTangentCopy) && role.size() > kPhaseTangentCopy.size();
+              return (role.starts_with(kPhaseTangentCopy) && role.size() > kPhaseTangentCopy.size()) ||
+                  (role.starts_with(kMovedPhaseTarget) && role.size() > kMovedPhaseTarget.size());
             })) return reject("unowned tangent of a raw carrier");
         covered[at+3U] = true;
       }
@@ -3812,7 +3893,7 @@ static std::vector<Plan> discover_preloaded_inline_carriers(
     struct Encoding {
       std::vector<std::string> words;
       bool raw = false;
-      const PhaseSelectorCopy* copy = nullptr;
+      std::optional<PhaseSelectorCopy> copy;
     };
     std::vector<Encoding> alternatives{{ordinary_encoding,false}};
     const bool symmetric=ordinary_encoding.size()==2U &&
@@ -3842,7 +3923,7 @@ static std::vector<Plan> discover_preloaded_inline_carriers(
             !stable_selector_target_orbit(*negative_word, copy.selector, copy.target,
                 flow.address_space_model))
           continue;
-        alternatives.push_back({{*negative_word, *packed.value}, false, &copy});
+        alternatives.push_back({{*negative_word, *packed.value}, false, copy});
       }
     }
     const bool compatible_products=!products.empty() && std::all_of(
@@ -3873,15 +3954,36 @@ static std::vector<Plan> discover_preloaded_inline_carriers(
               })) {
             alternatives.push_back({encoding.words,true});
             if (options.fixed_degree_mode) for (const auto& copy : copies) {
-              if (std::all_of(encoding.words.begin(), encoding.words.end(), [&](const auto& seed) {
-                    return tangent_copy_reaches(seed, copy.selector, copy.target,
+              const auto decoded = evaluate_raw_bcd_unary_indirect_selector(mk61_trig::AngleMode::Deg,
+                  mk61_trig::Function::Tg, encoding.words.front(), register_name_for_index(copy.selector),
+                  flow.address_space_model);
+              if (!decoded || !std::all_of(encoding.words.begin(), encoding.words.end(), [&](const auto& seed) {
+                    return tangent_copy_reaches(seed, copy.selector, decoded->actual_flow_target,
                                                 flow.address_space_model);
-                  }))
-                alternatives.push_back({encoding.words, true, &copy});
+                  })) continue;
+              auto bound = copy;
+              if (decoded->actual_flow_target != copy.target) {
+                if (!options.runtime_preloads) continue;
+                const auto code = lower_ir_to_machine(ops);
+                PostLayoutControlFlowOptions full;
+                full.address_space_model = flow.address_space_model;
+                full.empty_return_target = 1;
+                const auto cfg = shared_post_layout_control_flow(code, full);
+                if (!phase_selector_is_address_only(code, *cfg, copy.selector, copy.target) ||
+                    !owns_phase_target(code, *cfg, *options.runtime_preloads, machine[copy.transition + 4U],
+                        machine[copy.store], copy.selector, copy.label, copy.target, decoded->actual_flow_target))
+                  continue;
+                bound.moved = true;
+                bound.target = decoded->actual_flow_target;
+              }
+              alternatives.push_back({encoding.words, true, bound});
             }
           }
       }
     }
+    std::stable_partition(alternatives.begin(), alternatives.end(), [](const auto& encoding) {
+      return !encoding.copy || !encoding.copy->moved;
+    });
     for(const auto& encoding:alternatives){
       auto replacement=*initial;
       const auto initial_row=std::find(values.begin(),values.end(),initial->value);
@@ -3893,6 +3995,8 @@ static std::vector<Plan> discover_preloaded_inline_carriers(
       plan.preload_replacement=FiniteModePreloadReplacement{*initial,replacement};
       plan.transition_count=updates.size();plan.finite_values=values;plan.finite_encoding=encoding.words;
       if (encoding.copy) plan.fixed_targets.emplace(encoding.copy->label, encoding.copy->target);
+      if (encoding.copy && encoding.copy->moved)
+        plan.moved_phase_target.emplace(encoding.copy->selector, encoding.copy->label);
       for(std::size_t row=0;row<values.size();++row){
         if(!plan.encoding_summary.empty())plan.encoding_summary+=", ";
         plan.encoding_summary+=values[row]+" -> "+encoding.words[row];
@@ -4244,9 +4348,17 @@ static std::vector<DeferredFiniteModeRepresentation> finite_mode_candidates_impl
   // without changing the older local frontier or spending its capacity.
   std::size_t ordinary_candidates = 0;
   std::array<bool, 2> kept_selector_copy{};
+  std::set<std::pair<std::string, int>> kept_placements;
   for (const auto& plan : proved_plans) {
     const bool selector_copy = carries_selector_copy(plan);
-    if (selector_copy ? kept_selector_copy[plan.raw_coefficient ? 1U : 0U]
+    std::optional<std::pair<std::string, int>> placement;
+    if (plan.moved_phase_target) {
+      const auto& label = plan.moved_phase_target->second;
+      placement.emplace(label, plan.fixed_targets.at(label));
+    }
+    if (placement ? kept_placements.contains(*placement) ||
+                        kept_placements.size() >= candidate_options.maximum_candidates
+                  : selector_copy ? kept_selector_copy[plan.raw_coefficient ? 1U : 0U]
                       : ordinary_candidates >= candidate_options.maximum_candidates)
       continue;
     std::vector<IrOp> rewritten;
@@ -4334,8 +4446,8 @@ static std::vector<DeferredFiniteModeRepresentation> finite_mode_candidates_impl
         if (macro.transition) {
           if (macro.copied_selector_store) {
             auto store = ops[i + 2U];
-            store.meta.roles.push_back(std::string(plan.raw_coefficient ?
-                kPhaseTangentCopy : kPhaseSelectorCopy) +
+            store.meta.roles.push_back(std::string(plan.moved_phase_target ? kMovedPhaseTarget :
+                plan.raw_coefficient ? kPhaseTangentCopy : kPhaseSelectorCopy) +
                 macro.copied_selector_target);
             rewritten.push_back(std::move(store));
           } else {
@@ -4379,6 +4491,8 @@ static std::vector<DeferredFiniteModeRepresentation> finite_mode_candidates_impl
       if (ops[i].meta.indirect_flow_targets && !plan.flow_reads.contains(machine[i]))
         for (const auto& target : *ops[i].meta.indirect_flow_targets) {
           const auto& label = std::get<std::string>(target);
+          if (plan.moved_phase_target && label == plan.moved_phase_target->second &&
+              flow_read(ops[i], plan.moved_phase_target->first)) continue;
           const auto old = original_positions.find(label);
           if (old == original_positions.end()) {
             compatible = false;
@@ -4622,7 +4736,9 @@ static std::vector<DeferredFiniteModeRepresentation> finite_mode_candidates_impl
           "Proved the finite representation over exact selected callback contexts using "
           "encoded command origins, not speculative physical addresses; retained every "
           "unchanged destination equation for independent final layout and return proof."});
-    if (selector_copy)
+    if (placement)
+      kept_placements.insert(*placement);
+    else if (selector_copy)
       kept_selector_copy[plan.raw_coefficient ? 1U : 0U] = true;
     else
       ++ordinary_candidates;
@@ -4646,11 +4762,12 @@ std::optional<std::string> phase_selector_copy_rejection(
       ++address;
     }
     for (const auto& role : item.roles) {
-      const auto derived = role.starts_with(kPhaseTangentCopy);
+      const auto moved = role.starts_with(kMovedPhaseTarget);
+      const auto derived = moved || role.starts_with(kPhaseTangentCopy);
       if (!derived && !role.starts_with(kPhaseSelectorCopy)) continue;
       if (derived && !fixed_degree_mode) return "phase tangent requires fixed DEG mode";
       if (derived) tangent_sites.insert(i);
-      if (!copies.emplace(i, role.substr(derived ? kPhaseTangentCopy.size() :
+      if (!copies.emplace(i, role.substr(moved ? kMovedPhaseTarget.size() : derived ? kPhaseTangentCopy.size() :
                                                   kPhaseSelectorCopy.size())).second)
         return "ambiguous finite phase selector copy";
     }
@@ -4713,6 +4830,11 @@ std::optional<std::string> phase_selector_copy_rejection(
     const int selector = items[store].opcode - 0x40;
     if (!phase_selector_is_address_only(items, *cfg, selector, target->second, &certified_raw))
       return "phase selector copy has an observed data word or lost its target";
+    if (std::any_of(items[site].roles.begin(), items[site].roles.end(),
+            [](const auto& role) { return role.starts_with(kMovedPhaseTarget); }) &&
+        !owns_phase_target(items, *cfg, preloads, producer, store, selector, label,
+                           target->second, target->second))
+      return "relocated phase target has an independent or uninitialized selector";
     auto seed = carrier_seeds.find(carrier);
     if (seed == carrier_seeds.end()) {
       const auto name = register_name_for_index(carrier);

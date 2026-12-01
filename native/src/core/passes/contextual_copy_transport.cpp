@@ -2558,4 +2558,65 @@ std::vector<ContextualCopyTransportCandidate> contextual_nullable_callback_proje
   return result;
 }
 
+std::vector<PassResult> finite_copy_recall_roots(const std::vector<IrOp>& ops,
+    const PassContext& context, const ContextualCopyTransportOptions& limits) {
+  if (!limits.runtime_preloads) return {};
+  std::map<int, std::set<int>> copies;
+  for (Id i = 3; i < ops.size(); ++i) {
+    const auto& seed = ops[i - 3];
+    const auto& phase = ops[i - 1];
+    const auto& copy = ops[i];
+    if (!direct(seed) || seed.kind != IrKind::Recall || ops[i - 2].kind != IrKind::Plain ||
+        ops[i - 2].opcode != 0x0b || !direct(phase) || phase.kind != IrKind::Store ||
+        seed.register_name != phase.register_name || !direct(copy) || copy.kind != IrKind::Store ||
+        phase.register_name == copy.register_name) continue;
+    if (std::any_of(limits.runtime_preloads->begin(), limits.runtime_preloads->end(),
+        [&](const auto& w) { return w.register_name == phase.register_name; }))
+      copies[phase.opcode - 0x40].insert(copy.opcode - 0x40);
+  }
+  if (copies.empty()) return {};
+  Model model(ops, context, limits);
+  if (!model.valid) return {};
+  const auto eq = prove_context_words(model, *limits.runtime_preloads, limits.maximum_work);
+  if (!eq.proved || eq.exhausted) return {};
+  std::vector<std::optional<Id>> identity(model.items.size());
+  for (Id i = 0; i < identity.size(); ++i) identity[i] = i;
+  std::vector<PassResult> roots;
+  for (const auto& [carrier, aliases] : copies) {
+    std::set<Id> good, bad;
+    for (Id s = 0; s < model.instruction.size(); ++s) {
+      if (eq.unreachable.contains(s)) continue;
+      const auto i = model.instruction[s];
+      const auto& op = ops[i];
+      if (!direct(op) || op.kind != IrKind::Recall || !aliases.contains(op.opcode - 0x60)) continue;
+      // Require identical physical words, not just equal numeric intervals.
+      if (eq.before[s].rows[static_cast<Id>(4 + carrier)] &
+          (std::uint64_t{1} << (4 + op.opcode - 0x60))) good.insert(i);
+      else bad.insert(i);
+    }
+    if (good.empty()) continue;
+    PassResult root{.ops = ops};
+    PostLayoutExecutionRelocationOptions relocation;
+    for (const auto i : good) {
+      if (bad.contains(i)) continue;
+      auto& op = root.ops[i];
+      op.opcode = 0x60 + carrier;
+      op.register_name = std::string(1, "0123456789abcde"[carrier]);
+      op.meta.mnemonic = opcode_by_code(op.opcode).name;
+      relocation.retargeted_direct_recall_items.push_back(model.item[i]);
+    }
+    if (relocation.retargeted_direct_recall_items.empty()) continue;
+    const auto next = lower_ir_to_machine(root.ops);
+    const auto graph = build_post_layout_control_flow(next, model.control);
+    if (!prove_post_layout_execution_relocation(
+            model.items, next, model.original, graph, identity, relocation).proved) continue;
+    root.applied = 1;
+    root.optimizations.push_back({"finite-copy-recall-forwarding",
+        "Forwarded direct recalls to a bit-identical phase home on every live return context; "
+        "retained the original stores and independently checked the full, unmoved instruction graph."});
+    roots.push_back(std::move(root));
+  }
+  return roots;
+}
+
 } // namespace mkpro::core::passes

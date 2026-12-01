@@ -3933,13 +3933,26 @@ preloaded_finite_state_layout_transactions(const LayoutSearchArtifact& artifact,
       effective_optimizer_feature_profile(options));
   control.empty_return_target = 1;
   std::vector<ProvedSearchTransition<LayoutSearchArtifact>> result;
-  for (auto& proposal : passes::deferred_finite_mode_representation_candidates(
-           *ops, context, {.maximum_growth_cells = 4, .maximum_candidates = 4,
+  const passes::FiniteModeCandidateOptions codec{.maximum_growth_cells = 4, .maximum_candidates = 4,
                .runtime_preloads = &artifact.preloads,
                .preserve_compiler_selector_charges = true,
                .encode_preloaded_state = true, .precise_entry_facts = true,
                .preserve_formal_execution_frames = true,.relocate_canonical_formal_frames = true,
-               .fixed_degree_mode = fixed_degree_mode})) {
+               .fixed_degree_mode = fixed_degree_mode};
+  auto proposals = passes::deferred_finite_mode_representation_candidates(*ops, context, codec);
+  const auto origins = constraint_positions(lower_ir_to_machine(*ops));
+  if (origins) {
+    for (const auto& routed : passes::finite_copy_recall_roots(*ops, context,
+             {.control = &control, .encoded_target_origins = &*origins,
+              .runtime_preloads = &artifact.preloads, .preserve_formal_execution_frames = true})) {
+      for (auto& compound : passes::deferred_finite_mode_representation_candidates(routed.ops, context, codec)) {
+        compound.transformation.optimizations.insert(compound.transformation.optimizations.begin(),
+            routed.optimizations.begin(), routed.optimizations.end());
+        proposals.push_back(std::move(compound));
+      }
+    }
+  }
+  for (auto& proposal : proposals) {
     if (proposal.preload_replacements.empty()) continue;
     auto child = apply(artifact, std::move(proposal.transformation));
     if (!child) continue;

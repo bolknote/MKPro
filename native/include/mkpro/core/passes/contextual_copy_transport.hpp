@@ -57,6 +57,11 @@ std::vector<ContextualCopyTransportCandidate> contextual_copy_transport_candidat
 std::vector<ContextualCopyTransportCandidate> contextual_grounded_copy_transport_candidates(
     const std::vector<IrOp>& ops, const PassContext& context,
     const ContextualCopyTransportOptions& limits = {});
+// Size-neutral roots only: route an eligible read of a copied finite phase
+// back to its initializer's home for a subsequent representation search.
+// The ordinary accumulator and all its definitions remain independent.
+std::vector<PassResult> finite_copy_recall_roots(const std::vector<IrOp>& ops,
+    const PassContext& context, const ContextualCopyTransportOptions& limits);
 // Independent per-context alternatives: the destination is dead after the
 // store, X already equals its exact word, or every future use before overwrite
 // is a direct normalizing recall with the same certified canonical result.

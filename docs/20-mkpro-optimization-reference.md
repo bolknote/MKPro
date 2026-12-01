@@ -5607,6 +5607,20 @@ edges and the angle contract. A different word with the same decimal scale
 does not necessarily reach the same address. Without a DEG contract only the
 angle-independent alternatives compete.
 
+The destination need not already occupy the address decoded by the word.
+The compiler can place the handler at that address if every path to a call
+uses the rewritten charge or a proved independent destination. A call that
+can still see an old initializer, a data read of the selector, or a separately
+pinned entry blocks the move. Distinct address equations compete after layout;
+only the size of the bound executable counts.
+
+A coefficient read through a temporary can participate too. If a phase
+transition also writes an accumulator, each direct recall is checked on its
+own: it can use the phase register only when both physical words are identical
+in every reaching context. Later reads of a winning score still use the
+accumulator. This change is size-neutral on its own and competes only together
+with a proved coefficient encoding and its final placement.
+
 At finite predicate exits, arithmetic sign, integer and fractional extraction
 read the live X on either edge. Entry-editing operations such as `VP` and
 `/-/` still require a fallthrough proof. A numeric match does not establish
