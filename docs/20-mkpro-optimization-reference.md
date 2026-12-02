@@ -6879,3 +6879,36 @@ This is inferred from actual instructions, not from an annotation or a numeric
 zero read from an arbitrary machine word. Side entries, raw instructions and
 the opposite branch supply no such evidence. Deferred placements still have
 to rebind every actual target and preserve the return frames.
+
+### Trading a flow register for an exact decimal constant
+
+Three uses of a two-digit literal can save two cells even when every register
+already has a job: expanding one stable indirect call to a direct call costs
+one operand, while recalling the literal saves one cell per use.
+`selector-literal-rental` prices that exchange on the final layout. It keeps
+the original arithmetic, including its rounding, rather than replacing a
+division by a purportedly equivalent exponent shift.
+
+Only a complete, private address family can be retired. A direct or indexed
+data observer, unknown alias, protected setup input, or unproved control
+effect rules the home out. Every pooled use must start a fresh number with
+the same stack lift, and its continuation must reconcile entry mode and X2.
+Source preload provenance stays intact. If a shared helper is opened to make
+the exchange possible, its formal counters and return paths must close again.
+
+### Guarding a selected payload instead of its maximum
+
+A maximum and its associated payload can exchange private registers when the
+empty marker is negative, every accepted payload is positive, and the first
+candidate strictly dominates both initial values. After selection, testing
+the payload distinguishes an empty reduction and leaves the result in X.
+The losing arm must preserve the previous winner. The proof follows every
+setup, branch and return until both old register values and all differing
+stack slots are dead; testing a coordinate by name is not a rule.
+
+The layout search prices this choice together with sign projection, condition
+inversion and allocation of exact literals and stable flow selectors. A
+selector store may move ahead of a conditional only if the other path kills
+it before use. The normalized zero, physical landing, empty return, numeric
+uses of relocated charges and complete final setup are independent obligations.
+Only savings in the resolved listing count.

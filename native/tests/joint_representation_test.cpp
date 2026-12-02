@@ -403,7 +403,7 @@ std::vector<std::string> observe_literal_selector(
   for (const char* name : {"X", "Y", "Z", "T", "X1"})
     observation.push_back(calc.read_register(name));
   for (const char reg : std::string("0123456789abcde"))
-    if (std::string(1, reg) != selector)
+    if (selector.find(reg) == std::string::npos)
       observation.push_back(calc.read_register(std::string(1, reg)));
   calc.press(".");
   observation.push_back(calc.display_text(true));
@@ -415,6 +415,85 @@ bool used_literal_selector_equations(
   return result.incumbent &&
       std::any_of(result.incumbent->optimizations.begin(), result.incumbent->optimizations.end(),
           [](const auto& report) { return report.name == "joint-literal-selector-co-synthesis"; });
+}
+
+void selector_literal_rental_tests() {
+  LayoutSearchArtifact source;
+  auto& ops = source.items;
+  // Kill the setup stack, including its shadow, before any observation.
+  append(ops, {0x61,0x61,0x61,0x61,0x61,0x10,0x40});
+  for (int i = 0; i < 3; ++i) {
+    append(ops, {2,3,0x12,0x61,0x10});
+    ops[ops.size()-5U].roles = {"finalization-cell-origin:" + std::to_string(ops.size()-5U)};
+  }
+  append(ops, {0xac});
+  ops.back().indirect_flow_targets = std::vector<IrTarget>{std::string{"worker"}};
+  append(ops, {0x42,0x50});
+  ops.back().stop_disposition = StopDisposition::Terminal;
+  const auto target = cells(ops);
+  ops.push_back(MachineItem::label("worker")); append(ops, {0x61,0x10,0x52});
+  source.preloads.push_back({.register_name="c", .value=std::to_string(target),
+                             .lowered_data_value="prior-source-owner"});
+  const auto candidates = selector_literal_rental_layout_transactions(source, {});
+  require(!candidates.empty(), "three decimal reloads must pay for one direct call on stock");
+  const auto& after = candidates.front().node;
+  require(cells(after.items) == cells(ops)-2 && after.preloads.size()==1U &&
+          after.preloads.front().value=="23" &&
+          after.preloads.front().lowered_data_value==source.preloads.front().lowered_data_value,
+          "charge all new address cells, reuse the existing setup slot and preserve its provenance");
+  require(observe_literal_selector(source,"c")==observe_literal_selector(after,"c"),
+          "paid selector release preserves the ROM stack, display and non-rented registers");
+  CompileOptions pinned;
+  pinned.preloaded_constant_registers["c"]=source.preloads.front().value;
+  require(selector_literal_rental_layout_transactions(source,pinned).empty(),
+          "an externally reserved address home may not become private literal storage");
+  auto observed=source;
+  observed.items[0].opcode=0x6c;
+  require(selector_literal_rental_layout_transactions(observed,{}).empty(),
+          "even an ordinary read prevents retirement of the old address word");
+  auto alias=source;
+  alias.items.front()=MachineItem::op(0xd7,"indexed read");
+  alias.items.front().indirect_memory_targets=std::vector<int>{12};
+  require(selector_literal_rental_layout_transactions(alias,{}).empty(),
+          "an indexed read through another register still observes the rented word");
+  auto protected_digits=source;
+  for (auto& item : protected_digits.items)
+    if (item.kind==MachineItemKind::Op && item.opcode==3) item.roles={"external-byte-contract"};
+  require(selector_literal_rental_layout_transactions(protected_digits,{}).empty(),
+          "a descriptive cell origin is not permission to erase a semantic role");
+  auto setup=source;
+  setup.preloads.front().setup_target_name="external";
+  require(selector_literal_rental_layout_transactions(setup,{}).empty(),
+          "a setup expression is not an allocator-owned word");
+  CompileOptions unavailable; unavailable.suppress_constant_preloads.insert("23");
+  require(selector_literal_rental_layout_transactions(source,unavailable).empty(),
+          "explicitly suppressed data must not be reintroduced by a selector lease");
+
+  LayoutSearchArtifact mixed;
+  auto& v = mixed.items;
+  append(v,{0x61,0x61,0x61,0x61,0x61,0x10,0x40});
+  for (int i=0; i<2; ++i) append(v,{2,3,0x12,0x61,0x10});
+  const auto indirect = [&](int reg, const char* target_name) {
+    append(v,{0xa0+reg}); v.back().indirect_flow_targets=std::vector<IrTarget>{std::string{target_name}};
+  };
+  for (int i=0; i<3; ++i) indirect(12,"frequent");
+  indirect(11,"other"); indirect(13,"last");
+  append(v,{0x42,0x50}); v.back().stop_disposition=StopDisposition::Terminal;
+  const auto worker = [&](const char* name, const char* reg, int value) {
+    mixed.preloads.push_back({.register_name=reg,.value=std::to_string(cells(v))});
+    v.push_back(MachineItem::label(name)); append(v,{0x61,value,0x10,0x52});
+  };
+  worker("frequent","c",2); worker("other","b",3); worker("last","d",4);
+  const auto joined = selector_literal_rental_layout_transactions(mixed,{});
+  const auto paid = std::find_if(joined.begin(), joined.end(), [&](const auto& edge) {
+    return cells(edge.node.items) < cells(v) && std::any_of(edge.node.preloads.begin(),
+        edge.node.preloads.end(), [](const auto& word){return word.register_name=="c" && word.value=="23";});
+  });
+  // Two literals cannot pay for expanding three calls without joint allocation.
+  require(cells(v)==36 && paid!=joined.end() && cells(paid->node.items)==35,
+          "reassign the remaining stable families before pricing a locally losing release");
+  require(observe_literal_selector(mixed,"bcd")==observe_literal_selector(paid->node,"bcd"),
+          "joint reassignment preserves every non-private register and ROM observation");
 }
 
 void literal_selector_tests() {
@@ -647,6 +726,7 @@ int main() {
     layout_tests();
     deferred_stack_erasure_tests();
     literal_selector_tests();
+    selector_literal_rental_tests();
     representation_and_composition_tests();
     std::cout << "joint representation: compiler, constraints and ROM passed\n";
     return 0;

@@ -481,6 +481,80 @@ void selector_edges_and_weak_stores() {
               proof.x_before.at(second) == OrdinaryNumericRange{3, 20, true},
           "a may-alias store must join the old value and the written value");
 }
+
+void bank_dispatch_without_annotations() {
+  std::vector<MachineItem> items;
+  append(items, {0x6e, 0xec});
+  items.back().indirect_flow_targets = std::vector<IrTarget>{"charge"};
+  items.push_back(MachineItem::label("charge"));
+  append(items, {2, 0, 0x4a, 0x69, 0xb0});
+  items.back().indirect_memory_targets = std::vector<int>{7, 8};
+  append(items, {0xaa});
+  items.back().indirect_flow_targets = std::vector<IrTarget>{"decimal", "opaque"};
+  const auto query = items.size();
+  stop(items, StopDisposition::Terminal);
+  for (int pc = 9; pc < 20; ++pc) append(items, {0x54});
+  items.push_back(MachineItem::label("decimal"));
+  append(items, {0x68, 0x35, 2, 0x10, 0x52});
+  items.push_back(MachineItem::label("opaque"));
+  append(items, {0x6b, 0x52});
+  const auto physical = shared_post_layout_control_flow(items);
+  const auto selected = shared_selector_consistent_execution_graph(
+      items, physical, 20000, SelectorLiteralTransport::ProveStableBranches);
+  const auto flow = shared_post_layout_projected_flow(physical, selected);
+  require(flow && selected->pruned_edges, "a fresh stored literal must select its actual callback");
+  const auto lift = analyze_post_layout_automatic_entry_lift_with_indirect_flow_facts(items, *flow, 100000);
+  require(lift.has_value(), "numeric query needs matching entry facts");
+  const auto probe = [&](const std::vector<PreloadReport>& loads, std::size_t budget) {
+    return prove_post_layout_bank_stack_numeric_values(items, *flow, *lift, {query}, loads,
+        budget, NumericRangeInputPolicy::ValidatedRegisterTransport);
+  };
+  for (const std::string flag : {"0", "1"}) {
+    std::vector<PreloadReport> loads{
+        {.register_name = "0", .value = "9"}, {.register_name = "9", .value = "7.25"},
+        {.register_name = "c", .value = "2"}, {.register_name = "e", .value = flag}};
+    const auto proof = probe(loads, 100000);
+    require(!proof.exhausted && proof.x_before.contains(query) &&
+                proof.x_before.at(query) == OrdinaryNumericRange{2, 3, false},
+            "only the reached callback reads the definitely written decimal bank");
+    emulator::MK61 calc;
+    require(calc.load_program(bytecode(items)).diagnostics.empty(), "bank dispatch fits stock ROM");
+    for (const auto& p : loads) calc.set_register(p.register_name, p.value);
+    calc.press_sequence({"В/О", "С/П"});
+    require(calc.run_until_stable(3000, 8).stopped && numeric(calc.read_register("X")) == 2.25,
+            "both predicate edges preserve fresh entry and select the charged callback");
+    const auto exhausted = probe(loads, 1);
+    require(exhausted.exhausted && exhausted.stack_before_state.empty(), "no partial bank facts");
+    loads.front().value = "8"; // The same instructions now write R7, not R8.
+    require(!probe(loads, 100000).x_before.contains(query),
+            "a known payload written to a different home does not initialize this bank");
+  }
+}
+
+void terminal_zero_observes_previous_x() {
+  std::vector<MachineItem> items;
+  append(items, {0x6a, 0x68, 0x9d});
+  items.back().indirect_flow_targets = std::vector<IrTarget>{"zero"};
+  stop(items, StopDisposition::Terminal);
+  items.push_back(MachineItem::label("zero"));
+  append(items, {0});
+  stop(items, StopDisposition::Terminal);
+  items.back().roles.push_back(kTypedDisplayObservationRole);
+  const auto flow = build_post_layout_control_flow(items);
+  require(flow.proved && !prove_post_layout_stack_entry_equality(items, flow, 4,
+              StackValueEqualityState{{false, true, true, true}, false, true}),
+          "a terminal zero does not erase the previous X from the displayed pair");
+  for (const std::string x : {"-1", "-0.003"}) {
+    emulator::MK61 calc;
+    require(calc.load_program(bytecode(items)).diagnostics.empty(), "terminal-pair fixture fits");
+    calc.set_register("8", x);
+    calc.set_register("d", "4");
+    calc.press_sequence({"В/О", "С/П"});
+    require(calc.run_until_stable(3000, 8).stopped && numeric(calc.read_register("X")) == 0 &&
+                numeric(calc.read_register("Y")) == std::stod(x),
+            "equal signs do not imply equal Y at a terminal zero");
+  }
+}
 } // namespace
 
 int main() {
@@ -492,6 +566,8 @@ int main() {
     scientific_selector_spelling();
     scalar_ordinary_reduction_contracts();
     selector_edges_and_weak_stores();
+    bank_dispatch_without_annotations();
+    terminal_zero_observes_previous_x();
     std::cout << "numeric range transport and ROM contracts passed\n";
     return 0;
   } catch (const std::exception& error) {

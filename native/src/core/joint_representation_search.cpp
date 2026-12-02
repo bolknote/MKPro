@@ -7,6 +7,8 @@
 #include "mkpro/core/detail/layout_jobs.hpp"
 #include "mkpro/core/post_layout_packed_sign.hpp"
 #include "mkpro/core/order_reduction_translation.hpp"
+#include "mkpro/core/reduction_payload_guard.hpp"
+#include "mkpro/core/reduction_payload_schedule.hpp"
 
 #include "mkpro/core/callee_hole_boundary_normalization.hpp"
 #include "mkpro/core/indirect_addressing.hpp"
@@ -714,6 +716,7 @@ struct JointOrderProofKey {
   std::shared_ptr<const AuthoritativePostLayoutControlFlow> flow;
   NumericRangeInputPolicy policy;
   std::size_t first, last;
+  bool banked;
 };
 
 struct JointFrontierKey {
@@ -1155,7 +1158,7 @@ std::vector<ConstrainedRepresentation> pool_addressed_return_targets(
 // entries and matched returns; adding a setup word requires its own Main proof.
 std::vector<ConstrainedRepresentation> pool_allocation_exposed_literals(
     const ConstrainedRepresentation& parent, const passes::PassContext& context,
-    const PostLayoutControlFlowOptions& control) {
+    const PostLayoutControlFlowOptions& control, const PreloadReport* released = nullptr) {
   std::vector<ConstrainedRepresentation> result;
   const auto& items=parent.artifact.items;
   const auto ops=raise_machine_to_ir(items,effective_optimizer_feature_profile(context.options));
@@ -1167,7 +1170,16 @@ std::vector<ConstrainedRepresentation> pool_allocation_exposed_literals(
     used.insert(effect.must_defs.begin(),effect.must_defs.end());
     used.insert(effect.may_defs.begin(),effect.may_defs.end());
   }
-  for(const auto& word:parent.artifact.preloads)used.insert(word.register_name);
+  bool owns_released = false;
+  for(const auto& word:parent.artifact.preloads) {
+    if (released && word.register_name == released->register_name) {
+      if (owns_released || word != *released || !detail::joint_literal_word(word) ||
+          word.setup_source_line || word.transposed_setup_home || !word.setup_input_values.empty() ||
+          word.retunable_natural_fractional_prefix) return result;
+      owns_released = true;
+    } else used.insert(word.register_name);
+  }
+  if (released && !owns_released) return result;
   const auto profile = effective_optimizer_feature_profile(context.options);
   const bool allow_rf = feature_profile_has_rf_register(profile) &&
       feature_profile_has_rf_register(
@@ -1179,6 +1191,7 @@ std::vector<ConstrainedRepresentation> pool_allocation_exposed_literals(
   for(const int r:{7,8,9,10,11,12,13,14,0,1,2,3,4,5,6,15}){
     if(r==15 && !allow_rf)continue;
     const std::string name(1,names[static_cast<std::size_t>(r)]);
+    if (released && released->register_name != name) continue;
     if(!used.contains(name) && !context.options.preloaded_constant_registers.contains(name)){free=r;break;}}
   if(!free)return result;
   const auto flow=build_post_layout_control_flow(items,control);
@@ -1190,6 +1203,8 @@ std::vector<ConstrainedRepresentation> pool_allocation_exposed_literals(
     const auto& x=items[at];
     return x.kind==MachineItemKind::Op && !x.raw && !x.manual_interaction &&
         !x.procedure_boundary && !x.formal_opcode && !x.logical_register_name &&
+        !x.logical_indirect_memory_targets && !x.indirect_flow_formal_targets &&
+        !x.discarded_indirect_recall_value && !x.borrowed_entry_phase_selector &&
         !x.indirect_flow_targets && !x.indirect_memory_targets &&
         x.semantic_call_origins.empty() &&
         std::all_of(x.roles.begin(),x.roles.end(),detail::is_cell_origin_provenance);
@@ -1204,6 +1219,8 @@ std::vector<ConstrainedRepresentation> pool_allocation_exposed_literals(
     for(const auto next:flow.execution_successors[s])predecessors[next].push_back(s);
   }
   struct Site{std::size_t begin,end;};
+  std::set<std::size_t> external_entries;
+  for (const auto& entry : flow.external_entries) external_entries.insert(entry.entry.item_index);
   std::map<std::string,std::vector<Site>> groups;
   for(std::size_t at=0;at<items.size();++at){
     if(!ordinary(at) || items[at].opcode<1 || items[at].opcode>9)continue;
@@ -1211,11 +1228,13 @@ std::vector<ConstrainedRepresentation> pool_allocation_exposed_literals(
     while(end<items.size() && ordinary(end) && items[end].opcode>=0 && items[end].opcode<=9){
       word+=static_cast<char>('0'+items[end].opcode);++end;
     }
-    if(word.size()<(allow_rf?2U:3U) || word.size()>8U || !ordinary(end) || !binary_boundary(items[end].opcode) ||
+    if(word.size()<((allow_rf || released)?2U:3U) || word.size()>8U || !ordinary(end) || !binary_boundary(items[end].opcode) ||
+        context.options.suppress_constant_preloads.contains(word) ||
         !contexts.contains(at) || !bound_ordinary_decimal(word))continue;
     bool valid=true;
     for(const auto s:contexts[at])valid=valid && lift->at(s);
     for(std::size_t i=at;i<=end && valid;++i){
+      if (i != at && external_entries.contains(i)) { valid = false; break; }
       if(!contexts.contains(i)){valid=false;break;}
       for(const auto s:contexts[i]){
         if(i>at){valid=valid && !predecessors[s].empty();
@@ -1263,7 +1282,14 @@ std::vector<ConstrainedRepresentation> pool_allocation_exposed_literals(
       }else next.artifact.items.push_back(items[i++]);
     }
     const std::string name(1,names[static_cast<std::size_t>(*free)]);
-    next.artifact.preloads.push_back({.register_name=name,.value=word,.counts_against_program=false,.lowered_data_value=word});
+    if (released) {
+      // Reassign only the delivered word. Even an old source constant whose
+      // last live use became a flow retains immutable lowering provenance.
+      for (auto& owner : next.artifact.preloads) if (owner.register_name == name) owner.value = word;
+      next.encoded_selectors.erase(name);
+    } else {
+      next.artifact.preloads.push_back({.register_name=name,.value=word,.counts_against_program=false,.lowered_data_value=word});
+    }
     const auto delivered=build_post_layout_control_flow(next.artifact.items,control);
     const auto external=resolve_post_layout_external_entry_contexts(delivered);
     if(!delivered.proved || !external)continue;
@@ -2186,7 +2212,7 @@ struct OrderReductionInput {
 std::shared_ptr<const std::optional<OrderReductionTranslationProof>> prove_order_reduction_shape(
     const std::vector<MachineItem>& input, const std::vector<PreloadReport>& preloads,
     const std::shared_ptr<const AuthoritativePostLayoutControlFlow>& projection,
-    NumericRangeInputPolicy policy, std::size_t first, std::size_t last) {
+    NumericRangeInputPolicy policy, std::size_t first, std::size_t last, bool banked = false) {
   using Proof = std::optional<OrderReductionTranslationProof>;
   const auto& flow = *projection;
   auto* work = detail::active_joint_layout_work.get();
@@ -2194,7 +2220,9 @@ std::shared_ptr<const std::optional<OrderReductionTranslationProof>> prove_order
   const bool share = work && input.size() <= 512U && flow.execution_states.size() <= 2048U &&
       (!numeric_cache || std::string_view(numeric_cache) != "0");
   const auto compute = [&]() -> Proof {
-    const auto lift = analyze_post_layout_automatic_entry_lift_with_indirect_store_facts(input, flow, 200000);
+    const auto lift = banked
+        ? analyze_post_layout_automatic_entry_lift_with_indirect_flow_facts(input, flow, 200000)
+        : analyze_post_layout_automatic_entry_lift_with_indirect_store_facts(input, flow, 200000);
     if (!lift) return std::nullopt;
     if (order_reduction_translation_is_structurally_impossible(input, flow, *lift, first, last))
       return std::nullopt;
@@ -2202,8 +2230,9 @@ std::shared_ptr<const std::optional<OrderReductionTranslationProof>> prove_order
     for (std::size_t at = 0; at < input.size(); ++at)
       if (input[at].kind == MachineItemKind::Op) queries.push_back(at);
     const auto prove = [&](const std::vector<PreloadReport>& environment) {
-      const auto bounds = prove_post_layout_bounded_stack_numeric_values(
-          input, flow, *lift, queries, environment, 2000000, policy);
+      const auto bounds = banked
+          ? prove_post_layout_bank_stack_numeric_values(input, flow, *lift, queries, environment, 200000, policy)
+          : prove_post_layout_bounded_stack_numeric_values(input, flow, *lift, queries, environment, 2000000, policy);
       return prove_order_reduction_translation(input, flow, *lift, bounds, first, last);
     };
     auto joined = prove(preloads);
@@ -2235,11 +2264,11 @@ std::shared_ptr<const std::optional<OrderReductionTranslationProof>> prove_order
     key = mix_joint_key(key, std::hash<std::string>{}(word.value));
   }
   return work->order_proofs.get(key, [&](const JointOrderProofKey& entry) {
-    return entry.first == first && entry.last == last && entry.policy == policy &&
+    return entry.first == first && entry.last == last && entry.policy == policy && entry.banked == banked &&
         same_layout_search_preloads(entry.preloads, preloads) &&
         same_order_proof_items(entry.items, input) &&
         (entry.flow == projection || *entry.flow == flow);
-  }, [&] { return JointOrderProofKey{input, preloads, projection, policy, first, last}; }, compute);
+  }, [&] { return JointOrderProofKey{input, preloads, projection, policy, first, last, banked}; }, compute);
 }
 
 std::vector<OrderReductionInput> order_reduction_inputs(
@@ -2299,8 +2328,19 @@ std::optional<OrderReductionLiteralDomain> prove_order_reduction_domain(
   const auto policy = options.ordinary_decimal_keyboard_input
       ? NumericRangeInputPolicy::ValidatedOrdinaryDecimalInput
       : NumericRangeInputPolicy::ValidatedRegisterTransport;
-  const auto proved = prove_order_reduction_shape(
+  auto proved = prove_order_reduction_shape(
       input, source.artifact.preloads, projection, policy, family.first, family.last);
+  if ((!*proved || !(**proved).proved) && !cfg->indirect_memory_targets.empty() &&
+      std::any_of(cfg->indirect_flow_targets.begin(), cfg->indirect_flow_targets.end(),
+                  [](const auto& site) { return site.second.size() > 1; })) {
+    // Keep an independently proved incumbent. Only a failed banked reduction
+    // pays for another proof, still using the pre-relocation selector equations.
+    const auto bank_selection = shared_deferred_selector_consistent_execution_graph(
+        input, cfg, *origins, 20000, true, SelectorLiteralTransport::ProveStableBranches);
+    if (const auto bank_flow = shared_post_layout_projected_flow(cfg, bank_selection))
+      proved = prove_order_reduction_shape(input, source.artifact.preloads, bank_flow, policy,
+                                           family.first, family.last, true);
+  }
   if (!*proved) return std::nullopt;
   const auto& proof = **proved;
   if (!proof.proved) {
@@ -5620,6 +5660,274 @@ order_reduction_selector_layout_transactions(const LayoutSearchArtifact& root,
 }
 
 
+namespace {
+// An upper bound, not an entry-mode or liveness proof. Price only one literal
+// value per home and avoid starting a CFG search when nothing can pay its rent.
+int literal_rental_credit(const std::vector<MachineItem>& items) {
+  std::map<std::string, int> credit;
+  std::string digits;
+  for (const auto& item : items) {
+    const bool plain = item.kind == MachineItemKind::Op && !item.raw &&
+        !item.manual_interaction && std::all_of(item.roles.begin(), item.roles.end(),
+                                                detail::is_cell_origin_provenance);
+    if (plain && item.opcode >= 0 && item.opcode <= 9) {
+      if (digits.size() < 9U) digits += static_cast<char>('0' + item.opcode);
+      continue;
+    }
+    if (plain && digits.size() >= 2U && digits.size() <= 8U && digits.front() != '0' &&
+        ((item.opcode >= 0x10 && item.opcode <= 0x13) ||
+         (item.opcode >= 0x37 && item.opcode <= 0x39)))
+      credit[digits] += static_cast<int>(digits.size()) - 1;
+    digits.clear();
+  }
+  int best = 0;
+  for (const auto& [word, saved] : credit) best = std::max(best, saved);
+  return best;
+}
+
+std::vector<ProvedSearchTransition<LayoutSearchArtifact>> rent_literal_homes(
+    const ConstrainedRepresentation& parent, const passes::PassContext& context,
+    const PostLayoutControlFlowOptions& control, int exclusive_limit, int credit) {
+  std::vector<ProvedSearchTransition<LayoutSearchArtifact>> result;
+  if (!credit) return result;
+  const auto& items = parent.artifact.items;
+  const auto origins = detail::joint_target_origins(items, parent.targets, parent.encoded_selectors);
+  if (!origins) return result;
+  std::shared_ptr<const AuthoritativePostLayoutControlFlow> flow;
+  for (const auto& owner : parent.artifact.preloads) {
+    if (owner.register_name.size() != 1U || !detail::joint_literal_word(owner) ||
+        owner.retunable_natural_fractional_prefix || owner.setup_source_line ||
+        owner.transposed_setup_home || !owner.setup_input_values.empty() ||
+        context.options.preloaded_constant_registers.contains(owner.register_name))
+      continue;
+    constexpr std::string_view names = "0123456789abcde";
+    const auto reg = names.find(owner.register_name.front());
+    if (reg == names.npos || reg < 7U) continue;
+    int uses = 0;
+    std::optional<int> encoded;
+    for (const auto& item : items) {
+      if (item.kind != MachineItemKind::Op || (item.opcode & 15) != static_cast<int>(reg) ||
+          !item.indirect_flow_targets) continue;
+      if (charged_constraint_consumer(item) || item.indirect_flow_targets->size() != 1U) {
+        encoded.reset(); break;
+      }
+      const auto* label = std::get_if<std::string>(&item.indirect_flow_targets->front());
+      if (!label || !origins->contains(*label) ||
+          (encoded && *encoded != origins->at(*label))) { encoded.reset(); break; }
+      encoded = origins->at(*label); ++uses;
+    }
+    // At most two cells of debt may be repaid by the component placer.
+    if (!encoded || uses > credit + 2) continue;
+    if (!flow) flow = shared_post_layout_control_flow(items, control);
+    if (!flow || !flow->proved) return result;
+    const auto expanded = release_natural_target_flow_home(items, parent.artifact.preloads,
+        *flow, {{owner.register_name, *encoded}}, control, static_cast<int>(reg), uses);
+    if (!expanded) continue;
+    auto released = parent;
+    released.artifact.items = expanded->items;
+    released.encoded_selectors.erase(owner.register_name);
+    if (!refresh_constraint_targets(released)) continue;
+    for (auto& alternative : pool_allocation_exposed_literals(released, context, control, &owner)) {
+      const auto home = std::find_if(alternative.artifact.preloads.begin(), alternative.artifact.preloads.end(),
+          [&](const auto& word) { return word.register_name == owner.register_name; });
+      if (home == alternative.artifact.preloads.end()) continue;
+      const auto paid_word = *home;
+      const auto retain = [&](LayoutSearchArtifact image) {
+        if (cells(image) >= exclusive_limit || !std::any_of(image.preloads.begin(), image.preloads.end(),
+                [&](const auto& word) { return word == paid_word; }) ||
+            shared_helper_dual_mode_closure_rejection_reason(image.items, control.address_space_model))
+          return;
+        auto bound = rebind_layout_search_artifact(std::move(image));
+        if (!bound || !build_post_layout_control_flow(bound->items, control).proved ||
+            std::any_of(result.begin(), result.end(), [&](const auto& old) {
+              return same_layout_search_artifact(old.node, *bound);
+            })) return;
+        bound->optimizations.push_back({"selector-literal-rental",
+            "Released every addressed flow of R" + owner.register_name + " (" +
+            std::to_string(uses) + " direct operand cells); pooled the exact decimal " +
+            paid_word.value + " after alias, entry-mode, stack and setup proofs. "
+            "Priced the complete, rebound placement."});
+        result.push_back({std::move(*bound), "selector-literal-rental", true});
+      };
+      const auto close_paid = [&](const ConstrainedRepresentation& candidate) {
+        PreparedJointProofInput proof(BorrowedJointProofInput{
+            candidate.artifact.items, candidate.artifact.preloads}, control);
+      for (const bool folded : {false, true}) {
+        if (folded && !has_shared_helper_continuation_shape(candidate.artifact.items)) continue;
+        auto closed = close_representation_constraints(candidate, context, control, true, folded,
+            nullptr, proof, true, nullptr, exclusive_limit);
+        if (closed) retain(std::move(*closed));
+      }
+      };
+      close_paid(alternative);
+      if (uses < 2) continue;
+      // Released operands to the same block can be cheaper in another home.
+      // Decode from the original carrier words, never the temporary offsets.
+      // Non-singleton runtime selectors are simply not allocation permissions.
+      std::map<std::string,int> bindings;
+      std::set<std::string> conflicting;
+      const auto labels = detail::joint_target_origins(alternative.artifact.items,
+          alternative.targets, alternative.encoded_selectors);
+      if (!labels) continue;
+      for (const auto& item : alternative.artifact.items) {
+        if (!detail::joint_stable_flow_operand(item) || !item.indirect_flow_targets ||
+            charged_constraint_consumer(item)) continue;
+        const std::string name(1,names[static_cast<std::size_t>(item.opcode & 15)]);
+        for (const auto& target : *item.indirect_flow_targets) {
+          const auto* label = std::get_if<std::string>(&target);
+          if (!label || !labels->contains(*label)) { conflicting.insert(name); continue; }
+          const auto [it, fresh] = bindings.emplace(name,labels->at(*label));
+          if (!fresh && it->second != labels->at(*label)) conflicting.insert(name);
+        }
+      }
+      for (const auto& name : conflicting) bindings.erase(name);
+      if (bindings.size() < 2U) continue;
+      const auto paid_graph = shared_post_layout_control_flow(alternative.artifact.items, control);
+      if (!paid_graph || !paid_graph->proved) continue;
+      const auto allocations = balanced_deferred_natural_target_selector_allocations(
+          alternative.artifact.items, alternative.artifact.preloads, *paid_graph, bindings, control,
+          {.maximum_assignments=48, .maximum_candidates=8, .maximum_growth_cells=0,
+           .allow_descriptive_operand_origins=true});
+      bool priced_translation = false;
+      for (const auto& allocation : allocations) {
+        auto next = alternative;
+        next.artifact.items = allocation.items;
+        next.encoded_selectors = bindings;
+        for (const auto& [reg_name, origin] : allocation.encoded_selector_targets)
+          next.encoded_selectors[reg_name] = origin;
+        if (!refresh_constraint_targets(next)) continue;
+        close_paid(next);
+        if (!priced_translation && allocation.cell_delta < 0 && result.empty()) {
+          priced_translation = true;
+          for (auto& edge : parametric_order_reduction_layout_transactions(
+                   next, context.options, control, exclusive_limit)) retain(std::move(edge.node));
+        }
+      }
+    }
+  }
+  return result;
+}
+} // namespace
+
+std::vector<ProvedSearchTransition<LayoutSearchArtifact>>
+reduction_payload_guard_layout_transactions(const LayoutSearchArtifact& root,
+                                           const CompileOptions& options) {
+  std::vector<ProvedSearchTransition<LayoutSearchArtifact>> result;
+  if (reduction_payload_guard_shapes(root.items).empty()) return result;
+  const auto view = representation_view(root, options);
+  if (!view) return result;
+  auto items = lower_ir_to_machine(*view);
+  const auto origins = constraint_positions(items);
+  if (!origins) return result;
+  ConstrainedRepresentation base{{std::move(items),root.preloads,root.optimizations},*origins,{}};
+  if (!refresh_constraint_targets(base)) return result;
+  const auto& original = base.artifact.items;
+  PostLayoutControlFlowOptions control;
+  control.empty_return_target = 1;
+  control.address_space_model = address_space_model_for_feature_profile(effective_optimizer_feature_profile(options));
+  auto graph = shared_post_layout_control_flow(original,control);
+  if (!graph || !graph->proved) return result;
+  auto sel = shared_selector_consistent_execution_graph(original,graph,20000,SelectorLiteralTransport::ProveStableBranches);
+  auto projected = shared_post_layout_projected_flow(graph,sel);
+  if (!projected || !projected->proved) return result;
+  auto configured = options;
+  configured.defer_return_suffix_until_callee_hole = true;
+  const passes::PassContext context{configured};
+  for (const auto& h : reduction_payload_guard_shapes(original)) {
+    if (!prove_reduction_payload_guard(original,*projected,root.preloads,h,
+        options.ordinary_decimal_keyboard_input ? NumericRangeInputPolicy::ValidatedOrdinaryDecimalInput :
+        NumericRangeInputPolicy::ValidatedRegisterTransport)) continue;
+    auto node = base;
+    auto& code = node.artifact.items;
+    for (auto i : {h.key_read,h.key_store,h.payload_store}) {
+      auto& item = code[i];
+      item.opcode = (item.opcode & 0xf0) | (i==h.payload_store?h.key:h.payload);
+      item.mnemonic = opcode_by_code(item.opcode).name;
+    }
+    code.erase(code.begin()+static_cast<std::ptrdiff_t>(h.exit_payload));
+    if (!refresh_constraint_targets(node)) continue;
+    const auto retain = [&](LayoutSearchArtifact a) {
+      if (cells(a)>=cells(root) || shared_helper_dual_mode_closure_rejection_reason(a.items,control.address_space_model))
+        return;
+      auto bound = rebind_layout_search_artifact(std::move(a));
+      if (!bound || !build_post_layout_control_flow(bound->items,control).proved ||
+          std::any_of(result.begin(),result.end(),[&](const auto& e){return same_layout_search_artifact(e.node,*bound);})) return;
+      bound->optimizations.push_back({"reduction-payload-guard",
+          "Exchanged private accumulator and payload homes through a guarded maximum; "
+          "proved a nonzero dominated seed, positive accepted payload, the empty path "
+          "and all later stack and memory observations on every startup domain."});
+      result.push_back({std::move(*bound),"reduction-payload-guard",true});
+    };
+    PreparedJointProofInput proof(BorrowedJointProofInput{code,node.artifact.preloads},control);
+    for (bool folded : {false,true}) {
+      if (folded && !has_shared_helper_continuation_shape(code)) continue;
+      if (auto closed=close_representation_constraints(node,context,control,true,folded,nullptr,proof,true,nullptr,cells(root)))
+        retain(std::move(*closed));
+    }
+    const auto encoded = detail::joint_target_origins(code,node.targets,node.encoded_selectors);
+    if (encoded && literal_rental_credit(code) && std::any_of(code.begin(),code.end(),
+        [](const auto& cell){return charged_constraint_consumer(cell);})) {
+      auto signs = passes::contextual_eager_unit_projection_candidates(
+          raise_machine_to_ir(code,effective_optimizer_feature_profile(options)),context,
+          {.maximum_work=400000,.maximum_candidates=2,.control=&control,
+           .encoded_target_origins=&*encoded,.runtime_preloads=&node.artifact.preloads,
+           .preserve_formal_execution_frames=true});
+      if (!signs.empty()) for (const auto& family : order_reduction_inputs(base,options,control,true)) {
+        const auto domain=prove_order_reduction_domain(family,options,control);
+        if (!domain) continue;
+        for (const auto& sign : signs) {
+          auto after=apply(node.artifact,sign.transformation);
+          if (!after) continue;
+          auto placed=schedule_reduction_payload(base.artifact,*after,h,*projected,control,
+              {domain->family_id,domain->original_seed,domain->minimum_seed,domain->maximum_seed},options);
+          if (placed) retain(std::move(*placed));
+        }
+      }
+    }
+    // A fully symbolic direct program has no numeric landing to reprice.
+    if (std::all_of(original.begin(),original.end(),[](const auto& i){
+          return !i.raw && !i.formal_opcode && !i.indirect_flow_targets && !i.indirect_flow_formal_targets &&
+              (i.kind!=MachineItemKind::Address || std::holds_alternative<std::string>(i.target));
+        })) retain(node.artifact);
+  }
+  return result;
+}
+
+std::vector<ProvedSearchTransition<LayoutSearchArtifact>>
+selector_literal_rental_layout_transactions(const LayoutSearchArtifact& root,
+                                           const CompileOptions& options) {
+  const int credit = literal_rental_credit(root.items);
+  if (!credit || root.preloads.empty() || !std::any_of(root.items.begin(), root.items.end(),
+      [](const auto& item) { return detail::joint_stable_flow_operand(item); })) return {};
+  const auto view = representation_view(root, options);
+  if (!view) return {};
+  auto items = lower_ir_to_machine(*view);
+  const auto positions = constraint_positions(items);
+  if (!positions) return {};
+  ConstrainedRepresentation parent{{std::move(items),root.preloads,root.optimizations}, *positions, {}};
+  if (!refresh_constraint_targets(parent)) return {};
+  PostLayoutControlFlowOptions control;
+  control.empty_return_target = 1;
+  control.address_space_model = address_space_model_for_feature_profile(effective_optimizer_feature_profile(options));
+  auto configured = options;
+  configured.defer_return_suffix_until_callee_hole = true;
+  const passes::PassContext context{configured};
+  auto result = rent_literal_homes(parent, context, control, cells(root), credit);
+  // A size-neutral intermediate is not required to satisfy the incumbent's
+  // side-entry geometry. Open its certified helper first, then pay the debt
+  // and refold; never drop the encoded counter from a live execution graph.
+  if (std::any_of(root.items.begin(), root.items.end(),
+                  [](const auto& item) { return item.formal_opcode.has_value(); })) {
+    if (auto opened = reopened_allocation_topology(parent, control, 4))
+      for (auto& alternative : rent_literal_homes(*opened, context, control, cells(root), credit))
+        if (std::none_of(result.begin(), result.end(), [&](const auto& old) {
+              return same_layout_search_artifact(old.node, alternative.node);
+            }))
+          result.push_back(std::move(alternative));
+  }
+  return result;
+}
+
 std::vector<ProvedSearchTransition<LayoutSearchArtifact>>
 eager_unit_projection_layout_transactions(const LayoutSearchArtifact& root,
                                          const CompileOptions& options) {
@@ -5650,13 +5958,16 @@ eager_unit_projection_layout_transactions(const LayoutSearchArtifact& root,
   PostLayoutControlFlowOptions control; control.empty_return_target = 1;
   control.address_space_model = address_space_model_for_feature_profile(effective_optimizer_feature_profile(options));
   const int incumbent = cells(root);
-  for (auto& proposal : passes::contextual_eager_unit_projection_candidates(*view, context,
+  const auto price_projections = [&](const ConstrainedRepresentation& base,
+                                     const std::vector<IrOp>& ops, const auto& base_origins,
+                                     bool rental_only) {
+  for (auto& proposal : passes::contextual_eager_unit_projection_candidates(ops, context,
            {.maximum_work=400000, .maximum_candidates=2, .control=&control,
-            .encoded_target_origins=&*encoded, .runtime_preloads=&root.preloads,
+            .encoded_target_origins=&base_origins, .runtime_preloads=&base.artifact.preloads,
             .preserve_formal_execution_frames=true})) {
-    auto image = apply(source.artifact, std::move(proposal.transformation));
+    auto image = apply(base.artifact, std::move(proposal.transformation));
     if (!image) continue;
-    ConstrainedRepresentation next{std::move(*image),source.targets,source.encoded_selectors};
+    ConstrainedRepresentation next{std::move(*image),base.targets,base.encoded_selectors};
     if (!refresh_constraint_targets(next)) continue;
     const auto retain = [&](LayoutSearchArtifact candidate) {
       if (cells(candidate) >= incumbent ||
@@ -5669,6 +5980,10 @@ eager_unit_projection_layout_transactions(const LayoutSearchArtifact& root,
           })) return;
       result.push_back({std::move(*bound),"eager-unit-projection-layout",true});
     };
+    for (auto& rented : rent_literal_homes(next, context, control, incumbent,
+                                           literal_rental_credit(next.artifact.items)))
+      retain(std::move(rented.node));
+    if (rental_only) continue;
     PreparedJointProofInput proof(BorrowedJointProofInput{next.artifact.items, next.artifact.preloads}, control);
     if (auto plain = close_representation_constraints(next, context, control, true, false,
             nullptr, proof, true, nullptr, incumbent))
@@ -5681,6 +5996,18 @@ eager_unit_projection_layout_transactions(const LayoutSearchArtifact& root,
     // scalar and hence its coincident address as an immutable layout choice.
     for (auto& translated : parametric_order_reduction_layout_transactions(next, configured, control, incumbent))
       retain(std::move(translated.node));
+  }
+  };
+  price_projections(source, *view, *encoded, false);
+  if (literal_rental_credit(root.items) && std::any_of(root.items.begin(),root.items.end(),
+        [](const auto& item) { return item.formal_opcode.has_value(); })) {
+    if (auto opened = reopened_allocation_topology(source,control,4)) {
+      const auto open_origins = detail::joint_target_origins(opened->artifact.items,
+          opened->targets,opened->encoded_selectors);
+      if (open_origins) price_projections(*opened,
+          raise_machine_to_ir(opened->artifact.items,effective_optimizer_feature_profile(options)),
+          *open_origins, true);
+    }
   }
   return result;
 }

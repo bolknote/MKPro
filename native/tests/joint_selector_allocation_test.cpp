@@ -160,11 +160,44 @@ void continuous_call_transport() {
   raw[call].raw = true;
   require(!prove(direct, raw).proved, "raw transport must reject");
 }
+void conditional_home_release() {
+  const auto fixture = [](bool direct, int next) {
+    std::vector<MachineItem> items;
+    for (const int code : {0x62, 0x35, direct ? 0x5e : 0xec}) op(items, code);
+    if (direct) items.push_back(MachineItem::address(std::string{"finish"}));
+    else items.back().indirect_flow_targets = std::vector<IrTarget>{std::string{"finish"}};
+    for (const int code : {next, 3, 0x50}) op(items, code);
+    items.back().stop_disposition = StopDisposition::Terminal;
+    items.push_back(MachineItem::label("finish")); op(items, 4); op(items, 0x50);
+    items.back().stop_disposition = StopDisposition::Terminal;
+    return items;
+  };
+  for (const int next : {2, 0x63, 0x0c, 0x0a}) {
+    const auto source = fixture(false, next);
+    const auto flow = build_post_layout_control_flow(source);
+    const std::vector<PreloadReport> words{{.register_name="c", .value="6"}};
+    const auto out = release_natural_target_flow_home(source, words, flow, {{"c",6}}, {}, 12, 1);
+    require(out.has_value() == (next == 2 || next == 0x63),
+            "a fresh digit or recall joins conditional X2; VP and dot do not");
+    for (const std::string input : {"17", "2.3"}) {
+      auto setup = words; setup.push_back({.register_name="2",.value=input});
+      const auto original = run(source, setup);
+      const auto direct = run(out ? out->items : fixture(true, next), setup);
+      if (out || input == "2.3") require(original == direct,
+          "all visible registers and the next keyboard observation agree on the permitted edges");
+      else if (next == 0x0c) require(original.front().starts_with("7000,") &&
+          direct.front().starts_with("1000,"), "ROM exposes an unsound release before VP");
+      else require(original[1] != direct[1], "dot exposes the old X2 in Y");
+    }
+  }
+}
+
 } // namespace
 
 int main() {
   try {
     released_address_home();
+    conditional_home_release();
     continuous_call_transport();
     std::cout << "joint selector allocation compiler and ROM contracts passed\n";
   } catch (const std::exception& error) {

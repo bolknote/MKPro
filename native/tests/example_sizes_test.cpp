@@ -262,7 +262,7 @@ void example_sizes_match_typescript_baselines() {
       // without bounds on sign, magnitude or integrality. These options
       // reproduce the size with both openings, not a stock/expanded hardware
       // fit. Both opening installations are exercised on ROM below.
-      {"tic-tac-toe-4x4", {.cells = 117, .analysis_budget = 112,
+      {"tic-tac-toe-4x4", {.cells = 116, .analysis_budget = 112,
                          .ordinary_decimal_input = true, .output = OutputFormat::Json}},
   };
 

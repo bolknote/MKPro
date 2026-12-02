@@ -394,7 +394,18 @@ struct DeferredNaturalTargetSelectorAllocationOptions {
   std::size_t maximum_assignments = 128;
   std::size_t maximum_candidates = 24;
   int maximum_growth_cells = 4;
+  // Only for a complete closure that rechecks original cell/side identities.
+  bool allow_descriptive_operand_origins = false;
 };
+
+// Price the complete release of one actually used address-only home. Unlike
+// a family permutation this never shortens a different flow or changes a
+// preload. The caller must pay for the extra direct operands and close layout.
+std::optional<DeferredNaturalTargetSelectorAllocation> release_natural_target_flow_home(
+    const std::vector<MachineItem>& items, const std::vector<PreloadReport>& preloads,
+    const AuthoritativePostLayoutControlFlow& control_flow,
+    const std::map<std::string, int>& encoded_selector_targets,
+    const PostLayoutControlFlowOptions& control_options, int reg, int maximum_growth);
 
 // Assign complete stable R7..Re families and direct-flow groups together.
 // Reuses natural-target flow-effect, selector-writeback and identity-trace

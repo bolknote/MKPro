@@ -41,6 +41,12 @@ bool prove_selector_zero_flow_null_callback_entry(
     const AuthoritativePostLayoutControlFlow& flow,
     std::size_t store, std::size_t branch);
 
+// Return the actual speculative store only after proving the normalized zero
+// edge, ordinary return at 00 and no observation on the opposite edge.
+std::optional<std::size_t> proved_early_null_charge(
+    const std::vector<MachineItem>& items, const AuthoritativePostLayoutControlFlow& flow,
+    std::size_t store, std::size_t branch);
+
 struct SelectorChargeLiteralLayoutResult {
   std::vector<MachineItem> items;
   std::vector<PreloadReport> preloads;

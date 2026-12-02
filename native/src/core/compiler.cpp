@@ -60023,6 +60023,21 @@ bool callee_hole_indirect_call_targets_proved(const std::vector<OptimizationRepo
           });
       if (is_charge_entry)
         continue;
+      if (index + 2 < steps.size() && steps[index+2].opcode >= 0x70 && steps[index+2].opcode <= 0x73 &&
+          items_by_step[index] && items_by_step[index+2]) {
+        bool proved = false;
+        for (const auto& [family, entry] : charge_entries) {
+          if (entry.second != *store_register || !items_by_step[entry.first]) continue;
+          if (core::passes::proved_early_null_charge(items, exact_entry_flow(),
+                  static_cast<std::size_t>(items_by_step[entry.first]-items.data()),
+                  static_cast<std::size_t>(items_by_step[index+2]-items.data())) !=
+              static_cast<std::size_t>(items_by_step[index]-items.data())) continue;
+          charged_values[entry.second][0].insert(0);
+          proved_sunk_literal_entries.insert(family);
+          proved = true;
+        }
+        if (proved) continue;
+      }
       const std::optional<CalleeHoleSelectorCharge> charge =
           callee_hole_selector_charge_from_comment(step.comment, options);
       if (charge.has_value() &&
@@ -72757,10 +72772,17 @@ bool refresh_callee_hole_late_selector_charge_comments(
         if (items[branch].opcode < 0x70 || items[branch].opcode > 0x73)
           continue;
         for (const auto& target : targets)
-          if (items[target.item_index].opcode == 0x40 + selector &&
-              core::passes::prove_selector_zero_flow_null_callback_entry(
-                  items, *null_entry_flow, target.item_index, branch))
-            proved = true;
+          if (items[target.item_index].opcode == 0x40 + selector) {
+            proved = proved || core::passes::prove_selector_zero_flow_null_callback_entry(
+                items, *null_entry_flow, target.item_index, branch);
+          } else if (target.address == 99 && branch >= 2 && items[branch-2].opcode == 0x40+selector) {
+            for (std::size_t i=target.item_index;i>0;) {
+              --i;if(items[i].kind==MachineItemKind::Label)continue;
+              if(items[i].opcode==0x40+selector)
+                proved=proved||core::passes::proved_early_null_charge(items,*null_entry_flow,i,branch).has_value();
+              break;
+            }
+          }
       }
     proved_null_entries.emplace(selector, proved);
     return proved;
@@ -75694,6 +75716,14 @@ apply_contextual_copy_layout_to_selected_result(
       {selected.items, selected.preloads, {}}, options);
   auto eager = core::eager_unit_projection_layout_transactions(
       {selected.items, selected.preloads, {}}, options);
+  auto rented = core::selector_literal_rental_layout_transactions(
+      {selected.items, selected.preloads, {}}, options);
+  auto payload = core::reduction_payload_guard_layout_transactions(
+      {selected.items, selected.preloads, {}}, options);
+  edges.insert(edges.end(), std::make_move_iterator(payload.begin()),
+               std::make_move_iterator(payload.end()));
+  edges.insert(edges.end(), std::make_move_iterator(rented.begin()),
+               std::make_move_iterator(rented.end()));
   // A newly closed callback ABI can itself expose the opposite projection
   // direction: price that combination without recursively replaying search.
   for (const auto& seed : projected) {

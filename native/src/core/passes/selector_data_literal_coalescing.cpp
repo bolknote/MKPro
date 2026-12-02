@@ -250,7 +250,8 @@ std::optional<Family> family_at(const std::vector<MachineItem>& items,
         role(items[i], "late-decimal-selector-register:") == register_name)
       family.charges.insert(i);
     if (items[i].kind != MachineItemKind::Op) continue;
-    if (items[i].opcode == 0x60 + reg || (items[i].opcode == 0x40 + reg && i != store))
+    if (items[i].opcode == 0x60 + reg || (items[i].opcode == 0x40 + reg && i != store &&
+        !(coalesced && verify_entry_bindings && proved_early_null_charge(items,flow,store,i+2)==i)))
       return std::nullopt;
     const bool memory = (items[i].opcode >= 0xb0 && items[i].opcode <= 0xbe) ||
                         (items[i].opcode >= 0xd0 && items[i].opcode <= 0xde);

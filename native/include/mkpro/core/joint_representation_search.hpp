@@ -35,6 +35,16 @@ std::vector<ProvedSearchTransition<LayoutSearchArtifact>>
 eager_unit_projection_layout_transactions(
     const LayoutSearchArtifact& artifact, const CompileOptions& options);
 
+// Exchange a complete stable address family for exact decimal literal storage.
+// Compare the cost only after direct operands, literal reloads and placement.
+std::vector<ProvedSearchTransition<LayoutSearchArtifact>>
+selector_literal_rental_layout_transactions(
+    const LayoutSearchArtifact& artifact, const CompileOptions& options);
+
+std::vector<ProvedSearchTransition<LayoutSearchArtifact>>
+reduction_payload_guard_layout_transactions(
+    const LayoutSearchArtifact& artifact, const CompileOptions& options);
+
 // Preserve an already proved checkpoint across memory-model search roots only
 // when opcode effects, selectors and exact execution/return contexts agree.
 // This is not a relocation or permission to reinterpret short-side aliases.

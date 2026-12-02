@@ -1220,7 +1220,7 @@ static PostLayoutNumericRangeProof prove_numeric_ranges_on_graph(
     bool precise_memory_values = false,
     const std::map<std::size_t, std::vector<int>>* register_queries = nullptr,
     std::map<std::size_t, std::map<int, OrdinaryStackValue>>* register_results = nullptr,
-    NumericProgressProjection* projection = nullptr) {
+    NumericProgressProjection* projection = nullptr, bool demand_sign_inputs = false) {
   PostLayoutNumericRangeProof result;
   const auto count = flow.execution_states.size();
   if (!flow.proved || automatic_entry_lift.size() != count ||
@@ -1617,8 +1617,11 @@ static PostLayoutNumericRangeProof prove_numeric_ranges_on_graph(
     if(!packed_signs) {
       std::vector<std::size_t> queries;
       for(std::size_t q=0;q<flow.execution_states.size();++q)
-        if(items[flow.execution_states[q].item_index].opcode==0x32 &&
-           std::find(items[flow.execution_states[q].item_index].roles.begin(),items[flow.execution_states[q].item_index].roles.end(),kUnitProjectionDemandRole)!=items[flow.execution_states[q].item_index].roles.end()) queries.push_back(q);
+        if (const auto& command = items[flow.execution_states[q].item_index];
+            command.kind == MachineItemKind::Op && !command.raw && command.opcode == 0x32 &&
+            (demand_sign_inputs || std::find(command.roles.begin(), command.roles.end(),
+                kUnitProjectionDemandRole) != command.roles.end()))
+          queries.push_back(q);
       auto proof=prove_post_layout_packed_sign_inputs(items,flow,automatic_entry_lift,queries,preloads,
           maximum_work-std::min(maximum_work,result.work));
       result.work+=proof.work; result.exhausted=result.exhausted || proof.exhausted;
@@ -2377,6 +2380,16 @@ PostLayoutNumericRangeProof prove_post_layout_stack_numeric_values(
       nullptr, nullptr, true);
 }
 
+PostLayoutNumericRangeProof prove_post_layout_bank_stack_numeric_values(
+    const std::vector<MachineItem>& items, const AuthoritativePostLayoutControlFlow& flow,
+    const std::vector<bool>& lift, const std::vector<std::size_t>& requested_items,
+    const std::vector<PreloadReport>& preloads, std::size_t maximum_work,
+    NumericRangeInputPolicy input_policy) {
+  return prove_numeric_ranges_on_graph(items, flow, lift, requested_items, &preloads,
+      maximum_work, input_policy, nullptr, nullptr, nullptr, nullptr, true, nullptr,
+      true, nullptr, nullptr, nullptr, true);
+}
+
 static PostLayoutNumericRangeProof prove_bounded_stack_numeric_values_uncached(
     const std::vector<MachineItem>& items, const AuthoritativePostLayoutControlFlow& flow,
     const std::vector<bool>& automatic_entry_lift, const std::vector<std::size_t>& requested_items,
@@ -2386,14 +2399,19 @@ static PostLayoutNumericRangeProof prove_bounded_stack_numeric_values_uncached(
       items, flow, automatic_entry_lift, preloads, maximum_work);
   if (progress.exhausted) return {.work = progress.work, .exhausted = true};
   if (progress.work >= maximum_work) return {.work = progress.work, .exhausted = true};
-  if (!progress.witness) {
+  const auto direct_proof = [&] {
     auto direct = prove_numeric_ranges_on_graph(items, flow, automatic_entry_lift, requested_items,
         &preloads, maximum_work - progress.work, input_policy, nullptr, nullptr, nullptr, nullptr, true, nullptr, true);
-    direct.work += progress.work; return direct;
-  }
+    direct.work += progress.work;
+    return direct;
+  };
+  if (!progress.witness) return direct_proof();
   const auto expanded = expand_post_layout_progress(items, flow, automatic_entry_lift,
                                                    *progress.witness, 20000);
-  if (!expanded || expanded->original_states.size() != expanded->control.execution_states.size()) return {};
+  // The graph-size cap rejects an optional refinement, not the underlying
+  // direct proof. Keep its original state IDs and charge the work already used.
+  if (!expanded || expanded->original_states.size() != expanded->control.execution_states.size())
+    return direct_proof();
   std::vector<std::size_t> sign_queries;
   for (std::size_t state = 0; state < flow.execution_states.size(); ++state) {
     const auto& item = items[flow.execution_states[state].item_index];

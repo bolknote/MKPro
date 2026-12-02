@@ -564,10 +564,34 @@ void setup_expression_progress_and_sign_contracts() {
                   .signs.empty(),
           "unchecked setup expressions must fail closed for both progress and sign proofs");
 }
+void expansion_limit_preserves_direct_facts() {
+  auto f = fixture(false);
+  f.preloads.push_back({.register_name = "6", .value = "23"});
+  f.items.insert(f.items.begin() + static_cast<std::ptrdiff_t>(f.query),
+                 MachineItem::op(0x66, "recall untouched register"));
+  const auto body = std::find_if(f.items.begin(), f.items.end(), [](const auto& item) {
+    return item.kind == MachineItemKind::Label && item.name == "body";
+  });
+  require(body != f.items.end(), "loop entry");
+  f.items.insert(std::next(body), 740, MachineItem::op(0x54, "nop"));
+  const auto query = f.query + 741U;
+  const auto flow = build_post_layout_control_flow(f.items);
+  const auto lift = analyze_post_layout_automatic_entry_lift(f.items, flow);
+  require(flow.proved && lift.has_value(), "large loop has a complete ordinary CFG");
+  const auto witness = prove_post_layout_monotone_progress(f.items, flow, *lift, f.preloads, 200000);
+  require(witness.witness && !expand_post_layout_progress(f.items, flow, *lift, *witness.witness, 20000),
+          "the optional product really exceeds its state cap");
+  const auto bounds = prove_post_layout_bounded_stack_numeric_values(
+      f.items, flow, *lift, {query}, f.preloads, 200000);
+  require(!bounds.exhausted && bounds.x_before.contains(query) &&
+              bounds.x_before.at(query) == OrdinaryNumericRange{23, 23, true} &&
+              bounds.work > witness.work, "a failed optional unroll must retain the direct proof");
+}
 }
 int main() {
   try {
     dense_progress_numeric_equivalence();
+    expansion_limit_preserves_direct_facts();
     native_rank_facts();
     bounded_ranges_and_input();
     indirect_progress_contracts();

@@ -157,6 +157,15 @@ PostLayoutNumericRangeProof prove_post_layout_stack_numeric_values(
     std::size_t maximum_work = 100000,
     NumericRangeInputPolicy input_policy = NumericRangeInputPolicy::Forget);
 
+// Direct, demand-driven reduction proof on a selector-consistent graph.
+// Check stored words, memory aliases and packed sign producers without
+// unrolling input loops. State IDs belong only to the supplied graph.
+PostLayoutNumericRangeProof prove_post_layout_bank_stack_numeric_values(
+    const std::vector<MachineItem>& items, const AuthoritativePostLayoutControlFlow& flow,
+    const std::vector<bool>& automatic_entry_lift, const std::vector<std::size_t>& requested_items,
+    const std::vector<PreloadReport>& preloads, std::size_t maximum_work,
+    NumericRangeInputPolicy input_policy);
+
 // Resource-bounded full-stack proof. The finite resource and its original
 // state map are certified independently; product-state IDs never escape.
 PostLayoutNumericRangeProof prove_post_layout_bounded_stack_numeric_values(

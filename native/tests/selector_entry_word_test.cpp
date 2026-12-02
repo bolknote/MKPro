@@ -92,12 +92,14 @@ void contract(bool known, int entry_closer = 0x0d, bool raw_digit = false) {
           "ROM must execute the selected helpers in caller order");
 }
 
-void conditional_zero_charge(bool zero_falls_through, bool indirect) {
+void conditional_zero_charge(bool zero_falls_through, bool indirect, bool precharge = false) {
   MachineEmitter e;
   e.emit_label("null"); e.emit_op(0x52);
   e.emit_op(0x61); e.emit_op(0x62);
   const auto producer = e.items.size();
-  e.emit_op(0x11); e.emit_op(0x44);
+  e.emit_op(0x11);
+  if (precharge) e.emit_op(0x4b);
+  e.emit_op(0x44);
   e.emit_label("guard");
   const auto guard = e.items.size();
   const auto test_opcode = [&](bool fallthrough) {
@@ -112,9 +114,14 @@ void conditional_zero_charge(bool zero_falls_through, bool indirect) {
   }
   const auto charge = [&] {
     e.emit_label("charge"); e.emit_op(0x0d); e.emit_op(3); e.emit_op(1);
+    if (precharge) e.emit_op(0x4b);
   };
   if (!zero_falls_through) charge();
-  e.emit_label("dispatch"); e.emit_op(0x4b); e.emit_op(0xab);
+  e.emit_label("dispatch");
+  const auto dispatch = e.items.size();
+  e.emit_op(precharge ? 0x54 : 0x4b);
+  if (precharge) e.emit_op(0x54);
+  e.emit_op(0xab);
   e.items.back().indirect_flow_targets = std::vector<IrTarget>{"null","numeric"};
   e.emit_op(0x66); e.emit_stop(StopDisposition::Terminal);
   if (zero_falls_through) { charge(); e.emit_jump(0x51,"join","dispatch"); }
@@ -125,19 +132,25 @@ void conditional_zero_charge(bool zero_falls_through, bool indirect) {
   PostLayoutControlFlowOptions ctl; ctl.empty_return_target = 1;
   const auto cache = detail::make_post_layout_proof_cache();
   const detail::PostLayoutProofCacheScope scope(cache);
-  const auto successors = [&](const auto& items) {
-    const auto f = build_post_layout_control_flow(items,ctl);
-    const auto p = build_selector_consistent_execution_graph(items,f);
-    require(f.proved && p.proved,"selector proof needs an intact source graph");
+  const auto successors = [&](const auto& items, bool precise = true) {
+    const auto f = shared_post_layout_control_flow(items,ctl);
+    const auto p = shared_selector_consistent_execution_graph(items,f,20000,
+        precharge && precise ? SelectorLiteralTransport::ProveStableBranches :
+                               SelectorLiteralTransport::AsAnnotated);
+    require(f && f->proved && p && p->proved,"selector proof needs an intact source graph");
     std::set<int> targets;
-    for (std::size_t s=0;s<p.original_states.size();++s) {
-      if (f.execution_states[p.original_states[s]].item_index != guard) continue;
-      for (const auto& edge:p.execution_edges[s]) {
+    for (std::size_t s=0;s<p->original_states.size();++s) {
+      if (f->execution_states[p->original_states[s]].item_index != guard) continue;
+      for (const auto& edge:p->execution_edges[s]) {
         if (edge.kind != (zero_falls_through ? PostLayoutExecutionEdgeKind::Fallthrough :
             indirect ? PostLayoutExecutionEdgeKind::IndirectTarget : PostLayoutExecutionEdgeKind::DirectTarget)) continue;
-        for (auto call:p.successors[edge.target_state])
-          for (auto target:p.successors[call])
-            targets.insert(f.execution_states[p.original_states[target]].address);
+        auto call = edge.target_state;
+        while (items[f->execution_states[p->original_states[call]].item_index].opcode != 0xab) {
+          require(p->successors[call].size() == 1, "fixture must reach dispatch by fallthrough");
+          call = p->successors[call].front();
+        }
+        for (auto target:p->successors[call])
+          targets.insert(f->execution_states[p->original_states[target]].address);
       }
     }
     return targets;
@@ -151,6 +164,13 @@ void conditional_zero_charge(bool zero_falls_through, bool indirect) {
   changed=e.items; changed[guard].opcode=test_opcode(!zero_falls_through);
   require(successors(changed)==unknown,"the opposite edge must not inherit a cached zero");
   require(successors(e.items)==zero,"revisiting the proved program must retain its original edge");
+  if (precharge) {
+    require(successors(e.items,false)==unknown,"legacy projection must not inherit the opt-in proof");
+    changed=e.items;
+    changed[dispatch] = MachineItem::op(0x65,"unknown callback");
+    changed[dispatch+1] = MachineItem::op(0x4b,"replace callback");
+    require(successors(changed)==unknown,"an intervening write must kill the saved zero");
+  }
   const auto assembled=resolve_machine_items(e.items);
   require(assembled.diagnostics.empty(),"null and nonzero callbacks must resolve");
   std::vector<int> bytes; for (const auto& step:assembled.steps) bytes.push_back(step.opcode);
@@ -248,6 +268,8 @@ int main() {
     for (bool indirect:{false,true}) {
       conditional_zero_charge(false,indirect);
       conditional_zero_charge(true,indirect);
+      conditional_zero_charge(false,indirect,true);
+      conditional_zero_charge(true,indirect,true);
     }
     transported_prefix_contract(true, false, false);
     transported_prefix_contract(false, false, false);

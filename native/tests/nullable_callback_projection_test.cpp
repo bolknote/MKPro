@@ -58,7 +58,37 @@ std::vector<MachineItem> zero_entry_fixture() {
   items.insert(items.begin()+20,MachineItem::label("entry"));
   return items;
 }
+void guarded_precharge_proof() {
+  // Two independent entries into the same leaf. The ordinary entry stores
+  // its charged selector at 98. The normalized zero skips that store at 99.
+  std::vector<MachineItem> code(105,MachineItem::op(0x54,"padding"));
+  const auto put=[&](std::size_t i,int c){code[i]=MachineItem::op(c,"fixture");};
+  put(0,0x52);put(1,0x61);put(2,0x62);put(3,0x11);
+  put(4,0x4a);put(5,0x43);put(6,0x73);
+  code[6].indirect_flow_targets=std::vector<IrTarget>{99};
+  put(7,0x4a);put(8,0x51);code[9]=MachineItem::address(98);
+  put(98,0x4a);code[98].roles={"selector-sunk-literal-id:sample",
+      "selector-sunk-literal-value:1","selector-sunk-literal-coalesced"};
+  put(99,0x61);put(100,0x62);put(101,0x63);put(102,0x64);put(103,0x10);put(104,0x8a);
+  code[104].indirect_flow_targets=std::vector<IrTarget>{0};
+  core::PostLayoutControlFlowOptions opts;opts.empty_return_target=1;
+  const auto prove=[&](const auto& items){
+    const auto flow=core::build_post_layout_control_flow(items,opts);
+    return core::passes::proved_early_null_charge(items,flow,98,6)==4 &&
+        core::passes::prove_selector_zero_flow_null_callback_entry(items,flow,99,6);
+  };
+  require(prove(code),"a killed speculative write must deliver the proven null callback");
+  auto wrong=code;wrong[4]=MachineItem::op(0x49,"store to different home");
+  require(!prove(wrong),"wrong private home must not authorize skipping the shared store");
+  wrong=code;wrong[7]=MachineItem::op(0x6a,"observe speculative write");
+  require(!prove(wrong),"observable fallthrough write must not acquire a null certificate");
+  wrong=code;wrong[3]=MachineItem::op(0x61,"noncanonical word");
+  require(!prove(wrong),"a coincidentally zero-looking input is not a normalized zero");
+  wrong=code;wrong[0]=MachineItem::op(0x54,"not a callback return");
+  require(!prove(wrong),"the split path must still return at physical zero");
+}
 void zero_entry_proof() {
+  guarded_precharge_proof();
   const auto original=zero_entry_fixture();
   core::PostLayoutControlFlowOptions options;options.empty_return_target=1;
   const auto prove=[&](const std::vector<MachineItem>& items,bool final=false){
@@ -403,7 +433,7 @@ void achieved_game_size() {
     }
     out<<"]}";
   }
-  require(result.steps.size()<=117U,"achieved 4x4 regression baseline is 117 cells; 105 remains a separate goal");
+  require(result.steps.size()<=116U,"achieved 4x4 regression baseline is 116 cells; 105 remains a separate goal");
   const auto owner=completed_optimizer_options_for_testing(result);
   require(owner.has_value() && owner->ordinary_decimal_keyboard_input,
       "the actual winning ABI must retain its requested runtime input contract");

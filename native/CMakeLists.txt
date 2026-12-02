@@ -39,6 +39,8 @@ add_library(mkpro_core STATIC
   src/core/passes/idempotent_entry_prologue.cpp
   src/core/post_layout_numeric_ranges.cpp
   src/core/order_reduction_translation.cpp
+  src/core/reduction_payload_guard.cpp
+  src/core/reduction_payload_schedule.cpp
   src/core/post_layout_packed_sign.cpp
   src/core/raw_bcd_word.cpp
   src/core/joint_representation_search.cpp
@@ -826,6 +828,10 @@ add_executable(mkpro_joint_representation_tests tests/joint_representation_test.
 target_link_libraries(mkpro_joint_representation_tests PRIVATE mkpro_debug)
 mkpro_configure_target(mkpro_joint_representation_tests)
 add_test(NAME mkpro.joint_representation_compiler_and_rom COMMAND mkpro_joint_representation_tests)
+add_executable(mkpro_reduction_payload_guard_tests tests/reduction_payload_guard_test.cpp)
+target_link_libraries(mkpro_reduction_payload_guard_tests PRIVATE mkpro_debug)
+mkpro_configure_target(mkpro_reduction_payload_guard_tests)
+add_test(NAME mkpro.reduction_payload_guard_compiler_and_rom COMMAND mkpro_reduction_payload_guard_tests)
 
 add_executable(mkpro_finite_mode_transition_tests tests/finite_mode_transition_test.cpp)
 target_link_libraries(mkpro_finite_mode_transition_tests PRIVATE mkpro_debug)

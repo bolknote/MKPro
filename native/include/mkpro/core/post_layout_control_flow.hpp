@@ -358,6 +358,15 @@ shared_selector_consistent_execution_graph(
     const std::shared_ptr<const AuthoritativePostLayoutControlFlow>& control,
     std::size_t maximum_states = 20000);
 
+// A numeric proof can request transport of an already closed entry through
+// a stable indirect branch on unannotated code. Open/mixed entry is not fresh.
+enum class SelectorLiteralTransport { AsAnnotated, ProveStableBranches };
+std::shared_ptr<const SelectorConsistentExecutionGraph>
+shared_selector_consistent_execution_graph(
+    const std::vector<MachineItem>& items,
+    const std::shared_ptr<const AuthoritativePostLayoutControlFlow>& control,
+    std::size_t maximum_states, SelectorLiteralTransport transport);
+
 SelectorConsistentExecutionGraph build_selector_consistent_execution_graph(
     const std::vector<MachineItem>& items,
     const AuthoritativePostLayoutControlFlow& control,
@@ -386,6 +395,14 @@ shared_deferred_selector_consistent_execution_graph(
     const std::shared_ptr<const AuthoritativePostLayoutControlFlow>& control,
     const std::map<std::string, int>& encoded_target_origins, std::size_t maximum_states = 20000,
     bool preserve_direct_formal_contexts = false);
+
+std::shared_ptr<const SelectorConsistentExecutionGraph>
+shared_deferred_selector_consistent_execution_graph(
+    const std::vector<MachineItem>& items,
+    const std::shared_ptr<const AuthoritativePostLayoutControlFlow>& control,
+    const std::map<std::string, int>& encoded_target_origins,
+    std::size_t maximum_states, bool preserve_direct_formal_contexts,
+    SelectorLiteralTransport transport);
 
 // Adapter for proofs that still require an owning AuthoritativeData graph.
 // Returns the original owner unchanged when the projection is the identity.

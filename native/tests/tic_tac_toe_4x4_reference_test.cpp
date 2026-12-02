@@ -5,6 +5,7 @@
 
 #include "test_support.hpp"
 #include "tic_tac_toe_4x4_opening_reference.hpp"
+#include "pending_rom_overlay.hpp"
 
 #include <algorithm>
 #include <array>
@@ -584,12 +585,52 @@ void tic_tac_toe_4x4_manual_ui_contract_probe_matches_emulator() {
                           "zero boundary normalized-alias retry");
 }
 
+static void check_paged_gameplay(const CompileResult& compiled,emulator::MK61& player,
+                                 emulator::MK61& oracle,int choice) {
+  PendingRomOverlay pages(compiled);pages.install(player);
+  player.press_sequence({"В/О","С/П"});pages.until_visible(player);
+  const auto same_board=[&]{return board_signature(player)==board_signature(oracle);};
+  const auto same_pair=[&]{return compact(player.read_register("X"))==compact(oracle.read_register("X"))&&
+      compact(player.read_register("Y"))==compact(oracle.read_register("Y"));};
+  require(same_pair()&&same_board(),"generated main must show the original opening for "+std::to_string(choice));
+  const auto turn=[&](int x,int y){
+    enter_x(oracle,std::to_string(x),"oracle X");enter_x(player,std::to_string(x),"compiled X");
+    input_ui_number(oracle,std::to_string(y));oracle.press("С/П");run_to_stop(oracle,"oracle turn");
+    input_ui_number(player,std::to_string(y));player.press("С/П");pages.until_visible(player);
+    require(same_board(),"board mismatch after "+std::to_string(x)+":"+std::to_string(y)+" opening "+std::to_string(choice));
+    if(compact(oracle.display_text())=="0,"){
+      require(board_signature(oracle).back()=="8,","zero reply must coincide with the exhausted occupancy mask");
+      require(compact(oracle.display_text())=="0," && compact(player.display_text())=="0," &&
+              read_integer(player,"Y")==-1,"draw must stop at zero and retain the empty-score marker in Y");
+      return true;
+    }
+    require(player.program_counter()=="04"&&same_pair(),"reply mismatch after "+std::to_string(x)+":"+
+        std::to_string(y)+" opening "+std::to_string(choice)+" compiled "+compact(player.read_register("X"))+":"+
+        compact(player.read_register("Y"))+" oracle "+compact(oracle.read_register("X"))+":"+compact(oracle.read_register("Y")));
+    return false;
+  };
+  require(!turn(1,1),"unexpected opening draw");
+  const auto before=board_signature(player);
+  require(!turn(1,1)&&display_integer(player)==-99999999&&board_signature(player)==before,
+          "occupied move must report retry and leave every board bank untouched");
+  require(!turn(1,2),"valid input after a retry must resume play");
+  if(choice==4){
+    // One square was occupied before the first human move. Playing the
+    // remaining available cells eventually leaves no move for the machine.
+    bool draw=false;
+    for(int x=1;x<=4&&!draw;++x)for(int y=1;y<=4&&!draw;++y)draw=turn(x,y);
+    require(draw,"the full-board transcript did not reach the draw");
+  }
+}
+
 void require_4x4_openings_on_rom(const CompileResult& compiled) {
   const auto reference = parse_reference_listing(fixture_root() / "games/logic/tic-tac-toe-4x4-modern.txt");
   auto human = boot_reference_game(reference);
   auto calculator = boot_reference_calculator_opening(reference);
-  run_opening_setup(compiled, 0, human);
-  run_opening_setup(compiled, 4, calculator);
+  auto human_setup=run_opening_setup(compiled, 0, human);
+  auto computer_setup=run_opening_setup(compiled, 4, calculator);
+  check_paged_gameplay(compiled,human_setup,human,0);
+  check_paged_gameplay(compiled,computer_setup,calculator,4);
 }
 
 void tic_tac_toe_4x4_source_manual_ui_contract_is_explicit() {

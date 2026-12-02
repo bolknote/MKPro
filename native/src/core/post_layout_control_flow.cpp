@@ -1820,7 +1820,8 @@ static SelectorConsistentExecutionGraph build_selector_execution_graph_impl(
     const std::vector<MachineItem>& items,
     const AuthoritativePostLayoutControlFlow& control,
     std::size_t maximum_states, const std::map<std::string, int>* bindings,
-    bool preserve_direct_formal_contexts = false) {
+    bool preserve_direct_formal_contexts = false,
+    SelectorLiteralTransport transport = SelectorLiteralTransport::AsAnnotated) {
   SelectorConsistentExecutionGraph result;
   const std::size_t count = control.execution_states.size();
   if (!control.proved || count == 0 || count > maximum_states ||
@@ -1934,7 +1935,7 @@ static SelectorConsistentExecutionGraph build_selector_execution_graph_impl(
   // In particular, a digit appended to an unknown mantissa/exponent is NOT
   // the corresponding small integer. Calls and jumps may transport a proved
   // value to a shared store; all other unsupported producers forget it.
-  const bool transport_stable_indirect =
+  const bool transport_stable_indirect = transport == SelectorLiteralTransport::ProveStableBranches ||
       std::any_of(items.begin(), items.end(), [](const auto& item) {
         return std::find(item.roles.begin(), item.roles.end(),
                          kTransportedConstantPrefixRole) != item.roles.end();
@@ -1984,6 +1985,7 @@ static SelectorConsistentExecutionGraph build_selector_execution_graph_impl(
     return std::nullopt;
   };
   std::vector<std::optional<PostLayoutExecutionEdgeKind>> zero_charge(count);
+  std::vector<unsigned> zero_stores(count);
   const auto transparent = [&](std::size_t s) {
     const auto& state = control.execution_states[s];
     const auto& item = items[state.item_index];
@@ -2006,13 +2008,16 @@ static SelectorConsistentExecutionGraph build_selector_execution_graph_impl(
         continue;
     }
     // Demand-driven: do not add numeric rows to unrelated branches.
-    if (std::none_of(control.execution_edges[s].begin(), control.execution_edges[s].end(),
+    const bool charge_after = std::any_of(control.execution_edges[s].begin(), control.execution_edges[s].end(),
         [&](const auto& edge) {
           const int sink = items[control.execution_states[edge.target_state].item_index].opcode;
           return edge.kind == *edge_kind && sink >= 0x47 && sink <= 0x4e &&
               tracked[static_cast<std::size_t>(sink - 0x47)] && transparent(edge.target_state) &&
               !control.execution_states[edge.target_state].operand_item_index;
-        })) continue;
+        });
+    const bool track_prior = transport == SelectorLiteralTransport::ProveStableBranches;
+    if (!charge_after && !track_prior) continue;
+    unsigned copied = 0;
     for (auto cursor = s; !external_items.contains(control.execution_states[cursor].item_index) &&
                            predecessors[cursor].size() == 1U;) {
       const auto prev = predecessors[cursor].front();
@@ -2023,8 +2028,16 @@ static SelectorConsistentExecutionGraph build_selector_execution_graph_impl(
           control.execution_edges[prev].front().kind != PostLayoutExecutionEdgeKind::Fallthrough)
         break;
       const int code = items[before.item_index].opcode;
-      if (code == 0x11) { zero_charge[s] = edge_kind; break; }
+      if (code == 0x11) {
+        if (charge_after || copied) {
+          zero_charge[s] = edge_kind;
+          zero_stores[s] = copied;
+        }
+        break;
+      }
       if (code < 0x40 || code > 0x4e) break;
+      if (track_prior && code >= 0x47 && tracked[static_cast<std::size_t>(code - 0x47)])
+        copied |= 1U << static_cast<unsigned>(code - 0x47);
       cursor = prev;
     }
   }
@@ -2145,7 +2158,15 @@ static SelectorConsistentExecutionGraph build_selector_execution_graph_impl(
     for (const auto& edge : control.execution_edges[input.original]) {
       ProductState next{.original = edge.target_state, .choices = after,
                         .literals = literals, .x_literal = x_literal};
-      if (zero_charge[input.original] == edge.kind) next.x_literal = 0;
+      if (zero_charge[input.original] == edge.kind) {
+        next.x_literal = 0;
+        // These homes received this very subtraction word, not just another
+        // number comparing equal to zero. A selector write by the guard
+        // itself must still win over the value stored before the guard.
+        const unsigned copied = zero_stores[input.original] & ~transfer.invalidated;
+        for (std::size_t slot = 0; copied && slot < tracked.size(); ++slot)
+          if (copied & (1U << slot)) next.literals[slot] = 0;
+      }
       if (edge.kind == PostLayoutExecutionEdgeKind::Resume) {
         next.choices = {};
         next.literals = {};
@@ -2203,11 +2224,12 @@ std::shared_ptr<const SelectorConsistentExecutionGraph> shared_selector_graph(
     const std::vector<MachineItem>& items, const AuthoritativePostLayoutControlFlow& control,
     std::size_t maximum_states, const std::map<std::string, int>* bindings,
     bool preserve_direct_formal_contexts,
-    const std::shared_ptr<const AuthoritativePostLayoutControlFlow>& control_owner = {}) {
+    const std::shared_ptr<const AuthoritativePostLayoutControlFlow>& control_owner = {},
+    SelectorLiteralTransport transport = SelectorLiteralTransport::AsAnnotated) {
   const auto build = [&] {
     return std::make_shared<const SelectorConsistentExecutionGraph>(
         build_selector_execution_graph_impl(items, control, maximum_states, bindings,
-                                            preserve_direct_formal_contexts));
+                                            preserve_direct_formal_contexts, transport));
   };
   const auto& owner = detail::active_post_layout_proof_cache;
   if (!owner || !post_layout_cache_enabled() || !control.proved) return build();
@@ -2230,7 +2252,8 @@ std::shared_ptr<const SelectorConsistentExecutionGraph> shared_selector_graph(
       }
     }
   }
-  const bool transport_stable_indirect = std::any_of(items.begin(), items.end(),
+  const bool transport_stable_indirect = transport == SelectorLiteralTransport::ProveStableBranches ||
+      std::any_of(items.begin(), items.end(),
       [](const auto& item) {
         return std::find(item.roles.begin(), item.roles.end(),
                          kTransportedConstantPrefixRole) != item.roles.end();
@@ -2328,6 +2351,15 @@ shared_selector_consistent_execution_graph(
 }
 
 std::shared_ptr<const SelectorConsistentExecutionGraph>
+shared_selector_consistent_execution_graph(
+    const std::vector<MachineItem>& items,
+    const std::shared_ptr<const AuthoritativePostLayoutControlFlow>& control,
+    std::size_t maximum_states, SelectorLiteralTransport transport) {
+  if (!control) return std::make_shared<const SelectorConsistentExecutionGraph>();
+  return shared_selector_graph(items, *control, maximum_states, nullptr, false, control, transport);
+}
+
+std::shared_ptr<const SelectorConsistentExecutionGraph>
 shared_deferred_selector_consistent_execution_graph(
     const std::vector<MachineItem>& items, const AuthoritativePostLayoutControlFlow& control,
     const std::map<std::string, int>& encoded_target_origins, std::size_t maximum_states,
@@ -2345,6 +2377,17 @@ shared_deferred_selector_consistent_execution_graph(
   if (!control) return std::make_shared<const SelectorConsistentExecutionGraph>();
   return shared_selector_graph(items, *control, maximum_states, &encoded_target_origins,
                                preserve_direct_formal_contexts, control);
+}
+
+std::shared_ptr<const SelectorConsistentExecutionGraph>
+shared_deferred_selector_consistent_execution_graph(
+    const std::vector<MachineItem>& items,
+    const std::shared_ptr<const AuthoritativePostLayoutControlFlow>& control,
+    const std::map<std::string, int>& encoded_target_origins, std::size_t maximum_states,
+    bool preserve_direct_formal_contexts, SelectorLiteralTransport transport) {
+  if (!control) return std::make_shared<const SelectorConsistentExecutionGraph>();
+  return shared_selector_graph(items, *control, maximum_states, &encoded_target_origins,
+                               preserve_direct_formal_contexts, control, transport);
 }
 
 SelectorConsistentExecutionGraph build_selector_consistent_execution_graph(

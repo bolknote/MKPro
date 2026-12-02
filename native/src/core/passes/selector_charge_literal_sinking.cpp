@@ -173,7 +173,8 @@ bool literal_entry_is_closed(const std::vector<MachineItem>& items,
 bool entry_converges(const std::vector<MachineItem>& original,
                       const AuthoritativePostLayoutControlFlow& flow,
                       int entry, int reg, int leaf, bool x_equal,
-                      std::optional<std::size_t> charge_start = std::nullopt) {
+                      std::optional<std::size_t> charge_start = std::nullopt,
+                      bool only_taken_entry = false) {
   detail::StackEntryRestriction restriction{
       std::vector<bool>(original.size()), 0x80 + reg, 0xa0 + reg, leaf};
   const bool trace = std::getenv("MKPRO_NATIVE_TRACE_SUNK_DISPATCH") != nullptr;
@@ -251,8 +252,15 @@ bool entry_converges(const std::vector<MachineItem>& original,
   // Cartesian product with unrelated callers. Every path from the complete
   // charge contexts is retained until the first shared-body recall.
   std::vector<std::size_t> pending, roots;
-  for (std::size_t s = 0; s < flow.execution_states.size(); ++s)
-    if (flow.execution_states[s].item_index == *charge_start) pending.push_back(s);
+  for (std::size_t s = 0; s < flow.execution_states.size(); ++s) {
+    if (flow.execution_states[s].item_index != *charge_start) continue;
+    if (!only_taken_entry) { pending.push_back(s); continue; }
+    for (const auto& edge : flow.execution_edges[s])
+      if (edge.kind == PostLayoutExecutionEdgeKind::IndirectTarget &&
+          flow.execution_states[edge.target_state].address == entry)
+        pending.push_back(edge.target_state);
+  }
+  if(pending.empty())return false;
   std::vector<bool> visited(flow.execution_states.size());
   std::size_t visited_count = 0;
   while (!pending.empty()) {
@@ -600,10 +608,16 @@ bool prove_selector_charge_sunk_literal_entry(
     }
   }
   const std::size_t body = next(previous);
+  std::set<std::size_t> body_predecessors{previous};
+  if (coalesced && !incoming_only_from(flow, body, body_predecessors))
+    for (const auto& [branch, targets] : flow.indirect_flow_targets)
+      if (targets.size() == 1 && targets.front().item_index == body &&
+          proved_early_null_charge(items, flow, store, branch))
+        body_predecessors.insert(branch);
   if (body >= items.size() || items[body].kind != MachineItemKind::Op ||
       items[body].opcode < 0x60 || items[body].opcode > 0x6e ||
       items[body].raw || items[body].manual_interaction.has_value() ||
-      !incoming_only_from(flow, body, {previous}))
+      !incoming_only_from(flow, body, body_predecessors))
     return reject("guard-12");
 
   const std::size_t low = next(charge_start);
@@ -886,6 +900,56 @@ SelectorChargeLiteralLayoutResult optimize_post_layout_selector_charge_literal_s
 }
 
 
+namespace {
+// The taken edge skips the shared store. The preceding two straight-line
+// stores must deliver the identical X to the private selector and low counter.
+// On every other path reject any observation of the speculative write.
+std::optional<std::size_t> early_charge_shape(const std::vector<MachineItem>& items,
+    const AuthoritativePostLayoutControlFlow& flow, std::size_t store, std::size_t branch) {
+  if (!flow.proved || store >= items.size() || branch < 2 || branch >= items.size() ||
+      items[branch].kind != MachineItemKind::Op || items[branch].opcode < 0x70 ||
+      items[branch].opcode > 0x73 || items[store].kind != MachineItemKind::Op ||
+      items[store].opcode < 0x47 || items[store].opcode > 0x4e ||
+      !role_suffix(items[store], "selector-sunk-literal-id:") ||
+      std::find(items[store].roles.begin(), items[store].roles.end(),"selector-sunk-literal-coalesced")==items[store].roles.end()) return {};
+  const auto physical=[&](std::size_t i,int c){
+    return items[i].kind==MachineItemKind::Op && !items[i].raw && !items[i].manual_interaction &&
+           !items[i].procedure_boundary && items[i].opcode==c;
+  };
+  const int reg=items[store].opcode&15;
+  if(!physical(branch-2,0x40+reg)||!physical(branch-1,0x40+(items[branch].opcode&15))||
+     !incoming_only_from(flow,branch-1,{branch-2})||!incoming_only_from(flow,branch,{branch-1})) return {};
+  std::size_t body=store+1;while(body<items.size()&&items[body].kind==MachineItemKind::Label)++body;
+  const auto found=flow.indirect_flow_targets.find(branch);
+  if(body>=items.size()||found==flow.indirect_flow_targets.end()||found->second.size()!=1 ||
+     found->second.front().item_index!=body || found->second.front().address!=99) return {};
+  std::set<std::size_t> pending,seen;
+  for(std::size_t s=0;s<flow.execution_states.size();++s) {
+    const auto& st=flow.execution_states[s];
+    if(st.operand_item_index && *st.operand_item_index>=branch-2 && *st.operand_item_index<=branch)return {};
+    if(st.item_index!=branch)continue;
+    for(auto e:flow.execution_edges[s]) {
+      if(e.kind==PostLayoutExecutionEdgeKind::Fallthrough)pending.insert(e.target_state);
+      else if(e.kind!=PostLayoutExecutionEdgeKind::IndirectTarget||flow.execution_states[e.target_state].item_index!=body)return {};
+    }
+  }
+  if(pending.empty())return {};
+  while(!pending.empty()){
+    const auto s=*pending.begin();pending.erase(pending.begin());if(!seen.insert(s).second)continue;
+    const auto i=flow.execution_states[s].item_index;const auto& it=items[i];const int c=it.opcode;
+    if(it.kind!=MachineItemKind::Op||it.raw||it.manual_interaction||c==0x50)return {};
+    if(c==0x40+reg)continue;
+    if(c==0x60+reg||(c>=0x70&&(c&15)==reg)||flow.execution_edges[s].empty())return {};
+    if((c&0xf0)==0xb0||(c&0xf0)==0xd0){
+      const auto t=flow.indirect_memory_targets.find(i);
+      if(t==flow.indirect_memory_targets.end()||std::find(t->second.begin(),t->second.end(),reg)!=t->second.end())return {};
+    }
+    for(auto e:flow.execution_edges[s])pending.insert(e.target_state);
+  }
+  return branch-2;
+}
+} // namespace
+
 bool prove_selector_zero_flow_sunk_literal_entry(
     const std::vector<MachineItem>& items,
     const AuthoritativePostLayoutControlFlow& flow,
@@ -899,7 +963,7 @@ bool prove_selector_zero_flow_sunk_literal_entry(
       flow.execution_states.size() != flow.execution_edges.size()) return false;
   const auto target = flow.indirect_flow_targets.find(branch);
   if (target == flow.indirect_flow_targets.end() || target->second.size() != 1U ||
-      target->second.front().item_index != store ||
+      (target->second.front().item_index != store && !early_charge_shape(items,flow,store,branch)) ||
       (require_final_binding && target->second.front().address != 99)) return false;
   // A normalized subtraction owns the sign/zero word fact. A typed zero or
   // an arbitrary recall is not a canonical positive zero certificate.
@@ -968,7 +1032,7 @@ bool prove_selector_zero_flow_sunk_literal_entry(
     }
     for (const auto& edge : flow.execution_edges[s])
       if (edge.kind == PostLayoutExecutionEdgeKind::IndirectTarget) {
-        if (flow.execution_states[edge.target_state].item_index != store) return false;
+        if (flow.execution_states[edge.target_state].item_index != target->second.front().item_index) return false;
         reached = true;
       }
   }
@@ -990,14 +1054,24 @@ bool prove_selector_zero_flow_sunk_literal_entry(
   for (std::size_t i = 0; i < body; ++i) if (items[i].kind != MachineItemKind::Label) ++entry_address;
   if (body >= items.size() || items[body].opcode < 0x60 || items[body].opcode > 0x6e)
     return false;
+  const bool early=target->second.front().item_index!=store;
   return entry_converges(items, flow, entry_address,
-      items[store].opcode & 15, 0, false, store);
+      items[store].opcode & 15, 0, false, early?branch:store, early);
 }
 
 bool prove_selector_zero_flow_null_callback_entry(
     const std::vector<MachineItem>& items,
     const AuthoritativePostLayoutControlFlow& flow,
     std::size_t store, std::size_t branch) {
+  // Callers walking the final CFG see the body, not the skipped store.
+  // Recover the logical owner from adjacency and the complete split proof.
+  if(store<items.size() && items[store].kind==MachineItemKind::Op &&
+     items[store].opcode>=0x60 && items[store].opcode<=0x6e){
+    auto owner=store;
+    do {if(owner==0)return false;--owner;} while(items[owner].kind==MachineItemKind::Label);
+    if(!early_charge_shape(items,flow,owner,branch))return false;
+    store=owner;
+  }
   if (!prove_selector_zero_flow_sunk_literal_entry(items, flow, store, branch, true))
     return false;
   const auto first = std::find_if(items.begin(), items.end(), [](const auto& item) {
@@ -1028,4 +1102,10 @@ bool prove_selector_zero_flow_null_callback_entry(
   return reached;
 }
 
+std::optional<std::size_t> proved_early_null_charge(const std::vector<MachineItem>& items,
+    const AuthoritativePostLayoutControlFlow& flow,std::size_t store,std::size_t branch) {
+  auto early=early_charge_shape(items,flow,store,branch);
+  if(!early||!prove_selector_zero_flow_null_callback_entry(items,flow,store,branch))return {};
+  return early;
+}
 } // namespace mkpro::core::passes

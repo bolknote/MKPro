@@ -1,6 +1,7 @@
 #include "mkpro/core/natural_target_component_layout.hpp"
 
 #include "mkpro/core/callee_hole_boundary_normalization.hpp"
+#include "mkpro/core/detail/cell_provenance.hpp"
 #include "mkpro/core/detail/layout_jobs.hpp"
 #include "mkpro/core/detail/natural_target_flow_proof_scope.hpp"
 #include "mkpro/core/indirect_addressing.hpp"
@@ -550,7 +551,7 @@ std::optional<OverflowTargetNormalization> normalize_overflow_formals(
 
 std::optional<std::vector<DirectReference>> collect_direct_references(
     const std::vector<MachineItem>& items, const ArtifactIndex& index,
-    AddressSpaceModel model) {
+    AddressSpaceModel model, bool allow_descriptive_origins = false) {
   std::vector<DirectReference> result;
   for (std::size_t item_index = 0; item_index < items.size(); ++item_index) {
     if (!takes_address(items.at(item_index)))
@@ -563,7 +564,9 @@ std::optional<std::vector<DirectReference>> collect_direct_references(
     // decodes them and rejects super-dark, one-command, and extra-semantics
     // forms before this pass reasons about command identity. This matters for
     // over-window helpers that can become official only after component layout.
-    if (items.at(*operand).raw || !items.at(*operand).roles.empty()) {
+    const auto& roles = items.at(*operand).roles;
+    if (items.at(*operand).raw || (!roles.empty() && (!allow_descriptive_origins ||
+        !std::all_of(roles.begin(), roles.end(), detail::is_cell_origin_provenance)))) {
       return std::nullopt;
     }
     const std::optional<int> address = direct_target_address(items.at(*operand), index, model);
@@ -6110,7 +6113,7 @@ deferred_selector_allocation_impl(
     const std::map<std::string, int>& encoded_selector_targets,
     const PostLayoutControlFlowOptions& control_options,
     const DeferredNaturalTargetSelectorAllocationOptions& options,bool diverse,
-    bool existing_families_only = false) {
+    bool existing_families_only = false, std::optional<int> release_home = std::nullopt) {
   std::vector<DeferredNaturalTargetSelectorAllocation> result;
   const auto model = control_options.address_space_model;
   if (!control_flow.proved || control_flow.address_space_model != model ||
@@ -6120,8 +6123,11 @@ deferred_selector_allocation_impl(
     return result;
   // This is the ordinary logical space. Side-entry consumers need a separate
   // encoded-counter transport certificate, not just an equal physical target.
-  if (std::any_of(items.begin(), items.end(), [](const auto& item) {
-        return item.raw || item.formal_opcode || item.indirect_flow_formal_targets ||
+  if (std::any_of(items.begin(), items.end(), [&](const auto& item) {
+        // A release-only transformation leaves every other direct operand
+        // untouched. The trace below still checks side counters and saved
+        // return domains. Never reinterpret an indirect encoded counter.
+        return item.raw || (item.formal_opcode && !release_home) || item.indirect_flow_formal_targets ||
             (item.kind == MachineItemKind::Address &&
              !std::holds_alternative<std::string>(item.target));
       }))
@@ -6130,7 +6136,12 @@ deferred_selector_allocation_impl(
   const auto preload_by_register = preload_index(preloads, unique);
   if (!unique) return result;
   const auto index = index_artifact(items);
-  const auto references = collect_direct_references(items, index, model);
+  // A release never converts an existing direct operand. In particular a
+  // protected formal helper elsewhere is not permission to change that
+  // operand, but neither is it a reason to reject the whole transaction.
+  const auto references = release_home
+      ? std::optional<std::vector<DirectReference>>{std::in_place}
+      : collect_direct_references(items, index, model, options.allow_descriptive_operand_origins);
   if (!references) return result;
   const auto direct = shortenable_direct_flows(*references, items);
 
@@ -6149,6 +6160,8 @@ deferred_selector_allocation_impl(
   };
   std::vector<Carrier> carriers;
   for (int reg = 7; reg <= 14; ++reg) {
+    if (release_home && (*release_home != reg || register_has_nonflow_use(items, reg)))
+      continue;
     const auto name = register_name(reg);
     const auto found = preload_by_register.find(name);
     if (found == preload_by_register.end() ||
@@ -6197,7 +6210,8 @@ deferred_selector_allocation_impl(
   // A single-carrier conversion already belongs to ordinary natural-target
   // layout. This lane searches coupled allocation choices without stealing
   // that older lane's finite candidate budget.
-  if (carriers.size() < 2U) return result;
+  if (release_home ? (carriers.size() != 1U || !carriers.front().old_target)
+                   : carriers.size() < 2U) return result;
 
   struct Group {
     std::size_t target = 0;
@@ -6226,6 +6240,7 @@ deferred_selector_allocation_impl(
     }
   std::map<std::size_t, DirectFlowSite> direct_by_command;
   for (const auto& site : direct) {
+    if (release_home) break;
     if (protected_input(items[site.command]) || items[site.command].borrowed_entry_phase_selector)
       continue;
     const auto group = add_group(site.target);
@@ -6233,7 +6248,7 @@ deferred_selector_allocation_impl(
     ++groups[*group].direct_count;
     direct_by_command.emplace(site.command, site);
   }
-  if (groups.size() < 2U || groups.size() > 16U) return result;
+  if (groups.size() < (release_home ? 1U : 2U) || groups.size() > 16U) return result;
   std::map<int, std::size_t> carrier_by_register;
   for (std::size_t c = 0; c < carriers.size(); ++c)
     carrier_by_register.emplace(carriers[c].reg, c);
@@ -6300,8 +6315,14 @@ deferred_selector_allocation_impl(
     }
     chosen[at] = -1;
   };
-  enumerate(enumerate, 0, true, 0, 0);
-  if(!existing_families_only)enumerate(enumerate, 0, false, 0, 0);
+  if (release_home) {
+    const int cost = groups.front().old_indirect;
+    if (cost <= 0 || cost > options.maximum_growth_cells) return result;
+    assignments.push_back({{-1}, cost});
+  } else {
+    enumerate(enumerate, 0, true, 0, 0);
+    if(!existing_families_only)enumerate(enumerate, 0, false, 0, 0);
+  }
   std::stable_sort(assignments.begin(), assignments.end(),
       [](const auto& a, const auto& b) { return a.delta < b.delta; });
 
@@ -6393,10 +6414,10 @@ deferred_selector_allocation_impl(
       }
     }
     auto local_effects = effects; // Only the selected trace handle is mutable.
-    if (!valid || replacements.empty() ||
-        !converted_flow_effects_equivalent(items, anchors, shortened, expanded,
-                                           *trace, local_effects, released))
-      return std::nullopt;
+    if (!valid || replacements.empty()) return std::nullopt;
+    const bool effects_proved = converted_flow_effects_equivalent(
+        items, anchors, shortened, expanded, *trace, local_effects, released);
+    if (!effects_proved && !release_home) return std::nullopt;
     DeferredNaturalTargetSelectorAllocation candidate;
     for (const auto& [target, carrier] : selected) {
       (void)target;
@@ -6430,6 +6451,59 @@ deferred_selector_allocation_impl(
     const auto final_flow = build_post_layout_control_flow(candidate.items, control_options);
     if (!final_flow.proved || (typed_resume_transport &&
         !prove_post_layout_input_boundaries(candidate.items,final_flow).proved)) return std::nullopt;
+    if (!effects_proved) {
+      // Releasing an entire stable family can change X2 on a conditional
+      // fallthrough. A recall saves the equal old X; a genuinely fresh digit
+      // synchronizes X2. Establish that on BOTH graphs, without assuming
+      // closed entry, borrowing a later conversion's effects or discarding a
+      // return frame. The identity trace below is independently mandatory.
+      const auto immediate_join = [&](const std::vector<MachineItem>& image,
+                                       const AuthoritativePostLayoutControlFlow& graph,
+                                       bool rewritten) {
+        std::optional<std::vector<bool>> fresh;
+        for (const auto& [old_index, replacement] : replacements) {
+          const auto& before = opcode_by_code(items[old_index].opcode);
+          const auto& after = opcode_by_code(replacement.first);
+          if (direct_opcode_for_indirect_flow(items[old_index].opcode) != replacement.first ||
+              before.stack_effect != after.stack_effect ||
+              before.takes_address == after.takes_address) return false;
+          if (!is_indirect_conditional(items[old_index].opcode)) {
+            if (before.x2_effect != after.x2_effect) return false;
+            continue;
+          }
+          if (!before.conditional_x2_effect || !after.conditional_x2_effect ||
+              before.conditional_x2_effect->jump != after.conditional_x2_effect->jump)
+            return false;
+          if (before.conditional_x2_effect->fallthrough == after.conditional_x2_effect->fallthrough)
+            continue;
+          const auto command = rewritten ? new_by_origin.at(old_index) : old_index;
+          bool reached = false;
+          for (std::size_t s = 0; s < graph.execution_states.size(); ++s) {
+            if (graph.execution_states[s].item_index != command) continue;
+            bool fallthrough = false;
+            for (const auto& edge : graph.execution_edges[s]) {
+              if (edge.kind != PostLayoutExecutionEdgeKind::Fallthrough) continue;
+              fallthrough = true;
+              const auto& successor = graph.execution_states.at(edge.target_state);
+              const auto& next = image.at(successor.item_index);
+              if (next.kind != MachineItemKind::Op || next.raw || next.manual_interaction)
+                return false;
+              if (next.opcode >= 0x60 && next.opcode <= 0x6e) continue;
+              if (next.opcode < 0 || next.opcode > 9) return false;
+              if (!fresh) fresh = analyze_post_layout_automatic_entry_lift_with_indirect_flow_facts(
+                  image, graph, 100000);
+              if (!fresh || !fresh->at(edge.target_state)) return false;
+            }
+            if (!fallthrough) return false;
+            reached = true;
+          }
+          if (!reached) return false;
+        }
+        return true;
+      };
+      if (!immediate_join(items, control_flow, false) ||
+          !immediate_join(candidate.items, final_flow, true)) return std::nullopt;
+    }
     for (const auto& [source, change] : replacements) {
       const auto final_source = new_by_origin.at(source);
       if (is_indirect_flow(change.first)) {
@@ -6471,6 +6545,19 @@ deferred_selector_allocation_impl(
     first += count;
   }
   return result;
+}
+
+std::optional<DeferredNaturalTargetSelectorAllocation> release_natural_target_flow_home(
+    const std::vector<MachineItem>& items, const std::vector<PreloadReport>& preloads,
+    const AuthoritativePostLayoutControlFlow& flow,
+    const std::map<std::string, int>& encoded, const PostLayoutControlFlowOptions& options,
+    int reg, int maximum_growth) {
+  if (reg < 7 || reg > 14 || maximum_growth <= 0) return std::nullopt;
+  auto result = deferred_selector_allocation_impl(items, preloads, flow, encoded, options,
+      {.maximum_assignments=1, .maximum_candidates=1, .maximum_growth_cells=maximum_growth},
+      false, false, reg);
+  if (result.empty()) return std::nullopt;
+  return std::move(result.front());
 }
 
 std::vector<DeferredNaturalTargetSelectorAllocation>
