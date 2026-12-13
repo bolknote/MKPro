@@ -1,3 +1,4 @@
+#include "mkpro/core/unit_selector_layout.hpp"
 #include "mkpro/core/callee_hole_boundary_normalization.hpp"
 #include "mkpro/core/guarded_tuple_witness.hpp"
 #include "mkpro/core/passes/selector_charge_literal_sinking.hpp"
@@ -57426,6 +57427,7 @@ bool callee_hole_indirect_call_targets_proved(const std::vector<OptimizationRepo
                                               const std::vector<MachineItem>& items,
                                               const std::vector<ResolvedStep>& steps,
                                               const CompileOptions& options,
+                                              const CompileResult* delivered,
                                               std::string* rejection_reason = nullptr);
 bool fractional_selector_data_values_proved(const std::vector<OptimizationReport>& optimizations,
                                             const CompileOptions& options,
@@ -57785,7 +57787,7 @@ bool aggressive_post_layout_indirect_flow_composed_static_gate_accepts(
   }
   return !composes_callee_hole || callee_hole_indirect_call_targets_proved(
                                       result.optimizations, result.items, result.steps,
-                                      candidate_options);
+                                      candidate_options, &result);
 }
 
 bool runtime_indirect_call_flow_static_gate_accepts(const CompileOptions& candidate_options,
@@ -57957,7 +57959,7 @@ bool callee_hole_straight_line_helper_static_gate_accepts(const CompileOptions& 
   if (!suppressed_preload_static_gate_accepts(candidate_options, result))
     return false;
   return callee_hole_indirect_call_targets_proved(result.optimizations, result.items, result.steps,
-                                                  candidate_options);
+                                                  candidate_options, &result);
 }
 
 bool preloaded_indirect_flow_callee_hole_static_gate_accepts(
@@ -57982,7 +57984,7 @@ bool preloaded_indirect_flow_callee_hole_static_gate_accepts(
       result.optimizations, result.preloads, result.items, result.steps, result.registers,
       address_space_model_for_options(candidate_options));
   const bool callee_hole_targets_proved = callee_hole_indirect_call_targets_proved(
-      result.optimizations, result.items, result.steps, candidate_options);
+      result.optimizations, result.items, result.steps, candidate_options, &result);
   return preloaded_targets_proved && callee_hole_targets_proved;
 }
 
@@ -58069,7 +58071,7 @@ std::optional<std::string> optimizer_static_gate_rejection_reason(
   if (candidate_options.callee_hole_straight_line_helper) {
     std::string reason;
     if (!callee_hole_indirect_call_targets_proved(result.optimizations, result.items, result.steps,
-                                                   candidate_options, &reason)) {
+                                                   candidate_options, &result, &reason)) {
       return "callee-hole proof rejected candidate: " + reason;
     }
   }
@@ -59745,6 +59747,7 @@ bool callee_hole_indirect_call_targets_proved(const std::vector<OptimizationRepo
                                               const std::vector<MachineItem>& items,
                                               const std::vector<ResolvedStep>& steps,
                                               const CompileOptions& options,
+                                              const CompileResult* delivered,
                                               std::string* rejection_reason) {
   const auto reject = [&](std::string reason) {
     if (rejection_reason != nullptr)
@@ -59774,7 +59777,7 @@ bool callee_hole_indirect_call_targets_proved(const std::vector<OptimizationRepo
                     std::to_string(steps[index].address));
     }
   }
-  const CalleeHoleResolvedFlow resolved_flow =
+  CalleeHoleResolvedFlow resolved_flow =
       callee_hole_resolved_flow(steps, items_by_step, options);
   std::optional<core::AuthoritativePostLayoutControlFlow> repaired_entry_flow;
   const auto exact_entry_flow = [&]() -> const core::AuthoritativePostLayoutControlFlow& {
@@ -59853,6 +59856,59 @@ bool callee_hole_indirect_call_targets_proved(const std::vector<OptimizationRepo
   std::set<std::string> poisoned;
   bool all_poisoned = false;
   std::set<std::size_t> proved_charge_entry_transfers;
+  // Computed charges have no decimal inventory entry. Prove the complete
+  // delivered ABI first, including its non-observed speculative definitions.
+  // Never claim that a negative/denormalized charge is a reusable literal.
+  std::map<std::string, std::set<int>> projected_targets;
+  std::set<std::size_t> discarded_charge_stores;
+  if (delivered != nullptr && delivered->runtime_angle_fixed &&
+      delivered->expected_mode == "deg" && &delivered->items == &items &&
+      &delivered->steps == &steps) {
+    for (const auto& [id, entry] : charge_entries) {
+      if (!entry.first || duplicate_charge_entries.contains(id) ||
+          entry.first >= items_by_step.size() || items_by_step[entry.first] == nullptr ||
+          !steps[entry.first].comment ||
+          steps[entry.first].comment->find("entry-repair=sunk-literal") == std::string::npos)
+        continue;
+      const auto slot = static_cast<std::size_t>(items_by_step[entry.first] - items.data());
+      const auto computed = core::prove_unit_selector_entry(*delivered, options, slot);
+      if (!computed) continue;
+      projected_targets[entry.second].insert(computed->target);
+      proved_charge_entry_transfers.insert(entry.first - 1);
+      proved_sunk_literal_entries.insert(id);
+      if (computed->discarded_store)
+        discarded_charge_stores.insert(*computed->discarded_store);
+      if (computed->empty_branch) {
+        // This is a proved predecrement of zero, not a preloaded selector.
+        // Refine only this branch's all-executable summary. Include every
+        // actual continuation in every frame, including the nonzero arm.
+        const auto& graph = exact_entry_flow();
+        if (!graph.proved || *computed->empty_branch >= items.size())
+          return reject("unproved computed charge branch");
+        const auto branch = std::find(items_by_step.begin(), items_by_step.end(),
+                                      &items[*computed->empty_branch]);
+        if (branch == items_by_step.end())
+          return reject("unresolved computed charge branch");
+        std::set<std::size_t> destinations;
+        for (std::size_t s = 0; s < graph.execution_states.size(); ++s) {
+          if (graph.execution_states[s].item_index != *computed->empty_branch)
+            continue;
+          for (const auto& edge : graph.execution_edges[s]) {
+            const int address = graph.execution_states[edge.target_state].address;
+            if (address < 0 || static_cast<std::size_t>(address) >= steps.size() ||
+                steps[static_cast<std::size_t>(address)].address != address)
+              return reject("noncanonical computed charge continuation");
+            destinations.insert(static_cast<std::size_t>(address));
+          }
+        }
+        if (destinations.empty())
+          return reject("unreachable computed charge branch");
+        resolved_flow.successors.at(static_cast<std::size_t>(branch - items_by_step.begin()))
+            .assign(destinations.begin(), destinations.end());
+      }
+    }
+  }
+
   std::vector<std::size_t> charged_reuse_calls;
   for (std::size_t index = 0; index < steps.size(); ++index) {
     if (resolved_flow.address_operand.at(index))
@@ -60027,7 +60083,10 @@ bool callee_hole_indirect_call_targets_proved(const std::vector<OptimizationRepo
           charge_entries.begin(), charge_entries.end(), [&](const auto& entry) {
             return entry.second.first == index && entry.second.second == *store_register;
           });
-      if (is_charge_entry)
+      if (is_charge_entry ||
+          (index < items_by_step.size() && items_by_step[index] &&
+           discarded_charge_stores.contains(
+               static_cast<std::size_t>(items_by_step[index] - items.data()))))
         continue;
       if (index + 2 < steps.size() && steps[index+2].opcode >= 0x70 && steps[index+2].opcode <= 0x73 &&
           items_by_step[index] && items_by_step[index+2]) {
@@ -60201,7 +60260,8 @@ bool callee_hole_indirect_call_targets_proved(const std::vector<OptimizationRepo
                 items, exact_entry_flow(),
                 static_cast<std::size_t>(store - items.data()),
                 static_cast<std::size_t>(branch - items.data())))
-          return reject("charge-entry store has an unproved predecessor for proof " + proof);
+          return reject("charge-entry store has an unproved predecessor for proof " + proof +
+                        " at address " + std::to_string(steps[source].address));
         charged_values[entry.second][0].insert(0);
         proved_sunk_literal_entries.insert(proof);
       }
@@ -60284,6 +60344,9 @@ bool callee_hole_indirect_call_targets_proved(const std::vector<OptimizationRepo
       }
       charged_targets.insert(target);
     }
+    if (const auto computed = projected_targets.find(register_name);
+        computed != projected_targets.end())
+      charged_targets.insert(computed->second.begin(), computed->second.end());
     if (charged_targets != annotated)
       return reject("selector R" + register_name +
                     " charges do not cover the annotated leaf set");
@@ -62055,7 +62118,7 @@ std::vector<ProofReport> build_proof_report(const ProgramAst& ast,
             "register, and use that register before any overwrite.",
     });
   }
-  if (callee_hole_indirect_call_targets_proved(optimizations, items, steps, options)) {
+  if (callee_hole_indirect_call_targets_proved(optimizations, items, steps, options, nullptr)) {
     proofs.push_back(ProofReport{
         .id = "callee-hole-indirect-call-targets",
         .status = "proved",
@@ -75723,7 +75786,8 @@ apply_contextual_copy_layout_to_selected_result(
   auto rented = core::selector_literal_rental_layout_transactions(
       {selected.items, selected.preloads, {}}, options);
   auto payload = core::reduction_payload_guard_layout_transactions(
-      {selected.items, selected.preloads, {}}, options);
+      {selected.items, selected.preloads, {}}, options,
+          selected.runtime_angle_fixed && selected.expected_mode == "deg");
   edges.insert(edges.end(), std::make_move_iterator(payload.begin()),
                std::make_move_iterator(payload.end()));
   edges.insert(edges.end(), std::make_move_iterator(rented.begin()),

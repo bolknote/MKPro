@@ -1,3 +1,4 @@
+#include "mkpro/core/unit_selector_layout.hpp"
 #include "mkpro/core/joint_representation_search.hpp"
 #include "mkpro/core/detail/exact_layout_image_interner.hpp"
 #include "mkpro/core/compiler.hpp"
@@ -3962,9 +3963,18 @@ preloaded_finite_state_layout_transactions(const LayoutSearchArtifact& artifact,
     demand = std::any_of(artifact.preloads.begin(), artifact.preloads.end(),
         [&](const auto& preload) { return preload.register_name == name; });
   }
-  if (!demand) return {};
+  std::vector<ProvedSearchTransition<LayoutSearchArtifact>> result;
+  PostLayoutControlFlowOptions projection_control;
+  projection_control.address_space_model = address_space_model_for_feature_profile(
+      effective_optimizer_feature_profile(options));
+  projection_control.empty_return_target = 1;
+  if (auto folded = close_wrapping_return(artifact, projection_control))
+    result.push_back({std::move(*folded), "multi-entry-wrap-return", true});
+  if (auto unit = project_unit_selector_layout(artifact, projection_control, options, fixed_degree_mode))
+    result.push_back({std::move(*unit), "joint-unit-selector-layout", true});
+  if (!demand) return result;
   const auto ops = representation_view(artifact, options);
-  if (!ops) return {};
+  if (!ops) return result;
   CompileOptions configured = options;
   configured.defer_return_suffix_until_callee_hole = true;
   const passes::PassContext context{configured};
@@ -3972,7 +3982,7 @@ preloaded_finite_state_layout_transactions(const LayoutSearchArtifact& artifact,
   control.address_space_model = address_space_model_for_feature_profile(
       effective_optimizer_feature_profile(options));
   control.empty_return_target = 1;
-  std::vector<ProvedSearchTransition<LayoutSearchArtifact>> result;
+
   const passes::FiniteModeCandidateOptions codec{.maximum_growth_cells = 4, .maximum_candidates = 4,
                .runtime_preloads = &artifact.preloads,
                .preserve_compiler_selector_charges = true,
@@ -5811,8 +5821,24 @@ std::vector<ProvedSearchTransition<LayoutSearchArtifact>> rent_literal_homes(
 
 std::vector<ProvedSearchTransition<LayoutSearchArtifact>>
 reduction_payload_guard_layout_transactions(const LayoutSearchArtifact& root,
-                                           const CompileOptions& options) {
+                                           const CompileOptions& options,
+    bool fixed_degree_mode) {
   std::vector<ProvedSearchTransition<LayoutSearchArtifact>> result;
+  // Keep the incumbent and independently offer the coupled, degree-only
+  // alternative while the order-translation proof still belongs to this root.
+  const auto schedule_with_projection = [&](const LayoutSearchArtifact& original,
+      const LayoutSearchArtifact& projected, const ReductionPayloadGuard& guard,
+      const AuthoritativePostLayoutControlFlow& flow, const PostLayoutControlFlowOptions& cfg,
+      const PayloadSeedDomain& domain, const CompileOptions& settings,
+      std::optional<LayoutSearchArtifact>* contracted = nullptr) {
+    auto scheduled = schedule_reduction_payload(original, projected, guard, flow, cfg,
+                                                 domain, settings, contracted);
+    if (fixed_degree_mode && contracted && *contracted) {
+      if (auto alt = project_unit_selector_layout(**contracted, cfg, settings, fixed_degree_mode, domain))
+        result.push_back({std::move(*alt), "joint-unit-selector-layout", true});
+    }
+    return scheduled;
+  };
   if (reduction_payload_guard_shapes(root.items).empty()) return result;
   const auto view = representation_view(root, options);
   if (!view) return result;
@@ -5879,7 +5905,7 @@ reduction_payload_guard_layout_transactions(const LayoutSearchArtifact& root,
           auto after=apply(node.artifact,sign.transformation);
           if (!after) continue;
           std::optional<LayoutSearchArtifact> contracted;
-          auto placed=schedule_reduction_payload(base.artifact,*after,h,*projected,control,
+          auto placed=schedule_with_projection(base.artifact,*after,h,*projected,control,
               {domain->family_id,domain->original_seed,domain->minimum_seed,domain->maximum_seed},options,
               &contracted);
           if (contracted) retain(std::move(*contracted));

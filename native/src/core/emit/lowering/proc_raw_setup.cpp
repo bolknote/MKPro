@@ -1,3 +1,4 @@
+#include "mkpro/core/post_layout_numeric_ranges.hpp"
 #include "mkpro/core/emit/lowering/proc_raw_setup.hpp"
 
 #include "mkpro/core/builtin_stack_effects.hpp"
@@ -259,7 +260,33 @@ void emit_setup_first_digit_splice(MachineEmitter& setup, std::string comment) {
 bool emit_first_splice_display_literal_program_to_x(
     MachineEmitter& setup, const FirstSpliceDisplayLiteralProgram& program,
     const std::string& scratch_register, const std::string& comment,
-    std::vector<OptimizationReport>& optimizations) {
+    std::vector<OptimizationReport>& optimizations, bool physical_selector) {
+  if (physical_selector && program.first == 0 && program.exponent == 2 &&
+      (program.second == 10 || program.second == 11) && !program.negative &&
+      !program.body.negative) {
+    // The logical operation produces 8,AB... (A is a nonzero nibble).
+    // Keep both copies of this body left by the old splice in Y and Z.
+    // Fraction normalizes AB... to order -1; storing it closes entry so
+    // VP 2 scales that word, rather than resurrecting the previous X2.
+    auto body = program.body;
+    // Logical operations use mantissas, not orders. Only the left operand
+    // survives in T, so do not shorten it even when it ends in zero.
+    if (body.kind == "xor" && body.right.size() == 3 && body.right.back() == '0')
+      body.right.pop_back();
+    if (!emit_display_literal_program_to_x(setup, body, comment + " body"))
+      return false;
+    setup.emit_op(0x0e, "В↑", comment + " keep body", std::nullopt, true);
+    setup.emit_op(0x0e, "В↑", comment + " keep body", std::nullopt, true);
+    setup.emit_op(0x35, "К {x}", comment + " selector digits", std::nullopt, true);
+    setup.emit_op(0x40 + register_index(scratch_register), "X->П " + scratch_register,
+                  comment + " selector fraction", std::nullopt, true);
+    optimizations.push_back(OptimizationReport{
+        .name = "formal-address-fraction-entry",
+        .detail = "Normalized the selector mantissa in R" + scratch_register +
+                  " without splicing a leading zero.",
+    });
+    return emit_setup_display_exponent(setup, program.exponent, comment + " exponent");
+  }
   if (!emit_display_literal_program_to_x(setup, program.body, comment + " body"))
     return false;
   const int scratch_index = register_index(scratch_register);
@@ -724,6 +751,25 @@ int setup_number_entry_cost(const std::string& value) {
   return static_cast<int>(estimator.items.size());
 }
 
+// VP shifts the order of the entered mantissa. Move the point into the
+// exponent only if the entire integer fits and the exponent stays one digit.
+// Work on decimal characters: even the last place may be an address digit.
+std::string compact_setup_exponent(std::string value) {
+  const std::size_t first = value.starts_with('-') ? 1U : 0U;
+  const auto point = value.find('.');
+  const auto exp = value.find("e-");
+  if (point != first + 1U || exp == std::string::npos || exp <= point + 1U ||
+      exp > first + 9U || exp + 3U != value.size() ||
+      value[first] < '1' || value[first] > '9' || value.back() < '1' || value.back() > '9' ||
+      value.find_first_not_of("0123456789", point + 1U) != exp)
+    return value;
+  const int shift = static_cast<int>(exp - point - 1U);
+  if (value.back() + shift > '9') return value;
+  value.back() = static_cast<char>(value.back() + shift);
+  value.erase(point, 1U);
+  return value;
+}
+
 std::string exact_setup_number_entry(const std::string& raw) {
   const std::string normalized = lower_ascii(trim_ascii(raw));
   const std::size_t sign_size =
@@ -731,7 +777,7 @@ std::string exact_setup_number_entry(const std::string& raw) {
   const std::string_view unsigned_value(normalized.data() + sign_size,
                                         normalized.size() - sign_size);
   if (unsigned_value.find_first_of("eE") != std::string_view::npos)
-    return normalized;
+    return compact_setup_exponent(normalized);
 
   const std::size_t point = unsigned_value.find('.');
   if (point == std::string_view::npos)
@@ -766,7 +812,7 @@ std::string exact_setup_number_entry(const std::string& raw) {
     result += significant.substr(1U);
   }
   result += "e-" + std::to_string(first_nonzero + 1U);
-  return result;
+  return compact_setup_exponent(std::move(result));
 }
 
 void emit_exact_setup_number(MachineEmitter& setup, const std::string& value) {
@@ -2216,6 +2262,98 @@ std::string segmented_bitplane_random_unique_value(const std::string& collection
          std::to_string(plane_index) + ")";
 }
 
+// Specialize a cold two-valued input and a dependent initializer together.
+// Both rows must come from the compiler's exact decimal evaluator. A private
+// zero scratch holds the captured word on the zero arm and the subtraction
+// result on the other arm. Its second store doubles as error-resume padding.
+bool emit_two_value_setup(MachineEmitter& setup, const std::vector<PreloadReport>& preloads,
+                          std::set<std::size_t>& consumed, const std::string& reject,
+                          std::vector<OptimizationReport>& optimizations) {
+  if (setup.items.size()!=1U || setup.items.front().kind!=MachineItemKind::Op) return false;
+  std::vector<std::size_t> inputs;
+  std::optional<std::size_t> zero;
+  std::set<std::string> homes;
+  for (std::size_t i=0;i<preloads.size();++i) {
+    const auto& p=preloads[i];
+    if (!homes.insert(p.register_name).second) return false;
+    if (is_stack_preload_value(p.value)) {
+      if (p.value!="stack.X" || p.setup_expression || p.setup_input_values.size()!=2U ||
+          p.setup_input_values.front()!=0 || p.setup_input_values.back()<1 ||
+          p.setup_input_values.back()>9 || !consumed.contains(i)) return false;
+      if (!inputs.empty() &&
+          p.setup_input_values!=preloads[inputs.front()].setup_input_values) return false;
+      inputs.push_back(i);
+    } else if (!p.setup_input_values.empty() || consumed.contains(i)) {
+      return false;
+    } else if (!p.setup_expression && !p.setup_target_name && p.value=="0" &&
+               p.register_name!="0") {
+      zero=i;
+    }
+  }
+  if (!zero || inputs.empty()) return false;
+  const auto& source=preloads[inputs.front()];
+  if (setup.items.front().opcode!=0x40+register_index(source.register_name)) return false;
+  const int other=source.setup_input_values.back();
+  auto rows=finite_setup_proof_environments(preloads);
+  if (rows.size()!=2 || rows[0].size()!=preloads.size() || rows[1].size()!=preloads.size())
+    return false;
+  if (rows[1][inputs.front()].value=="0") std::swap(rows[0],rows[1]);
+  if (rows[0][inputs.front()].value!="0" ||
+      rows[1][inputs.front()].value!=std::to_string(other)) return false;
+  std::optional<std::size_t> selected;
+  std::size_t best=0;
+  for (std::size_t i=0;i<preloads.size();++i) {
+    const auto& p=preloads[i];
+    if (!p.setup_expression || rows[0][i].value!="0" ||
+        rows[1][i].register_name!=p.register_name || rows[0][i].register_name!=p.register_name)
+      continue;
+    const auto& word=rows[1][i].value;
+    if (word.empty() || word.front()<'1' || word.front()>'9' ||
+        word.find_first_not_of("0123456789.")!=std::string::npos ||
+        word.size()>(word.find('.')==std::string::npos?8U:9U)) continue;
+    const auto expr=parse_expression(p.setup_expression_text.value_or(p.value),p.setup_source_line.value_or(0));
+    if (setup_expression_contains_any_random(expr)) continue;
+    std::set<std::string> identifiers;
+    collect_setup_expression_identifiers(expr,identifiers);
+    if (identifiers.size()!=1 || std::none_of(inputs.begin(),inputs.end(),[&](std::size_t n) {
+          return preloads[n].setup_target_name==*identifiers.begin();
+        })) continue;
+    if (std::count_if(preloads.begin(),preloads.end(),[&](const auto& a){
+          return a.setup_expression && a.setup_expression_text.value_or(a.value)==
+                                      p.setup_expression_text.value_or(p.value);
+        })!=1) continue;
+    MachineEmitter normal, literal;
+    if (!lower_setup_expression_to_x(normal,expr,preloads)) continue;
+    emit_exact_setup_number(literal,word);
+    if (normal.items.size()<=literal.items.size()+best) continue;
+    best=normal.items.size()-literal.items.size();
+    selected=i;
+  }
+  if (!selected) return false;
+  for (std::size_t k=1;k<inputs.size();++k) {
+    const auto& p=preloads[inputs[k]];
+    emit_setup_store(setup,p.register_name,"capture checked stack.X alias");
+  }
+  const auto& scratch=preloads[*zero].register_name;
+  const auto done=setup.fresh_label("setup_zero_value");
+  emit_setup_store(setup,scratch,"zero arm of checked input");
+  setup.emit_jump(0x57,"F x!=0",done,"zero input also initializes dependent value");
+  emit_exact_setup_number(setup,std::to_string(other));
+  setup.emit_op(0x11,"-","compare setup input",std::nullopt,true);
+  emit_setup_store(setup,scratch,"checked difference; setup comparison error padding");
+  setup.emit_jump(0x5e,"F x=0",reject,"reject stack.X");
+  emit_exact_setup_number(setup,rows[1][*selected].value);
+  setup.emit_label(done,{.hidden=true});
+  emit_setup_store(setup,preloads[*selected].register_name,"finite setup initializer");
+  consumed.insert(*zero);
+  consumed.insert(*selected);
+  optimizations.push_back({.name="setup-input-domain-check",
+      .detail="Checked both startup alternatives and shared an exact dependent initializer."});
+  optimizations.push_back({.name="setup-two-value-initializer",
+      .detail="Folded an exact two-valued expression into its checked input branch."});
+  return true;
+}
+
 SetupProgramReport
 compile_setup_program_with_preloads(const std::map<std::string, const V2Board*>& boards,
                                     const std::map<std::string, std::string>& registers,
@@ -2227,13 +2365,16 @@ compile_setup_program_with_preloads(const std::map<std::string, const V2Board*>&
       address_space_model_for_feature_profile(effective_optimizer_feature_profile(options));
   std::vector<OptimizationReport> optimizations;
   std::vector<PreloadReport> preloads = requested_preloads;
+  bool folded_stack_input = false;
   const bool has_input_contracts =
       std::any_of(preloads.begin(), preloads.end(), [](const PreloadReport& preload) {
         return !preload.setup_input_values.empty();
       });
   const std::string reject_input =
       has_input_contracts ? setup.fresh_label("setup_input_rejected") : std::string{};
-  for (PreloadReport& preload : preloads) {
+  std::set<std::size_t> physical_selectors;
+  for (std::size_t index = 0; index < preloads.size(); ++index) {
+    auto& preload = preloads[index];
     if (preload.setup_expression)
       continue;
     const std::string value = normalized_v2_text(preload.value);
@@ -2255,6 +2396,7 @@ compile_setup_program_with_preloads(const std::map<std::string, const V2Board*>&
     // a leading A digit ('-') from being mistaken for a numeric sign.
     const int encoded = official_address_to_opcode(target, setup.address_space_model);
     preload.value = display_cells_literal({0, encoded >> 4, encoded & 0x0f});
+    physical_selectors.insert(index);
     optimizations.push_back(OptimizationReport{
         .name = "formal-address-preload-encoding",
         .detail = "Preserved the BCD selector for physical address " +
@@ -2424,7 +2566,12 @@ compile_setup_program_with_preloads(const std::map<std::string, const V2Board*>&
   bool input_contracts_checked = !has_input_contracts;
   auto check_setup_inputs = [&] {
     if (!input_contracts_checked) {
-      emit_setup_input_checks(setup, preloads, reject_input, optimizations);
+      {
+        folded_stack_input = options.ordinary_decimal_keyboard_input &&
+            emit_two_value_setup(setup, preloads, consumed, reject_input, optimizations);
+        if (!folded_stack_input)
+          emit_setup_input_checks(setup, preloads, reject_input, optimizations);
+      }
       input_contracts_checked = true;
     }
   };
@@ -2691,6 +2838,32 @@ compile_setup_program_with_preloads(const std::map<std::string, const V2Board*>&
         continue;
       }
     }
+    // The short recipe uses the stack as scratch. Only the combined
+    // initializer has captured every stack input and owns that scratch.
+    // Standalone recipes must preserve the splice's stack and entry shadow.
+    // XOR of 1h and 98l yields 8.(h XOR 8)l. Enter after frac is essential:
+    // VP otherwise restores the pre-fraction input on real ROM.
+    if (folded_stack_input && physical_selectors.contains(index)) {
+      const auto formal=parse_formal_address_opcode(normalized_v2_text(requested_preloads[index].value));
+      if (formal) {
+        const auto target=formal_address_info(*formal,setup.address_space_model).actual;
+        const int word=official_address_to_opcode(target,setup.address_space_model);
+        const int hi=word>>4, lo=word&15;
+        if ((hi==10 || hi==11) && lo<=9) {
+          setup.emit_number(std::to_string(10+(hi^8)));
+          setup.emit_op(0x0e,"В↑","selector high digit",std::nullopt,true);
+          setup.emit_number(std::to_string(980+lo));
+          setup.emit_op(0x39,"К ⊕","compose both address nibbles",std::nullopt,true);
+          setup.emit_op(0x35,"К {x}","isolate address",std::nullopt,true);
+          setup.emit_op(0x0e,"В↑","commit fraction before entering order",std::nullopt,true);
+          setup.emit_op(0x0c,"ВП","selector order",std::nullopt,true);
+          setup.emit_op(2,"2","two digits",std::nullopt,true);
+          emit_setup_store(setup,preload.register_name,setup_display_literal_comment(preload));
+          consumed.insert(index);
+          continue;
+        }
+      }
+    }
     if (!from_stack && !has_executable_setup_number_value(preload.value)) {
       bool emitted_display_literal_preload = false;
       if (const std::optional<FirstSpliceDisplayLiteralProgram> first_splice =
@@ -2698,7 +2871,7 @@ compile_setup_program_with_preloads(const std::map<std::string, const V2Board*>&
         if (!is_formatted_coord_report_mask_preload(preload)) {
           emitted_display_literal_preload = emit_first_splice_display_literal_program_to_x(
               setup, *first_splice, preload.register_name, "setup R" + preload.register_name,
-              optimizations);
+              optimizations, physical_selectors.contains(index));
         }
       }
       if (!emitted_display_literal_preload) {

@@ -43,7 +43,8 @@ selector_literal_rental_layout_transactions(
 
 std::vector<ProvedSearchTransition<LayoutSearchArtifact>>
 reduction_payload_guard_layout_transactions(
-    const LayoutSearchArtifact& artifact, const CompileOptions& options);
+    const LayoutSearchArtifact& artifact, const CompileOptions& options,
+    bool fixed_degree_mode = false);
 
 // Preserve an already proved checkpoint across memory-model search roots only
 // when opcode effects, selectors and exact execution/return contexts agree.

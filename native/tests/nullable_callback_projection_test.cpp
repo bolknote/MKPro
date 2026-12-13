@@ -1,3 +1,5 @@
+#include "mkpro/core/unit_selector_layout.hpp"
+#include "tic_tac_toe_4x4_opening_reference.hpp"
 #include "mkpro/compiler.hpp"
 #include "mkpro/core/compiler_static_proof_gate.hpp"
 #include "mkpro/core/guarded_fallthrough.hpp"
@@ -548,6 +550,23 @@ void temporary_selector_call_contract() {
           "the installation must produce exactly the certified address word");
   std::vector<int> bytes;
   for (const auto& step : setup.steps) bytes.push_back(step.opcode);
+  require(bytes.size() <= 15U, "B0 must save at least three cells including the setup stop");
+  const auto probe = [](std::vector<int> program) {
+    // Also expose the post-store entry shadow before any user intervention.
+    program.back() = 0x0a;
+    program.insert(program.end(), {0x49, 0x50});
+    emulator::MK61 machine;
+    require(machine.load_program(program).diagnostics.empty(), "load selector stack probe");
+    machine.press_sequence({"9", "В↑", "5", "В↑", "3", "В↑", "7", "В↑", "В/О", "С/П"});
+    require(machine.run_until_stable(1500, 5).stopped, "selector stack probe must stop");
+    std::vector<std::string> seen;
+    for (const auto* reg : {"8", "9", "x", "y", "z", "t"})
+      seen.push_back(machine.read_register(reg));
+    return seen;
+  };
+  require(probe(bytes) == probe({1, 2, 0, 0x0e, 9, 9, 0, 0x39, 0x48, 0, 0x68, 0x14,
+                                 0x54, 0x0c, 0x0c, 2, 0x48, 0x50}),
+          "normalizing a selector must preserve the splice's stack and entry shadow");
   emulator::MK61 calc;
   require(!bytes.empty() && calc.load_program(bytes).diagnostics.empty(), "selector setup loads");
   calc.press_sequence({"\u0412/\u041e", "\u0421/\u041f"});
@@ -577,6 +596,31 @@ void require_transported_listing(const mkpro::CompileResult& stock,
   for (std::size_t i = 0; i < steps.size(); ++i)
     require(transported_step_matches(stock.steps[i], steps[i]),
             "memory transport changed command or target at " + std::to_string(i));
+
+  // A complete projected listing can be transported without any remaining
+  // direct tail call. Require exact identity, not merely equal size, and
+  // independently re-certify the replacement selector on the expanded ROM.
+  if (delivered.steps.size() == steps.size()) {
+    require(stock.steps.size() <= 114U &&
+        std::any_of(stock.optimizations.begin(), stock.optimizations.end(),
+             [](const auto& opt) {return opt.name=="joint-unit-selector-layout";}),
+        "unpacked transfer requires the independently projected stock root");
+    require(delivered.preloads == lifted->preloads && delivered.setup_program &&
+            delivered.setup_program->steps.size() <= 112U,
+            "an exact transport may not change selector words");
+    for (std::size_t i=0; i<steps.size(); ++i)
+      require(steps[i].opcode==delivered.steps[i].opcode &&
+              steps[i].address_target==delivered.steps[i].address_target &&
+              steps[i].address==delivered.steps[i].address,
+              "transport changed a projected instruction");
+    bool checked=false;
+    for (std::size_t i=0;i<delivered.items.size();++i)
+      if (delivered.items[i].kind==MachineItemKind::Op &&
+          delivered.items[i].opcode>=0x47 && delivered.items[i].opcode<=0x4e &&
+          prove_unit_selector_entry(delivered,options,i)) checked=true;
+    require(checked,"the projected word must be proved under the delivered model");
+    return;
+  }
 
   // Check the post-transport optimization separately. Account for each
   // changed instruction, not merely the new length or reported pass name.
@@ -634,6 +678,7 @@ void achieved_game_size() {
   const auto result=compile_source(source,options);
   require(result.implemented && result.diagnostics.empty(),"actual game must compile without diagnostics");
   require(result.setup_program.has_value(),"the playable artifact must include its opening installer");
+  require(result.setup_program->steps.size() <= 89U, "both eight-digit preloads must fit compactly");
   std::cout<<"4x4 stock ordinary-decimal: "<<result.steps.size()<<" main, "
            <<result.setup_program->steps.size()<<" setup cells\n";
   if(const auto* dump=std::getenv("MKPRO_NATIVE_CALLBACK_ARTIFACT_DUMP")){
@@ -648,7 +693,8 @@ void achieved_game_size() {
     }
     out<<"]}";
   }
-  require(result.steps.size()<=115U,"achieved 4x4 regression baseline is 115 cells; 105 remains a separate goal");
+  require(result.steps.size()<=114U,"stock main size regressed beyond 114 cells");
+  tests::require_4x4_openings_on_rom(result);
   const auto owner=completed_optimizer_options_for_testing(result);
   require(owner.has_value() && owner->ordinary_decimal_keyboard_input,
       "the actual winning ABI must retain its requested runtime input contract");
@@ -678,6 +724,37 @@ void achieved_game_size() {
     auto changed=result;changed.items[index].opcode=0x54;reject_tampered(std::move(changed));
     changed=result;changed.items[index].raw=true;reject_tampered(std::move(changed));
   }
+  bool exercised=false;
+  for (std::size_t item=0; item<result.items.size(); ++item) {
+    if (result.items[item].kind!=MachineItemKind::Op ||
+        result.items[item].opcode<0x47 || result.items[item].opcode>0x4e) continue;
+    const auto proof=core::prove_unit_selector_entry(result,*owner,item);
+    if (!proof) continue;
+    exercised=true;
+    require(proof->empty_branch && proof->discarded_store,
+            "the retry continuation must prove its speculative store dead");
+    auto changed=result;
+    changed.runtime_angle_fixed=false;
+    require(optimizer_static_proof_gate_rejection_reason_for_testing(*owner,changed).has_value(),
+            "a setup check is not a permanent angle-mode contract");
+    changed=result;
+    std::size_t pc=item;
+    while(pc && changed.items[--pc].kind==MachineItemKind::Label) {}
+    changed.items[pc].opcode=0x1a;
+    changed.items[pc].mnemonic=opcode_by_code(0x1a).name;
+    changed.steps=resolve_machine_items(changed.items,*owner).steps;
+    require(optimizer_static_proof_gate_rejection_reason_for_testing(*owner,changed).has_value(),
+            "an opcode with a different signed projection cannot certify the charge");
+    changed=result;
+    const auto destination=flow.indirect_flow_targets.at(*proof->empty_branch).front().item_index;
+    changed.items[destination].opcode=0x40;
+    changed.items[destination].mnemonic=opcode_by_code(0x40).name;
+    changed.steps=resolve_machine_items(changed.items,*owner).steps;
+    require(optimizer_static_proof_gate_rejection_reason_for_testing(*owner,changed).has_value(),
+            "a memory write on the projected empty continuation must be rejected");
+  }
+  require(exercised,"the final game must exercise the independent projected-entry verifier");
+
   auto unrestricted_options=options;
   unrestricted_options.ordinary_decimal_keyboard_input=false;
   const auto unrestricted=compile_source(source,unrestricted_options);

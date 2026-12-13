@@ -41,6 +41,7 @@ add_library(mkpro_core STATIC
   src/core/order_reduction_translation.cpp
   src/core/reduction_payload_guard.cpp
   src/core/reduction_payload_schedule.cpp
+  src/core/unit_selector_layout.cpp
   src/core/decade_product.cpp
   src/core/post_layout_packed_sign.cpp
   src/core/raw_bcd_word.cpp
@@ -1058,7 +1059,13 @@ mkpro_configure_target(mkpro_formal_copy_composition_tests)
 add_test(NAME mkpro.formal_copy_composition_compiler_and_rom
   COMMAND mkpro_formal_copy_composition_tests)
 
-add_executable(mkpro_nullable_callback_projection_tests tests/nullable_callback_projection_test.cpp)
+add_executable(mkpro_unit_selector_layout_tests tests/unit_selector_layout_test.cpp)
+target_link_libraries(mkpro_unit_selector_layout_tests PRIVATE mkpro_debug mkpro_core)
+mkpro_configure_target(mkpro_unit_selector_layout_tests)
+add_test(NAME mkpro.unit_selector_layout COMMAND mkpro_unit_selector_layout_tests)
+
+add_executable(mkpro_nullable_callback_projection_tests tests/nullable_callback_projection_test.cpp
+  tests/tic_tac_toe_4x4_reference_test.cpp)
 target_link_libraries(mkpro_nullable_callback_projection_tests PRIVATE mkpro_debug)
 mkpro_configure_target(mkpro_nullable_callback_projection_tests)
 target_compile_definitions(mkpro_nullable_callback_projection_tests PRIVATE
@@ -1073,6 +1080,8 @@ target_compile_definitions(mkpro_guarded_tuple_witness_tests PRIVATE
 add_test(NAME mkpro.guarded_tuple_witness_compiler_and_rom COMMAND mkpro_guarded_tuple_witness_tests)
 add_test(NAME mkpro.nullable_callback_projection_achieved_4x4_size
   COMMAND mkpro_nullable_callback_projection_tests --game)
+set_tests_properties(mkpro.nullable_callback_projection_achieved_4x4_size PROPERTIES
+  WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/..")
 
 add_executable(mkpro_toggle_numeric_transport_tests tests/toggle_numeric_transport_test.cpp)
 target_link_libraries(mkpro_toggle_numeric_transport_tests PRIVATE mkpro_debug)

@@ -203,6 +203,28 @@ void setup_program_matches_typescript_contract() {
   require(stored_t == "44,", "stack.T setup should store initial T, got " + stored_t);
   require(calc.read_register("5") == "99,", "numeric setup should still run after stack setup");
 
+  const auto check_scale = [&](const std::string& literal, const std::vector<int>& original,
+                               std::size_t saved) {
+    const auto setup = core::emit::lowering::compile_setup_program_with_preloads(
+        {}, {}, {{.register_name = "8", .value = literal}}, options);
+    const auto code = step_opcodes(setup.steps);
+    require(code.size() + saved == original.size(), "wrong setup entry cost for " + literal);
+    const auto run = [&](const std::vector<int>& bytes) {
+      emulator::MK61 machine;
+      machine.set_register("x", "234");
+      machine.set_register("y", "567");
+      require(machine.load_program(bytes).diagnostics.empty(), "load decimal entry");
+      machine.press_sequence({"В/О", "С/П"});
+      require(machine.run_until_stable(500, 5).stopped, "decimal entry must stop");
+      return std::vector<std::string>{machine.read_register("8"), machine.read_register("x"),
+          machine.read_register("y"), machine.read_register("z"), machine.read_register("t")};
+    };
+    require(run(code) == run(original), "lost an exact decimal digit or stack lane for " + literal);
+  };
+  check_scale("0.81924008", {8, 0x0a, 1, 9, 2, 4, 0, 0, 8, 0x0c, 1, 0x0b, 0x48, 0x50}, 1);
+  check_scale("-1.2345678E-2", {1, 0x0a, 2, 3, 4, 5, 6, 7, 8, 0x0b, 0x0c, 2, 0x0b, 0x48, 0x50}, 1);
+  check_scale("0.0012345678", {1, 0x0a, 2, 3, 4, 5, 6, 7, 8, 0x0c, 3, 0x0b, 0x48, 0x50}, 0);
+
   // Address words A0-A4 are not the decimal values 100-104. Exercise the
   // executable setup and two subsequent indirect transfers on the real ROM.
   for (const int target : {14, 99, 100, 101, 102, 103, 104}) {
@@ -226,6 +248,9 @@ void setup_program_matches_typescript_contract() {
     require(has_setup_optimization_detail(address_setup, "formal-address-preload-encoding",
                                           std::to_string(target)) == (target >= 100),
             "only non-decimal physical selectors require BCD synthesis");
+    require(has_setup_optimization_detail(address_setup, "formal-address-fraction-entry",
+                                          "R7") == (target >= 100),
+            "only physical high addresses may use the normalized selector recipe");
     std::vector<int> main(105, 0x54);
     main[0] = 0x07;
     main[1] = 0x87;

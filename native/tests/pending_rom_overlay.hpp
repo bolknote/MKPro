@@ -46,6 +46,36 @@ public:
     auto sel=core::shared_selector_consistent_execution_graph(r.items,g,20000,core::SelectorLiteralTransport::ProveStableBranches);
     auto f=core::shared_post_layout_projected_flow(g,sel);
     must(f&&f->proved,"unproved overlay CFG");
+    // A final straight-line helper may be the only overflowing component.
+    // Prefer a complete, independently enterable suffix over a selector
+    // store earlier in the resident page. Keep all gate and return checks.
+    if (r.steps.back().opcode == 0x52) {
+      int latest = 0;
+      for (std::size_t s = 0; s < f->execution_states.size(); ++s) {
+        const auto& from = f->execution_states[s];
+        for (const auto& edge : f->execution_edges[s]) {
+          const int to = f->execution_states[edge.target_state].address;
+          if ((edge.kind == core::PostLayoutExecutionEdgeKind::DirectTarget ||
+               edge.kind == core::PostLayoutExecutionEdgeKind::IndirectTarget) &&
+              from.address < to && to < limit - 1)
+            latest = std::max(latest, to);
+        }
+      }
+      bool leaf = latest > first_;
+      for (std::size_t s = 0; leaf && s < f->execution_states.size(); ++s) {
+        const auto& from = f->execution_states[s];
+        if (from.address < latest) continue;
+        for (const auto& edge : f->execution_edges[s]) {
+          const int to = f->execution_states[edge.target_state].address;
+          if (edge.kind == core::PostLayoutExecutionEdgeKind::Return)
+            leaf = leaf && to < latest && to <= 99;
+          else
+            leaf = leaf && edge.kind == core::PostLayoutExecutionEdgeKind::Fallthrough &&
+                   to == from.address + 1;
+        }
+      }
+      if (leaf) first_ = latest;
+    }
     if(!first_){
       // Separate selector and data literals need not carry the literal-sinking
       // annotation. Find a single shared store reached both by a call and by
