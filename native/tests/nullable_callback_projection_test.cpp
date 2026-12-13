@@ -2,6 +2,8 @@
 #include "mkpro/core/compiler_static_proof_gate.hpp"
 #include "mkpro/core/guarded_fallthrough.hpp"
 #include "mkpro/core/emit/machine_emitter.hpp"
+#include "mkpro/core/emit/lowering/proc_raw_setup.hpp"
+#include "mkpro/core/selector_vacancy_layout.hpp"
 #include "mkpro/core/indirect_addressing.hpp"
 #include "mkpro/core/joint_representation_search.hpp"
 #include "mkpro/core/opcodes.hpp"
@@ -25,6 +27,7 @@
 #include <iterator>
 #include <map>
 #include <optional>
+#include <set>
 #include <string>
 #include <utility>
 #include <vector>
@@ -461,6 +464,168 @@ void transport_encoding_contract() {
   require(!transported_step_matches(stock, expanded), "moved instruction");
 }
 
+void temporary_selector_call_contract() {
+  using namespace mkpro;
+  using namespace mkpro::core;
+  using mkpro::tests::require;
+  PostLayoutControlFlowOptions control;
+  control.address_space_model = AddressSpaceModel::Mk61SMiniExpanded;
+  control.empty_return_target = 1;
+  std::vector<MachineItem> code;
+  const auto emit = [&](int op) { code.push_back(MachineItem::op(op, opcode_by_code(op).name)); };
+  for (int op : {0x52, 0x61, 0x62, 0x63, 0x64, 0x10, 0x48, 0x53}) emit(op);
+  code.push_back(MachineItem::address(std::string("leaf")));
+  emit(0x50);
+  code.back().stop_disposition = StopDisposition::Terminal;
+  while (code.size() < 111U) emit(0x54);
+  code.push_back(MachineItem::label("leaf"));
+  for (int op : {0x68, 0x10, 0x52}) emit(op);
+
+  const std::set<std::string> reserved{"7", "9", "a", "b", "c", "d", "e"};
+  const auto seeds_for = [&](const auto& items, bool rf) {
+    const auto graph = build_post_layout_control_flow(items, control);
+    require(graph.proved, "spare-register fixture must have valid control flow");
+    return prepare_selector_vacancy_layout_seeds(items, {}, graph, control, rf, reserved);
+  };
+  require(seeds_for(code, false).empty(), "an allocator without Rf cannot move the temporary");
+  auto live = code;
+  live[1] = MachineItem::op(0x68, opcode_by_code(0x68).name);
+  require(seeds_for(live, true).empty(), "the initial temporary value is read before its store");
+  auto aliased = code;
+  aliased[1] = MachineItem::op(0xda, opcode_by_code(0xda).name);
+  aliased[1].indirect_memory_targets = std::vector<int>{8};
+  require(seeds_for(aliased, true).empty(), "indirect reads must pin the physical home");
+
+  const auto seeds = seeds_for(code, true);
+  require(seeds.size() == 1 && seeds.front().moved_temporary && seeds.front().vacant == "8",
+          "a killed incoming value can move to Rf without a fictitious preload");
+  const auto before = build_post_layout_control_flow(code, control);
+  const auto closed = pack_vacant_selector_call(seeds.front(), before, control);
+  require(closed && closed->items.size() + 1 == code.size() &&
+              closed->items[6].opcode == 0x4f && closed->items[7].opcode == 0xa8 &&
+              closed->items[closed->items.size() - 3].opcode == 0x6f &&
+              closed->preloads.size() == 1 && closed->preloads.front().register_name == "8" &&
+              closed->preloads.front().value == "B0",
+          "removing the operand must rebind the call to B0, not B1 or decimal 110");
+  auto occupied = seeds.front();
+  occupied.preloads.push_back({.register_name = "8", .value = "17"});
+  require(!pack_vacant_selector_call(occupied, before, control),
+          "an already occupied setup register cannot become a selector");
+  auto far = code;
+  far.insert(far.begin() + 111, 2, MachineItem::op(0x54, opcode_by_code(0x54).name));
+  const auto distant = seeds_for(far, true);
+  require(distant.size() == 1 && !pack_vacant_selector_call(
+              distant.front(), build_post_layout_control_flow(far, control), control),
+          "the destination after shortening is still outside expanded memory");
+
+  // Stock ROM projects B0 onto its short side. Probe only the encoded word
+  // and repeated addressing here; the expanded physical PC is checked above.
+  CompileOptions options;
+  options.feature_profile = FeatureProfile::Mk61SMiniExpanded;
+  const auto setup = mkpro::core::emit::lowering::compile_setup_program_with_preloads(
+      {}, {}, closed->preloads, options);
+  const auto& word = closed->preloads.front();
+  SetupProgramReport original;
+  for (int c : {0x41, 0x02, 0x61, 0x12, 0x42, 0x50}) {
+    original.steps.push_back(build_resolved_step(static_cast<int>(original.steps.size()),
+                                                 c, opcode_by_code(c).name));
+  }
+  auto extended = original;
+  extended.steps.insert(extended.steps.begin() + 1, setup.steps.begin(), setup.steps.end() - 1);
+  for (std::size_t i = 0; i < extended.steps.size(); ++i)
+    extended.steps[i].address = static_cast<int>(i);
+  require(selector_setup_extension_proved(original, extended, word, options),
+          "a captured input and fresh suffix operands must survive adding the selector");
+  auto unsafe = original;
+  unsafe.steps[1].opcode = 0x10;
+  auto consuming = extended;
+  consuming.steps[setup.steps.size()].opcode = 0x10;
+  require(!selector_setup_extension_proved(unsafe, consuming, word, options),
+          "a suffix must not observe stack lanes clobbered by the new setup");
+  auto corrupt = extended;
+  corrupt.steps[1].opcode = 0x07;
+  require(!selector_setup_extension_proved(original, corrupt, word, options),
+          "the installation must produce exactly the certified address word");
+  std::vector<int> bytes;
+  for (const auto& step : setup.steps) bytes.push_back(step.opcode);
+  emulator::MK61 calc;
+  require(!bytes.empty() && calc.load_program(bytes).diagnostics.empty(), "selector setup loads");
+  calc.press_sequence({"\u0412/\u041e", "\u0421/\u041f"});
+  require(calc.run_until_stable(3000, 8).stopped && calc.read_register("8").starts_with("L0,"),
+          "setup must synthesize the raw B0 word");
+  require(calc.load_program({0x52, 0xa8, 0xa8, 0x50, 0x54, 0x61, 0x52}).diagnostics.empty(),
+          "short-side ROM probe loads");
+  calc.set_register("1", "77");
+  calc.press_sequence({"\u0412/\u041e", "\u0421/\u041f"});
+  require(calc.run_until_stable(3000, 8).stopped && calc.program_counter() == "04" &&
+              calc.display_text().starts_with("77,") && calc.read_register("8").starts_with("000000L0,"),
+          "repeated calls must retain both selector nibbles and return normally");
+}
+
+void require_transported_listing(const mkpro::CompileResult& stock,
+                                 const mkpro::CompileResult& delivered,
+                                 const mkpro::CompileOptions& options) {
+  using namespace mkpro;
+  using namespace mkpro::core;
+  using mkpro::tests::require;
+  const auto lifted = transport_layout_search_artifact(
+      {stock.items, stock.preloads, stock.optimizations},
+      FeatureProfile::Standard, FeatureProfile::Mk61SMiniExpanded);
+  require(lifted.has_value(), "selected stock root must transfer independently");
+  const auto steps = resolve_machine_items(lifted->items, options).steps;
+  require(steps.size() == stock.steps.size(), "memory transport must preserve program size");
+  for (std::size_t i = 0; i < steps.size(); ++i)
+    require(transported_step_matches(stock.steps[i], steps[i]),
+            "memory transport changed command or target at " + std::to_string(i));
+
+  // Check the post-transport optimization separately. Account for each
+  // changed instruction, not merely the new length or reported pass name.
+  require(delivered.steps.size() + 1 == steps.size(), "one address operand must disappear");
+  require(std::any_of(delivered.optimizations.begin(), delivered.optimizations.end(),
+                      [](const auto& item) { return item.name == "temporary-selector-call"; }),
+          "the packed target must report its additional allocation and call rewrite");
+  std::size_t removed = 0;
+  bool load = false, store = false;
+  for (std::size_t j = 0; j < delivered.steps.size(); ++j) {
+    const auto& from = steps[j + removed];
+    const auto& to = delivered.steps[j];
+    require(to.address == static_cast<int>(j), "physical command numbering must remain dense");
+    if (from.opcode == 0x53 && !from.address_target && to.opcode == 0xa8) {
+      require(!removed && j + 1 < steps.size() &&
+                  resolved_step_target(steps[j + 1], AddressSpaceModel::Mk61SMiniExpanded) == 111,
+              "only the direct call to the original B1 destination may be packed");
+      ++removed;
+    } else if (from.opcode == 0x48 || from.opcode == 0x68) {
+      require(to.opcode == from.opcode + 7 && !to.address_target,
+              "all temporary references must move to Rf");
+      load |= from.opcode == 0x68;
+      store |= from.opcode == 0x48;
+    } else {
+      require(from.opcode == to.opcode && from.address_target == to.address_target,
+              "unexpected command or target change at " + std::to_string(j));
+    }
+  }
+  require(removed && load && store, "the selector needs both the evacuated data and a packed call");
+  require(std::count_if(delivered.preloads.begin(), delivered.preloads.end(), [](const auto& word) {
+            return word.register_name == "8" && word.value == "B0";
+          }) == 1, "the expanded call must receive the relocated selector word");
+  require(delivered.setup_program && delivered.setup_program->steps.size() <= 112U,
+          "the expanded installation must fit the selected hardware");
+  const auto& word = *std::find_if(delivered.preloads.begin(), delivered.preloads.end(),
+      [](const auto& value) { return value.register_name == "8"; });
+  require(stock.setup_program && selector_setup_extension_proved(
+              *stock.setup_program, *delivered.setup_program, word, options),
+          "the actual installer preserves the keyboard contract");
+  auto tampered = *delivered.setup_program;
+  const auto branch = std::find_if(tampered.steps.begin(), tampered.steps.end(),
+      [](const auto& step) { return step.address_target.has_value(); });
+  require(branch != tampered.steps.end(), "the input guard must be present");
+  branch->opcode = 0;
+  branch->address_target = LogicalCodeAddress{0};
+  require(!selector_setup_extension_proved(*stock.setup_program, tampered, word, options),
+          "an apparently well-encoded branch may not bypass the input contract");
+}
+
 void achieved_game_size() {
   const std::string path=std::string(MKPRO_CALLBACK_REPO_ROOT)+"/examples/pending-optimizer/tic-tac-toe-4x4.mkpro";
   std::ifstream stream(path);require(stream.good(),"actual unchanged game source must be available");
@@ -553,12 +718,7 @@ void achieved_game_size() {
     require(std::any_of(expanded.optimizations.begin(), expanded.optimizations.end(),
         [](const auto& report) { return report.name == "optimizer-root-memory-model-transport"; }),
         "a selected stock decimal root must carry its independent cross-model certificate");
-    require(result.steps.size() == expanded.steps.size(),
-            "transport must preserve the selected stock program's size");
-    for (std::size_t i = 0; i < result.steps.size(); ++i)
-      require(transported_step_matches(result.steps[i], expanded.steps[i]),
-              "transport changed instruction or destination at cell " + std::to_string(i) +
-              ": " + result.steps[i].hex + " vs " + expanded.steps[i].hex);
+    require_transported_listing(result, expanded, expanded_options);
   }
 }
 void shared_unit_definition_and_numeric_epoch() {
@@ -703,6 +863,7 @@ int main(int argc,char** argv) {
   try {
     guarded_decimal_entry_contract();
     transport_encoding_contract();
+    temporary_selector_call_contract();
     if(argc==2 && std::string(argv[1])=="--game"){achieved_game_size();return 0;}
     shared_unit_definition_and_numeric_epoch();
     zero_entry_proof();final_null_entry_proof();ordinary_leaf_alias_annotations();register_domain_queries();canonical_zero_rom();memory_abi_proof_and_rom();recall_fl_epoch_proof_and_rom();zero_literal_rematerialization_and_rom();lazy_unit_projection_indirect_call_proof_and_rom();

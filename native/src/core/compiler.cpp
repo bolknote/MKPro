@@ -82030,7 +82030,8 @@ CompileResult close_expanded_selector_vacancies(
   }
 
   for (auto& root : roots) {
-    if (!root.result.setup_program || !root.result.manual_setup_inputs.empty()) continue;
+    if (!root.result.setup_program) continue;
+    const bool captures_input = !root.result.manual_setup_inputs.empty();
     auto options = root.owner;
     options.feature_profile = target.feature_profile;
     options.optimizer_feature_profile_override.reset();
@@ -82056,18 +82057,68 @@ CompileResult close_expanded_selector_vacancies(
     }
     auto seeds = core::prepare_selector_vacancy_layout_seeds(
         root.result.items, root.result.preloads, *cfg, control, allow_rf, reserved);
+    const bool trace_vacancy = std::getenv("MKPRO_NATIVE_TRACE_SELECTOR_VACANCY") != nullptr;
+    if (trace_vacancy)
+      std::cerr << "[selector-vacancy] root=" << root.result.steps.size()
+                << " seeds=" << seeds.size() << " input=" << captures_input << '\n';
     if (seeds.empty()) continue;
-    const auto consider = [&](CompileResult candidate) {
+    const auto consider = [&](CompileResult candidate, const PreloadReport* added = nullptr) {
       candidate = apply_finalization_fixed_point_to_selected_result(
           source, std::move(candidate), options, target);
-      if (!candidate.implemented || candidate.steps.size() >= selected.steps.size() ||
-          optimizer_static_gate_rejection_reason(options, candidate))
+      if (!candidate.implemented || candidate.steps.size() >= selected.steps.size())
         return;
+      if (added && (!candidate.setup_program ||
+          !core::selector_setup_extension_proved(*root.result.setup_program,
+                                                *candidate.setup_program, *added, options))) {
+        if (trace_vacancy) std::cerr << "[selector-vacancy] unproved installer extension\n";
+        return;
+      }
+      if (const auto reason = optimizer_static_gate_rejection_reason(options, candidate)) {
+        if (trace_vacancy) std::cerr << "[selector-vacancy] " << *reason << '\n';
+        return;
+      }
       remember_completed_optimizer_context(candidate, options);
       selected = std::move(candidate);
     };
     for (const auto& seed : seeds) {
+      // Only the isolated temporary/call exchange certifies its added
+      // installer code against the original manual input and rejection arms.
+      if (captures_input && !seed.moved_temporary) continue;
       auto base = root.result;
+      if (seed.moved_temporary) {
+        if (!seed.vacant || !seed.data_moved_to_rf || !allow_rf) continue;
+        const auto call = core::pack_vacant_selector_call(seed, *cfg, control);
+        if (trace_vacancy)
+          std::cerr << "[selector-vacancy] temporary R" << *seed.vacant
+                    << " call=" << call.has_value() << '\n';
+        if (!call) continue;
+        const auto move_home = [&](std::string& home) {
+          if (home == *seed.data_moved_to_rf) home = "f";
+        };
+        for (auto& [variable, home] : base.registers) {
+          (void)variable;
+          move_home(home);
+        }
+        for (auto& assignment : base.logical_register_assignments)
+          move_home(assignment.register_name);
+        for (auto& share : base.coalesce_shares) {
+          move_home(share.free_register);
+          move_home(share.keep_register);
+        }
+        SelectedAbsoluteDarkLayout layout{
+            .items = call->items, .preloads = call->preloads,
+            .optimizations = {{"temporary-selector-call",
+                "Moved a direct-only temporary with no live input from R" +
+                *seed.vacant + " to Rf and used R" + *seed.vacant + "=" +
+                call->preloads.back().value + " for a proven one-cell call."}}};
+        auto candidate = materialize_proved_layout_result(
+            source, base, options, layout, FinalLayoutMaterialization::ProvedSearchIntermediate);
+        if (trace_vacancy)
+          std::cerr << "[selector-vacancy] materialized="
+                    << (candidate ? candidate->steps.size() : 0U) << '\n';
+        if (candidate) consider(std::move(*candidate), &call->preloads.back());
+        continue;
+      }
       base.items = seed.items;
       base.preloads = seed.preloads;
       if (seed.data_moved_to_rf) {
@@ -82134,6 +82185,9 @@ CompileResult close_expanded_selector_vacancies(
 
 struct LayoutCheckpointReplayResult {
   std::optional<CompileResult> best;
+  // Evidence belongs to the successful replay, even when another root
+  // beats it after both have completed final placement.
+  std::optional<OptimizationReport> replay_proof;
   CompileOptions best_options;
   std::vector<CandidateReport> candidates;
 };
@@ -82203,14 +82257,15 @@ LayoutCheckpointReplayResult resume_optimizer_layout_checkpoints(
                 candidate->items, candidate->preloads, candidate->optimizations};
             if (candidate_beats_best(*candidate,
                     replay.best ? *replay.best : incumbent, target_options)) {
-              candidate->optimizations.push_back({
+              replay.replay_proof = OptimizationReport{
                   .name = "optimizer-layout-checkpoint-replay",
                   .detail = "Resumed a preserved proof-valid IR checkpoint (" +
                       std::to_string(before_cells) + " cells) under a compatible target "
                       "memory model; jointly solved pending placement/selector obligations "
                       "and rechecked final static proofs: " +
                       std::to_string(candidate->steps.size()) + " cells.",
-              });
+              };
+              candidate->optimizations.push_back(*replay.replay_proof);
               replay.best_options = resumed_options;
               replay.best = std::move(candidate);
               report.steps = static_cast<int>(replay.best->steps.size());
@@ -82824,6 +82879,9 @@ CompileResult compile_source(std::string source, const CompileOptions& requested
     // stopping after its independently profitable first transformation.
     result = close_final_contextual_layout_roots(
         source, std::move(result), lowering_options, options);
+    // Keep root prices outside the artifact while closing its placement:
+    // materialization rebuilds the public reports from the final instructions.
+    std::vector<CandidateReport> decimal_profile_roots;
     // The unrestricted feature portfolio is not a substitute for the
     // decimal portfolio. Finishing a stock root after promoting its report
     // to the expanded profile skips closures that require the owning model.
@@ -82859,11 +82917,11 @@ CompileResult compile_source(std::string source, const CompileOptions& requested
         const bool use_stock = delivered && candidate_beats_best(*delivered, result, options);
         if (use_stock) result = std::move(*delivered);
         constexpr auto site = "ordinary-decimal-profile-search";
-        result.candidates.push_back({.site = site, .variant = "target-decimal-root",
+        decimal_profile_roots.push_back({.site = site, .variant = "target-decimal-root",
             .steps = incumbent_cells, .selected = !use_stock,
             .reason = use_stock ? "lost by final size/runtime cost"
                                 : "retained the independently completed target root"});
-        result.candidates.push_back({.site = site, .variant = "transported-stock-decimal-root",
+        decimal_profile_roots.push_back({.site = site, .variant = "transported-stock-decimal-root",
             .steps = static_cast<int>(stock.steps.size()), .selected = use_stock,
             .reason = use_stock ? "selected after complete cross-model proof"
                 : delivered ? "lost by final size/runtime cost" : std::move(reason)});
@@ -82875,7 +82933,19 @@ CompileResult compile_source(std::string source, const CompileOptions& requested
               " cells). Selected the proved transfer after regenerating the target listing and setup."});
       }
     }
+    const auto root_size = static_cast<int>(result.steps.size());
     result = close_expanded_selector_vacancies(source, std::move(result), options);
+    for (auto& profile_report : decimal_profile_roots)
+      append_candidate_report_once(result.candidates, std::move(profile_report));
+    const auto delivered_size = static_cast<int>(result.steps.size());
+    if (delivered_size < root_size) {
+      result.candidates.push_back({.site = "expanded-selector-vacancy",
+          .variant = "before-placement", .steps = root_size, .selected = false,
+          .reason = "Selected profile root before spending a register vacancy"});
+      result.candidates.push_back({.site = "expanded-selector-vacancy",
+          .variant = "closed-placement", .steps = delivered_size, .selected = true,
+          .reason = "Smaller final layout with verified selector, setup and return contexts"});
+    }
     if (!has_optimization_named(result.optimizations, "ordinary-decimal-keyboard-input-contract"))
       result.optimizations.push_back({"ordinary-decimal-keyboard-input-contract",
           "Explicit runtime input contract: keyboard numbers are ordinary decimal values, "
@@ -83128,6 +83198,14 @@ CompileResult compile_source(std::string source, const CompileOptions& requested
   CompileResult result = *selected;
   result.candidates.insert(result.candidates.end(), continuation.candidates.begin(),
                            continuation.candidates.end());
+  if (continuation.best && continuation.replay_proof &&
+      !has_optimization_named(result.optimizations, continuation.replay_proof->name)) {
+    auto evidence = *continuation.replay_proof;
+    evidence.detail += selected == &*continuation.best
+        ? " Its continuation won the final profile comparison."
+        : " This proof covers the replay candidate only; another profile root won.";
+    result.optimizations.push_back(std::move(evidence));
+  }
   if (previous->implemented && result.steps.size() == previous->steps.size() &&
       runtime_cost_for_result(result).score < runtime_cost_for_result(*previous).score) {
     result.optimizations.push_back(OptimizationReport{

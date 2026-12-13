@@ -69,6 +69,7 @@ add_library(mkpro_core STATIC
   src/core/late_bound_decimal_selector.cpp
   src/core/machine_profile.cpp
   src/core/natural_target_component_layout.cpp
+  src/core/selector_vacancy_call.cpp
   src/core/mk61_trig.cpp
   src/core/opcodes.cpp
   src/core/packed_bcd_popcount.cpp

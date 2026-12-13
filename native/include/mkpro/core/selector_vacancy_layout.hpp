@@ -14,7 +14,29 @@ struct SelectorVacancySeed {
   std::optional<std::string> vacant;
   std::optional<std::string> data_moved_to_rf;
   bool split_data_and_selector = false;
+  bool moved_temporary = false;
 };
+
+// Only after checking the entire direct/indirect register footprint. A
+// scratch value with no setup owner needs a must-write proof at every root.
+bool temporary_selector_entry_is_dead(
+    const std::vector<MachineItem>& items, const PostLayoutControlFlowOptions& control,
+    const AuthoritativePostLayoutControlFlow& flow, int reg);
+
+struct SelectorCallLayout {
+  std::vector<MachineItem> items;
+  std::vector<PreloadReport> preloads;
+};
+
+bool selector_setup_extension_proved(
+    const SetupProgramReport& original, const SetupProgramReport& changed,
+    const PreloadReport& word, const CompileOptions& options);
+
+// Replace a direct call in the movable suffix of a prepared vacancy seed.
+// The selector word belongs to the final, one-cell-shorter geometry.
+std::optional<SelectorCallLayout> pack_vacant_selector_call(
+    const SelectorVacancySeed& seed, const AuthoritativePostLayoutControlFlow& flow,
+    const PostLayoutControlFlowOptions& control);
 
 // Requires a complete setup environment and a rooted, authoritative CFG.
 // Only direct Rf accesses are synthesized, and only under the expanded model.

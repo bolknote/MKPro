@@ -8246,17 +8246,21 @@ std::vector<SelectorVacancySeed> prepare_selector_vacancy_layout_seeds(
     const auto& use = uses[r];
     const auto owner = owners.find(key);
     if (use.direct.empty() || use.indirectly_addressed || reserved.contains(key) ||
-        owner == owners.end())
-      continue;
-    const auto& preload = preloads[owner->second];
-    if (!is_literal_runtime_preload(preload) ||
         std::any_of(use.direct.begin(), use.direct.end(), [&](const auto index) {
           return operands.contains(index) || items[index].manual_interaction ||
               items[index].borrowed_entry_phase_selector;
         }))
       continue;
     const bool split = !use.selectors.empty();
-    if (split) {
+    const bool temporary = owner == owners.end();
+    if (temporary) {
+      if (split || !use.written ||
+          !temporary_selector_entry_is_dead(items, control, flow, static_cast<int>(r)))
+        continue;
+    } else if (!is_literal_runtime_preload(preloads[owner->second])) {
+      continue;
+    } else if (split) {
+      const auto& preload = preloads[owner->second];
       // A stable selector can still rewrite its word. Copying data out of
       // such a register is legal only for an exact stored-word fixed point.
       if (use.written ||
@@ -8276,13 +8280,14 @@ std::vector<SelectorVacancySeed> prepare_selector_vacancy_layout_seeds(
       } catch (const std::exception&) {
         continue;
       }
-    } else if (preload.retunable_natural_fractional_prefix) {
+    } else if (preloads[owner->second].retunable_natural_fractional_prefix) {
       continue;
     }
 
     SelectorVacancySeed seed{.items = items, .preloads = preloads,
         .vacant = split ? std::nullopt : std::optional{key},
-        .data_moved_to_rf = key, .split_data_and_selector = split};
+        .data_moved_to_rf = key, .split_data_and_selector = split,
+        .moved_temporary = temporary};
     for (const auto index : use.direct) {
       auto& item = seed.items[index];
       item.opcode = (item.opcode & 0xf0) | 15;
@@ -8290,11 +8295,11 @@ std::vector<SelectorVacancySeed> prepare_selector_vacancy_layout_seeds(
     }
     if (build_post_layout_control_flow(seed.items, control) != flow) continue;
     if (split) {
-      auto copy = preload;
+      auto copy = preloads[owner->second];
       copy.register_name = "f";
       copy.retunable_natural_fractional_prefix.reset();
       seed.preloads.insert(seed.preloads.begin(), std::move(copy));
-    } else {
+    } else if (!temporary) {
       seed.preloads[owner->second].register_name = "f";
     }
     seeds.push_back(std::move(seed));
