@@ -3,6 +3,7 @@
 #include "mkpro/core/joint_representation_search.hpp"
 #include "mkpro/core/natural_target_component_layout.hpp"
 #include "mkpro/core/passes/finite_mode_representation.hpp"
+#include "mkpro/core/compiler_static_proof_gate.hpp"
 #include "mkpro/core/post_layout_numeric_ranges.hpp"
 #include "mkpro/core/stable_register_value_flow.hpp"
 #include "mkpro/emulator/mk61.hpp"
@@ -412,7 +413,7 @@ std::vector<MachineItem> masked_selector_fixture(bool guarded = true, bool live_
 void mask_bits_selector_layout_and_rom() {
   const std::vector<PreloadReport> preloads{
       {.register_name = "4", .value = "88888800"},
-      {.register_name = "a", .value = "88888834"}};
+      {.register_name = "a", .value = "88888834", .lowered_data_value = "88888834"}};
   const auto before = masked_selector_fixture();
   const auto flow = build_post_layout_control_flow(before);
   require(flow.proved, "masked selector fixture needs authoritative calls");
@@ -481,6 +482,103 @@ void mask_bits_selector_layout_and_rom() {
   require(!plan_preloaded_indirect_flow_cell_erasure(before, generated, flow, 0, 0).proved,
           "a generated setup word must not masquerade as an exact mask");
 
+  // The target byte changes from 34 to 28, not by guessing dead mask bits:
+  // preserve all seven logical digits and use 28 as the integer part instead.
+  for (int logical : {0x37, 0x38, 0x39}) {
+    auto unconstrained = masked_selector_fixture(false);
+    const auto mask_op = std::find_if(unconstrained.begin(), unconstrained.end(),
+        [](const auto& item) { return item.kind == MachineItemKind::Op && item.opcode == 0x37; });
+    require(mask_op != unconstrained.end(), "fixture needs its logical consumer");
+    *mask_op = MachineItem::op(logical, "logical");
+    const auto cfg = build_post_layout_control_flow(unconstrained);
+    require(!rebind_stable_preloaded_indirect_flow_selector(
+        unconstrained, preloads[1], cfg, 34, 28, AddressSpaceModel::Standard, &preloads),
+        "a naked address-domain query must not lend a phase-dependent word to another layout");
+    auto shorter = unconstrained;
+    // Drop six executed filler cells before the leaf. The input of the
+    // repeated absolute values is already nonnegative after fractional part.
+    const auto filler = std::find_if(shorter.begin(), shorter.end(),
+        [](const auto& item) { return item.kind == MachineItemKind::Op && item.opcode == 0x31; });
+    shorter.erase(filler, filler + 6);
+    const auto placed = build_post_layout_control_flow(shorter);
+    const auto word = phase_split_logical_selector({unconstrained, cfg}, preloads[1],
+        {shorter, placed}, 34, 28);
+    require(word && word->value == "28.888834", "preserve all seven payload nibbles");
+    auto new_setup = preloads;
+    new_setup[1] = *word;
+    require(phase_mask_preloads_proved(shorter, new_setup, AddressSpaceModel::Standard),
+        "the delivered image must carry its observation-order certificate");
+    auto unowned = new_setup;
+    unowned[1].lowered_data_value.reset();
+    require(!phase_mask_preloads_proved(shorter, unowned, AddressSpaceModel::Standard),
+        "a family tag cannot manufacture the original data word");
+    auto premature = shorter;
+    premature.front() = MachineItem::op(0xaa, "new early call");
+    premature.front().indirect_flow_targets = std::vector<IrTarget>{std::string("leaf")};
+    const auto early = build_post_layout_control_flow(premature);
+    require(early.proved && !phase_split_logical_selector({unconstrained, cfg}, preloads[1],
+        {premature, early}, 34, 28) &&
+        !phase_mask_preloads_proved(premature, new_setup, AddressSpaceModel::Standard),
+        "a new indirect call before the mask read must invalidate both placement and publication");
+    CompileResult forged;
+    forged.implemented = true;
+    forged.items = premature;
+    forged.preloads = new_setup;
+    const auto rejected = optimizer_static_proof_gate_rejection_reason_for_testing({}, forged);
+    require(rejected && rejected->find("phase-mask-before-addressing") != std::string::npos,
+        "publication must reject a stale phase certificate even without indirect-search options");
+    for (const char* input : {"0", "-7654321", "99999999", "raw-bcd"})
+      require(run(unconstrained, preloads, input) == run(shorter, new_setup, input),
+              "logical data, return, X1 and X2 must agree after moving a mask-addressed leaf");
+    auto wrong_target = shorter;
+    wrong_target.erase(wrong_target.begin());
+    const auto wrong_flow = build_post_layout_control_flow(wrong_target);
+    require(!phase_split_logical_selector({unconstrained, cfg}, preloads[1],
+        {wrong_target, wrong_flow}, 34, 27),
+        "unconstrained data cannot justify changing a payload digit");
+  }
+  auto placed_items = masked_selector_fixture(false);
+  const auto original_items = placed_items;
+  placed_items.erase(placed_items.begin());
+  const auto source_flow = build_post_layout_control_flow(original_items);
+  const auto placed_flow = build_post_layout_control_flow(placed_items);
+  const DeliveredSelectorLayout delivered{placed_items, placed_flow};
+  auto synthetic_setup = preloads;
+  synthetic_setup[1].value = "13792634";
+  synthetic_setup[1].lowered_data_value = synthetic_setup[1].value;
+  const auto compact = plan_preloaded_indirect_flow_cell_erasure(original_items, synthetic_setup,
+      source_flow, 0, 0, AddressSpaceModel::Standard, &delivered);
+  require(compact.proved && compact.preloads[1].value == "33.792634" &&
+      phase_mask_preloads_proved(placed_items, compact.preloads, AddressSpaceModel::Standard) &&
+      run(placed_items, compact.preloads, "raw-bcd") == run(original_items, synthetic_setup, "raw-bcd"),
+      "the erasure planner must preserve the tagged word and deliver its 35 to 34 cell reduction");
+  const auto observed_mask = masked_selector_fixture(false, true);
+  auto denied_items = observed_mask;
+  denied_items.erase(denied_items.begin());
+  const auto denied_flow = build_post_layout_control_flow(denied_items);
+  const DeliveredSelectorLayout denied{denied_items, denied_flow};
+  const auto observe_cfg = build_post_layout_control_flow(observed_mask);
+  require(!phase_split_logical_selector({observed_mask, observe_cfg}, synthetic_setup[1], denied, 34, 33),
+      "even equal logical payloads cannot hide a mask observed through previous X");
+  auto repeated_mask = masked_selector_fixture(false);
+  const auto after_call = std::find_if(repeated_mask.begin(), repeated_mask.end(),
+      [](const auto& it) { return it.kind == MachineItemKind::Op && it.opcode == 0x42; });
+  *after_call = MachineItem::op(0x6a, "reload");
+  *(after_call + 1) = MachineItem::op(0x37, "mask");
+  *(after_call + 2) = MachineItem::op(0x35, "fraction");
+  const auto repeated_flow = build_post_layout_control_flow(repeated_mask);
+  require(repeated_flow.proved && !phase_split_logical_selector(
+      {repeated_mask, repeated_flow}, synthetic_setup[1], delivered, 34, 33),
+      "a second read must not observe the word right-aligned by the first indirect call");
+  auto around_loop = masked_selector_fixture(false);
+  const auto loop_stop = std::find_if(around_loop.begin(), around_loop.end(),
+      [](const auto& it) { return it.kind == MachineItemKind::Op && it.opcode == 0x50; });
+  *(loop_stop - 2) = MachineItem::op(0x57, "again if zero");
+  *(loop_stop - 1) = MachineItem::address(std::string("mask"));
+  const auto cycle = build_post_layout_control_flow(around_loop);
+  require(cycle.proved && !phase_split_logical_selector(
+      {around_loop, cycle}, synthetic_setup[1], delivered, 34, 33),
+      "source order alone must not hide a second masking phase after a call returns");
   const auto bounded = prove_post_layout_mantissa_bits(before, preloads, flow, {1}, 0);
   require(bounded.exhausted && bounded.x_possible_bits.empty(),
           "bit-analysis budget exhaustion must not export partial facts");

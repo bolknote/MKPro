@@ -46,6 +46,8 @@ struct PreloadReport {
   // `packed:<prefix>` describes an eight-digit packed mask whose observed data
   // projection excludes the final two selector digits. Presence means every
   // data recall was produced by a lowering that certified the same family.
+  // "phase-mask:<original>" certifies a different, final-layout-only family:
+  // the complete mask is read only before the address operation realigns it.
   std::optional<std::string> retunable_natural_fractional_prefix;
   std::optional<std::string> setup_target_name;
   bool setup_expression = false;

@@ -309,13 +309,28 @@ std::optional<std::string> rebind_stable_preloaded_indirect_flow_selector(
     int new_target, AddressSpaceModel model = AddressSpaceModel::Standard,
     const std::vector<PreloadReport>* runtime_preloads = nullptr);
 
+struct DeliveredSelectorLayout {
+  const std::vector<MachineItem>& items;
+  const AuthoritativePostLayoutControlFlow& flow;
+};
+
+// Unlike a stable address rebind, this result carries a persistent proof
+// obligation. The final image, including newly introduced calls, must pass
+// phase_mask_preloads_proved again at publication.
+std::optional<PreloadReport> phase_split_logical_selector(
+    const DeliveredSelectorLayout& before, const PreloadReport& word,
+    const DeliveredSelectorLayout& after, int old_target, int new_target);
+bool phase_mask_preloads_proved(const std::vector<MachineItem>& items,
+    const std::vector<PreloadReport>& preloads, AddressSpaceModel model);
+
 PreloadedIndirectFlowCellErasurePlan
 plan_preloaded_indirect_flow_cell_erasure(
     const std::vector<MachineItem>& items,
     const std::vector<PreloadReport>& preloads,
     const AuthoritativePostLayoutControlFlow& control_flow,
     std::size_t erased_item_index, int erased_address,
-    AddressSpaceModel model = AddressSpaceModel::Standard);
+    AddressSpaceModel model = AddressSpaceModel::Standard,
+    const DeliveredSelectorLayout* delivered = nullptr);
 
 // Reorder generic fallthrough-closed machine segments so a direct flow target
 // lands on an address already represented by a stable internal register. Every

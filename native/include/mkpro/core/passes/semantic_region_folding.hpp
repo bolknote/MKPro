@@ -111,6 +111,8 @@ std::optional<SymbolicRegionLayout> layout_symbolic_regions(
 // placed, fallthrough-closed target region. These neutral alternatives change
 // component boundaries, not instruction count. The exact edge/return proof,
 // X2 and numeric-entry convergence are mandatory before joint placement.
+// A disjoint formal call is allowed only with its operand, target, side fetch
+// window and noncanonical return counters pinned to their physical cells.
 std::vector<PassResult> conditional_region_exchange_candidates(
     const std::vector<IrOp>& ops, const PassContext& context,
     const PostLayoutControlFlowOptions& control_options,

@@ -41,6 +41,7 @@ add_library(mkpro_core STATIC
   src/core/order_reduction_translation.cpp
   src/core/reduction_payload_guard.cpp
   src/core/reduction_payload_schedule.cpp
+  src/core/decade_product.cpp
   src/core/post_layout_packed_sign.cpp
   src/core/raw_bcd_word.cpp
   src/core/joint_representation_search.cpp

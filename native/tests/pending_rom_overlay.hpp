@@ -40,12 +40,41 @@ public:
         must(!first_,"multiple terminal routines");first_=address;}
       ++address;
     }
-    must(address==n&&first_>0&&first_<limit,"no bankable compiled tail");
+    must(address==n,"compiled image and command addresses disagree");
     core::PostLayoutControlFlowOptions c;c.empty_return_target=1;
     auto g=core::shared_post_layout_control_flow(r.items,c);
     auto sel=core::shared_selector_consistent_execution_graph(r.items,g,20000,core::SelectorLiteralTransport::ProveStableBranches);
     auto f=core::shared_post_layout_projected_flow(g,sel);
     must(f&&f->proved,"unproved overlay CFG");
+    if(!first_){
+      // Separate selector and data literals need not carry the literal-sinking
+      // annotation. Find a single shared store reached both by a call and by
+      // straight-line code. The marker is only a hint: the same page, return
+      // and scratch-window checks below apply whichever way we find the cut.
+      std::set<int> called,straight;
+      for(std::size_t s=0;s<f->execution_states.size();++s){
+        const auto& from=f->execution_states[s];
+        const auto& command=r.items.at(from.item_index);
+        for(const auto& e:f->execution_edges[s]){
+          const auto& to=f->execution_states[e.target_state];
+          const auto& store=r.items.at(to.item_index);
+          if(to.address<=from.address||to.address>=limit-1||n-to.address>98||
+             store.kind!=MachineItemKind::Op||store.raw||store.manual_interaction||
+             store.opcode<0x47||store.opcode>0x4e)continue;
+          if(e.kind==core::PostLayoutExecutionEdgeKind::Fallthrough&&to.address==from.address+1)
+            straight.insert(to.address);
+          if((e.kind==core::PostLayoutExecutionEdgeKind::DirectTarget||
+              e.kind==core::PostLayoutExecutionEdgeKind::IndirectTarget)&&
+             command.kind==MachineItemKind::Op&&!command.raw&&
+             (command.opcode==0x53||(command.opcode>=0xa0&&command.opcode<=0xae)))
+            called.insert(to.address);
+        }
+      }
+      for(int candidate:called)if(straight.contains(candidate)){
+        must(!first_,"ambiguous bankable store entries");first_=candidate;
+      }
+    }
+    must(first_>0&&first_<limit,"no bankable compiled tail");
     std::deque<std::size_t> todo;std::set<std::size_t> seen;std::set<int> occupied{0,1};
     for(std::size_t i=0;i<f->execution_states.size();++i){
       const auto& s=f->execution_states[i];if(s.address>=first_)continue;
@@ -58,14 +87,21 @@ public:
     }
     must(!incoming_.empty()&&!outgoing_.empty(),"no overlay entry/return");
     for(int a:incoming_)must(a<limit-1,"unreachable entry gate");
-    for(int a:outgoing_){must(a<first_,"nested caller not in main image");occupied.insert(a);}
+    for(int a:outgoing_){must(a>=0&&a<first_&&a<=99,"return gate not keyboard-addressable in main image");occupied.insert(a);}
     while(!todo.empty()){
       auto s=todo.front();todo.pop_front();if(!seen.insert(s).second)continue;
       const auto& st=f->execution_states[s];
+      must(st.address<first_||!core::has_noncanonical_post_layout_counter(st,c.address_space_model),
+           "cannot relocate a formal fetch window");
       if(st.address<first_)occupied.insert(st.address);
       if(st.operand_item_index&&addresses.at(*st.operand_item_index)<first_)occupied.insert(addresses.at(*st.operand_item_index));
       for(auto e:f->execution_edges[s]){
-        if(outgoing_.contains(f->execution_states[e.target_state].address)){
+        const int target=f->execution_states[e.target_state].address;
+        must(target<first_||e.kind!=core::PostLayoutExecutionEdgeKind::IndirectTarget,
+             "an indirect worker transfer would use an unrelocated address");
+        must(target<first_||st.address>=first_||e.kind==core::PostLayoutExecutionEdgeKind::Return,
+             "a resident worker helper would enter an unrelocated tail");
+        if(outgoing_.contains(target)){
           must(e.kind==core::PostLayoutExecutionEdgeKind::Return,"non-return enters ROM page gate");continue;}
         todo.push_back(e.target_state);
       }

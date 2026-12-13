@@ -16,5 +16,6 @@ std::optional<LayoutSearchArtifact> schedule_reduction_payload(
     const LayoutSearchArtifact& original, const LayoutSearchArtifact& projected,
     const ReductionPayloadGuard& guard, const AuthoritativePostLayoutControlFlow& flow,
     const PostLayoutControlFlowOptions& control, const PayloadSeedDomain& domain,
-    const CompileOptions& options);
+    const CompileOptions& options,
+    std::optional<LayoutSearchArtifact>* contracted = nullptr);
 }

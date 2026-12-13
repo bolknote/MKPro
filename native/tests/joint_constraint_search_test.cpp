@@ -1615,6 +1615,38 @@ void conditional_region_contracts() {
   CompileOptions options;
   options.defer_return_suffix_until_callee_hole = true;
   options.tail_branch_inversion = true;
+  {
+    auto anchored = branch_fixture(0x5c);
+    auto& v = anchored.items;
+    const auto stop = std::find_if(v.begin(), v.end(), [](const auto& i) {
+      return i.kind == MachineItemKind::Op && i.opcode == 0x50;
+    });
+    const auto index = static_cast<std::size_t>(stop - v.begin());
+    auto side = MachineItem::address(std::string{"side_return"});
+    side.formal_opcode = 0xb9; // Stock long-side entry: physical 07.
+    v.insert(stop, {MachineItem::op(0x53, "call"), side});
+    v.insert(v.begin() + static_cast<std::ptrdiff_t>(index + 3U),
+             {MachineItem::label("side_return"), MachineItem::op(0x52, "return")});
+    const auto proposals = passes::conditional_region_exchange_candidates(
+        raise_machine_to_ir(v), {options}, {});
+    require(proposals.size() == 1, "an unrelated formal call must not freeze both ordinary arms");
+    const LayoutSearchArtifact swapped{.items = lower_ir_to_machine(proposals.front().ops)};
+    for (const char* value : {"-2", "0", "1.5"})
+      require(branch_observe(anchored, value) == branch_observe(swapped, value),
+              "both ordinary arms preserve ROM state across the real side call");
+
+    // Same control graph, unlike an invalid or unresolved input. An explicit
+    // encoded entry to arm b now pins its physical address, so it cannot move.
+    const auto delivered = resolve_machine_items(v);
+    const auto arm = std::find_if(delivered.labels.begin(), delivered.labels.end(),
+                                  [](const auto& l) { return l.name == "b"; });
+    require(arm != delivered.labels.end(), "missing fixture arm");
+    v[3] = MachineItem::address(std::string{"b"});
+    v[3].formal_opcode = official_address_to_opcode(arm->address);
+    require(build_post_layout_control_flow(v).proved, "anchored arm must be a valid original");
+    require(passes::conditional_region_exchange_candidates(raise_machine_to_ir(v), {options}, {}).empty(),
+            "a formal operand must not become a call into the displaced arm");
+  }
   for (const int opcode : {0x57, 0x5e, 0x59, 0x5c}) {
     const auto original = branch_fixture(opcode);
     const auto ir = raise_machine_to_ir(original.items);

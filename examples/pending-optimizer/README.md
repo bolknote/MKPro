@@ -15,7 +15,7 @@ with a raw listing: the goal is to make the high-level source fit.
 
 | File | Current | Target | Gap | Status |
 | --- | ---: | ---: | ---: | --- |
-| `tic-tac-toe-4x4.mkpro` | 116 | 105 | +11 | pending optimizer; both openings in one listing, ordinary decimal keyboard input |
+| `tic-tac-toe-4x4.mkpro` | 115 | 105 | +10 | pending optimizer; both openings in one listing, ordinary decimal keyboard input |
 | `nekromant.mkpro` | 138 | 105 | +33 | pending optimizer; +3 after correctness fixes |
 | `podvodnaya-lodka-lazarev.mkpro` | 246 | 105 | +141 | pending optimizer; continuous symbolic display |
 
@@ -49,9 +49,9 @@ accepts the next human move with `X ПП Y С/П` in either case.
 ## Regression checks and optimization goals
 
 Exact size baselines record achieved results, not desired future reductions.
-The 115-cell contextual-search threshold is an aspirational intermediate goal,
-not a historical 4x4 size or a regression limit. The final target remains 105.
-It is excluded from the default regression suite; its threshold is unchanged.
+The ordinary-decimal 4x4 listing now reaches 115 cells with both openings.
+The separate contextual-search goal keeps its own input contract and threshold
+outside the default regression suite. The final target remains 105 cells.
 To register and run the separate goal explicitly:
 
 ```sh

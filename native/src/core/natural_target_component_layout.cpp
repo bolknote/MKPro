@@ -6618,33 +6618,108 @@ std::optional<std::string> rebind_proved_natural_fractional_selector_preload(
 
 
 namespace {
+// A ROM logical operation consumes seven mantissa nibbles, not the
+// exponent or the leading digit. Construct an exact positive decimal
+// representative with the requested integer address suffix. This is not a
+// numeric equivalence: each observation of the word has to be proved below.
+std::optional<std::string> logical_payload_address_word(std::string_view old, int target) {
+  // The caller has proved old is an eight-digit positive integer.
+  // Prefer changing only the scale. Change the leading digit only when
+  // the address includes it. Never round a mantissa to make an address fit.
+  for (bool change_leading : {false, true}) {
+    for (std::size_t width = 1; width <= (change_leading ? 2U : old.size()); ++width) {
+      int lead = old.front() - '0';
+      if (change_leading) {
+        lead = width == 1 ? target : target / 10;
+        if (lead < 1 || lead > 9) continue;
+      }
+      const int address = width == 1 ? lead : old[width - 1] - '0' +
+          10 * (width == 2 ? lead : old[width - 2] - '0');
+      if (address != target) continue;
+      std::string candidate(old);
+      candidate.front() = static_cast<char>('0' + lead);
+      if (width < candidate.size()) {
+        candidate.insert(width, 1, '.');
+        while (candidate.back() == '0') candidate.pop_back();
+        if (candidate.back() == '.') candidate.pop_back();
+      }
+      return candidate;
+    }
+  }
+  return std::nullopt;
+}
+
+// On R7..Re even a "stable" call can right-align the integral part of a
+// positive-order fractional word. A logical read after that operation sees
+// a DIFFERENT mantissa. Admit a split lifetime only when every data read
+// precedes every flow use along execution paths (including subsequent turns).
+bool mask_read_phase_ends_before_addressing(
+    const std::vector<MachineItem>& items, int reg,
+    const AuthoritativePostLayoutControlFlow& flow) {
+  const auto addresses = [&](const MachineItem& it) {
+    return it.kind == MachineItemKind::Op && is_indirect_flow(it.opcode) &&
+           encoded_register(it.opcode) == reg;
+  };
+  // Cheap sufficient negative filter, not an ordering proof. Keep cold
+  // section permutations with interleaved uses on the old bit-proof path.
+  bool started = false;
+  for (const auto& it : items) {
+    if (started && direct_recall_of(it, reg)) return false;
+    started |= addresses(it);
+  }
+  if (!started) return false;
+  std::vector<bool> seen(flow.execution_states.size());
+  std::vector<std::size_t> todo;
+  const auto put = [&](std::size_t s) {
+    if (!seen[s]) { seen[s] = true; todo.push_back(s); }
+  };
+  for (std::size_t s = 0; s < flow.execution_states.size(); ++s)
+    if (addresses(items[flow.execution_states[s].item_index]))
+      for (auto k : flow.execution_successors[s]) put(k);
+  if (todo.empty()) return false;
+  while (!todo.empty()) {
+    const auto s = todo.back();
+    todo.pop_back();
+    if (direct_recall_of(items[flow.execution_states[s].item_index], reg)) return false;
+    for (auto k : flow.execution_successors[s]) put(k);
+  }
+  return true;
+}
+
 std::optional<std::string> rebind_masked_selector_preload(
     const std::vector<MachineItem>& items, const PreloadReport& preload,
     const AuthoritativePostLayoutControlFlow& flow, int new_target,
-    AddressSpaceModel model, const std::vector<PreloadReport>* runtime_preloads) {
+    AddressSpaceModel model, const std::vector<PreloadReport>* runtime_preloads,
+    bool phase_only = false) {
   const auto& old = preload.value;
-  if (old.size() != 8U || old[0] < '1' || old[0] > '9' ||
+  if ((!runtime_preloads && !phase_only) || old.size() != 8U || old.front() < '1' || old.front() > '9' ||
       !std::all_of(old.begin(), old.end(), [](char c) { return c >= '0' && c <= '9'; }) ||
-      new_target < 0 || new_target > 99 || !runtime_preloads)
+      new_target < 0 || new_target > 99)
     return std::nullopt;
   const int reg = register_index(preload.register_name);
-  std::string value = old;
-  value[6] = static_cast<char>('0' + new_target / 10);
-  value[7] = static_cast<char>('0' + new_target % 10);
+  const auto same_payload = phase_only ? logical_payload_address_word(old, new_target) : std::nullopt;
+  if (phase_only && (!same_payload || !mask_read_phase_ends_before_addressing(items, reg, flow)))
+    return std::nullopt;
+  std::string value = same_payload.value_or(old);
+  if (!same_payload) {
+    value[6] = static_cast<char>('0' + new_target / 10);
+    value[7] = static_cast<char>('0' + new_target % 10);
+  }
   const auto old_word = evaluate_indirect_address(preload.register_name, old,
       IndirectOperationKind::Flow, model);
   const auto new_word = evaluate_indirect_address(preload.register_name, value,
       IndirectOperationKind::Flow, model);
   if (!old_word || !new_word || new_word->actual_flow_target != new_target ||
-      !indirect_writeback_preserves_literal_word(*old_word, old) ||
-      !indirect_writeback_preserves_literal_word(*new_word, value))
+      !indirect_writeback_preserves_literal_word(*old_word, old))
     return std::nullopt;
-  std::uint32_t changed = 0;
-  for (std::size_t i = 1; i < old.size(); ++i)
-    changed = (changed << 4U) | static_cast<std::uint32_t>((old[i] - '0') ^ (value[i] - '0'));
-  if (changed == 0)
-    return value;
-
+  if (same_payload) {
+    if (!new_word->result_value || !new_word->formal_address ||
+        new_word->formal_address->kind != FormalAddressKind::Official) return std::nullopt;
+    const auto again = evaluate_indirect_address(preload.register_name, *new_word->result_value,
+        IndirectOperationKind::Flow, model);
+    if (!again || !again->formal_address || again->formal_address->opcode != new_word->formal_address->opcode ||
+        !indirect_writeback_preserves_literal_value(*again, *new_word->result_value)) return std::nullopt;
+  } else if (!indirect_writeback_preserves_literal_word(*new_word, value)) return std::nullopt;
   std::vector<std::size_t> reads;
   for (std::size_t at = 0; at < items.size(); ++at) {
     const auto& item = items[at];
@@ -6660,10 +6735,11 @@ std::optional<std::string> rebind_masked_selector_preload(
     // changed mask) in physical X1. Fractional-part immediately kills that
     // difference, using the already equal result and preserving hidden X2.
     if (item.manual_interaction || !logical || !overwrite ||
-        items[*logical].kind != MachineItemKind::Op || items[*logical].opcode != 0x37 ||
+        items[*logical].kind != MachineItemKind::Op || items[*logical].raw ||
+        items[*logical].opcode < 0x37 || items[*logical].opcode > (same_payload ? 0x39 : 0x37) ||
         items[*overwrite].kind != MachineItemKind::Op || items[*overwrite].opcode != 0x35 ||
-        items[*logical].manual_interaction || items[*overwrite].manual_interaction ||
-        opcode_by_code(0x37).x2_effect != X2Effect::Preserves ||
+        items[*overwrite].raw || items[*logical].manual_interaction || items[*overwrite].manual_interaction ||
+        opcode_by_code(items[*logical].opcode).x2_effect != X2Effect::Preserves ||
         opcode_by_code(0x35).x2_effect != X2Effect::Preserves)
       return std::nullopt;
     bool reached = false;
@@ -6685,6 +6761,10 @@ std::optional<std::string> rebind_masked_selector_preload(
   }
   if (reads.empty())
     return std::nullopt;
+  if (same_payload) return value;
+  std::uint32_t changed = 0;
+  for (std::size_t i = 1; i < old.size(); ++i)
+    changed = (changed << 4U) | static_cast<std::uint32_t>((old[i] - '0') ^ (value[i] - '0'));
   // Other R7..Re words may be rebound in the same layout transaction. Do not
   // prove one changed mask using zero bits of another independently changed
   // mask: two individually harmless rewrites need not compose. Forget every
@@ -6715,8 +6795,74 @@ std::optional<std::string> rebind_masked_selector_preload(
   }
   return value;
 }
+
+constexpr std::string_view kPhaseMask = "phase-mask:";
+
+bool phase_selector_targets(const DeliveredSelectorLayout& layout, int reg, int target) {
+  if (!layout.flow.proved || register_is_written(layout.items, layout.flow, reg)) return false;
+  bool seen = false;
+  for (std::size_t i = 0; i < layout.items.size(); ++i) {
+    const auto& it = layout.items[i];
+    if (it.kind != MachineItemKind::Op || !is_indirect_flow(it.opcode) ||
+        encoded_register(it.opcode) != reg) continue;
+    const auto targets = layout.flow.indirect_flow_targets.find(i);
+    if (it.raw || it.indirect_flow_formal_targets || targets == layout.flow.indirect_flow_targets.end() ||
+        targets->second.size() != 1U || targets->second.front().address != target) return false;
+    seen = true;
+  }
+  return seen;
+}
+
+bool phase_mask_delivered(const DeliveredSelectorLayout& layout, const PreloadReport& word) {
+  if (!word.retunable_natural_fractional_prefix ||
+      !word.retunable_natural_fractional_prefix->starts_with(kPhaseMask) ||
+      !is_literal_runtime_preload(word) || word.register_name.size() != 1U ||
+      std::string_view("789abcde").find(word.register_name) == std::string_view::npos) return false;
+  auto origin = word;
+  origin.value = word.retunable_natural_fractional_prefix->substr(kPhaseMask.size());
+  if (!word.lowered_data_value || *word.lowered_data_value != origin.value) return false;
+  origin.retunable_natural_fractional_prefix.reset();
+  const auto model = layout.flow.address_space_model;
+  const auto address = evaluate_indirect_address(word.register_name, word.value, IndirectOperationKind::Flow, model);
+  if (!address || !address->actual_flow_target ||
+      !phase_selector_targets(layout, register_index(word.register_name), *address->actual_flow_target))
+    return false;
+  const auto exact = rebind_masked_selector_preload(layout.items, origin, layout.flow,
+      *address->actual_flow_target, model, nullptr, true);
+  return exact && *exact == word.value;
+}
 } // namespace
 
+std::optional<PreloadReport> phase_split_logical_selector(const DeliveredSelectorLayout& before,
+    const PreloadReport& word, const DeliveredSelectorLayout& after, int old_target, int new_target) {
+  const auto model = before.flow.address_space_model;
+  if (old_target == new_target || !before.flow.proved || !after.flow.proved ||
+      model != after.flow.address_space_model || word.retunable_natural_fractional_prefix ||
+      !is_literal_runtime_preload(word) || word.register_name.size() != 1U ||
+      std::string_view("789abcde").find(word.register_name) == std::string_view::npos ||
+      word.value.size() != 8U || !word.lowered_data_value || *word.lowered_data_value != word.value ||
+      !preload_value_targets(word.register_name, word.value, old_target, model) ||
+      !phase_selector_targets(before, register_index(word.register_name), old_target)) return {};
+  const auto value = rebind_masked_selector_preload(before.items, word, before.flow, new_target,
+      model, nullptr, true);
+  if (!value) return {};
+  auto candidate = word;
+  candidate.value = *value;
+  candidate.retunable_natural_fractional_prefix = std::string(kPhaseMask) + word.value;
+  return phase_mask_delivered(after, candidate) ? std::optional{std::move(candidate)} : std::nullopt;
+}
+
+bool phase_mask_preloads_proved(const std::vector<MachineItem>& items,
+    const std::vector<PreloadReport>& preloads, AddressSpaceModel model) {
+  std::shared_ptr<const AuthoritativePostLayoutControlFlow> flow;
+  for (const auto& word : preloads) {
+    if (!word.retunable_natural_fractional_prefix ||
+        !word.retunable_natural_fractional_prefix->starts_with(kPhaseMask)) continue;
+    if (!flow) flow = shared_post_layout_control_flow(items, {.address_space_model=model, .empty_return_target=1});
+    if (!flow || !phase_mask_delivered({items, *flow}, word)) return false;
+  }
+  return true;
+}
 
 std::optional<std::string> rebind_stable_preloaded_indirect_flow_selector(
     const std::vector<MachineItem>& items, const PreloadReport& preload,
@@ -6783,7 +6929,7 @@ plan_preloaded_indirect_flow_cell_erasure(
     const std::vector<PreloadReport>& preloads,
     const AuthoritativePostLayoutControlFlow& control_flow,
     std::size_t erased_item_index, int erased_address,
-    AddressSpaceModel model) {
+    AddressSpaceModel model, const DeliveredSelectorLayout* delivered) {
   PreloadedIndirectFlowCellErasurePlan result;
   result.preloads = preloads;
   const auto reject = [&](std::string reason) {
@@ -6875,10 +7021,17 @@ plan_preloaded_indirect_flow_cell_erasure(
     }
     PreloadReport& report = result.preloads.at(preload->second);
     const std::string old_value = report.value;
-    const std::optional<std::string> rebound =
+    std::optional<std::string> rebound =
         rebind_stable_preloaded_indirect_flow_selector(
             items, report, control_flow, required.old_target,
             required.new_target, model, &preloads);
+    if (!rebound && delivered) {
+      if (auto split = phase_split_logical_selector({items, control_flow}, report, *delivered,
+              required.old_target, required.new_target)) {
+        report = std::move(*split);
+        rebound = report.value;
+      }
+    }
     if (!rebound.has_value()) {
       return reject("cell-erasure selector cannot preserve its non-flow value while retargeting");
     }
@@ -6889,7 +7042,8 @@ plan_preloaded_indirect_flow_cell_erasure(
         .register_name = name,
         .old_value = old_value,
         .new_value = *rebound,
-        .fractional_projection_only = report.retunable_natural_fractional_prefix.has_value(),
+        .fractional_projection_only = report.retunable_natural_fractional_prefix.has_value() &&
+            !report.retunable_natural_fractional_prefix->starts_with(kPhaseMask),
     });
   }
 

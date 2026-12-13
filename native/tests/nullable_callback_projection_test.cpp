@@ -10,6 +10,7 @@
 #include "mkpro/core/passes/selector_charge_literal_sinking.hpp"
 #include "mkpro/core/passes/zero_underflow_constant.hpp"
 #include "mkpro/core/post_layout_numeric_ranges.hpp"
+#include "mkpro/core/resolved_address.hpp"
 #include "mkpro/emulator/mk61.hpp"
 #include "test_support.hpp"
 
@@ -411,6 +412,55 @@ void guarded_decimal_entry_contract() {
       "unknown indirect targets cannot certify a guarded entry");
 }
 
+bool transported_step_matches(const mkpro::ResolvedStep& stock,
+                              const mkpro::ResolvedStep& expanded) {
+  if (stock.address != expanded.address || stock.address_target != expanded.address_target)
+    return false;
+  // -1 is not a byte. A virtual logical target can become encodable in the
+  // expanded address space. All real bytes, including formal aliases, must stay put.
+  if (stock.opcode != -1 && stock.opcode != expanded.opcode)
+    return false;
+  if (!stock.address_target)
+    return stock.opcode >= 0 && stock.opcode <= 0xff;
+  const auto target = mkpro::resolved_step_target(stock, mkpro::AddressSpaceModel::Standard);
+  return target && target == mkpro::resolved_step_target(
+      expanded, mkpro::AddressSpaceModel::Mk61SMiniExpanded);
+}
+
+void transport_encoding_contract() {
+  using mkpro::tests::require;
+  mkpro::ResolvedStep stock;
+  stock.opcode = -1;
+  stock.address_target = mkpro::LogicalCodeAddress{111};
+  auto expanded = stock;
+  require(!transported_step_matches(stock, expanded),
+          "an encodable target cannot remain virtual on the expanded model");
+  expanded.opcode = 0xb1;
+  require(transported_step_matches(stock, expanded),
+          "the last expanded cell must encode the same logical target");
+  expanded.opcode = 0xb0;
+  require(!transported_step_matches(stock, expanded), "wrong physical address byte");
+  expanded.address_target = mkpro::LogicalCodeAddress{110};
+  require(!transported_step_matches(stock, expanded), "changed logical destination");
+  expanded.opcode = 0xb1;
+  expanded.address_target = mkpro::FormalCodeAddress{0xb1};
+  require(!transported_step_matches(stock, expanded), "formal substitution for a logical target");
+  stock.address_target = mkpro::LogicalCodeAddress{112};
+  expanded = stock;
+  require(transported_step_matches(stock, expanded), "target beyond both physical memories");
+  expanded.address_target = mkpro::LogicalCodeAddress{113};
+  require(!transported_step_matches(stock, expanded), "different targets with identical sentinels");
+  stock.address_target.reset();
+  require(!transported_step_matches(stock, stock), "untyped virtual operand");
+  stock.opcode = 0x52;
+  expanded = stock;
+  expanded.opcode = 0x53;
+  require(!transported_step_matches(stock, expanded), "changed instruction byte");
+  expanded = stock;
+  ++expanded.address;
+  require(!transported_step_matches(stock, expanded), "moved instruction");
+}
+
 void achieved_game_size() {
   const std::string path=std::string(MKPRO_CALLBACK_REPO_ROOT)+"/examples/pending-optimizer/tic-tac-toe-4x4.mkpro";
   std::ifstream stream(path);require(stream.good(),"actual unchanged game source must be available");
@@ -433,7 +483,7 @@ void achieved_game_size() {
     }
     out<<"]}";
   }
-  require(result.steps.size()<=116U,"achieved 4x4 regression baseline is 116 cells; 105 remains a separate goal");
+  require(result.steps.size()<=115U,"achieved 4x4 regression baseline is 115 cells; 105 remains a separate goal");
   const auto owner=completed_optimizer_options_for_testing(result);
   require(owner.has_value() && owner->ordinary_decimal_keyboard_input,
       "the actual winning ABI must retain its requested runtime input contract");
@@ -503,10 +553,12 @@ void achieved_game_size() {
     require(std::any_of(expanded.optimizations.begin(), expanded.optimizations.end(),
         [](const auto& report) { return report.name == "optimizer-root-memory-model-transport"; }),
         "a selected stock decimal root must carry its independent cross-model certificate");
-    require(result.steps.size() == expanded.steps.size() &&
-        std::equal(result.steps.begin(), result.steps.end(), expanded.steps.begin(),
-            [](const auto& a, const auto& b) { return a.opcode == b.opcode; }),
-        "transport must preserve the selected stock program's command bytes and size");
+    require(result.steps.size() == expanded.steps.size(),
+            "transport must preserve the selected stock program's size");
+    for (std::size_t i = 0; i < result.steps.size(); ++i)
+      require(transported_step_matches(result.steps[i], expanded.steps[i]),
+              "transport changed instruction or destination at cell " + std::to_string(i) +
+              ": " + result.steps[i].hex + " vs " + expanded.steps[i].hex);
   }
 }
 void shared_unit_definition_and_numeric_epoch() {
@@ -650,6 +702,7 @@ void lazy_unit_projection_indirect_call_proof_and_rom() {
 int main(int argc,char** argv) {
   try {
     guarded_decimal_entry_contract();
+    transport_encoding_contract();
     if(argc==2 && std::string(argv[1])=="--game"){achieved_game_size();return 0;}
     shared_unit_definition_and_numeric_epoch();
     zero_entry_proof();final_null_entry_proof();ordinary_leaf_alias_annotations();register_domain_queries();canonical_zero_rom();memory_abi_proof_and_rom();recall_fl_epoch_proof_and_rom();zero_literal_rematerialization_and_rom();lazy_unit_projection_indirect_call_proof_and_rom();

@@ -57988,6 +57988,9 @@ bool preloaded_indirect_flow_callee_hole_static_gate_accepts(
 
 bool optimizer_static_gate_accepts(const CompileOptions& candidate_options,
                                    const CompileResult& result) {
+  if (!core::phase_mask_preloads_proved(result.items, result.preloads,
+                                         address_space_model_for_options(candidate_options)))
+    return false;
   if (core::shared_helper_dual_mode_closure_rejection_reason(
           result.items, address_space_model_for_options(candidate_options)))
     return false;
@@ -58039,6 +58042,9 @@ std::optional<std::string> optimizer_static_gate_rejection_reason(
     return reason;
   if (optimizer_static_gate_accepts(candidate_options, result))
     return std::nullopt;
+  if (!core::phase_mask_preloads_proved(result.items, result.preloads,
+                                         address_space_model_for_options(candidate_options)))
+    return "static proof gate rejected candidate; proofFamily=phase-mask-before-addressing";
   if (candidate_options.assume_dead_selector_integer_part) {
     if (const std::optional<std::string> reason =
             dead_integer_fractional_selector_uses_rejection_reason(
@@ -72776,12 +72782,10 @@ bool refresh_callee_hole_late_selector_charge_comments(
             proved = proved || core::passes::prove_selector_zero_flow_null_callback_entry(
                 items, *null_entry_flow, target.item_index, branch);
           } else if (target.address == 99 && branch >= 2 && items[branch-2].opcode == 0x40+selector) {
-            for (std::size_t i=target.item_index;i>0;) {
-              --i;if(items[i].kind==MachineItemKind::Label)continue;
-              if(items[i].opcode==0x40+selector)
-                proved=proved||core::passes::proved_early_null_charge(items,*null_entry_flow,i,branch).has_value();
-              break;
-            }
+            // The private store need not abut a null entry. Use the same
+            // landing and stack certificate as the final selector verifier.
+            proved=proved || core::passes::prove_selector_zero_flow_null_callback_entry(
+                items,*null_entry_flow,target.item_index,branch);
           }
       }
     proved_null_entries.emplace(selector, proved);
@@ -73670,10 +73674,6 @@ apply_finalization_cell_erasure_to_selected_result(
   if (!erased_item.has_value())
     return std::nullopt;
 
-  const core::PreloadedIndirectFlowCellErasurePlan selector_rebind =
-      core::plan_preloaded_indirect_flow_cell_erasure(
-          *original, selected.preloads, original_control, *erased_item,
-          erased_address, model);
   const core::AuthoritativePostLayoutControlFlow reduced_control =
       core::build_post_layout_control_flow(*reduced, control_options);
   if (!reduced_control.proved) {
@@ -73687,6 +73687,10 @@ apply_finalization_cell_erasure_to_selected_result(
 
   // Preserve the older search order. A late erasure transaction can opt into
   // setup regeneration without greedily changing earlier layout incumbents.
+  const core::DeliveredSelectorLayout delivered_mask_layout{*reduced, reduced_control};
+  const auto selector_rebind = core::plan_preloaded_indirect_flow_cell_erasure(
+      *original, selected.preloads, original_control, *erased_item, erased_address, model,
+      &delivered_mask_layout);
   const bool direct_rebind_proved = selector_rebind.proved &&
       (close_generated_selectors || !selected.setup_program ||
        identical_preloads(selector_rebind.preloads, selected.preloads));

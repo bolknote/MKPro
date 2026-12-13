@@ -922,7 +922,21 @@ std::optional<std::size_t> early_charge_shape(const std::vector<MachineItem>& it
   std::size_t body=store+1;while(body<items.size()&&items[body].kind==MachineItemKind::Label)++body;
   const auto found=flow.indirect_flow_targets.find(branch);
   if(body>=items.size()||found==flow.indirect_flow_targets.end()||found->second.size()!=1 ||
-     found->second.front().item_index!=body || found->second.front().address!=99) return {};
+     found->second.front().address!=99) return {};
+  // The null arm may bypass one direct, effect-free argument recall.
+  // Its actual first instruction must itself be a recall. The all-unequal
+  // stack proof at that landing then covers the skipped lift and X2 as well
+  // as the ordinary charge difference. No nonzero invocation is retargeted.
+  if(found->second.front().item_index!=body) {
+    const auto& skipped=items[body];
+    if(skipped.opcode<0x60 || skipped.opcode>0x6e || !physical(body,skipped.opcode) ||
+       skipped.hidden || skipped.formal_opcode || skipped.indirect_flow_targets ||
+       skipped.indirect_memory_targets || !skipped.semantic_call_origins.empty())return {};
+    do { ++body; } while(body<items.size() && items[body].kind==MachineItemKind::Label);
+    if(body>=items.size() || found->second.front().item_index!=body ||
+       items[body].opcode<0x60 || items[body].opcode>0x6e ||
+       !physical(body,items[body].opcode) || items[body].hidden || items[body].formal_opcode)return {};
+  }
   std::set<std::size_t> pending,seen;
   for(std::size_t s=0;s<flow.execution_states.size();++s) {
     const auto& st=flow.execution_states[s];
@@ -1050,11 +1064,12 @@ bool prove_selector_zero_flow_sunk_literal_entry(
       do { ++body; } while (body < items.size() && items[body].kind == MachineItemKind::Label);
     }
   }
+  const bool early=target->second.front().item_index!=store;
+  if(early)body=target->second.front().item_index;
   int entry_address = 0;
   for (std::size_t i = 0; i < body; ++i) if (items[i].kind != MachineItemKind::Label) ++entry_address;
   if (body >= items.size() || items[body].opcode < 0x60 || items[body].opcode > 0x6e)
     return false;
-  const bool early=target->second.front().item_index!=store;
   return entry_converges(items, flow, entry_address,
       items[store].opcode & 15, 0, false, early?branch:store, early);
 }
@@ -1069,6 +1084,10 @@ bool prove_selector_zero_flow_null_callback_entry(
      items[store].opcode>=0x60 && items[store].opcode<=0x6e){
     auto owner=store;
     do {if(owner==0)return false;--owner;} while(items[owner].kind==MachineItemKind::Label);
+    if(items[owner].kind==MachineItemKind::Op && items[owner].opcode>=0x60 &&
+       items[owner].opcode<=0x6e) {
+      do {if(owner==0)return false;--owner;} while(items[owner].kind==MachineItemKind::Label);
+    }
     if(!early_charge_shape(items,flow,owner,branch))return false;
     store=owner;
   }

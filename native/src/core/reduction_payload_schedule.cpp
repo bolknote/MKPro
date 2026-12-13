@@ -1,4 +1,5 @@
 #include "mkpro/core/reduction_payload_schedule.hpp"
+#include "mkpro/core/decade_product.hpp"
 #include "mkpro/core/callee_hole_boundary_normalization.hpp"
 #include "mkpro/core/detail/cell_provenance.hpp"
 #include "mkpro/core/joint_proof_input.hpp"
@@ -159,12 +160,218 @@ std::vector<Chain> chains(const Code& v){
   if(!out.empty())out.back().end=v.size();
   return out;
 }
+
+
+// Separate the last sign of one memory location on the exact caller
+// graph. A merged state can otherwise leak a stale (possibly packed)
+// payload through an infeasible success edge of a signed selection.
+// The split is for data proofs only: no edge of the emitted CFG is edited.
+std::optional<AuthoritativePostLayoutControlFlow> partition_signed_reads(
+    const std::vector<MachineItem>& code,const AuthoritativePostLayoutControlFlow& source,
+    const std::vector<PreloadReport>& loads,NumericRangeInputPolicy policy,
+    std::size_t test) {
+  using IndexType=std::size_t;
+  if(!source.proved || test==0 || test>=code.size() || code[test].kind!=MachineItemKind::Op ||
+     code[test].raw || code[test].opcode!=0x5c)return {};
+  const auto& read=code[test-1];
+  if(read.kind!=MachineItemKind::Op || read.raw || read.opcode<0x67 || read.opcode>0x6e ||
+     read.manual_interaction || code[test].manual_interaction)return {};
+  const int reg=read.opcode-0x60;
+  const auto roots=resolve_post_layout_external_entry_contexts(source);
+  auto lift=analyze_post_layout_automatic_entry_lift_with_indirect_flow_facts(code,source,200000);
+  if(!roots || !lift)return {};
+  std::vector<IndexType> stores;
+  for(IndexType i=0;i<code.size();++i)
+    if(code[i].kind==MachineItemKind::Op && !code[i].raw && code[i].opcode==0x40+reg)stores.push_back(i);
+  if(stores.empty())return {};
+  auto facts=prove_post_layout_bank_stack_numeric_values(code,source,*lift,stores,loads,200000,policy);
+  if(facts.exhausted)return {};
+  auto expanded=source;
+  expanded.execution_states.clear();
+  expanded.execution_successors.clear();
+  expanded.execution_edges.clear();
+  enum class Sign { Unknown, Negative, Positive };
+  using Row=std::pair<IndexType,Sign>;
+  std::map<Row,IndexType> ids;
+  std::vector<Row> work;
+  auto enter=[&](IndexType state, Sign sign) {
+    if(roots->external[state])sign=Sign::Unknown;
+    auto [pos,added]=ids.emplace(Row{state,sign},work.size());
+    if(added) {
+      work.push_back(pos->first);
+      expanded.execution_states.push_back(source.execution_states[state]);
+      expanded.execution_successors.emplace_back();
+      expanded.execution_edges.emplace_back();
+    }
+    return pos->second;
+  };
+  for(IndexType s=0;s<source.execution_states.size();++s) {
+    if(roots->external[s]) {
+      if(source.execution_states[s].item_index==test)return {};
+      enter(s,Sign::Unknown);
+    }
+    for(auto edge:source.execution_edges[s]) {
+      if(source.execution_states[edge.target_state].item_index==test &&
+         (source.execution_states[s].item_index!=test-1 ||
+          edge.kind!=PostLayoutExecutionEdgeKind::Fallthrough))return {};
+    }
+  }
+  bool excluded=false;
+  for(IndexType row=0; row<work.size(); ++row) {
+    if(work.size()>20000U)return {};
+    auto [s,sign]=work[row];
+    auto i=source.execution_states[s].item_index;
+    const auto& it=code[i];
+    int op=it.opcode;
+    if(it.kind!=MachineItemKind::Op || it.raw || it.manual_interaction || op==0x50 ||
+       (op>=0x70 && (op&15)==reg))sign=Sign::Unknown;
+    else if(op==0x40+reg) {
+      sign=Sign::Unknown;
+      auto r=facts.stack_before_state.find(s);
+      if(r!=facts.stack_before_state.end() && r->second[0].ordinary && r->second[0].range) {
+        const auto bounds=*r->second[0].range;
+        if(bounds.upper<0)sign=Sign::Negative;
+        if(bounds.lower>0)sign=Sign::Positive;
+      }
+    } else if((op&0xf0)==0xb0) {
+      auto alias=source.indirect_memory_targets.find(i);
+      if(alias==source.indirect_memory_targets.end() ||
+         std::find(alias->second.begin(),alias->second.end(),reg)!=alias->second.end())
+        sign=Sign::Unknown;
+    }
+    for(auto edge:source.execution_edges[s]) {
+      if(i==test && ((sign==Sign::Negative && edge.kind==PostLayoutExecutionEdgeKind::DirectTarget) ||
+                     (sign==Sign::Positive && edge.kind==PostLayoutExecutionEdgeKind::Fallthrough))){
+        excluded=true; continue;
+      }
+      edge.target_state=enter(edge.target_state,sign);
+      expanded.execution_edges[row].push_back(edge);
+      auto& succ=expanded.execution_successors[row];
+      if(std::find(succ.begin(),succ.end(),edge.target_state)==succ.end())succ.push_back(edge.target_state);
+    }
+    if(!source.execution_edges[s].empty() && expanded.execution_edges[row].empty())return {};
+  }
+  expanded.explored_states=work.size();
+  if(!excluded || work.empty())return {};
+  return expanded;
+}
+
+// The literal rental and the two-cell conditional are dual costs. If a
+// proved decimal shift retires the only use of the rental, its stable home
+// can encode the success edge instead. Price this only on a closed layout;
+// all unaffected physical selectors must still land on the same commands.
+std::optional<LayoutSearchArtifact> contract_rental(
+    const LayoutSearchArtifact& base, const Home& rental,
+    const std::string& success, const std::string& bypass,
+    passes::DeferredSelectorDataLiteralLayout family, const PayloadSeedDomain& domain,
+    const PostLayoutControlFlowOptions& ctrl, const CompileOptions& options) {
+  const auto& code=base.items;
+  const Index ix(code);
+  if(!ix.label.contains(success) || !ix.label.contains(bypass) ||
+     base.preloads[rental.word].value!="10")return {};
+  const Id join=ix.label.at(success), head=ix.label.at(bypass), suffix=next(code,head);
+  Id gate=missing, read=missing, branch=missing;
+  for(Id i=0;i<code.size();++i) {
+    if(code[i].kind==MachineItemKind::Address) {
+      // An encoded side entry is a counter, not a relocatable integer PC.
+      // Check its entire executed footprint against the edit below.
+      if(code[i].formal_opcode)continue;
+      if(!std::holds_alternative<std::string>(code[i].target))return {};
+      if(std::get<std::string>(code[i].target)==success) {
+        if(!i || gate!=missing || op(code,i-1)!=0x5c || !desc(code[i]))return {};
+        gate=i-1;
+      }
+      continue;
+    }
+    if(code[i].kind!=MachineItemKind::Op)continue;
+    const int c=op(code,i);
+    if(c<0 || c==0x40+rental.r || (c>=0x70 && (c&15)==rental.r))return {};
+    if(c==0x60+rental.r) {
+      if(read!=missing)return {};
+      read=i;
+    }
+    if(target(code[i])==bypass) {
+      if(branch!=missing || c<0x70 || c>0x73)return {};
+      branch=i;
+    }
+  }
+  if(gate==missing || !desc(code[gate]) || read==missing || read<2 || read>=gate ||
+     join<=gate+1 || head<=gate+1 || suffix>=code.size() || branch==missing || branch>=gate ||
+     op(code,head)<0x60 || op(code,head)>0x6e || op(code,suffix)<0x60 || op(code,suffix)>0x6e)
+    return {};
+  const int landing=ix.pc[join]-1;
+  if(landing<1 || landing>99)return {};
+  for(const auto& it:code) {
+    if(!it.indirect_flow_targets || role(it,"late-decimal-selector-consumer"))continue;
+    auto label=target(it);
+    if(!label || !ix.label.contains(*label) ||
+       (*label!=bypass && ix.label.at(*label)>gate))return {};
+  }
+  auto initial=shared_post_layout_control_flow(code,ctrl);
+  if(!initial || !initial->proved)return {};
+  for(const auto& st:initial->execution_states) {
+    if(!has_noncanonical_post_layout_counter(st,ctrl.address_space_model))continue;
+    if(st.item_index>=gate || (st.operand_item_index && *st.operand_item_index>=gate) ||
+       (st.item_index>=read-2 && st.item_index<=read+2))return {};
+  }
+  for(const auto& it:code)if(it.formal_opcode &&
+      formal_address_info(*it.formal_opcode,ctrl.address_space_model).actual>=ix.pc[gate])return {};
+  for(const auto& [i,targets]:initial->indirect_memory_targets) {
+    (void)i;
+    if(std::find(targets.begin(),targets.end(),rental.r)!=targets.end())return {};
+  }
+  auto select=shared_selector_consistent_execution_graph(code,initial,20000,
+      SelectorLiteralTransport::ProveStableBranches);
+  auto exact=shared_post_layout_projected_flow(initial,select);
+  if(!exact || !exact->proved)return {};
+  const auto policy=options.ordinary_decimal_keyboard_input ?
+      NumericRangeInputPolicy::ValidatedOrdinaryDecimalInput :
+      NumericRangeInputPolicy::ValidatedRegisterTransport;
+  auto split=partition_signed_reads(code,*exact,base.preloads,policy,gate);
+  auto product=shift_decade_product(code,split ? *split : *exact,base.preloads,read-2,policy);
+  if(!product)return {};
+  auto& v=*product;
+  const std::string shorter=bypass+"_one_recall";
+  if(ix.label.contains(shorter))return {};
+  v[branch].indirect_flow_targets=std::vector<IrTarget>{shorter};
+  v[gate]=MachineItem::op(0xc0+rental.r,opcode_by_code(0xc0+rental.r).name);
+  v[gate].indirect_flow_targets=std::vector<IrTarget>{success};
+  v.insert(v.begin()+static_cast<std::ptrdiff_t>(suffix),MachineItem::label(shorter));
+  v.erase(v.begin()+static_cast<std::ptrdiff_t>(gate+1));
+  const Index now(v);
+  if(now.pc[now.label.at(shorter)]!=ix.pc[head] || now.pc[now.label.at(success)]!=landing)
+    return {};
+  const int seed=now.pc[now.label.at(family.target_label)];
+  if(seed<domain.minimum || seed>domain.maximum || seed<domain.original)return {};
+  const std::string old="selector-sunk-literal-value:"+std::to_string(family.literal_value);
+  for(auto& it:v)if(role(it,"selector-sunk-literal-id:"+family.family_id))
+    std::replace(it.roles.begin(),it.roles.end(),old,"selector-sunk-literal-value:"+std::to_string(seed));
+  family.literal_value=seed;
+  auto words=base.preloads;
+  auto& word=words[rental.word];
+  word.value=std::to_string(landing);
+  if(!directs(word,landing,ctrl.address_space_model,false))return {};
+  auto bound=rebind_layout_search_artifact({std::move(v),std::move(words),base.optimizations});
+  if(!bound || shared_helper_dual_mode_closure_rejection_reason(bound->items,ctrl.address_space_model))
+    return {};
+  auto graph=shared_post_layout_control_flow(bound->items,ctrl);
+  if(!graph || !graph->proved ||
+     !passes::prove_deferred_selector_data_literal_layout(family,bound->items,*graph))return {};
+  auto selected=shared_selector_consistent_execution_graph(bound->items,graph,20000,
+      SelectorLiteralTransport::ProveStableBranches);
+  if(!selected || !selected->proved)return {};
+  bound->optimizations.push_back({"decade-product-selector-rental",
+      "Shifted a proved finite decimal power, reclaimed its scale register for an indirect "
+      "conditional and passed a dead recall on the null continuation."});
+  return bound;
+}
 } // namespace
 
 std::optional<LayoutSearchArtifact> schedule_reduction_payload(
     const LayoutSearchArtifact& original,const LayoutSearchArtifact& projected,const ReductionPayloadGuard& h,
     const AuthoritativePostLayoutControlFlow& f,const PostLayoutControlFlowOptions& ctrl,
-    const PayloadSeedDomain& domain,const CompileOptions& opt){
+    const PayloadSeedDomain& domain,const CompileOptions& opt,
+    std::optional<LayoutSearchArtifact>* contracted){
   const auto& v=original.items;const auto& a=projected.items;
   if(!f.proved||v.size()>384||a.size()>384)return {};
   const Index old(v),ai(a);
@@ -336,6 +543,8 @@ std::optional<LayoutSearchArtifact> schedule_reduction_payload(
         bound->optimizations.push_back({"coupled-payload-guard-placement",
             "Threaded a branch-exclusive store, inverted its independent selection exit, recolored stable flow homes, "
             "pooled an exact decimal and placed complete fallthrough chains inside the certified reduction seed domain."});
+        if(contracted)
+          *contracted=contract_rental(*bound,hp,yes,retry,delivered,domain,ctrl,opt);
         return bound;
       }while(std::next_permutation(assigned.begin(),assigned.end()));
     }while(std::next_permutation(order.begin()+1,order.end()));

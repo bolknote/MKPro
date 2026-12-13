@@ -1,5 +1,20 @@
 # MK-Pro Optimization and Lowering Strategy Reference
 
+## A logical mask can also address code
+
+A stable internal register read only by a logical AND, OR or XOR followed by
+fractional part can carry a different decimal address without changing its
+seven logical mantissa digits. For example, `12345678` and `42.345678` carry
+the same payload but select addresses 78 and 42. An indirect call changes
+`42.345678` into `00000042`, so this representation is only available when
+all mask reads precede the first flow use on every path. Subsequent calls
+must still select the same address. Arithmetic observations, indirect memory
+aliases and a visible old X block this rewrite. No assumption about the other
+logical operand is needed, even for raw BCD.
+The erasure planner checks both instruction graphs. A tagged preload makes
+publication repeat the proof on the final image; an earlier direct call later
+converted into an indirect one can otherwise destroy the mask prematurely.
+
 ## Reusing a checked bitmap processor
 
 `guarded-tuple-processor` offers an alternative when a checked bitmap union

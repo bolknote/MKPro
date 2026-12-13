@@ -977,12 +977,81 @@ std::vector<PassResult> deferred_stack_producer_erasure_candidates(
   return result;
 }
 
+namespace {
+std::vector<int> exchange_physical_addresses(const std::vector<MachineItem>& items) {
+  std::vector<int> addresses;
+  addresses.reserve(items.size());
+  int pc = 0;
+  for (const auto& item : items) {
+    addresses.push_back(pc);
+    if (item.kind != MachineItemKind::Label) ++pc;
+  }
+  return addresses;
+}
+
+// Formal operands encode physical cells, not freely relocatable labels. Also
+// protect the fetch window and suspended return frames, not just its entry.
+// The ordinary rooted relocation proof still has to accept the entire output.
+std::optional<std::map<std::size_t,int>> exchange_formal_footprint(
+    const std::vector<MachineItem>& items, const AuthoritativePostLayoutControlFlow& flow) {
+  std::map<std::size_t,int> fixed;
+  if (std::none_of(items.begin(), items.end(), [](const auto& i) { return i.formal_opcode.has_value(); }))
+    return fixed;
+  const auto addresses = exchange_physical_addresses(items);
+  std::vector<std::size_t> at;
+  std::map<std::string,int> labels;
+  for (std::size_t i = 0; i < items.size(); ++i) {
+    if (items[i].kind == MachineItemKind::Label) labels.emplace(items[i].name, addresses[i]);
+    else at.push_back(i);
+  }
+  std::vector<std::size_t> pending;
+  const auto pin = [&](int pc) {
+    if (pc < 0 || static_cast<std::size_t>(pc) >= at.size()) return false;
+    const auto i = at[static_cast<std::size_t>(pc)];
+    if (fixed.emplace(i, pc).second) pending.push_back(i);
+    return true;
+  };
+  for (std::size_t i = 0; i < items.size(); ++i) {
+    const auto formal = items[i].formal_opcode;
+    if (!formal) continue;
+    if (items[i].kind != MachineItemKind::Address || *formal < 0 || *formal > 255) return std::nullopt;
+    const auto* label = std::get_if<std::string>(&items[i].target);
+    const auto pc = formal_address_info(*formal, flow.address_space_model).actual;
+    if (!label || !labels.contains(*label) || labels.at(*label) != pc ||
+        !pin(pc) || !pin(addresses[i]) || !pin(addresses[i] - 1)) return std::nullopt;
+  }
+  for (const auto& s : flow.execution_states) {
+    if (has_noncanonical_post_layout_counter(s, flow.address_space_model)) {
+      if (!pin(s.address)) return std::nullopt;
+      if (s.operand_item_index && !pin(addresses.at(*s.operand_item_index))) return std::nullopt;
+    }
+    for (const auto frame : s.formal_return_stack) {
+      if (!frame) continue;
+      const auto target = formal_address_info(*frame, flow.address_space_model);
+      if ((target.kind != FormalAddressKind::Official ||
+           *frame != official_address_to_opcode(target.actual, flow.address_space_model)) &&
+          !pin(target.actual)) return std::nullopt;
+    }
+  }
+  // An operand in a pinned window may itself be fetched as an opcode. Keep
+  // its encoded destination fixed even when the ordinary CFG could retarget it.
+  while (!pending.empty()) {
+    const auto i = pending.back();
+    pending.pop_back();
+    if (items[i].kind != MachineItemKind::Address) continue;
+    const auto* label = std::get_if<std::string>(&items[i].target);
+    if (!label || !labels.contains(*label) || !pin(labels.at(*label))) return std::nullopt;
+  }
+  return fixed;
+}
+} // namespace
+
 std::vector<PassResult> conditional_region_exchange_candidates(
     const std::vector<IrOp>& ops, const PassContext& context,
     const PostLayoutControlFlowOptions& control_options,
     std::size_t maximum_candidates) {
   std::vector<PassResult> result;
-  if (maximum_candidates == 0 || !symbolic(ops, true) ||
+  if (maximum_candidates == 0 || !symbolic(ops, true, true) ||
       control_options.address_space_model != flow_options(context).address_space_model)
     return result;
   const auto parts = components(ops);
@@ -995,10 +1064,13 @@ std::vector<PassResult> conditional_region_exchange_candidates(
   const auto input_flow = build_post_layout_control_flow(input, control_options);
   if (!input_flow.proved) return result;
   const auto old_machine = machine_indexes(ops);
+  const auto fixed = exchange_formal_footprint(input, input_flow);
+  if (!fixed) return result;
   for (std::size_t part = 0; part < parts.size(); ++part) {
     for (std::size_t source = parts[part].begin; source < parts[part].end; ++source) {
       const auto& condition = ops[source];
       if (condition.kind != IrKind::CondJump || condition.meta.manual_interaction ||
+          fixed->contains(old_machine[source]) || fixed->contains(old_machine[source] + 1U) ||
           source + 1U == parts[part].end)
         continue;
       int inverse = -1;
@@ -1071,6 +1143,13 @@ std::vector<PassResult> conditional_region_exchange_candidates(
       }
       PostLayoutExecutionRelocationOptions transport;
       transport.inverted_direct_conditional_items.push_back(old_machine[source]);
+      if (!fixed->empty()) {
+        const auto addresses = exchange_physical_addresses(output);
+        if (std::any_of(fixed->begin(), fixed->end(), [&](const auto& entry) {
+              const auto moved = item_mapping.at(entry.first);
+              return !moved || addresses.at(*moved) != entry.second;
+            })) continue;
+      }
       if (!prove_post_layout_execution_relocation(
               input, output, input_flow,
               build_post_layout_control_flow(output, control_options),

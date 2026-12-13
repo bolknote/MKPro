@@ -5878,8 +5878,11 @@ reduction_payload_guard_layout_transactions(const LayoutSearchArtifact& root,
         for (const auto& sign : signs) {
           auto after=apply(node.artifact,sign.transformation);
           if (!after) continue;
+          std::optional<LayoutSearchArtifact> contracted;
           auto placed=schedule_reduction_payload(base.artifact,*after,h,*projected,control,
-              {domain->family_id,domain->original_seed,domain->minimum_seed,domain->maximum_seed},options);
+              {domain->family_id,domain->original_seed,domain->minimum_seed,domain->maximum_seed},options,
+              &contracted);
+          if (contracted) retain(std::move(*contracted));
           if (placed) retain(std::move(*placed));
         }
       }
