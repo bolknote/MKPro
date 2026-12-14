@@ -2105,6 +2105,14 @@ static SelectorConsistentExecutionGraph build_selector_execution_graph_impl(
     if (entry) return *entry;
     const auto& item = items[at];
     SelectorTransfer effect;
+    // Only the expanded ROM assigns direct register semantics to 4F/6F.
+    // Neither touches the selector bank; indirect F remains opaque.
+    if (control.address_space_model == AddressSpaceModel::Mk61SMiniExpanded &&
+        item.kind == MachineItemKind::Op && !item.raw && !item.manual_interaction &&
+        (item.opcode == 0x4f || item.opcode == 0x6f)) {
+      entry = effect;
+      return *entry;
+    }
     effect.opaque = item.kind != MachineItemKind::Op || item.raw ||
         item.manual_interaction.has_value() || item.opcode == kStopOpcode ||
         item.opcode == kErrorStopOpcode || item.opcode < 0 || item.opcode >= 0xf0 ||
@@ -2149,7 +2157,7 @@ static SelectorConsistentExecutionGraph build_selector_execution_graph_impl(
         x_literal = literal_after[input.original];
       } else if (code >= 0x67 && code <= 0x6e) {
         x_literal = input.literals[static_cast<std::size_t>(code - 0x67)];
-      } else if (!((code >= 0x40 && code <= 0x4e) || code == kJumpOpcode ||
+      } else if (!((code >= 0x40 && code <= 0x4f) || code == kJumpOpcode ||
                    code == kCallOpcode || code == kReturnOpcode || code == 0x54 ||
                    is_direct_conditional_opcode(code) || is_indirect_flow_opcode(code))) {
         x_literal.reset();

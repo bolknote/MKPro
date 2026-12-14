@@ -82171,10 +82171,13 @@ CompileResult close_expanded_selector_vacancies(
         }
         SelectedAbsoluteDarkLayout layout{
             .items = call->items, .preloads = call->preloads,
-            .optimizations = {{"temporary-selector-call",
+            .optimizations = {{call->shared_return ? "exact-remainder-shared-return"
+                                                   : "temporary-selector-call",
                 "Moved a direct-only temporary with no live input from R" +
                 *seed.vacant + " to Rf and used R" + *seed.vacant + "=" +
-                call->preloads.back().value + " for a proven one-cell call."}}};
+                call->preloads.back().value + (call->shared_return
+                    ? " to share an addition and return after exact decimal distribution."
+                    : " for a proven one-cell call.")}}};
         auto candidate = materialize_proved_layout_result(
             source, base, options, layout, FinalLayoutMaterialization::ProvedSearchIntermediate);
         if (trace_vacancy)

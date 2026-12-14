@@ -1,3 +1,4 @@
+#include "mkpro/core/selector_vacancy_layout.hpp"
 #include "mkpro/core/emit/lowering/proc_raw_setup.hpp"
 #include "mkpro/core/opcodes.hpp"
 #include "mkpro/core/unit_selector_layout.hpp"
@@ -147,7 +148,83 @@ void two_choice_installation() {
           "no speculative zero on a nonzero domain");
 }
 
+void shared_decimal_return() {
+  using namespace mkpro;
+  using namespace mkpro::core;
+  using tests::require;
+  const PostLayoutControlFlowOptions control{.empty_return_target = 1};
+  const auto make = [](int width) {
+    std::vector<MachineItem> code;
+    const auto emit = [&](int c) { code.push_back(MachineItem::op(c, opcode_by_code(c).name)); };
+    for (int c : {0x52, 0x61, 0x62, 0x63, 0x64, 0xa7})
+      emit(c);
+    code.back().indirect_flow_targets = std::vector<IrTarget>{std::string("wrap")};
+    emit(0x50);
+    code.back().stop_disposition = StopDisposition::Terminal;
+    emit(0x10);
+    emit(0x52);
+    code.push_back(MachineItem::label("wrap"));
+    for (int c : {0x34, width, 0x13, 0x35, 1, 0x11, 0x35, 1, 0x10, width, 0x12, 0x52})
+      emit(c);
+    return code;
+  };
+  const auto pack = [&](const std::vector<MachineItem>& code) {
+    SelectorVacancySeed seed{
+        .items = code, .preloads = {{.register_name = "7", .value = "9"}}, .vacant = "8"};
+    return pack_vacant_selector_call(seed, build_post_layout_control_flow(code, control), control);
+  };
+  const auto run = [](const auto& items, const std::string& value) {
+    std::vector<int> bytes;
+    for (const auto& item : items)
+      if (item.kind == MachineItemKind::Op)
+        bytes.push_back(item.opcode);
+    emulator::MK61 calc;
+    require(calc.load_program(bytes).diagnostics.empty(), "load exact correction on ROM");
+    calc.set_register("1", "421")
+        .set_register("2", "32")
+        .set_register("3", "17")
+        .set_register("4", value)
+        .set_register("7", "9")
+        .set_register("8", "7");
+    calc.press_sequence({"В/О", "С/П"});
+    require(calc.run_until_stable(2500, 8).stopped && calc.program_counter() == "07",
+            "the factored return must pop the original caller exactly once");
+    std::vector<std::string> seen;
+    require(calc.read_register("8") == (bytes.size() == 20 ? "00000007," : "7,"),
+            "only the rented address slot may be rewritten by indirect transfer");
+    for (const auto* reg : {"X", "Y", "Z", "T", "X1", "7"})
+      seen.push_back(calc.read_register(reg));
+    return seen;
+  };
+  for (int width : {2, 4, 5, 8}) {
+    const auto code = make(width);
+    const auto saved = pack(code);
+    require(saved && saved->shared_return && saved->preloads.back().value == "7" &&
+                std::count_if(saved->items.begin(), saved->items.end(),
+                              [](const auto& item) { return item.kind == MachineItemKind::Op; }) ==
+                    20,
+            "an exact distributed remainder must reuse the earlier sum and return");
+    for (const auto* value : {"0", "1", "-1", "-6.75", "5.75", "17", "99999999", "-99999999"})
+      require(run(code, value) == run(saved->items, value), "signed remainder disagrees on ROM");
+  }
+  require(!pack(make(3)), "a nonterminating decimal divisor cannot be reassociated");
+  auto different = make(5);
+  different[different.size() - 3] = MachineItem::op(4, opcode_by_code(4).name);
+  require(!pack(different), "the quotient and final scale must agree");
+  auto live = make(2);
+  live[3] = MachineItem::op(0x68, opcode_by_code(0x68).name);
+  require(!pack(live), "a live data register is not a vacant selector");
+  auto shadow = make(8);
+  shadow[2] = MachineItem::op(0x0f, opcode_by_code(0x0f).name);
+  require(!pack(shadow), "do not change a routine with an exposed last operand");
+  auto bypass = make(2);
+  bypass.insert(bypass.end() - 4, MachineItem::label("inner"));
+  bypass[5].indirect_flow_targets->push_back(std::string("inner"));
+  require(!pack(bypass), "an independent entry must not bypass the precision proof");
+}
+
 void exercise() {
+  shared_decimal_return();
   two_choice_installation();
   const PostLayoutControlFlowOptions ctrl{.empty_return_target = 1};
   const auto apply = [&](const LayoutSearchArtifact& input, bool fixed = true) {

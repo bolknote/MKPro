@@ -597,6 +597,56 @@ void require_transported_listing(const mkpro::CompileResult& stock,
     require(transported_step_matches(stock.steps[i], steps[i]),
             "memory transport changed command or target at " + std::to_string(i));
 
+  if (std::any_of(delivered.optimizations.begin(), delivered.optimizations.end(),
+                  [](const auto& opt) { return opt.name == "exact-remainder-shared-return"; })) {
+    require(steps.size() >= 12U && steps.size() == delivered.steps.size() + 1 &&
+                stock.setup_program && delivered.setup_program &&
+                delivered.setup_program->steps.size() <= 92U &&
+                delivered.preloads.size() == lifted->preloads.size() + 1,
+            "the distributed remainder needs one fewer cell and one new address word");
+    const auto& word = delivered.preloads.back();
+    require(word.register_name == "8" &&
+                selector_setup_extension_proved(*stock.setup_program, *delivered.setup_program, word,
+                                                options),
+            "the exact tail must have a certified installer extension");
+    require(std::equal(lifted->preloads.begin(), lifted->preloads.end(), delivered.preloads.begin()),
+            "sharing a return must not replace any input word");
+    const auto target = static_cast<std::size_t>(std::stoi(word.value));
+    const auto end = steps.size() - 5;
+    require(target + 1 < end && steps[target].opcode == 0x10 && steps[target + 1].opcode == 0x52 &&
+                steps[end].opcode == 1 && steps[end + 1].opcode == 0x10 &&
+                steps[end + 3].opcode == 0x12 && steps[end + 4].opcode == 0x52,
+            "the borrowed entry must execute the original addition and return");
+    bool moved_read = false, moved_write = false;
+    for (std::size_t i = 0; i < end; ++i) {
+      const auto& old = steps[i];
+      const auto& now = delivered.steps[i];
+      int expected = old.opcode;
+      if (!old.address_target && expected == 0x48) {
+        expected = 0x4f;
+        moved_write = true;
+      }
+      if (!old.address_target && expected == 0x68) {
+        expected = 0x6f;
+        moved_read = true;
+      }
+      require(now.address == old.address && now.opcode == expected &&
+                  now.address_target == old.address_target,
+              "unrelated command changed at " + std::to_string(i));
+    }
+    const auto width = steps[end + 2].opcode;
+    require(moved_read && moved_write && delivered.steps[end].opcode == width &&
+                delivered.steps[end + 1].opcode == 0x12 && delivered.steps[end + 2].opcode == width &&
+                delivered.steps[end + 3].opcode == 0x88,
+            "only the verified temporary move and factored arithmetic tail are allowed");
+    auto broken = delivered;
+    broken.preloads.back().value = std::to_string(target + 1);
+    const auto owner = completed_optimizer_options_for_testing(delivered);
+    require(owner && !optimizer_static_proof_gate_rejection_reason_for_testing(*owner, delivered) &&
+                optimizer_static_proof_gate_rejection_reason_for_testing(*owner, broken),
+            "sharing must preserve all charges and reject jumping past the addition");
+    return;
+  }
   // A complete projected listing can be transported without any remaining
   // direct tail call. Require exact identity, not merely equal size, and
   // independently re-certify the replacement selector on the expanded ROM.
@@ -789,6 +839,7 @@ void achieved_game_size() {
   require(stock_root != expanded.candidates.end() &&
       stock_root->steps == static_cast<int>(result.steps.size()),
       "expanded decimal search must compare the completed stock decimal artifact");
+  require(expanded.steps.size() <= 113U, "expanded decimal main exceeds 113 cells");
   require(expanded.steps.size() <= result.steps.size(),
       "expanded decimal result must not lose a portable size win: " + stock_root->reason);
   if (stock_root->selected) {

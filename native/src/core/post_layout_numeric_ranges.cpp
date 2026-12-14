@@ -174,8 +174,10 @@ bool collect_exact_setup_expr_identifiers(const Expression& expr,
   return false;
 }
 
-bool transports_untouched_registers(int code) {
-  if (code < 0 || code == 0x1f || code == 0x4f || code == 0x6f ||
+bool transports_untouched_registers(int code, AddressSpaceModel model) {
+  if (code == 0x4f || code == 0x6f)
+    return model == AddressSpaceModel::Mk61SMiniExpanded;
+  if (code < 0 || code == 0x1f ||
       (code >= 0x70 && (code & 15) == 15))
     return false;
   const int family = code & 0xf0;
@@ -1287,7 +1289,7 @@ static PostLayoutNumericRangeProof prove_numeric_ranges_on_graph(
       const auto& op = items[at];
       if (op.kind != MachineItemKind::Op) continue;
       const int code = op.opcode, family = code & 0xf0, reg = code & 15;
-      if (op.raw || (code != 0x50 && !transports_untouched_registers(code)) || code == 0x40 + selected) {
+      if (op.raw || (code != 0x50 && !transports_untouched_registers(code, flow.address_space_model)) || code == 0x40 + selected) {
         preserved = false; break;
       }
       if (family == 0xb0) {
@@ -1538,7 +1540,7 @@ static PostLayoutNumericRangeProof prove_numeric_ranges_on_graph(
   std::vector<const Fact*> stable_before_x, stable_after_x;
   std::vector<std::array<const Fact*, 8>> stable_before_registers;
   std::array<std::optional<Fact>, 8> invariant_register_facts;
-  std::array<const PreloadReport*, 15> initial_words{};
+  std::array<const PreloadReport*, 16> initial_words{};
   std::map<std::size_t, Fact> checked_input_facts;
   if (stable.proved) {
     stable_before_x.resize(count);
@@ -1636,7 +1638,10 @@ static PostLayoutNumericRangeProof prove_numeric_ranges_on_graph(
   // ordered exactly as before, including the logical proof-work count.
   const bool dense = !force_sparse_numeric_for_testing && complete_stack &&
       count <= 20000U && requested_items.size() >= items.size() / 2U;
-  const std::size_t dense_slots = dense ? count * 19U : 0U;
+  // Four stack lanes, R0..Re and (expanded profiles only) direct Rf.
+  const std::size_t stride = flow.address_space_model == AddressSpaceModel::Mk61SMiniExpanded
+                                 ? 20U : 19U;
+  const std::size_t dense_slots = dense ? count * stride : 0U;
   const bool ordered_dense = dense && analysis_order != nullptr;
   detail::DenseOrderedWorklist dense_work(ordered_dense ? dense_slots : 0U);
   std::vector<std::size_t> state_by_rank, rank_by_state;
@@ -1676,8 +1681,8 @@ static PostLayoutNumericRangeProof prove_numeric_ranges_on_graph(
   std::deque<Key> work;
   std::set<std::pair<std::size_t, Key>> ordered_work;
   std::optional<Key> evaluating;
-  const auto dense_index = [](const Key& key) {
-    return key.first * 19U + static_cast<std::size_t>(key.second);
+  const auto dense_index = [stride](const Key& key) {
+    return key.first * stride + static_cast<std::size_t>(key.second);
   };
   const auto cached_value = [&](const Key& key) -> Fact& {
     if (!dense) return cache.at(key);
@@ -1691,7 +1696,7 @@ static PostLayoutNumericRangeProof prove_numeric_ranges_on_graph(
   const auto visit_dependents = [&](const Key& key, const auto& visit) {
     if (dense) {
       dense_dependents.visit(dense_index(key), [&](std::uint32_t user) {
-        visit(Key{user / 19U, static_cast<int>(user % 19U)});
+        visit(Key{user / stride, static_cast<int>(user % stride)});
       });
     } else if (const auto found = dependents.find(key); found != dependents.end()) {
       for (const auto& user : found->second) visit(user);
@@ -1700,7 +1705,7 @@ static PostLayoutNumericRangeProof prove_numeric_ranges_on_graph(
   const auto enqueue = [&](const Key& key) {
     if (ordered_dense) {
       const auto rank = rank_by_state[key.first];
-      dense_work.insert(rank * 19U + static_cast<std::size_t>(key.second));
+      dense_work.insert(rank * stride + static_cast<std::size_t>(key.second));
       return;
     }
     bool inserted = false;
@@ -1786,13 +1791,14 @@ static PostLayoutNumericRangeProof prove_numeric_ranges_on_graph(
     }
     if (code == 0x50 || code == 0x29)
       return transport && slot >= 4 ? input(slot) : unknown;
-    if (code == 0x4f || code == 0x6f ||
+    if (((code == 0x4f || code == 0x6f) &&
+         flow.address_space_model != AddressSpaceModel::Mk61SMiniExpanded) ||
         (family >= 0x70 && family <= 0xe0 && reg == 15))
       return unknown;
     std::optional<Fact> recalled_memory;
     if(family==0x60 && slot==0){
       if(recalled_states)recalled_states->insert(state);
-      if(guarded && guarded->definitions.contains(state)){
+      if(reg < 15 && guarded && guarded->definitions.contains(state)){
         Fact selected;
         for(const auto definition:guarded->definitions.at(state))
           selected=merge(selected,before(definition,0));
@@ -1890,7 +1896,7 @@ static PostLayoutNumericRangeProof prove_numeric_ranges_on_graph(
           return memory_targets->size() == 1U ? input(0) : merge(input(slot), input(0));
       }
       // Unknown/dark opcodes cannot carry register facts across themselves.
-      if (transports_untouched_registers(code))
+      if (transports_untouched_registers(code, flow.address_space_model))
         return input(slot);
       return unknown;
     }
@@ -2077,7 +2083,7 @@ static PostLayoutNumericRangeProof prove_numeric_ranges_on_graph(
     Key key;
     if (ordered_dense) {
       const auto rank = dense_work.pop_min();
-      key = {state_by_rank[rank / 19U], static_cast<int>(rank % 19U)};
+      key = {state_by_rank[rank / stride], static_cast<int>(rank % stride)};
     } else {
       key = analysis_order ? ordered_work.begin()->second : work.front();
       if (analysis_order) ordered_work.erase(ordered_work.begin());
@@ -2126,7 +2132,9 @@ static PostLayoutNumericRangeProof prove_numeric_ranges_on_graph(
         exact_stable = true;
       }
     }
-    if (slot >= 11) {
+    // Rf has direct storage on the expanded machine, but is never a stable
+    // selector. In particular it has no slot in the R7..Re word tables.
+    if (slot >= 11 && slot < 19) {
       const auto reg = static_cast<std::size_t>(slot - 11);
       auto& invariant_fact = invariant_register_facts[reg];
       if (!invariant_fact) {
@@ -2546,7 +2554,10 @@ PostLayoutRegisterNumericProof prove_post_layout_register_numeric_values(
   std::vector<std::size_t> items_requested;
   for (const auto& [item, regs] : queries) {
     if (item >= items.size() || regs.empty()) return result;
-    for (int reg : regs) if (reg < 0 || reg >= 15) return result;
+    for (int reg : regs)
+      if (reg < 0 || reg > 15 ||
+          (reg == 15 && flow.address_space_model != AddressSpaceModel::Mk61SMiniExpanded))
+        return result;
     items_requested.push_back(item);
   }
   const auto proof = prove_numeric_ranges_on_graph(items, flow, lift, items_requested,

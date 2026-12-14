@@ -1,3 +1,5 @@
+#include "mkpro/core/passes/exact_decimal_remainder.hpp"
+#include <array>
 #include "mkpro/core/selector_vacancy_layout.hpp"
 
 #include "mkpro/core/callee_hole_boundary_normalization.hpp"
@@ -209,6 +211,208 @@ bool temporary_selector_entry_is_dead(
   return exact && overwritten_before_read(items, *exact, reg);
 }
 
+namespace {
+
+// The new tail has one extra edge, but the same return in every frame:
+//     k *  RETURN               (final multiply in the old expression)
+//     k -> JMP R; ... ADD RETURN (last add in the distributed expression)
+// All other states, including the original users of ADD, must survive.
+bool same_return_contexts(const AuthoritativePostLayoutControlFlow& before,
+                          const AuthoritativePostLayoutControlFlow& after, int last, int add,
+                          int first) {
+  using Edge = PostLayoutExecutionEdgeKind;
+  const auto model = before.address_space_model;
+  if (!after.proved || model != after.address_space_model ||
+      before.external_entries.size() != after.external_entries.size() ||
+      before.execution_states.size() > 4096 || after.execution_states.size() > 8192)
+    return false;
+  const auto relocate = [add](std::size_t item, int address) {
+    return item + static_cast<std::size_t>(address >= add);
+  };
+  for (std::size_t i = 0; i < before.external_entries.size(); ++i) {
+    auto entry = before.external_entries[i];
+    if (entry.entry.address > first || !entry.return_stack.empty())
+      return false;
+    entry.entry.item_index = relocate(entry.entry.item_index, entry.entry.address);
+    if (entry != after.external_entries[i])
+      return false;
+  }
+  std::map<int, std::vector<std::size_t>> by_address;
+  for (std::size_t s = 0; s < after.execution_states.size(); ++s)
+    by_address[after.execution_states[s].address].push_back(s);
+  std::vector<bool> accounted(after.execution_states.size());
+  std::vector<std::size_t> mapping;
+  bool witnessed = false;
+  for (auto wanted : before.execution_states) {
+    if (wanted.address >= first && has_noncanonical_post_layout_counter(wanted, model))
+      return false;
+    if (std::any_of(wanted.return_stack.begin(), wanted.return_stack.end(),
+                    [first](int address) { return address > first; }))
+      return false;
+    if (wanted.address == last) {
+      wanted.address = add + 1;
+      if (wanted.formal_opcode)
+        wanted.formal_opcode = official_address_to_opcode(add + 1, model);
+    }
+    const auto& group = by_address[wanted.address];
+    const auto found = std::find_if(group.begin(), group.end(), [&](std::size_t s) {
+      const auto& state = after.execution_states[s];
+      return wanted.formal_opcode == state.formal_opcode &&
+             wanted.return_stack == state.return_stack &&
+             wanted.formal_return_stack == state.formal_return_stack;
+    });
+    if (found == group.end())
+      return false;
+    mapping.push_back(*found);
+    accounted[*found] = true;
+  }
+  for (std::size_t s = 0; s < mapping.size(); ++s) {
+    const auto& in = before.execution_edges[s];
+    const auto& out = after.execution_edges[mapping[s]];
+    const auto& old = before.execution_states[s];
+    if (in.size() != out.size())
+      return false;
+    for (auto edge : in) {
+      const int dest = before.execution_states[edge.target_state].address;
+      if (dest > first && (edge.kind != Edge::Fallthrough || dest != old.address + 1))
+        return false;
+      edge.target_state = mapping[edge.target_state];
+      if (old.address != last - 1) {
+        if (std::find(out.begin(), out.end(), edge) == out.end())
+          return false;
+        continue;
+      }
+      if (dest != last || out.size() != 1 || out.front().kind != Edge::IndirectTarget)
+        return false;
+      const auto middle = out.front().target_state;
+      const auto& step = after.execution_states[middle];
+      const auto& edges = after.execution_edges[middle];
+      if (step.address != add || has_noncanonical_post_layout_counter(step, model) ||
+          step.return_stack != old.return_stack ||
+          step.formal_return_stack != old.formal_return_stack || edges.size() != 1 ||
+          edges.front() != edge)
+        return false;
+      accounted[middle] = true;
+      witnessed = true;
+    }
+  }
+  return witnessed && std::all_of(accounted.begin(), accounted.end(), [](bool v) { return v; });
+}
+
+// For a terminating divisor k, the common quotient can round, but the
+// fractional remainder still lies on the certified decimal lattice.
+// Distribute k * (r + 1) as k*r + k only when both orders are exact.
+// The last operand is still k. The two push/pop pairs leave Y,Z,T alike.
+std::optional<SelectorCallLayout>
+share_remainder_return(const SelectorVacancySeed& seed,
+                       const AuthoritativePostLayoutControlFlow& flow,
+                       const PostLayoutControlFlowOptions& control, int frozen, int cells) {
+  const auto& code = seed.items;
+  if (cells < 14 || cells - 5 <= frozen || !control.opcode_address_words.empty() ||
+      !control.proved_indirect_formal_targets.empty())
+    return {};
+  std::vector<std::size_t> op;
+  std::set<std::string> labels;
+  for (std::size_t i = 0; i < code.size(); ++i) {
+    const auto& it = code[i];
+    if (it.kind == MachineItemKind::Label) {
+      labels.insert(it.name);
+      continue;
+    }
+    if (it.indirect_flow_formal_targets || it.raw)
+      return {};
+    if (it.kind == MachineItemKind::Op &&
+        (it.opcode == 0x0f || it.opcode == 0x0c || it.opcode == 0x3b ||
+         (it.opcode == 0x0b && (op.empty() || code[op.back()].kind != MachineItemKind::Op ||
+                                code[op.back()].opcode < 0x60 || code[op.back()].opcode > 0x6e)) ||
+         (it.opcode > 9 && it.opcode != 0x0b &&
+          opcode_by_code(it.opcode).x2_effect == X2Effect::Restores)))
+      return {};
+    op.push_back(i);
+  }
+  const int first = cells - 12;
+  const auto at = [&](int pc) -> const MachineItem& {
+    return code[op[static_cast<std::size_t>(pc)]];
+  };
+  const int k = at(first + 1).opcode;
+  if (k < 1 || k > 9 || !passes::prove_exact_decimal_remainder_precision(k))
+    return {};
+  const std::array<int, 12> body{0x34, k, 0x13, 0x35, 1, 0x11, 0x35, 1, 0x10, k, 0x12, 0x52};
+  const auto plain = [](const MachineItem& it, int c) {
+    return it.kind == MachineItemKind::Op && it.opcode == c && !it.manual_interaction &&
+           !it.formal_opcode && !it.procedure_boundary && !it.borrowed_entry_phase_selector &&
+           !it.indirect_flow_targets && !it.indirect_memory_targets && !it.logical_register_name &&
+           it.semantic_call_origins.empty() &&
+           std::all_of(it.roles.begin(), it.roles.end(), detail::is_cell_origin_provenance);
+  };
+  for (std::size_t i = 0; i < body.size(); ++i)
+    if (!plain(at(first + static_cast<int>(i)), body[i]))
+      return {};
+  // Keep the entire prefix and every referenced label at the same PC.
+  // Empty compiler join labels in front of the retired RET may disappear.
+  const auto last = op.back();
+  const auto jump = op[op.size() - 2];
+  std::set<std::string> retired;
+  for (auto i = jump + 1; i < last; ++i) {
+    if (code[i].kind != MachineItemKind::Label || !code[i].hidden || code[i].procedure_boundary ||
+        code[i].manual_interaction || !code[i].roles.empty())
+      return {};
+    retired.insert(code[i].name);
+  }
+  const auto points_to_ret = [&](const IrTarget& t) {
+    if (const auto* name = std::get_if<std::string>(&t))
+      return retired.contains(*name);
+    return std::get<int>(t) >= cells - 1;
+  };
+  for (const auto& it : code) {
+    if (it.kind == MachineItemKind::Address && points_to_ret(it.target))
+      return {};
+    if (it.indirect_flow_targets && std::any_of(it.indirect_flow_targets->begin(),
+                                                it.indirect_flow_targets->end(), points_to_ret))
+      return {};
+  }
+  std::string alias = "__shared_sum_return";
+  while (labels.contains(alias))
+    alias += "_";
+  const auto& name = *seed.vacant;
+  for (int target = 0; target + 1 < first; ++target) {
+    if (!plain(at(target), 0x10) || !plain(at(target + 1), 0x52))
+      continue;
+    const auto word = stable_call_word(name, target, control.address_space_model);
+    if (!word)
+      continue;
+    SelectorCallLayout result{code, seed.preloads};
+    auto& out = result.items;
+    const auto replace = [&](std::size_t index, int c) {
+      const auto line = out[index].source_line;
+      out[index] = MachineItem::op(c, opcode_by_code(c).name);
+      out[index].source_line = line;
+    };
+    replace(op[op.size() - 5], k);
+    replace(op[op.size() - 4], 0x12);
+    replace(jump, 0x80 + register_index(name));
+    out[jump].comment =
+        "preloaded R" + name + "=" + *word + " indirect-target=" + std::to_string(target);
+    out[jump].indirect_flow_targets = std::vector<IrTarget>{alias};
+    out.erase(out.begin() + static_cast<std::ptrdiff_t>(jump + 1),
+              out.begin() + static_cast<std::ptrdiff_t>(last + 1));
+    out.insert(out.begin() + static_cast<std::ptrdiff_t>(op[static_cast<std::size_t>(target)]),
+               MachineItem::label(alias));
+    result.preloads.push_back({.register_name = name, .value = *word});
+    const auto after = shared_post_layout_control_flow(out, control);
+    if (!after || !same_return_contexts(flow, *after, cells - 1, target, first))
+      continue;
+    const auto selection = shared_selector_consistent_execution_graph(
+        out, after, 20000, SelectorLiteralTransport::ProveStableBranches);
+    if (!selection || !selection->proved)
+      continue;
+    result.shared_return = true;
+    return result;
+  }
+  return {};
+}
+} // namespace
+
 std::optional<SelectorCallLayout> pack_vacant_selector_call(
     const SelectorVacancySeed& seed, const AuthoritativePostLayoutControlFlow& flow,
     const PostLayoutControlFlowOptions& control) {
@@ -319,6 +523,6 @@ std::optional<SelectorCallLayout> pack_vacant_selector_call(
     if (!selection || !selection->proved) continue;
     return result;
   }
-  return {};
+  return share_remainder_return(seed, flow, control, frozen, cells);
 }
 } // namespace mkpro::core

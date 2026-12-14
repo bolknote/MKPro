@@ -161,6 +161,17 @@ bool entry_reaches_body(const std::vector<MachineItem>& items,
         return false;
       const auto kind = basic_kind_for_opcode(item.opcode);
       if (kind == IrKind::Return) return n > 0;
+      // Follow a certified stable tail transfer, never an indirect call or
+      // an address inferred from the instruction comment. Keep the same
+      // finite replay bound across all transfers, including cycles.
+      if (item.opcode >= 0x87 && item.opcode <= 0x8e) {
+        const auto bound = options.proved_indirect_flow_targets.find(found->second);
+        if (bound == options.proved_indirect_flow_targets.end() ||
+            bound->second.size() != 1 || bound->second.front() < 0)
+          return false;
+        address = bound->second.front() - 1;
+        continue;
+      }
       // No nested calls or memory effects in a replayable prologue callee.
       if (kind != IrKind::Plain || opcode_by_code(item.opcode).takes_address) return false;
     }

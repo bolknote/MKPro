@@ -22,7 +22,7 @@ struct Token {
 };
 struct State {
   // The carrier itself is read as Current, independently of this alias table.
-  std::array<Token, 19> values{}; // X,Y,Z,T,R0..Re
+  std::array<Token, 20> values{}; // X,Y,Z,T,R0..Re; direct Rf only on expanded ROM
   bool typing = false;
   bool operator==(const State&) const = default;
 };
@@ -35,7 +35,8 @@ State merge(const State& left, const State& right) {
   result.typing = left.typing && right.typing;
   return result;
 }
-bool known_opcode(int code) {
+bool known_opcode(int code, AddressSpaceModel model) {
+  if (code == 0x4f || code == 0x6f) return model == AddressSpaceModel::Mk61SMiniExpanded;
   return (code >= 0 && code <= 0x3b && code != 0x1f) ||
       (code >= 0x40 && code <= 0x4e) || (code >= 0x50 && code <= 0x5e) ||
       (code >= 0x60 && code <= 0x6e) ||
@@ -100,7 +101,7 @@ MonotoneProgressProof prove_post_layout_monotone_progress(
     for (const auto& execution : flow.execution_states) {
       const auto& item = items[execution.item_index];
       const int code = item.opcode;
-      if (item.raw || !known_opcode(code)) { legal = false; break; }
+      if (item.raw || !known_opcode(code, flow.address_space_model)) { legal = false; break; }
       if (code == 0x40 + carrier) {
         has_store = true;
         if (item.manual_interaction) { legal = false; break; }

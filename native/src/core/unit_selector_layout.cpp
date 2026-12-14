@@ -196,7 +196,8 @@ bool discarded_input(const Image& img, const Graph& flow, const std::vector<bool
     if (p == last + 1) {
       if (!plain_store(c))
         return false;
-    } else if (plain_recall(c)) {
+    } else if (plain_recall(c) ||
+               (c == 0x6f && flow.address_space_model == Model::Mk61SMiniExpanded)) {
       ++equal;
     } else if (c >= 0 && c <= 9) {
       if (lift.at(s))
@@ -374,6 +375,9 @@ bool zero_suffix(const Image& img, int entry, const std::set<int>& stable) {
         return false;
       digit = false;
     } else if (c >= 0x77 && c <= 0x7e && zero && stable.contains(c & 15)) {
+      p = img.dest(p);
+      continue;
+    } else if (c >= 0x87 && c <= 0x8e && stable.contains(c & 15)) {
       p = img.dest(p);
       continue;
     } else if (c >= 1 && c <= 9) {

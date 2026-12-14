@@ -26,13 +26,14 @@ bool temporary_selector_entry_is_dead(
 struct SelectorCallLayout {
   std::vector<MachineItem> items;
   std::vector<PreloadReport> preloads;
+  bool shared_return = false;
 };
 
 bool selector_setup_extension_proved(
     const SetupProgramReport& original, const SetupProgramReport& changed,
     const PreloadReport& word, const CompileOptions& options);
 
-// Replace a direct call in the movable suffix of a prepared vacancy seed.
+// Shorten a direct call or factor an exact final sum through an existing return.
 // The selector word belongs to the final, one-cell-shorter geometry.
 std::optional<SelectorCallLayout> pack_vacant_selector_call(
     const SelectorVacancySeed& seed, const AuthoritativePostLayoutControlFlow& flow,
