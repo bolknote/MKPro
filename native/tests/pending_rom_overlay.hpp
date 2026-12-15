@@ -18,6 +18,8 @@ class PendingRomOverlay {
   std::vector<int> main_,worker_;
   std::set<int> incoming_,outgoing_;
   int first_=0,base_=0;
+  std::map<int,int> gate_to_entry_;
+  int terminal_ = -1;
   bool active_=false;
   static void must(bool b,const char* s){if(!b)throw std::runtime_error(s);}
   static int pc(const std::string& p){
@@ -76,6 +78,23 @@ public:
       }
       if (leaf) first_ = latest;
     }
+    // A worker can also contain a final, typed terminal continuation.
+    // Keep room for resident entry traps. A direct forward edge beyond
+    // the physical page gets its own trap; an indirect edge must keep
+    // its original numeric address.
+    if(r.steps.back().opcode==0x50 && !r.items.empty()){
+      for(const auto& item:r.items)
+        if(item.kind==MachineItemKind::Op && item.opcode==0x50 &&
+           item.stop_disposition==StopDisposition::Terminal &&
+           addresses[static_cast<std::size_t>(&item-r.items.data())]==n-1)
+          terminal_=n-1;
+      if(terminal_>=0) {
+        int cut=limit-3;
+        while(cut>0 && r.steps.at(static_cast<std::size_t>(cut)).address_target)--cut;
+        must(cut>0 && cut<terminal_, "missing executable worker boundary");
+        first_=cut;
+      }
+    }
     if(!first_){
       // Separate selector and data literals need not carry the literal-sinking
       // annotation. Find a single shared store reached both by a call and by
@@ -116,7 +135,31 @@ public:
       }
     }
     must(!incoming_.empty()&&!outgoing_.empty(),"no overlay entry/return");
-    for(int a:incoming_)must(a<limit-1,"unreachable entry gate");
+    std::map<int,int> entry_to_gate;
+    for(int a:incoming_) {
+      int gate=a;
+      if(a>=limit-1){
+        must(terminal_>=0,"unreachable entry gate");
+        gate=first_;
+        while(gate<limit-1 && (incoming_.contains(gate)||gate_to_entry_.contains(gate)))++gate;
+        must(gate<limit-1,"insufficient resident entry gates");
+      }
+      entry_to_gate.emplace(a,gate);
+      gate_to_entry_.emplace(gate,a);
+    }
+    std::map<int,int> rebase;
+    for(std::size_t i=0;i<f->execution_states.size();++i) {
+      const auto& from=f->execution_states[i];
+      if(from.address>=first_)continue;
+      for(const auto& e:f->execution_edges[i]){
+        const int to=f->execution_states[e.target_state].address;
+        if(!entry_to_gate.contains(to)||entry_to_gate.at(to)==to)continue;
+        must(e.kind==core::PostLayoutExecutionEdgeKind::DirectTarget && from.operand_item_index &&
+             !r.items.at(*from.operand_item_index).formal_opcode &&
+             addresses.at(*from.operand_item_index)<first_,"not a relocatable direct worker target");
+        rebase[addresses.at(*from.operand_item_index)] = entry_to_gate.at(to);
+      }
+    }
     for(int a:outgoing_){must(a>=0&&a<first_&&a<=99,"return gate not keyboard-addressable in main image");occupied.insert(a);}
     while(!todo.empty()){
       auto s=todo.front();todo.pop_front();if(!seen.insert(s).second)continue;
@@ -155,7 +198,14 @@ public:
       }
       worker_.at(static_cast<std::size_t>(base_+a-first_))=byte;
     }
-    for(int a:incoming_)main_.at(static_cast<std::size_t>(a))=0x50;
+    for(const auto& [operand, gate] : rebase) {
+      must(!occupied.contains(operand),"resident trampoline overlaps a worker command");
+      main_.at(static_cast<std::size_t>(operand))=official_address_to_opcode(gate);
+    }
+    for(const auto& [gate, entry]:gate_to_entry_){
+      (void)entry;
+      main_.at(static_cast<std::size_t>(gate))=0x50;
+    }
     for(int a:outgoing_)worker_.at(static_cast<std::size_t>(a))=0x50;
   }
   void install(emulator::MK61& m){active_=false;must(m.load_program(main_).diagnostics.empty(),"main page truncated");}
@@ -163,11 +213,11 @@ public:
     for(int gates=0;gates<128;++gates){
       must(m.run_until_stable(30000,8).stopped,"compiled ROM did not stop");
       const auto stop=pc(m.program_counter())-1;
-      if(!active_&&incoming_.contains(stop)){
-        must(m.load_program(worker_).diagnostics.empty(),"worker page truncated");active_=true;go(m,base_+stop-first_);
+      if(!active_&&gate_to_entry_.contains(stop)){
+        must(m.load_program(worker_).diagnostics.empty(),"worker page truncated");active_=true;go(m,base_+gate_to_entry_.at(stop)-first_);
       }else if(active_&&outgoing_.contains(stop)){
         must(m.load_program(main_).diagnostics.empty(),"main page truncated");active_=false;go(m,stop);
-      }else {must(!active_,"unexpected halt inside worker");return;}
+      }else {must(!active_ || (terminal_>=0 && stop==base_+terminal_-first_), "unexpected halt inside worker");return;}
     }
     throw std::runtime_error("ROM page transfer budget exhausted");
   }

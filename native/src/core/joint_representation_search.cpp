@@ -5834,8 +5834,16 @@ reduction_payload_guard_layout_transactions(const LayoutSearchArtifact& root,
     auto scheduled = schedule_reduction_payload(original, projected, guard, flow, cfg,
                                                  domain, settings, contracted);
     if (fixed_degree_mode && contracted && *contracted) {
-      if (auto alt = project_unit_selector_layout(**contracted, cfg, settings, fixed_degree_mode, domain))
+      if (auto alt = project_unit_selector_layout(**contracted, cfg, settings, fixed_degree_mode, domain)) {
+        // A reordering here still owns the original reduction translation
+        // domain. Keep the separately certified projected parent as well.
+        // This interval is the exponent-band constraint from the relational
+        // order proof, not an external restriction on physical addresses.
+        if (auto phased = fuse_phase_continuations(*alt, cfg, domain, settings, fixed_degree_mode,
+                                                  /*refine_exponent_band=*/true))
+          result.push_back({std::move(*phased), "joint-phase-continuation-layout", true});
         result.push_back({std::move(*alt), "joint-unit-selector-layout", true});
+      }
     }
     return scheduled;
   };

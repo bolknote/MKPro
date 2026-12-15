@@ -15,7 +15,7 @@ with a raw listing: the goal is to make the high-level source fit.
 
 | File | Current | Target | Gap | Status |
 | --- | ---: | ---: | ---: | --- |
-| `tic-tac-toe-4x4.mkpro` | 114 | 105 | +9 | pending optimizer; both openings in one listing, 89-cell setup, ordinary decimal keyboard input |
+| `tic-tac-toe-4x4.mkpro` | 113 | 105 | +8 | pending optimizer; both openings in one listing, 88-cell setup, ordinary decimal keyboard input |
 | `nekromant.mkpro` | 138 | 105 | +33 | pending optimizer; +3 after correctness fixes |
 | `podvodnaya-lodka-lazarev.mkpro` | 246 | 105 | +141 | pending optimizer; continuous symbolic display |
 

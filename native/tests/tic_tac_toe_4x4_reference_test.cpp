@@ -631,6 +631,36 @@ void require_4x4_openings_on_rom(const CompileResult& compiled) {
   auto computer_setup=run_opening_setup(compiled, 4, calculator);
   check_paged_gameplay(compiled,human_setup,human,0);
   check_paged_gameplay(compiled,computer_setup,calculator,4);
+
+  // Differential fixture from the pre-fusion MK-Pro port, not a claim
+  // about the reference listing. A nonzero final callback result must
+  // still run the second update rather than entering the retry path.
+  auto start = boot_reference_game(reference);
+  auto player = run_opening_setup(compiled, 0, start);
+  PendingRomOverlay pages(compiled);
+  pages.install(player);
+  player.press_sequence({"В/О","С/П"});
+  pages.until_visible(player);
+  player.set_register("4", "48144.4");
+  player.set_register("5", "46263.4");
+  player.set_register("6", "44445.4");
+  player.set_register("7", "45444.4");
+  player.set_register(compiled.registers.at("occupied"), "8.36C8");
+  enter_x(player, "2", "last bank X");
+  input_ui_number(player, "1");
+  player.press("С/П");
+  pages.until_visible(player);
+  emulator::MK61 expected;
+  for (const auto& [reg, value] : std::map<std::string,std::string>{
+           {"4","48243.4"}, {"5","46164.4"}, {"6","44445.4"}, {"7","46434.4"},
+           {compiled.registers.at("occupied"),"8.37C9"}}) {
+    expected.set_register(reg, value);
+    require(compact(player.read_register(reg)) == compact(expected.read_register(reg)),
+            "last-bank continuation changed " + reg);
+  }
+  require(player.program_counter()=="04" && read_integer(player,"Y")==1 &&
+          compact(player.read_register("X"))==compact("8,          -1"),
+          "the final bank's win report must preserve the MK-Pro reply");
 }
 
 void tic_tac_toe_4x4_source_manual_ui_contract_is_explicit() {

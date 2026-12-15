@@ -79,7 +79,8 @@ void rom(const LayoutSearchArtifact& trial, int sign, int expected_pc) {
       bytes.push_back(official_address_to_opcode(names.at(std::get<std::string>(it.target))));
   }
   require(calc.load_program(bytes).diagnostics.empty(), "ROM listing was truncated");
-  calc.set_register("7", std::to_string(sign));
+  for (const auto& word : trial.preloads)
+    calc.set_register(word.register_name, word.value);
   calc.press_sequence({"В/О", "С/П"});
   require(calc.run_until_stable(2000, 8).stopped &&
               calc.program_counter() == (expected_pc < 10 ? "0" : "") + std::to_string(expected_pc),
@@ -223,14 +224,442 @@ void shared_decimal_return() {
   require(!pack(bypass), "an independent entry must not bypass the precision proof");
 }
 
+void signed_address_projections() {
+  PostLayoutControlFlowOptions ctrl;
+  ctrl.empty_return_target = 1;
+  const auto project = [&](const std::string& value, int destination) {
+    LayoutSearchArtifact root;
+    root.preloads.push_back({.register_name = "7", .value = value});
+    auto& v = root.items;
+    const auto emit = [&](int op) -> MachineItem& {
+      return v.emplace_back(MachineItem::op(op, opcode_by_code(op).name));
+    };
+    emit(0x52);
+    emit(0x67);
+    const int initial = std::max(10, destination + 1);
+    emit(initial / 10).roles = {"late-decimal-selector-high:leaf", "late-decimal-selector-register:8"};
+    emit(initial % 10).roles = {"late-decimal-selector-low:leaf"};
+    emit(0x48).roles = {"late-decimal-selector-store"};
+    auto& edge = emit(0x88);
+    edge.indirect_flow_targets = std::vector<IrTarget>{std::string("leaf")};
+    edge.roles = {"late-decimal-selector-consumer"};
+    for (int p = 6; p < initial; ++p)
+      emit(p == initial - 1 ? 0x52 : 0x54);
+    v.push_back(MachineItem::label("leaf"));
+    emit(0x61);
+    emit(0x62);
+    auto& stop = emit(0x50);
+    stop.stop_disposition = StopDisposition::Terminal;
+    stop.roles = {"typed-display-observation:xy"};
+    auto out = project_unit_selector_layout(root, ctrl, {}, true);
+    if (out)
+      require(out->items.size() + 1 == root.items.size(), "a projection must remove a digit");
+    return out;
+  };
+  struct Case {
+    const char* input;
+    int address;
+    int opcode;
+  };
+  for (const auto& row : {
+           Case{"1", 5, 0x1c}, Case{"-1", 5, 0x1c}, Case{"-1", 44, 0x16},
+           Case{"-1", 80, 0x1a}, Case{"1", 10, 0x15}, Case{"0.1", 10, 0x23},
+           Case{"-0.1", 10, 0x23}, Case{"-0.1", 24, 0x15}, Case{"-0.1", 43, 0x16},
+           Case{"0.1", 76, 0x21}, Case{"0.1", 84, 0x1a}, Case{"0.1", 91, 0x17},
+           Case{"-0.1", 95, 0x19}}) {
+    const auto out = project(row.input, row.address);
+    require(out && out->items.at(2).opcode == row.opcode,
+            "wrong signed selector for " + std::to_string(row.address));
+    std::vector<int> bytes;
+    for (const auto& it : out->items)
+      if (it.kind == MachineItemKind::Op)
+        bytes.push_back(it.opcode);
+    emulator::MK61 calc({.angle_mode = "deg"});
+    require(calc.load_program(bytes).diagnostics.empty(), "load signed projection");
+    calc.set_register("7", row.input);
+    calc.set_register("1", "7");
+    calc.set_register("2", "3");
+    for (int visit = 0; visit < 2; ++visit) {
+      if (visit == 0)
+        calc.press_sequence({"В/О", "С/П"});
+      else
+        calc.press_sequence({"БП", "0", "4", "С/П"}); // reuse the written-back selector
+      require(calc.run_until_stable(500, 5).stopped &&
+                  calc.program_counter() == std::to_string(row.address + 103).substr(1) &&
+                  calc.read_register("X") == calc.read_register("2") &&
+                  calc.read_register("Y") == calc.read_register("1"),
+              "ROM destination or stack mismatch at " + std::to_string(row.address));
+    }
+  }
+  require(!project("-0.1", 76) && !project("-0.1", 91) && !project("0", 76),
+          "a partial projection must reject a negative argument or unknown amplitude");
+}
+
+void shared_projection_calls() {
+  const PostLayoutControlFlowOptions ctrl{.empty_return_target = 1};
+  for (int sign : {-1, 1}) {
+    auto root = sample(sign, 69);
+    auto& code = root.items;
+    auto stop = code.back();
+    code.pop_back();
+    auto call = MachineItem::op(0xae, opcode_by_code(0xae).name);
+    call.indirect_flow_targets = std::vector<IrTarget>{std::string("routine")};
+    code.push_back(call);
+    for (const char* label : {"routine", "alias"}) {
+      code.push_back(MachineItem::op(0x53, opcode_by_code(0x53).name));
+      code.push_back(MachineItem::address(std::string(label)));
+    }
+    code.push_back(stop);
+    code.push_back(MachineItem::label("routine"));
+    code.push_back(MachineItem::label("alias"));
+    code.push_back(MachineItem::op(0x52, opcode_by_code(0x52).name));
+    root.preloads.push_back({.register_name = "e", .value = "76"});
+    const auto result = project_unit_selector_layout(root, ctrl, {}, true);
+    require(result && result->items.size() + 3 == code.size(),
+            "a single stable address must pay for both calls through distinct aliases");
+    require(result->preloads.back().value == "73" &&
+                std::count_if(result->items.begin(), result->items.end(), [](const auto& item) {
+                  return item.kind == MachineItemKind::Op && item.opcode == 0xae;
+                }) == 3,
+            "all three transfers must share the relocated routine");
+    rom(root, sign, 76);
+    rom(*result, sign, 73);
+    root.preloads.back().value = "75";
+    require(!project_unit_selector_layout(root, ctrl, {}, true),
+            "an incorrect preloaded destination must not fund more calls");
+  }
+}
+
+void degree_probe() {
+  const auto setup = emit::lowering::compile_setup_program_with_preloads(
+      {}, {}, {{.register_name = "8", .value = "47"}}, CompileOptions{}, "deg");
+  std::vector<int> bytes;
+  for (const auto& step : setup.steps)
+    bytes.push_back(step.opcode);
+  require(bytes.size() == 8 && bytes[0] == 7 && bytes[1] == 0x16 &&
+              bytes[2] == 0x1d && bytes[3] == 0x18,
+          "the degree probe must fit in four cells before any constant stores");
+  for (const std::string mode : {"deg", "grad", "rad"}) {
+    emulator::MK61 calc({.angle_mode = mode});
+    require(calc.load_program(bytes).diagnostics.empty(), "load degree probe");
+    calc.set_register("8", "17");
+    calc.press_sequence({"В/О", "С/П"});
+    require(calc.run_until_stable(1500, 8).stopped, "degree probe must stop");
+    if (mode == "deg")
+      require(calc.read_register("8") == "47,", "degrees must pass the logarithm guard");
+    else
+      require(calc.read_register("8") == "17," && calc.display_text() == "ЕГГ0Г",
+              "wrong mode must trap before the first constant store");
+  }
+}
+
+void select_weight_scale() {
+  const PostLayoutControlFlowOptions ctrl{.empty_return_target = 1};
+  for (int sign : {-1, 1}) {
+    // At its old scale the weight has no projection to address 50. Placing
+    // the arithmetic use and the new selector together makes 48 reachable.
+    auto root = sample(sign, 50);
+    root.preloads.push_back({.register_name = "6", .value = "2"});
+    for (int i = 5; i < 9; ++i)
+      root.items[static_cast<std::size_t>(i)] = MachineItem::op(0x66, opcode_by_code(0x66).name);
+    const int product[] = {0x66, 1, 0x11, 0x15, 0x67, 0x12, 0x0e};
+    for (std::size_t i = 0; i < std::size(product); ++i)
+      root.items[i + 9] = MachineItem::op(product[i], opcode_by_code(product[i]).name);
+    const auto apply = [&] { return project_unit_selector_layout(root, ctrl, {}, true); };
+    const auto out = apply();
+    require(out && out->items.size() + 3 == root.items.size() &&
+                out->preloads.front().value == (sign == 1 ? "0.1" : "-0.1"),
+            "joint weight, exponent and selector placement");
+    rom(root, sign * 10, 52);
+    rom(*out, sign * 10, 49);
+    root.preloads.back().value = "0.5";
+    require(!apply(), "fractional powers do not commute with the decade shift");
+    root.preloads.back().value = "2";
+    root.items[18] = MachineItem::op(0x67, opcode_by_code(0x67).name);
+    require(!apply(), "another observation of the original coefficient must block scaling");
+  }
+}
+
+void placed_continuations() {
+  const PostLayoutControlFlowOptions ctrl{.empty_return_target = 1};
+  auto root = sample(1, 47);
+  auto& v = root.items;
+  v[14] = MachineItem::op(0x51, opcode_by_code(0x51).name);
+  v[15] = MachineItem::address(std::string("after"));
+  v[23] = MachineItem::op(0x52, opcode_by_code(0x52).name);
+  v.insert(v.begin() + 24, MachineItem::label("after"));
+  const auto trial = project_unit_selector_layout(root, ctrl, {}, true);
+  require(trial && trial->items.size() + 3 == v.size() && trial->items[1].opcode == 0x67 &&
+              std::none_of(trial->items.begin(), trial->items.end(),
+                           [](const auto& it) {
+                             return it.kind == MachineItemKind::Op && it.opcode == 0x51;
+                           }),
+          "place the continuation, not another block, at the fallthrough edge");
+  rom(root, 1, 49);
+  rom(*trial, 1, 46);
+  v.insert(v.begin() + 14, MachineItem::label("other_entry"));
+  require(!project_unit_selector_layout(root, ctrl, {}, true),
+          "never discard another entry to the transfer");
+
+  auto vacant = sample(1, 46);
+  vacant.items[14] = MachineItem::op(0x8c, opcode_by_code(0x8c).name);
+  vacant.items[14].indirect_flow_targets = std::vector<IrTarget>{std::string("next")};
+  vacant.items.insert(vacant.items.begin() + 15, MachineItem::label("next"));
+  vacant.preloads.push_back({.register_name = "c", .value = "15"});
+  const auto idle = project_unit_selector_layout(vacant, ctrl, {}, true);
+  require(idle && idle->items.size() + 2 == vacant.items.size() &&
+              idle->preloads.back().value == "15",
+          "a released address need not be rented to another call");
+  rom(*idle, 1, 46);
+}
+
+void fractional_projections() {
+  const PostLayoutControlFlowOptions ctrl{.empty_return_target = 1};
+  for (int pc : {9, 48, 83})
+    for (const char* value : {"0.1", "-0.1"}) {
+      auto input = sample(1, pc);
+      input.preloads.front().value = value;
+      const auto out = project_unit_selector_layout(input, ctrl, {}, true);
+      require(out && out->items.size() + 1 == input.items.size(),
+              "a signed tenth must select its own exact ROM projection");
+      rom(input, 0, pc + 2);
+      rom(*out, 0, pc + 1);
+      input.preloads.front().value = "0.1000001";
+      require(!project_unit_selector_layout(input, ctrl, {}, true),
+              "a close decimal is not a certified coefficient");
+    }
+}
+
+// Both the guarded update and the common selector must shrink before the
+// two entries into the tail can share the physical return at zero.
+LayoutSearchArtifact reduction(int candidate, bool wrap, bool helper, bool scale = false) {
+  LayoutSearchArtifact input;
+  input.preloads = {{.register_name = "6", .value = "1"},
+                    {.register_name = "7", .value = std::to_string(candidate)}};
+  auto& v = input.items;
+  int pc = 0;
+  auto op = [&](int c) -> MachineItem& {
+    ++pc;
+    v.push_back(MachineItem::op(c, opcode_by_code(c).name));
+    return v.back();
+  };
+  auto transfer = [&](int c, const char* target) {
+    op(c);
+    ++pc;
+    v.push_back(MachineItem::address(std::string(target)));
+  };
+  auto join = [&] {
+    for (int c : {0x66, 0x67, 0x36, 0x46})
+      op(c);
+  };
+  op(0x52);
+  op(0x66);
+  op(0x67);
+  transfer(0x59, "empty");
+  if (helper)
+    transfer(0x53, "update");
+  else
+    join();
+  op(0x11);
+  transfer(0x57, "equal");
+  for (int i = 0; i < 4; ++i)
+    op(0x66);
+  v.push_back(MachineItem::label("empty"));
+  v.push_back(MachineItem::label("equal"));
+  for (int i = 0; i < 4; ++i)
+    op(0x66);
+  op(0x67);
+  op(0x32);
+  op(0x48);
+  const int destination = scale ? 54 : 49;
+  op(scale ? 0x69 : 0x68);
+  op(destination / 10).roles = {"late-decimal-selector-high:leaf",
+                                "late-decimal-selector-register:b"};
+  op(destination % 10).roles = {"late-decimal-selector-low:leaf",
+                                "late-decimal-selector-register:b"};
+  op(0x4b).roles = {"late-decimal-selector-store"};
+  for (int i = 0; i < 4; ++i)
+    op(0x66);
+  if (scale) {
+    input.preloads.push_back({.register_name = "9", .value = candidate < 0 ? "-1" : "1"});
+    input.preloads.push_back({.register_name = "5", .value = "2"});
+    op(0x69);
+    transfer(0x59, "skip");
+    for (int c : {0x65, 1, 0x11, 0x15, 0x69, 0x12})
+      op(c);
+    v.push_back(MachineItem::label("skip"));
+    for (int i = 0; i < 3; ++i)
+      op(0x66);
+  }
+  while (pc < destination - 4)
+    op(0x54);
+  transfer(0x53, "inner");
+  auto& call = op(0xab);
+  call.indirect_flow_targets = std::vector<IrTarget>{std::string("leaf")};
+  call.roles = {"late-decimal-selector-consumer"};
+  auto& stop = op(0x50);
+  stop.stop_disposition = StopDisposition::Terminal;
+  stop.roles = {kTypedDisplayObservationRole};
+  require(pc == destination, "unprojected destination");
+  v.push_back(MachineItem::label("leaf"));
+  op(0x54);
+  v.push_back(MachineItem::label("inner"));
+  const int tail = wrap ? (scale ? 111 : 109) : destination + 3;
+  while (pc < tail)
+    op(0x54);
+  op(0x52);
+  if (helper) {
+    v.push_back(MachineItem::label("update"));
+    join();
+    op(0x52);
+  }
+  return input;
+}
+
+void shared_weight_and_reduction() {
+  const PostLayoutControlFlowOptions ctrl{.empty_return_target = 1};
+  for (const int candidate : {-2, 3}) {
+    // The address moves from 54 to 48 only when all three preceding
+    // reductions are placed. The last return can then wrap to physical 00.
+    auto root = reduction(candidate, true, false, true);
+    auto& items = root.items;
+    const auto folded = project_unit_selector_layout(root, ctrl, {}, true);
+    require(folded && folded->items.size() + 7 == items.size() &&
+                folded->preloads[2].value == (candidate < 0 ? "-0.1" : "0.1"),
+            "the phase, coefficient, exit pair and physical wrap must be proved together");
+    rom(*folded, std::max(candidate, 1), 48);
+    const auto join =
+        std::find_if(items.begin(), items.end(), [](const auto& it) { return it.name == "skip"; });
+    *(join + 1) = MachineItem::op(0x45, opcode_by_code(0x45).name);
+    require(!project_unit_selector_layout(root, ctrl, {}, true),
+            "a live phase value at just one continuation must block the whole placement");
+  }
+}
+
+void joint_reduction() {
+  const PostLayoutControlFlowOptions ctrl{.empty_return_target = 1};
+  const auto apply = [&](const LayoutSearchArtifact& root) {
+    return project_unit_selector_layout(root, ctrl, {}, true);
+  };
+  for (const int candidate : {-2, 1, 3}) {
+    for (const bool helper : {false, true}) {
+      auto root = reduction(candidate, false, helper);
+      const auto trial = apply(root);
+      require(trial && trial->items.size() + 4 == root.items.size(),
+              "a matched empty update and projection must be placed together");
+      rom(root, std::max(candidate, 1), 49);
+      rom(*trial, std::max(candidate, 1), 45);
+    }
+    const auto full = reduction(candidate, true, false);
+    const auto folded = apply(full);
+    require(folded && folded->items.size() + 5 == full.items.size() &&
+                std::any_of(folded->optimizations.begin(), folded->optimizations.end(),
+                            [](const auto& opt) { return opt.name == "multi-entry-wrap-return"; }),
+            "compare final size after folding the multi-entry tail");
+    rom(*folded, std::max(candidate, 1), 45);
+  }
+  auto dirty = reduction(-2, false, false);
+  dirty.preloads.front().value = "-3";
+  require(!apply(dirty), "a negative accumulator can be changed by an empty candidate");
+  auto diverging = reduction(-2, false, false);
+  diverging.items.at(4).target = std::string("leaf");
+  require(!apply(diverging), "different failure continuation");
+  auto exposed = reduction(-2, false, false);
+  const auto pos = std::find_if(exposed.items.begin(), exposed.items.end(),
+                                [](const auto& it) { return it.name == "equal"; });
+  *(pos + 2) = MachineItem::op(0x14, opcode_by_code(0x14).name);
+  *(pos + 3) = MachineItem::op(0x45, opcode_by_code(0x45).name);
+  require(!apply(exposed), "one recall still exposes a different Y");
+}
+
+
+// A right-hand raw multiplier is also a sign-changing address word.
+// Test the actual setup recipe and write-back on ROM rather than seeding
+// an emulator with the value and assuming setup would have produced it.
+void signed_raw_installation() {
+  CompileOptions options;
+  options.ordinary_decimal_keyboard_input = true;
+  for (const char digit : std::string("ABCD")) {
+    for (const int exponent : {2, 3, 4}) {
+      for (const bool negative : {false, true}) {
+        std::vector<PreloadReport> words(3);
+        words[1].register_name = "3";
+        words[1].value = "stack.X";
+        words[1].setup_target_name = "display";
+        auto &input = words.front();
+        input.register_name = "2";
+        input.value = "stack.X";
+        input.setup_target_name = "choice";
+        input.setup_input_values = {0, 3};
+        auto &phase = words.back();
+        phase.register_name = "b";
+        phase.value =
+            (negative ? "-" : "") + std::string(1, digit) + "E-" + std::to_string(exponent);
+        const auto setup =
+            emit::lowering::compile_setup_program_with_preloads({}, {}, words, options);
+        std::vector<int> bytes;
+        for (const auto &step : setup.steps)
+          bytes.push_back(step.opcode);
+        emulator::MK61 calc, expected;
+        expected.set_register("b", phase.value);
+        require(calc.load_program(bytes).diagnostics.empty(), "signed installer must load");
+        calc.press_sequence({"3", "В/О", "С/П"});
+        require(calc.run_until_stable(3000, 8).stopped &&
+                    calc.read_register("b") == expected.read_register("b"),
+                "raw mantissa and exponent must be installed as one word: " + phase.value);
+      }
+    }
+  }
+}
+
+void sign_orbit_control() {
+  std::vector<MachineItem> code;
+  const auto op = [&](int c) -> MachineItem & {
+    code.push_back(MachineItem::op(c, opcode_by_code(c).name));
+    return code.back();
+  };
+  code.push_back(MachineItem::label("ret"));
+  op(0x52);
+  op(0x69);
+  op(0x0b);
+  op(0x49).roles.push_back("phase-sign-orbit");
+  op(0x79).indirect_flow_targets = std::vector<IrTarget>{std::string("ret")};
+  op(0x50).stop_disposition = StopDisposition::Terminal;
+  std::vector<PreloadReport> words(1);
+  words.front().value = "CE-3";
+  words.front().register_name = "9";
+  const auto check = [&] {
+    return verified_phase_sign_flips(code, words, AddressSpaceModel::Standard);
+  };
+  require(check() == std::map<int, int>{{3, 9}}, "both signs must return to the same entry");
+  code[3].opcode = 0x32;
+  require(check().empty(), "an arbitrary unary operation cannot certify a phase flip");
+  code[3].opcode = 0x0b;
+  words.front().value = "13";
+  require(check().empty(), "unrelated selector initializer");
+  words.front().value = "CE-3";
+  code.insert(code.end() - 1, MachineItem::op(0x49, opcode_by_code(0x49).name));
+  require(check().empty(), "a competing definition must invalidate the entire orbit");
+}
+
 void exercise() {
+  sign_orbit_control();
+  signed_raw_installation();
+  signed_address_projections();
+  shared_projection_calls();
+  select_weight_scale();
+  placed_continuations();
+  fractional_projections();
+  joint_reduction();
+  shared_weight_and_reduction();
+  degree_probe();
   shared_decimal_return();
   two_choice_installation();
   const PostLayoutControlFlowOptions ctrl{.empty_return_target = 1};
   const auto apply = [&](const LayoutSearchArtifact& input, bool fixed = true) {
     return project_unit_selector_layout(input, ctrl, CompileOptions{}, fixed);
   };
-  for (int target : {45, 64, 90})
+  for (int target : {45, 64, 69, 90})
     for (int sign : {-1, 1}) {
       auto root = sample(sign, target);
       const auto out = apply(root);

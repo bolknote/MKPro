@@ -601,7 +601,7 @@ void require_transported_listing(const mkpro::CompileResult& stock,
                   [](const auto& opt) { return opt.name == "exact-remainder-shared-return"; })) {
     require(steps.size() >= 12U && steps.size() == delivered.steps.size() + 1 &&
                 stock.setup_program && delivered.setup_program &&
-                delivered.setup_program->steps.size() <= 92U &&
+                delivered.setup_program->steps.size() <= 91U &&
                 delivered.preloads.size() == lifted->preloads.size() + 1,
             "the distributed remainder needs one fewer cell and one new address word");
     const auto& word = delivered.preloads.back();
@@ -651,7 +651,7 @@ void require_transported_listing(const mkpro::CompileResult& stock,
   // direct tail call. Require exact identity, not merely equal size, and
   // independently re-certify the replacement selector on the expanded ROM.
   if (delivered.steps.size() == steps.size()) {
-    require(stock.steps.size() <= 114U &&
+    require(stock.steps.size() <= 113U &&
         std::any_of(stock.optimizations.begin(), stock.optimizations.end(),
              [](const auto& opt) {return opt.name=="joint-unit-selector-layout";}),
         "unpacked transfer requires the independently projected stock root");
@@ -728,7 +728,7 @@ void achieved_game_size() {
   const auto result=compile_source(source,options);
   require(result.implemented && result.diagnostics.empty(),"actual game must compile without diagnostics");
   require(result.setup_program.has_value(),"the playable artifact must include its opening installer");
-  require(result.setup_program->steps.size() <= 89U, "both eight-digit preloads must fit compactly");
+  require(result.setup_program->steps.size() <= 88U, "both eight-digit preloads and the mode guard must fit compactly");
   std::cout<<"4x4 stock ordinary-decimal: "<<result.steps.size()<<" main, "
            <<result.setup_program->steps.size()<<" setup cells\n";
   if(const auto* dump=std::getenv("MKPRO_NATIVE_CALLBACK_ARTIFACT_DUMP")){
@@ -743,7 +743,7 @@ void achieved_game_size() {
     }
     out<<"]}";
   }
-  require(result.steps.size()<=114U,"stock main size regressed beyond 114 cells");
+  require(result.steps.size()<=113U,"stock main size regressed beyond 113 cells");
   tests::require_4x4_openings_on_rom(result);
   const auto owner=completed_optimizer_options_for_testing(result);
   require(owner.has_value() && owner->ordinary_decimal_keyboard_input,
@@ -781,8 +781,28 @@ void achieved_game_size() {
     const auto proof=core::prove_unit_selector_entry(result,*owner,item);
     if (!proof) continue;
     exercised=true;
-    require(proof->empty_branch && proof->discarded_store,
-            "the retry continuation must prove its speculative store dead");
+    require(proof->empty_branch.has_value(), "the retry edge needs a verified continuation");
+    if (proof->phase_flip) {
+      require(!proof->discarded_store && proof->phase_branches.size()==2U,
+              "both return paths must be certified after eliminating the speculative store");
+      const auto flip = *proof->phase_flip;
+      auto changed = result;
+      changed.items.at(flip-1).opcode=0x32;
+      changed.items.at(flip-1).mnemonic=opcode_by_code(0x32).name;
+      changed.steps=resolve_machine_items(changed.items,*owner).steps;
+      require(optimizer_static_proof_gate_rejection_reason_for_testing(*owner,changed).has_value(),
+              "a non-involutive update cannot implement the same selector orbit");
+      changed=result;
+      auto& carrier=changed.items.at(flip);
+      const std::string home(1, "0123456789abcdef"[carrier.opcode&15]);
+      for (auto& word:changed.preloads)
+        if (word.register_name==home) word.value.erase(0,1);
+      require(optimizer_static_proof_gate_rejection_reason_for_testing(*owner,changed).has_value(),
+              "the initial sign matters even if both targets remain unchanged");
+    } else {
+      require(proof->discarded_store.has_value(),
+              "the unfused retry continuation must prove its speculative store dead");
+    }
     auto changed=result;
     changed.runtime_angle_fixed=false;
     require(optimizer_static_proof_gate_rejection_reason_for_testing(*owner,changed).has_value(),

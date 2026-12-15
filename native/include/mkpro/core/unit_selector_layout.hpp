@@ -23,7 +23,21 @@ struct UnitSelectorEntryProof {
   int target;
   std::optional<std::size_t> discarded_store;
   std::optional<std::size_t> empty_branch;
+  std::optional<std::size_t> phase_flip = {};
+  std::vector<std::size_t> phase_branches = {};
 };
+
+// The seed interval must be the one proved for this scheduling transaction.
+std::optional<LayoutSearchArtifact> fuse_phase_continuations(
+    const LayoutSearchArtifact& root, const PostLayoutControlFlowOptions& control,
+    const PayloadSeedDomain& domain, const CompileOptions& options, bool fixed_degrees,
+    bool refine_exponent_band = false);
+
+// Address of each sign flip mapped to its private register. No blanket
+// exemption for other stores or other uses of the same encoded word.
+std::map<int, int> verified_phase_sign_flips(const std::vector<MachineItem>& items,
+                                             const std::vector<PreloadReport>& words,
+                                             AddressSpaceModel model);
 
 // Rebuild the charge and stack proof from the delivered image. No optimizer
 // flag, address printed in a comment or optimization report is evidence.

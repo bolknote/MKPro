@@ -1,4 +1,5 @@
 #include "mkpro/core/post_layout_numeric_ranges.hpp"
+#include "mkpro/core/raw_bcd_word.hpp"
 #include "mkpro/core/emit/lowering/proc_raw_setup.hpp"
 
 #include "mkpro/core/builtin_stack_effects.hpp"
@@ -667,7 +668,17 @@ std::string default_expected_mode_probe_value(std::string_view expected_mode) {
 void emit_expected_mode_setup_check(MachineEmitter& setup,
                                     std::vector<OptimizationReport>& optimizations,
                                     const std::string& expected_mode) {
-  setup.emit_number(default_expected_mode_probe_value(expected_mode));
+  // A guard only observes the sign of the cosine. On the MK-61 ROM,
+  // cos(exp(7)) is +0.958... in degrees, -0.052... in grads and -0.976...
+  // in radians. Two cells replace the three digits of the degree probe.
+  const bool degrees = expected_mode == "deg";
+  const auto probe = degrees ? std::string("exp(7)") : default_expected_mode_probe_value(expected_mode);
+  if (degrees) {
+    setup.emit_number("7");
+    setup.emit_op(0x16, "F e^x", "expected_mode(\"deg\") probe", std::nullopt, true);
+  } else {
+    setup.emit_number(probe);
+  }
   setup.emit_op(0x1d, "F cos", "expected_mode(\"" + expected_mode + "\") cosine",
                 std::nullopt, true);
   setup.emit_op(0x18, "F ln", "expected_mode(\"" + expected_mode + "\") domain guard",
@@ -675,7 +686,7 @@ void emit_expected_mode_setup_check(MachineEmitter& setup,
   optimizations.push_back(OptimizationReport{
       .name = "expected-mode-setup-check",
       .detail = "Inserted setup-time expected_mode(\"" + expected_mode + "\") guard with probe " +
-                default_expected_mode_probe_value(expected_mode) + ".",
+                probe + ".",
   });
 }
 
@@ -2838,9 +2849,31 @@ compile_setup_program_with_preloads(const std::map<std::string, const V2Board*>&
         continue;
       }
     }
-    // The short recipe uses the stack as scratch. Only the combined
-    // initializer has captured every stack input and owns that scratch.
-    // Standalone recipes must preserve the splice's stack and entry shadow.
+    // Both validators have captured all stack inputs before the first
+    // non-stack initializer. A standalone splice has no such guarantee.
+    // Keep the address-only recipe below restricted to a folded validator.
+    if (has_input_contracts && !from_stack && !preload.setup_expression) {
+      if (const auto word = decode_raw_single_hex_word(preload.value);
+          word && word->canonical_word == preload.value && word->exponent <= -2) {
+        // 1.8 OR 1.d leaves a single raw nibble after K frac. Unlike
+        // display text, the suffix is the exponent, not data digits.
+        // The extracted nibble already has order -1.
+        setup.emit_number("18");
+        setup.emit_op(0x0e, "В↑", "raw high bit", std::nullopt, true);
+        setup.emit_number(std::to_string(10 + (word->digit & 7)));
+        setup.emit_op(0x38, "К ∨", "raw digit", std::nullopt, true);
+        setup.emit_op(0x35, "К {x}", "isolate raw digit", std::nullopt, true);
+        setup.emit_op(word->negative ? 0x0b : 0x0e, word->negative ? "/-/" : "В↑",
+                      "commit signed mantissa before entering order", std::nullopt, true);
+        setup.emit_op(0x0c, "ВП", "raw order", std::nullopt, true);
+        const int shift = -word->exponent - 1;
+        setup.emit_op(shift, std::to_string(shift), "relative order", std::nullopt, true);
+        setup.emit_op(0x0b, "/-/", "negative order", std::nullopt, true);
+        emit_setup_store(setup, preload.register_name, setup_display_literal_comment(preload));
+        consumed.insert(index);
+        continue;
+      }
+    }
     // XOR of 1h and 98l yields 8.(h XOR 8)l. Enter after frac is essential:
     // VP otherwise restores the pre-fraction input on real ROM.
     if (folded_stack_input && physical_selectors.contains(index)) {

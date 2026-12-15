@@ -59878,20 +59878,23 @@ bool callee_hole_indirect_call_targets_proved(const std::vector<OptimizationRepo
       proved_sunk_literal_entries.insert(id);
       if (computed->discarded_store)
         discarded_charge_stores.insert(*computed->discarded_store);
-      if (computed->empty_branch) {
+      std::vector<std::size_t> proved_branches = computed->phase_branches;
+      if (computed->empty_branch)
+        proved_branches.push_back(*computed->empty_branch);
+      for (const auto proved_branch : proved_branches) {
         // This is a proved predecrement of zero, not a preloaded selector.
         // Refine only this branch's all-executable summary. Include every
         // actual continuation in every frame, including the nonzero arm.
         const auto& graph = exact_entry_flow();
-        if (!graph.proved || *computed->empty_branch >= items.size())
+        if (!graph.proved || proved_branch >= items.size())
           return reject("unproved computed charge branch");
         const auto branch = std::find(items_by_step.begin(), items_by_step.end(),
-                                      &items[*computed->empty_branch]);
+                                      &items[proved_branch]);
         if (branch == items_by_step.end())
           return reject("unresolved computed charge branch");
         std::set<std::size_t> destinations;
         for (std::size_t s = 0; s < graph.execution_states.size(); ++s) {
-          if (graph.execution_states[s].item_index != *computed->empty_branch)
+          if (graph.execution_states[s].item_index != proved_branch)
             continue;
           for (const auto& edge : graph.execution_edges[s]) {
             const int address = graph.execution_states[edge.target_state].address;
@@ -60863,7 +60866,8 @@ free_stable_selector_registers(const std::map<std::string, std::string>& allocat
 std::optional<std::string> indirect_flow_selector_preservation_rejection_reason(
     const std::set<std::string>& selector_registers,
     const std::map<std::string, std::string>& allocated_registers,
-    const std::vector<ResolvedStep>& steps) {
+    const std::vector<ResolvedStep>& steps,
+    const std::map<int, int>& sign_flips = {}) {
   const std::string selector_registers_text = static_proof_gate_join_values(selector_registers);
   const std::set<std::string> free_stable_selectors =
       free_stable_selector_registers(allocated_registers);
@@ -60875,6 +60879,9 @@ std::optional<std::string> indirect_flow_selector_preservation_rejection_reason(
   for (const ResolvedStep& step : steps) {
     if (!step_writes_indirect_flow_selector(step, selector_registers))
       continue;
+    if (const auto flip = sign_flips.find(step.address);
+        flip != sign_flips.end() && step.opcode == 0x40 + flip->second)
+      continue; // Only the proved definition, never an aliased store.
     std::string selector = "unknown";
     if (const std::optional<int> index = mnemonic_direct_store_index_for_step(step))
       selector = register_name_for_step_index(*index);
@@ -61258,9 +61265,10 @@ std::optional<std::string> indirect_flow_targets_rejection_reason(
   for (const std::string& register_name : borrowed_selector_registers)
     selector_registers.erase(register_name);
   if (!selector_registers.empty()) {
+    const auto flips = core::verified_phase_sign_flips(items, preloads, model);
     const std::optional<std::string> preservation =
         indirect_flow_selector_preservation_rejection_reason(selector_registers,
-                                                             allocated_registers, steps);
+                                                             allocated_registers, steps, flips);
     if (preservation.has_value())
       return preservation;
   }
@@ -63881,6 +63889,7 @@ void add_signed_packed_score_accumulator_cost_opportunities(
 
 SizeAttributionReport build_size_attribution_report(
     const std::vector<ResolvedStep>& steps,
+    const std::vector<MachineItem>& items,
     const std::vector<CandidateReport>& rejected_candidates,
     const std::vector<OptimizationReport>& optimizations,
     const CompileOptions& options) {
@@ -63926,6 +63935,29 @@ SizeAttributionReport build_size_attribution_report(
   };
   std::map<int, CalledRegion> called_regions;
   std::vector<CallSite> call_sites;
+  // A continuation can enter a procedure by fallthrough. Retain the
+  // labelled prefix in the accounting without inventing a physical call,
+  // charging an operand or transferring any call-site stack facts.
+  std::optional<std::string> pending_procedure;
+  std::size_t step_index = 0;
+  for (const auto& item : items) {
+    if (item.kind == MachineItemKind::Label) {
+      if (item.procedure_boundary == "start" && item.procedure_name)
+        pending_procedure = *item.procedure_name;
+      continue;
+    }
+    if (pending_procedure && step_index < steps.size() && !address_operand[step_index] &&
+        std::find(item.roles.begin(), item.roles.end(), "fused-procedure-entry") != item.roles.end()) {
+      const auto address = steps[step_index].address;
+      constexpr std::string_view function_prefix = "__fn_";
+      if (pending_procedure->starts_with(function_prefix))
+        pending_procedure->erase(0, function_prefix.size());
+      if (!pending_procedure->empty())
+        called_regions.emplace(address, CalledRegion{address, *pending_procedure, 0});
+    }
+    pending_procedure.reset();
+    ++step_index;
+  }
   // A multi-target dispatch has one physical call site, not one unconditional
   // call per possible leaf. Keep its may-call relation separate: treating one
   // arbitrary target as certain would invent a callee stack-preservation proof.
@@ -70820,7 +70852,7 @@ SizeAttributionReport build_size_attribution_report(
 
 void refresh_rejection_dependent_reports(CompileResult& result, const CompileOptions& options) {
   result.size_attribution = build_size_attribution_report(
-      result.steps, result.rejected_candidates, result.optimizations, options);
+      result.steps, result.items, result.rejected_candidates, result.optimizations, options);
   result.optimizer =
       build_optimizer_report(result.optimizations, result.candidates, result.rejected_candidates);
 }

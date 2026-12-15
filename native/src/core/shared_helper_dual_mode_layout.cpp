@@ -2111,10 +2111,17 @@ std::optional<std::string> shared_helper_dual_mode_closure_rejection_reason(
     const auto join = unique_role_item(code, marker + ":shared-join");
     const auto store = unique_role_item(code, marker + ":shared-store");
     const auto trailing = unique_role_item(code, marker + ":shared-trailing-store");
-    const auto ret = unique_role_item(code, marker + ":helper-return");
+    const auto dispatch = unique_role_item(code, marker + ":helper-dispatch");
+    const auto through = unique_role_item(code, marker + ":ordinary-1:fallthrough");
+    const auto plain_return = unique_role_item(code, marker + ":helper-return");
+    const auto second_call = unique_role_item(code, marker + ":ordinary-1:call");
+    if (dispatch.has_value() != through.has_value() ||
+        (dispatch && (plain_return || second_call)))
+      return reject("mixed fallthrough and returning protocols");
+    const auto ret = dispatch ? dispatch : plain_return;
     const auto divergent = unique_role_item(code, marker + ":divergent-call");
     const auto ordinary0 = unique_role_item(code, marker + ":ordinary-0:call");
-    const auto ordinary1 = unique_role_item(code, marker + ":ordinary-1:call");
+    const auto ordinary1 = through ? through : second_call;
     if (!root || !join || !store || !ret || !divergent || !ordinary0 || !ordinary1 ||
         *ordinary0 == *ordinary1 || *ordinary0 == *divergent || *ordinary1 == *divergent)
       return reject("missing or ambiguous call/body identities");
@@ -2123,8 +2130,14 @@ std::optional<std::string> shared_helper_dual_mode_closure_rejection_reason(
     if (index.addresses[*join] != kOfficialTailStart || *root >= *join ||
         index.addresses[*ret] != kOfficialTailStart + static_cast<int>(tail.size()) ||
         !index.cells.contains(0) || !is_return_opcode(code[index.cells.at(0)].opcode) ||
-        code[*ret].kind != MachineItemKind::Op || !is_return_opcode(code[*ret].opcode))
+        code[*ret].kind != MachineItemKind::Op ||
+        (dispatch ? code[*ret].opcode != 0x11 : !is_return_opcode(code[*ret].opcode)))
       return reject("lost the physical side-space discontinuity");
+    if (dispatch) {
+      const auto test = next_cell_item(code, *dispatch);
+      if (!test || code[*test].kind != MachineItemKind::Op || code[*test].opcode != 0x57)
+        return reject("the shared difference lost its conditional dispatch");
+    }
     for (std::size_t n = 0; n < tail.size(); ++n)
       if (code[tail[n]].kind != MachineItemKind::Op ||
           index.addresses[tail[n]] != kOfficialTailStart + static_cast<int>(n) ||
@@ -2163,6 +2176,30 @@ std::optional<std::string> shared_helper_dual_mode_closure_rejection_reason(
       std::size_t last = call;
       std::vector<int> entries;
       if (code[call].kind != MachineItemKind::Op) return reject("ordinary call is not executable");
+      if (through && call == *through) {
+        const auto entry = next_cell_item(code, call);
+        if (!entry || !has_role(code[*entry], marker + ":ordinary-1:entry") ||
+            !shared_helper_entry_reaches_body(code, index.addresses[*entry],
+                                              index.addresses[*root], routes))
+          return reject("fallthrough no longer reaches its ordinary prologue");
+        bool witnessed = false;
+        for (std::size_t s = 0; s < flow.execution_states.size(); ++s) {
+          const auto& from = flow.execution_states[s];
+          for (const auto& edge : flow.execution_edges[s]) {
+            const auto& to = flow.execution_states[edge.target_state];
+            if (from.item_index == call) {
+              if (!from.return_stack.empty() || !to.return_stack.empty() ||
+                  edge.kind != PostLayoutExecutionEdgeKind::Fallthrough || to.item_index != *entry)
+                return reject("fallthrough acquired a return frame");
+              witnessed = true;
+            } else if (to.item_index == *entry && to.return_stack.empty()) {
+              return reject("independent empty-stack prologue");
+            }
+          }
+        }
+        if (!witnessed) return reject("unreachable fallthrough");
+        continue;
+      }
       if (code[call].opcode == 0x53) {
         const auto address = next_cell_item(code, call);
         if (!address || code[*address].kind != MachineItemKind::Address) return reject("ordinary call lost its operand");
@@ -2186,6 +2223,8 @@ std::optional<std::string> shared_helper_dual_mode_closure_rejection_reason(
           return reject("ordinary prologue no longer reaches the shared body");
     }
     for (const auto& state : flow.execution_states) if (state.item_index == *root) {
+      if (through && state.return_stack.empty() &&
+          !has_noncanonical_post_layout_counter(state, model)) continue;
       if (state.return_stack.empty() || !callers.contains(state.return_stack.back()))
         return reject("shared body acquired an independent caller");
       const bool opaque = state.formal_opcode &&
