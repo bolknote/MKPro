@@ -600,6 +600,14 @@ void signed_raw_installation() {
         std::vector<int> bytes;
         for (const auto &step : setup.steps)
           bytes.push_back(step.opcode);
+        if (exponent == 2) {
+          std::vector<int> direct{1, 0, 8, 0x0e, 1, 0, digit - 'A' + 2, 0x38, 0x35};
+          if (negative)
+            direct.push_back(0x0b);
+          direct.push_back(0x4b);
+          require(std::search(bytes.begin(), bytes.end(), direct.begin(), direct.end()) != bytes.end(),
+                  "second fractional nibble must not need exponent entry");
+        }
         emulator::MK61 calc, expected;
         expected.set_register("b", phase.value);
         require(calc.load_program(bytes).diagnostics.empty(), "signed installer must load");
@@ -609,6 +617,27 @@ void signed_raw_installation() {
                 "raw mantissa and exponent must be installed as one word: " + phase.value);
       }
     }
+  }
+}
+
+void exact_integral_setup_literals() {
+  for (const auto& text : {"-1.0", "7.00", "-12.000", "1.25", "0.5"}) {
+    const auto setup = emit::lowering::compile_setup_program_with_preloads(
+        {}, {}, {{.register_name = "8", .value = text}}, {});
+    std::vector<int> bytes;
+    for (const auto& step : setup.steps)
+      bytes.push_back(step.opcode);
+    if (std::string_view(text) == "-1.0")
+      require(bytes == std::vector<int>{1, 0x0b, 0x48, 0x50},
+              "negative decimal unit is not a two-nibble address");
+    emulator::MK61 calc, expected;
+    // Direct injection preserves leading zeros; keyboard entry normalizes them.
+    expected.set_register("8", std::string_view(text) == "0.5" ? "5E-1" : text);
+    require(calc.load_program(bytes).diagnostics.empty(), "load decimal installer");
+    calc.press_sequence({"В/О", "С/П"});
+    require(calc.run_until_stable(3000, 8).stopped &&
+                calc.read_register("8") == expected.read_register("8"),
+            std::string("setup changed the numeric value of ") + text);
   }
 }
 
@@ -776,6 +805,7 @@ void signed_terminal_continuation() {
 }
 
 void exercise() {
+  exact_integral_setup_literals();
   signed_terminal_continuation();
   contextual_continuations();
   sign_orbit_control();

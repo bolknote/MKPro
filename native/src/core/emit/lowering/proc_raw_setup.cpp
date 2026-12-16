@@ -795,6 +795,13 @@ std::string exact_setup_number_entry(const std::string& raw) {
     return normalized;
   const std::string_view integer = unsigned_value.substr(0, point);
   const std::string_view fraction = unsigned_value.substr(point + 1U);
+  // This is a keyboard entry, not an address literal. Only strip the
+  // decimal part after classification, so -1.0 cannot become a dark address.
+  // Both the numeric planner and direct emission price this same entry.
+  if (!integer.empty() && integer.size() <= 8 && integer.front() != '0' &&
+      integer.find_first_not_of("0123456789") == std::string_view::npos &&
+      !fraction.empty() && fraction.find_first_not_of('0') == std::string_view::npos)
+    return normalized.substr(0, sign_size + point);
   if (integer.empty() ||
       !std::all_of(integer.begin(), integer.end(), [](char ch) { return ch == '0'; }) ||
       !std::all_of(fraction.begin(), fraction.end(), [](unsigned char ch) {
@@ -2855,20 +2862,26 @@ compile_setup_program_with_preloads(const std::map<std::string, const V2Board*>&
     if (has_input_contracts && !from_stack && !preload.setup_expression) {
       if (const auto word = decode_raw_single_hex_word(preload.value);
           word && word->canonical_word == preload.value && word->exponent <= -2) {
-        // 1.8 OR 1.d leaves a single raw nibble after K frac. Unlike
-        // display text, the suffix is the exponent, not data digits.
-        // The extracted nibble already has order -1.
-        setup.emit_number("18");
+        // The leading digit is not part of the OR. Align both operands
+        // one place farther right when two zeros cost less than entering
+        // the exponent. Deeper shifts still favor the short mantissas.
+        const bool aligned = word->exponent == -2;
+        const int base = aligned ? 100 : 10;
+        setup.emit_number(std::to_string(base + 8));
         setup.emit_op(0x0e, "В↑", "raw high bit", std::nullopt, true);
-        setup.emit_number(std::to_string(10 + (word->digit & 7)));
+        setup.emit_number(std::to_string(base + (word->digit & 7)));
         setup.emit_op(0x38, "К ∨", "raw digit", std::nullopt, true);
         setup.emit_op(0x35, "К {x}", "isolate raw digit", std::nullopt, true);
-        setup.emit_op(word->negative ? 0x0b : 0x0e, word->negative ? "/-/" : "В↑",
-                      "commit signed mantissa before entering order", std::nullopt, true);
-        setup.emit_op(0x0c, "ВП", "raw order", std::nullopt, true);
-        const int shift = -word->exponent - 1;
-        setup.emit_op(shift, std::to_string(shift), "relative order", std::nullopt, true);
-        setup.emit_op(0x0b, "/-/", "negative order", std::nullopt, true);
+        if (word->negative)
+          setup.emit_op(0x0b, "/-/", "negative raw mantissa", std::nullopt, true);
+        if (!aligned) {
+          if (!word->negative)
+            setup.emit_op(0x0e, "В↑", "commit mantissa before entering order", std::nullopt, true);
+          setup.emit_op(0x0c, "ВП", "raw order", std::nullopt, true);
+          const int shift = -word->exponent - 1;
+          setup.emit_op(shift, std::to_string(shift), "relative order", std::nullopt, true);
+          setup.emit_op(0x0b, "/-/", "negative order", std::nullopt, true);
+        }
         emit_setup_store(setup, preload.register_name, setup_display_literal_comment(preload));
         consumed.insert(index);
         continue;

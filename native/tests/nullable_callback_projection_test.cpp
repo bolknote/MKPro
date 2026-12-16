@@ -759,7 +759,7 @@ void achieved_game_size() {
   const auto result=compile_source(source,options);
   require(result.implemented && result.diagnostics.empty(),"actual game must compile without diagnostics");
   require(result.setup_program.has_value(),"the playable artifact must include its opening installer");
-  require(result.setup_program->steps.size() <= 88U, "both eight-digit preloads and the mode guard must fit compactly");
+  require(result.setup_program->steps.size() <= 87U, "both eight-digit preloads and the mode guard must fit compactly");
   std::cout<<"4x4 stock ordinary-decimal: "<<result.steps.size()<<" main, "
            <<result.setup_program->steps.size()<<" setup cells\n";
   if(const auto* dump=std::getenv("MKPRO_NATIVE_CALLBACK_ARTIFACT_DUMP")){
@@ -891,6 +891,8 @@ void achieved_game_size() {
       stock_root->steps == static_cast<int>(result.steps.size()),
       "expanded decimal search must compare the completed stock decimal artifact");
   require(expanded.steps.size() <= 112U, "expanded decimal main exceeds physical memory");
+  require(expanded.setup_program && expanded.setup_program->steps.size() <= 90U,
+          "the extra negative unit must fit in three installer cells");
   require(expanded.steps.size() <= result.steps.size(),
       "expanded decimal result must not lose a portable size win: " + stock_root->reason);
   if (stock_root->selected) {
