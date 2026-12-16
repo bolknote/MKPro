@@ -2272,6 +2272,216 @@ std::optional<int> ranked_residue_ceiling(const Image& img, const LayoutSearchAr
   return static_cast<int>((100 * scale - 1 - total) / scale);
 }
 
+// A tail may borrow a longer body when every caller discards the extra
+// result. Retain the common effects (especially stores) in the same order.
+// No reads through an alias, observable side effects or possible traps are
+// allowed in the extra expression.
+bool continuation_cell(const MachineItem& it) {
+  return it.kind == MachineItemKind::Op && !it.raw && !it.manual_interaction &&
+         !it.procedure_boundary && !it.hidden && !it.formal_opcode &&
+         !it.borrowed_entry_phase_selector && !it.indirect_flow_targets &&
+         !it.indirect_memory_targets && it.semantic_call_origins.empty() &&
+         std::all_of(it.roles.begin(), it.roles.end(), [&](const auto& role) {
+           return detail::is_cell_origin_provenance(role) ||
+                  (it.opcode == 0x50 && role == kTypedDisplayObservationRole);
+         });
+}
+
+bool continuation_exit(const Image& img, int pc) {
+  return img.op(pc) == 0x52 ||
+         (img.op(pc) == 0x50 && img.at(pc).stop_disposition == StopDisposition::Terminal &&
+          tagged(img.at(pc), kTypedDisplayObservationRole));
+}
+
+// Bound only fresh operands. In particular, a word known at installation
+// but also used as an indirect address is not an immutable numeric input.
+std::set<int> immutable_units(const Image& img, const Graph& graph,
+                              const std::vector<PreloadReport>& words) {
+  std::set<int> units;
+  for (const auto& [r, values] : evaluate_exact_finite_setup_preload_values(words)) {
+    if (!values.empty() && std::all_of(values.begin(), values.end(), [](const auto& value) {
+          const auto range = bound_ordinary_decimal(value);
+          return range && range->lower >= -1 && range->upper <= 1;
+        }))
+      units.insert(r);
+  }
+  for (int p = 0; p < img.size(); ++p) {
+    const int c = img.op(p);
+    if (plain_store(c) || c >= 0x70)
+      units.erase(c & 15);
+    if (c == 0x5d || c == 0x5b || c == 0x58 || c == 0x5a)
+      for (int r = 0; r <= 3; ++r)
+        units.erase(r);
+    if (c >= 0xb0 && c <= 0xbf) {
+      const auto aliases = graph.indirect_memory_targets.find(img.index(p));
+      if (aliases == graph.indirect_memory_targets.end() || aliases->second.empty())
+        return {};
+      for (int r : aliases->second)
+        units.erase(r);
+    }
+  }
+  return units;
+}
+
+// Bound absolute values by powers of ten. Only a fresh 10^[-1,1] also
+// proves a lower bound (0.1) for division. Never evaluate with host libm.
+bool private_expression(const Image& img, int first, int end, const std::set<int>& units) {
+  struct Bound {
+    int power = 100;
+    bool divisor = false;
+  };
+  std::array<Bound, 4> stack{};
+  for (int p = first; p < end; ++p) {
+    const int c = img.op(p);
+    if (plain_recall(c)) {
+      stack = {units.contains(c & 15) ? Bound{0, false} : Bound{},
+               stack[0], stack[1], stack[2]};
+      continue;
+    }
+    if (stack[0].power > 80)
+      return false;
+    if (c == 0x34 || c == 0x35)
+      stack[0] = {c == 0x35 ? 0 : stack[0].power, false};
+    else if (c == 0x15 && stack[0].power == 0)
+      stack[0] = {1, true};
+    else if (c == 0x22)
+      stack[0] = {2 * stack[0].power + 1, false};
+    else if (c >= 0x10 && c <= 0x13 && stack[1].power <= 80) {
+      if (c == 0x13 && !stack[0].divisor)
+        return false;
+      const int power = c < 0x12 ? std::max(stack[0].power, stack[1].power) + 1
+                                 : stack[0].power + stack[1].power + 1;
+      stack = {Bound{power, false}, stack[2], stack[3], stack[3]};
+    } else
+      return false;
+    if (stack[0].power > 80)
+      return false;
+  }
+  return true;
+}
+
+// Do not merge states at a PC. A return with a different caller may expose
+// Y even when the previous caller overwrote the entire stack. The separate
+// private_scratch proof excludes hidden-register restoration throughout.
+bool continuation_discarded(const Image& img, const Graph& graph, Id state) {
+  std::deque<std::pair<Id, int>> queue{{state, 0}};
+  std::set<std::pair<Id, int>> seen;
+  while (!queue.empty()) {
+    const auto [s, depth] = queue.front();
+    queue.pop_front();
+    if (depth == 4 || !seen.emplace(s, depth).second)
+      continue;
+    const auto& st = graph.execution_states[s];
+    const int pc = st.address, c = img.op(pc);
+    if (has_noncanonical_post_layout_counter(st, graph.address_space_model) ||
+        img.at(pc).manual_interaction)
+      return false;
+    if (c == 0x50 && depth >= 2 && continuation_exit(img, pc))
+      continue;
+    if (plain_store(c) && depth > 0) {
+      // The store consumes only the already identical top word.
+    } else if (!plain_recall(c) && c != 0x51 && c != 0x52 && c != 0x53)
+      return false;
+    if (graph.execution_edges[s].empty())
+      return false;
+    for (const auto& edge : graph.execution_edges[s])
+      queue.emplace_back(edge.target_state, depth + (plain_recall(c) ? 1 : 0));
+  }
+  return true;
+}
+
+struct ContinuationBody {
+  int entry;
+  int end;
+};
+
+// Check the complete product outside the borrowed path. At a redirected
+// edge follow both straight-line bodies in their actual saved frames and
+// require the *same* return successor, not just the same return opcode.
+bool matched_continuations(const Image& old, const Image& next, const Graph& before,
+                           const Graph& after, ContinuationBody removed,
+                           ContinuationBody shared) {
+  if (!after.proved || before.external_entries != after.external_entries ||
+      before.indirect_flow_targets != after.indirect_flow_targets ||
+      before.indirect_memory_targets != after.indirect_memory_targets)
+    return false;
+  const bool different = removed.end - removed.entry != shared.end - shared.entry;
+  const auto& left = before.execution_states;
+  const auto& right = after.execution_states;
+  using Key = std::pair<int, std::vector<int>>;
+  const auto key = [](const auto& s) {
+    return Key{s.address, std::vector<int>(s.return_stack.begin(), s.return_stack.end())};
+  };
+  std::map<Key, Id> lookup;
+  for (Id s = 0; s < right.size(); ++s)
+    if (!lookup.emplace(key(right[s]), s).second)
+      return false;
+  const auto walk = [](const Graph& graph, Id s, ContinuationBody body) -> std::optional<Id> {
+    for (int p = body.entry; p <= body.end; ++p) {
+      const auto& st = graph.execution_states[s];
+      if (st.address != p || has_noncanonical_post_layout_counter(st, graph.address_space_model))
+        return {};
+      if (p == body.end)
+        return s;
+      const auto& edges = graph.execution_edges[s];
+      if (edges.size() != 1 || edges.front().kind != Edge::Fallthrough)
+        return {};
+      s = edges.front().target_state;
+    }
+    return {};
+  };
+  bool reached = false;
+  for (Id s = 0; s < left.size(); ++s) {
+    const auto& st = left[s];
+    if (st.address >= removed.entry)
+      continue;
+    const auto match = lookup.find(key(st));
+    if (match == lookup.end() || right[match->second] != st)
+      return false;
+    const auto& edges = after.execution_edges[match->second];
+    if (edges.size() != before.execution_edges[s].size())
+      return false;
+    for (auto e : before.execution_edges[s]) {
+      const auto& dest = left[e.target_state];
+      auto expected = key(dest);
+      if (dest.address >= removed.entry) {
+        if (dest.address != removed.entry || e.kind != Edge::DirectTarget ||
+            !st.operand_item_index || old.code[*st.operand_item_index].formal_opcode ||
+            has_noncanonical_post_layout_counter(st, before.address_space_model))
+          return false;
+        expected.first = shared.entry;
+      }
+      const auto to = lookup.find(expected);
+      if (to == lookup.end())
+        return false;
+      if (dest.address == removed.entry) {
+        const auto& entered = right[to->second];
+        if (dest.formal_return_stack != entered.formal_return_stack)
+          return false;
+        const auto a = walk(before, e.target_state, removed);
+        const auto b = walk(after, to->second, shared);
+        if (!a || !b)
+          return false;
+        const auto& out = before.execution_edges[*a];
+        const auto& into = after.execution_edges[*b];
+        if (old.op(removed.end) == 0x52) {
+          if (out.size() != 1 || into.size() != 1 || out.front().kind != Edge::Return ||
+              into.front().kind != Edge::Return ||
+              left[out.front().target_state] != right[into.front().target_state] ||
+              (different && !continuation_discarded(next, after, into.front().target_state)))
+            return false;
+        } else if (different || !out.empty() || !into.empty())
+          return false;
+        reached = true;
+      }
+      e.target_state = to->second;
+      if (std::find(edges.begin(), edges.end(), e) == edges.end())
+        return false;
+    }
+  }
+  return reached;
+}
+
 // Layout of a pair of callers. In the first context we retain the caller
 // frame and use its continuation to distinguish retry from completion. In
 // the second context the same body is reached by fallthrough with an empty
@@ -2598,6 +2808,95 @@ std::optional<LayoutSearchArtifact> phase_placement(const LayoutSearchArtifact &
 
 } // namespace
 
+
+std::optional<LayoutSearchArtifact>
+fold_contextual_continuations(const LayoutSearchArtifact& root,
+                              const PostLayoutControlFlowOptions& control) {
+  if (root.items.empty() || root.items.size() > 512 || !control.opcode_address_words.empty() ||
+      !control.proved_indirect_formal_targets.empty())
+    return {};
+  const Image img(root.items);
+  const int last = img.size() - 1;
+  if (!img.valid || last < 3 || !continuation_exit(img, last) ||
+      !private_scratch(img, true) || !continuation_cell(img.at(last)))
+    return {};
+  int entry = last;
+  while (entry > 0 && img.unlabelled(entry) && last - entry < 24)
+    --entry;
+  if (entry <= 0 || entry == last || img.unlabelled(entry) ||
+      !continuation_exit(img, entry - 1))
+    return {};
+  for (int p = entry; p < last; ++p)
+    if (!continuation_cell(img.at(p)) ||
+        (!plain_recall(img.op(p)) && !plain_store(img.op(p)) && img.op(p) != 0x34 &&
+         img.op(p) != 0x35 && img.op(p) != 0x32))
+      return {};
+  std::vector<Id> operands;
+  for (int p = 0; p < entry; ++p) {
+    const auto& it = img.at(p);
+    if (it.kind != MachineItemKind::Address)
+      continue;
+    if (img.label(it.target) < 0)
+      return {};
+    if (img.label(it.target) == entry && !it.formal_opcode)
+      operands.push_back(img.index(p));
+  }
+  if (operands.empty())
+    return {};
+  const auto before = shared_post_layout_control_flow(root.items, control);
+  if (!before || !before->proved || before->execution_states.size() > 4096)
+    return {};
+  for (const auto& e : before->external_entries)
+    if (e.entry.address >= entry)
+      return {};
+  const auto units = immutable_units(img, *before, root.preloads);
+  const int common = last - entry;
+  for (int begin = 0; begin + common < entry; ++begin) {
+    if (img.op(begin) != img.op(entry) || img.unlabelled(begin))
+      continue;
+    int p = begin;
+    while (p < entry && p - begin < 32 && continuation_cell(img.at(p)) &&
+           !continuation_exit(img, p))
+      ++p;
+    if (p >= entry || img.op(p) != img.op(last) || !continuation_cell(img.at(p)) ||
+        !continuation_exit(img, p) || p - begin < common)
+      continue;
+    bool same = true;
+    for (int i = 0; i < common; ++i)
+      if (img.op(begin + i) != img.op(entry + i) ||
+          img.at(begin + i).logical_register_name != img.at(entry + i).logical_register_name)
+        same = false;
+    if (!same || !private_expression(img, begin + common, p, units))
+      continue;
+    // Keep every retained item index stable, including all selector proofs.
+    // Use a symbolic destination so a subsequent placement may still move it.
+    const auto& label = img.code[img.start[static_cast<Id>(begin)]].name;
+    auto candidate = root;
+    candidate.items.resize(img.start[static_cast<Id>(entry)]);
+    for (auto i : operands)
+      candidate.items[i].target = label;
+    const auto after = shared_post_layout_control_flow(candidate.items, control);
+    if (!after || !matched_continuations(img, Image(candidate.items), *before, *after,
+                                         {entry, last}, {begin, p}))
+      continue;
+    candidate.optimizations.push_back(
+        {"context-sensitive-continuation-folding",
+         "Shared a continuation at " + std::to_string(begin) + " instead of " +
+             std::to_string(entry) + "; checked each caller's saved frames, memory effects "
+             "and observed stack prefix."});
+    if (auto wrapped = close_wrapping_return(candidate, control))
+      candidate = std::move(*wrapped);
+    const auto final_graph = shared_post_layout_control_flow(candidate.items, control);
+    if (!final_graph || !final_graph->proved)
+      continue;
+    const auto selected = shared_selector_consistent_execution_graph(
+        candidate.items, final_graph, 20000, SelectorLiteralTransport::ProveStableBranches);
+    if (selected && selected->proved &&
+        !shared_helper_dual_mode_closure_rejection_reason(candidate.items, control.address_space_model))
+      return candidate;
+  }
+  return {};
+}
 
 std::map<int, int> verified_phase_sign_flips(const std::vector<MachineItem> &items,
                                              const std::vector<PreloadReport> &words,

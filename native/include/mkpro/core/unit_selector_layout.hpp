@@ -19,6 +19,12 @@ std::optional<LayoutSearchArtifact>
 close_wrapping_return(const LayoutSearchArtifact& root,
                       const PostLayoutControlFlowOptions& control);
 
+// Offer a smaller image only if the borrowed continuation works in every
+// incoming frame. Includes a newly enabled wrap at the physical boundary.
+std::optional<LayoutSearchArtifact>
+fold_contextual_continuations(const LayoutSearchArtifact& root,
+                              const PostLayoutControlFlowOptions& control);
+
 struct UnitSelectorEntryProof {
   int target;
   std::optional<std::size_t> discarded_store;

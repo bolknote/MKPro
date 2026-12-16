@@ -642,7 +642,72 @@ void sign_orbit_control() {
   require(check().empty(), "a competing definition must invalidate the entire orbit");
 }
 
+void contextual_continuations() {
+  const PostLayoutControlFlowOptions cfg{.empty_return_target = 1};
+  const auto fixture = [](bool observe, int last) {
+    LayoutSearchArtifact root;
+    root.preloads = {{.register_name = "7", .value = "1"},
+                     {.register_name = "8", .value = "2"}};
+    int pc = 0;
+    auto op = [&](int c) -> MachineItem& {
+      ++pc;
+      root.items.push_back(MachineItem::op(c, opcode_by_code(c).name));
+      return root.items.back();
+    };
+    auto call = [&](const char* name) {
+      op(0x53);
+      root.items.push_back(MachineItem::address(std::string(name)));
+      ++pc;
+    };
+    op(0x52);
+    op(0x67);
+    call("short");
+    op(0x67);
+    op(0x67);
+    call("shared");
+    op(0x67);
+    call("short");
+    if (!observe)
+      op(0x67);
+    op(0x67);
+    auto& halt = op(0x50);
+    halt.stop_disposition = StopDisposition::Terminal;
+    halt.roles = {kTypedDisplayObservationRole};
+    while (pc < last - 2)
+      op(0x54);
+    root.items.push_back(MachineItem::label("shared"));
+    op(0x42);
+    op(0x68);
+    op(0x52);
+    root.items.push_back(MachineItem::label("short"));
+    op(0x42);
+    op(0x52);
+    return root;
+  };
+  for (int last : {24, 105}) {
+    const auto original = fixture(false, last);
+    const auto candidate = fold_contextual_continuations(original, cfg);
+    require(candidate && candidate->items.size() + (last == 105 ? 4U : 3U) == original.items.size(),
+            "two saved PCs must share one store and dead scratch tail, including physical wrap");
+    rom(*candidate, 1, 14);
+    if (last == 24)
+      rom(original, 1, 14);
+    require(!fold_contextual_continuations(fixture(true, last), cfg),
+            "one caller observes the borrowed result in Y");
+  }
+  auto dirty = fixture(false, 24);
+  dirty.items[dirty.items.size() - 5] = MachineItem::op(0x48, opcode_by_code(0x48).name);
+  require(!fold_contextual_continuations(dirty, cfg), "a private tail must not write memory");
+  auto trapped = fixture(false, 24);
+  trapped.items[trapped.items.size() - 5] = MachineItem::op(0x13, opcode_by_code(0x13).name);
+  require(!fold_contextual_continuations(trapped, cfg), "an unproved divisor can trap");
+  auto live = fixture(false, 24);
+  live.items[11] = MachineItem::op(0x0f, opcode_by_code(0x0f).name);
+  require(!fold_contextual_continuations(live, cfg), "hidden stack restoration is observable");
+}
+
 void exercise() {
+  contextual_continuations();
   sign_orbit_control();
   signed_raw_installation();
   signed_address_projections();

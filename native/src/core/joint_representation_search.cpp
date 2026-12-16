@@ -3970,6 +3970,8 @@ preloaded_finite_state_layout_transactions(const LayoutSearchArtifact& artifact,
   projection_control.empty_return_target = 1;
   if (auto folded = close_wrapping_return(artifact, projection_control))
     result.push_back({std::move(*folded), "multi-entry-wrap-return", true});
+  if (auto shared = fold_contextual_continuations(artifact, projection_control))
+    result.push_back({std::move(*shared), "context-sensitive-continuation-folding", true});
   if (auto unit = project_unit_selector_layout(artifact, projection_control, options, fixed_degree_mode))
     result.push_back({std::move(*unit), "joint-unit-selector-layout", true});
   if (!demand) return result;
@@ -5840,8 +5842,11 @@ reduction_payload_guard_layout_transactions(const LayoutSearchArtifact& root,
         // This interval is the exponent-band constraint from the relational
         // order proof, not an external restriction on physical addresses.
         if (auto phased = fuse_phase_continuations(*alt, cfg, domain, settings, fixed_degree_mode,
-                                                  /*refine_exponent_band=*/true))
+                                                  /*refine_exponent_band=*/true)) {
+          if (auto shared = fold_contextual_continuations(*phased, cfg))
+            result.push_back({std::move(*shared), "context-sensitive-continuation-folding", true});
           result.push_back({std::move(*phased), "joint-phase-continuation-layout", true});
+        }
         result.push_back({std::move(*alt), "joint-unit-selector-layout", true});
       }
     }
