@@ -1678,6 +1678,81 @@ bool bounded_callback_carry(const Image &img, const Graph &graph, const std::vec
   return called && tail;
 }
 
+// The nonnegative arm of a signed orbit is strictly positive.  At a
+// terminal XY observation, sign; negate; digit 0 is therefore equivalent
+// to recall(-1); digit 0.  This is NOT a value substitution at a join:
+// recall lifts one more lane, so nothing beyond the displayed pair may
+// remain live.  Check real entries, not just lexical label adjacency.
+bool isolated_terminal_arm(const Image& img, const Graph& graph, int split, int stop) {
+  if (split < 1 || stop != img.size() - 1 || img.op(stop) != 0x50 ||
+      img.at(stop).stop_disposition != StopDisposition::Terminal ||
+      !tagged(img.at(stop), kTypedDisplayObservationRole) || img.op(stop - 1) != 0)
+    return false;
+  for (int p = split; p <= stop; ++p)
+    if (img.at(p).manual_interaction || img.at(p).formal_opcode ||
+        img.at(p).borrowed_entry_phase_selector)
+      return false;
+  for (const auto& entry : graph.external_entries)
+    if (entry.entry.address >= split)
+      return false;
+  bool returned = false, terminated = false;
+  for (Id s = 0; s < graph.execution_states.size(); ++s) {
+    const auto& from = graph.execution_states[s];
+    if (from.address >= split && has_noncanonical_post_layout_counter(from, graph.address_space_model))
+      return false;
+    if (from.address == stop) {
+      if (!graph.execution_edges[s].empty())
+        return false;
+      terminated |= from.return_stack.empty();
+    }
+    for (const auto& edge : graph.execution_edges[s]) {
+      const auto& to = graph.execution_states[edge.target_state];
+      if (to.address >= split &&
+          (edge.kind != Edge::Fallthrough || to.address != from.address + 1 ||
+           to.return_stack != from.return_stack))
+        return false;
+      if (from.address == split && edge.kind == Edge::IndirectTarget &&
+          !from.return_stack.empty() && to.address == img.dest(split))
+        returned = true;
+    }
+  }
+  return returned && terminated;
+}
+
+// A pending logical image is not evidence that a physical home is free.
+// Check direct access, indexed aliases and mutable control operands as
+// well as the actual installed word.  The extra home is data-only.
+bool terminal_unit_home(const Image& img, const Graph& graph,
+                        const std::vector<PreloadReport>& words, int home, int use) {
+  if (home < 7 || home > (graph.address_space_model == Model::Mk61SMiniExpanded ? 15 : 14))
+    return false;
+  int loads = 0;
+  for (const auto& w : words) {
+    if (w.register_name != reg(home))
+      continue;
+    if (w.value != "-1.0" || w.setup_source_line || w.setup_expression || w.setup_expression_text ||
+        w.setup_target_name || w.transposed_setup_home || !w.setup_input_values.empty() ||
+        w.retunable_natural_fractional_prefix || w.lowered_data_value || w.counts_against_program)
+      return false;
+    ++loads;
+  }
+  if (loads != (use < 0 ? 0 : 1))
+    return false;
+  for (int p = 0; p < img.size(); ++p) {
+    const int c = img.op(p);
+    if (c == 0x40 + home || (c == 0x60 + home && p != use) ||
+        (c >= 0x70 && (c & 15) == home))
+      return false;
+    if (c >= 0 && ((c >> 4) == 11 || (c >> 4) == 13)) {
+      const auto it = graph.indirect_memory_targets.find(img.index(p));
+      if (it == graph.indirect_memory_targets.end() || it->second.empty() ||
+          std::find(it->second.begin(), it->second.end(), home) != it->second.end())
+        return false;
+    }
+  }
+  return true;
+}
+
 std::optional<UnitSelectorEntryProof> orbit_entry(const Image &img, const CompileResult &delivered,
                                                   const Graph &graph, const Graph &f,
                                                   const std::vector<bool> &lift, int store,
@@ -1735,11 +1810,16 @@ std::optional<UnitSelectorEntryProof> orbit_entry(const Image &img, const Compil
   // All negative returns must go through the reset of the countdown home.
   // Neither the plain return nor the computed dispatch may be an unproved
   // entry into the middle of this sequence.
+  const int unit = img.op(reject + 1) - 0x60;
+  const bool folded = unit >= 7 && unit <= 15 &&
+      isolated_terminal_arm(img, graph, reject, reject + 3) &&
+      terminal_unit_home(img, graph, delivered.preloads, unit, reject + 1);
+  const bool explicit_sign = img.op(reject + 1) == 0x32 && img.op(reject + 2) == 0x0b &&
+      img.op(reject + 3) == 0 && img.op(reject + 4) == 0x50 &&
+      img.at(reject + 4).stop_disposition == StopDisposition::Terminal;
   if (img.op(store - 6) != 0x57 || img.op(store - 7) != 0x11 ||
       img.at(store - 5).kind != MachineItemKind::Address ||
-      img.label(img.at(store - 5).target) != reject - 2 || img.op(reject + 1) != 0x32 ||
-      img.op(reject + 2) != 0x0b || img.op(reject + 3) != 0 || img.op(reject + 4) != 0x50 ||
-      img.at(reject + 4).stop_disposition != StopDisposition::Terminal)
+      img.label(img.at(store - 5).target) != reject - 2 || (!explicit_sign && !folded))
     return {};
   bool saw_retry = false;
   for (Id s = 0; s < graph.execution_states.size(); ++s) {
@@ -2894,6 +2974,58 @@ fold_contextual_continuations(const LayoutSearchArtifact& root,
     if (selected && selected->proved &&
         !shared_helper_dual_mode_closure_rejection_reason(candidate.items, control.address_space_model))
       return candidate;
+  }
+  return {};
+}
+
+std::optional<LayoutSearchArtifact>
+fold_signed_terminal_continuation(const LayoutSearchArtifact& root,
+                                  const PostLayoutControlFlowOptions& control,
+                                  const std::set<std::string>& reserved) {
+  if (root.items.empty() || root.items.size() > 512 || !control.empty_return_target ||
+      !control.opcode_address_words.empty() || !control.proved_indirect_formal_targets.empty())
+    return {};
+  const Image img(root.items);
+  const int split = img.size() - 5;
+  if (!img.valid || split < 1 || img.op(split) < 0x97 || img.op(split) > 0x9e ||
+      img.op(split - 1) != img.op(split) - 0x30 || img.op(split + 1) != 0x32 ||
+      img.op(split + 2) != 0x0b || !img.unlabelled(split + 2) ||
+      !removable(img, split + 1) || !removable(img, split + 2) || !private_scratch(img, true))
+    return {};
+  const auto flow = shared_post_layout_control_flow(root.items, control);
+  if (!flow || !flow->proved || !isolated_terminal_arm(img, *flow, split, split + 4))
+    return {};
+  const auto orbit = sign_orbit(img, *flow, root.preloads, img.op(split) & 15);
+  if (!orbit || img.op(orbit->target) != 0x52 ||
+      !exclusive_interior(img, *flow, split - 1, split))
+    return {};
+  const int end = control.address_space_model == Model::Mk61SMiniExpanded ? 15 : 14;
+  for (int r = 7; r <= end; ++r) {
+    if (reserved.contains(reg(r)) || !terminal_unit_home(img, *flow, root.preloads, r, -1))
+      continue;
+    auto out = root;
+    // A bare "-1" is also the spelling of a non-decimal program address.
+    // Install an unambiguous ordinary decimal, not an address projection.
+    out.preloads.push_back({.register_name = reg(r), .value = "-1.0"});
+    auto& recall = out.items[img.index(split + 1)];
+    replace_opcode(recall, 0x60 + r);
+    recall.comment = "terminal negative unit from R" + reg(r);
+    out.items.erase(out.items.begin() + static_cast<std::ptrdiff_t>(img.index(split + 2)));
+    const Image next(out.items);
+    const auto after = shared_post_layout_control_flow(out.items, control);
+    if (!after || !after->proved || !isolated_terminal_arm(next, *after, split, split + 3) ||
+        !terminal_unit_home(next, *after, out.preloads, r, split + 1) ||
+        !sign_orbit(next, *after, out.preloads, orbit->carrier))
+      continue;
+    const auto projection = shared_selector_consistent_execution_graph(
+        out.items, after, 20000, SelectorLiteralTransport::ProveStableBranches);
+    if (!projection || !projection->proved ||
+        shared_helper_dual_mode_closure_rejection_reason(out.items, control.address_space_model))
+      continue;
+    out.optimizations.push_back({"signed-terminal-continuation-fold",
+        "Kept the signed return and folded the positive terminal arm to R" + reg(r) +
+        "=-1.0 followed by zero; only the terminal XY pair survives."});
+    return out;
   }
   return {};
 }

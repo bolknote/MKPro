@@ -83034,6 +83034,59 @@ CompileResult compile_source(std::string source, const CompileOptions& requested
     }
     const auto root_size = static_cast<int>(result.steps.size());
     result = close_expanded_selector_vacancies(source, std::move(result), options);
+    // A transfer can free a data register even when every addressable
+    // selector remains occupied. Price the continuation under its delivered
+    // profile, not the profile that produced the symbolic root.
+    if (result.implemented && result.setup_program && result.steps.size() >= 5 &&
+        result.steps[result.steps.size() - 4].opcode == 0x32 && result.layout_search_continuation &&
+        result.layout_search_continuation->completed_options) {
+      auto owner = *result.layout_search_continuation->completed_options;
+      owner.feature_profile = options.feature_profile;
+      owner.optimizer_feature_profile_override.reset();
+      owner.optimizer_register_profile_override = options.optimizer_register_profile_override;
+      owner.budget = options.budget;
+      owner.analysis = options.analysis;
+      owner.ordinary_decimal_keyboard_input = true;
+      core::PostLayoutControlFlowOptions control;
+      control.address_space_model = address_space_model_for_options(owner);
+      control.empty_return_target = 1;
+      std::set<std::string> reserved;
+      for (const auto& pair : result.registers)
+        reserved.insert(pair.second);
+      for (const auto& pair : owner.preloaded_constant_registers)
+        reserved.insert(pair.first);
+      if (!feature_profile_has_rf_register(
+              owner.optimizer_register_profile_override.value_or(owner.feature_profile)))
+        reserved.insert("f");
+      if (auto folded = core::fold_signed_terminal_continuation(
+              {result.items, result.preloads, {}}, control, reserved)) {
+        const auto& word = folded->preloads.back();
+        const auto before = core::shared_post_layout_control_flow(result.items, control);
+        const auto entries = core::resolve_post_layout_external_entry_contexts(*before);
+        std::vector<std::size_t> main;
+        if (entries)
+          for (std::size_t s = 0; s < entries->main.size(); ++s)
+            if (entries->main[s]) main.push_back(s);
+        if (!main.empty() && core::prove_post_layout_stack_state_equality(
+                result.items, *before, main, {{false, false, false, false}, false, false},
+                {.transport_closed_entry_through_control = true,
+                 .use_indirect_store_entry_facts = true})) {
+          const auto& report = folded->optimizations.back();
+          SelectedAbsoluteDarkLayout placed{.items = folded->items, .preloads = folded->preloads,
+              .optimizations = {{report.name, report.detail}}};
+          auto candidate = materialize_proved_layout_result(
+              source, result, owner, placed, FinalLayoutMaterialization::ProvedSearchIntermediate);
+          if (candidate && candidate->implemented && candidate->setup_program &&
+              candidate->steps.size() < result.steps.size() &&
+              core::selector_setup_extension_proved(*result.setup_program,
+                  *candidate->setup_program, word, owner) &&
+              !optimizer_static_gate_rejection_reason(owner, *candidate)) {
+            remember_completed_optimizer_context(*candidate, owner);
+            result = std::move(*candidate);
+          }
+        }
+      }
+    }
     for (auto& profile_report : decimal_profile_roots)
       append_candidate_report_once(result.candidates, std::move(profile_report));
     const auto delivered_size = static_cast<int>(result.steps.size());

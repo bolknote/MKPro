@@ -598,6 +598,37 @@ void require_transported_listing(const mkpro::CompileResult& stock,
             "memory transport changed command or target at " + std::to_string(i));
 
   if (std::any_of(delivered.optimizations.begin(), delivered.optimizations.end(),
+                  [](const auto& opt) { return opt.name == "signed-terminal-continuation-fold"; })) {
+    require(steps.size() >= 5 && steps.size() == delivered.steps.size() + 1 &&
+                stock.setup_program && delivered.setup_program &&
+                delivered.preloads.size() == lifted->preloads.size() + 1 &&
+                std::equal(lifted->preloads.begin(), lifted->preloads.end(), delivered.preloads.begin()),
+            "the terminal fold may add only its immutable data word");
+    const auto& word = delivered.preloads.back();
+    require(word.register_name == "f" && word.value == "-1.0" &&
+                selector_setup_extension_proved(*stock.setup_program, *delivered.setup_program,
+                                                 word, options),
+            "the terminal unit must be installed without bypassing the opening guard");
+    const auto at = steps.size() - 4;
+    require(steps[at].opcode == 0x32 && steps[at+1].opcode == 0x0b &&
+                steps[at+2].opcode == 0 && steps[at+3].opcode == 0x50,
+            "only sign, negate, zero and terminal stop may form the suffix");
+    for (std::size_t j = 0; j < delivered.steps.size(); ++j) {
+      const auto& old = steps[j + (j > at ? 1U : 0U)];
+      const auto& now = delivered.steps[j];
+      require(now.address == static_cast<int>(j) && now.address_target == old.address_target &&
+                  now.opcode == (j == at ? 0x6f : old.opcode),
+              "terminal substitution changed an unrelated instruction at " + std::to_string(j));
+    }
+    const auto owner = completed_optimizer_options_for_testing(delivered);
+    auto changed = delivered;
+    changed.preloads.back().value = "1.0";
+    require(owner && !optimizer_static_proof_gate_rejection_reason_for_testing(*owner, delivered) &&
+                optimizer_static_proof_gate_rejection_reason_for_testing(*owner, changed),
+            "a positive preload must not certify a negative display marker");
+    return;
+  }
+  if (std::any_of(delivered.optimizations.begin(), delivered.optimizations.end(),
                   [](const auto& opt) { return opt.name == "exact-remainder-shared-return"; })) {
     require(steps.size() >= 12U && steps.size() == delivered.steps.size() + 1 &&
                 stock.setup_program && delivered.setup_program &&
@@ -859,7 +890,7 @@ void achieved_game_size() {
   require(stock_root != expanded.candidates.end() &&
       stock_root->steps == static_cast<int>(result.steps.size()),
       "expanded decimal search must compare the completed stock decimal artifact");
-  require(expanded.steps.size() <= 113U, "expanded decimal main exceeds 113 cells");
+  require(expanded.steps.size() <= 112U, "expanded decimal main exceeds physical memory");
   require(expanded.steps.size() <= result.steps.size(),
       "expanded decimal result must not lose a portable size win: " + stock_root->reason);
   if (stock_root->selected) {

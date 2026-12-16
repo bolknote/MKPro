@@ -2,7 +2,16 @@
 
 #include "mkpro/core/reduction_payload_schedule.hpp"
 
+#include <set>
+
 namespace mkpro::core {
+
+// Keep the signed return edge; specialize only its private terminal arm.
+// The caller must certify the emitted installer against the original one.
+std::optional<LayoutSearchArtifact>
+fold_signed_terminal_continuation(const LayoutSearchArtifact& root,
+                                  const PostLayoutControlFlowOptions& control,
+                                  const std::set<std::string>& reserved);
 
 // The translation certificate belongs to the current scheduling transaction,
 // not to a historical optimization report. With no certificate, data targets

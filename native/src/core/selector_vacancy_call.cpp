@@ -101,7 +101,9 @@ bool selector_setup_extension_proved(
   const auto& before = original.steps;
   const auto& after = changed.steps;
   if (word.register_name.size() != 1 ||
-      std::string_view("789abcde").find(word.register_name.front()) == std::string_view::npos ||
+      (std::string_view("789abcde").find(word.register_name.front()) == std::string_view::npos &&
+       !(model == AddressSpaceModel::Mk61SMiniExpanded && word.register_name == "f" &&
+         word.value == "-1.0")) ||
       after.size() <= before.size() ||
       after.size() > static_cast<std::size_t>(official_program_step_limit(model)))
     return false;
@@ -127,8 +129,14 @@ bool selector_setup_extension_proved(
              !(stored && step.opcode == 0x60 + home)) return false;
   }
   std::size_t insert = 0;
+  // The new recipe can start with the same digit as the following constant.
+  // Match the full recipe, including any intermediate stores to its home.
   while (insert < before.size() &&
-         (before[insert].address_target || before[insert].opcode == after[insert].opcode))
+         !std::equal(recipe.steps.begin(), recipe.steps.end(),
+                     after.begin() + static_cast<std::ptrdiff_t>(insert),
+                     [](const auto& a, const auto& b) {
+                       return !b.address_target && a.opcode == b.opcode;
+                     }))
     ++insert;
   if (!insert || insert >= before.size() || before[insert - 1].address_target ||
       before[insert - 1].opcode < 0x40 || before[insert - 1].opcode > 0x4f)

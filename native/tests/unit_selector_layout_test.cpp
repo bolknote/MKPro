@@ -706,7 +706,77 @@ void contextual_continuations() {
   require(!fold_contextual_continuations(live, cfg), "hidden stack restoration is observable");
 }
 
+void signed_terminal_continuation() {
+  const PostLayoutControlFlowOptions control{.empty_return_target = 1};
+  LayoutSearchArtifact root;
+  auto& v = root.items;
+  const auto op = [&](int c) -> MachineItem& {
+    v.push_back(MachineItem::op(c, opcode_by_code(c).name));
+    return v.back();
+  };
+  v.push_back(MachineItem::label("ret"));
+  op(0x52);
+  op(0x53);
+  v.push_back(MachineItem::address(std::string("exit")));
+  op(0x69);
+  op(0x0b);
+  op(0x49);
+  v.push_back(MachineItem::label("exit"));
+  op(0x69);
+  op(0x99).indirect_flow_targets = std::vector<IrTarget>{std::string("ret")};
+  op(0x32);
+  op(0x0b);
+  op(0);
+  op(0x50).stop_disposition = StopDisposition::Terminal;
+  v.back().roles = {kTypedDisplayObservationRole};
+  auto& input = root.preloads.emplace_back();
+  input.register_name = "2";
+  input.value = "stack.X";
+  input.setup_target_name = "selector";
+  input.setup_input_values = {0, 3};
+  root.preloads.push_back({.register_name = "9", .value = "-DE-2"});
+  const auto folded = fold_signed_terminal_continuation(root, control, {"7"});
+  require(folded && folded->items.size() + 1 == root.items.size() &&
+              folded->preloads.back().register_name == "8",
+          "fold the terminal sign into a free data home, not a reserved selector");
+  for (const auto* image : {static_cast<const LayoutSearchArtifact*>(&root), &*folded}) {
+    emulator::MK61 calc;
+    const auto setup = emit::lowering::compile_setup_program_with_preloads({}, {}, image->preloads, {});
+    std::vector<int> bytes;
+    for (const auto& step : setup.steps)
+      bytes.push_back(step.opcode);
+    require(calc.load_program(bytes).diagnostics.empty(), "install the signed continuation words");
+    calc.press_sequence({"3", "В/О", "С/П"});
+    require(calc.run_until_stable(3000, 8).stopped, "installer did not stop");
+    bytes.clear();
+    for (const auto& it : image->items)
+      if (it.kind != MachineItemKind::Label)
+        bytes.push_back(it.kind == MachineItemKind::Address ? 6 : it.opcode);
+    require(calc.load_program(bytes).diagnostics.empty(), "load both entry paths");
+    calc.press_sequence({"В/О", "С/П"});
+    emulator::MK61 expected;
+    expected.set_register("9", "DE-2").set_register("8", "-1.0");
+    require(calc.run_until_stable(3000, 8).stopped &&
+                calc.read_register("9") == expected.read_register("9") &&
+                calc.read_register("X") == expected.read_register("0") &&
+                calc.read_register("Y") == expected.read_register("8"),
+            "the first invocation must return and the second must stop at (0,-1)");
+  }
+  require(!fold_signed_terminal_continuation(root, control, {"7","8","a","b","c","d","e"}),
+          "the standard calculator cannot silently allocate Rf");
+  auto changed = root;
+  changed.items.back().stop_disposition = StopDisposition::Resumable;
+  require(!fold_signed_terminal_continuation(changed, control, {}), "resumable terminal exposes Z");
+  changed = root;
+  changed.items.insert(changed.items.end() - 3, MachineItem::label("side"));
+  require(!fold_signed_terminal_continuation(changed, control, {}), "preserve interior entry");
+  changed = root;
+  changed.preloads.back().value = "0";
+  require(!fold_signed_terminal_continuation(changed, control, {}), "a zero sign is not a unit");
+}
+
 void exercise() {
+  signed_terminal_continuation();
   contextual_continuations();
   sign_orbit_control();
   signed_raw_installation();
