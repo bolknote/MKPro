@@ -4353,6 +4353,10 @@ contextual_copy_transport_layout_transactions_impl(const LayoutSearchArtifact& a
   using TransportOutcome = ProvedSearchTransition<LayoutSearchArtifact>;
   std::vector<TransportOutcome> ordered_outcomes;
   std::vector<std::size_t> joint_roots;
+  const bool bounded_transport = options.fast_candidate_search &&
+      cells(artifact) > official_program_step_limit(control.address_space_model);
+  const auto nested_limits = bounded_transport ? return_limits : TransactionSearchLimits{
+      .maximum_expansions=6, .maximum_candidates=24, .maximum_depth=4, .maximum_growth_cells=4};
   const passes::ContextualCopyTransportOptions transport_options{
       .control=preserve_formal_frames?&control:nullptr,
       .encoded_target_origins=preserve_formal_frames?&*encoded_origins:nullptr,
@@ -5340,8 +5344,7 @@ contextual_copy_transport_layout_transactions_impl(const LayoutSearchArtifact& a
         // before demanding placement; all debt belongs to the immutable root.
         JointProofPreparationCounts counts;
         const auto pending = search_joint_representation_constraints_impl(
-            node.artifact, options, {},
-            {.maximum_expansions=6,.maximum_candidates=24,.maximum_depth=4,.maximum_growth_cells=4},
+            node.artifact, options, {}, nested_limits,
             true, ProloguePartitionLane::Disabled, counts, {}, false, &node, cells(artifact));
         if(pending.incumbent)closed=pending.incumbent;
       }
@@ -5368,22 +5371,42 @@ contextual_copy_transport_layout_transactions_impl(const LayoutSearchArtifact& a
       }
     }
   }
-   // These searches have no external finalizer and do not read the result of
-   // any sibling. Keep every original budget and replay the mixed direct/
-   // searched outcomes in discovery order for the same deduplication and ties.
-   detail::evaluate_layout_jobs(joint_roots.size(), [&](std::size_t index) {
-     auto& root = ordered_outcomes[joint_roots[index]].node;
-     auto search = search_joint_representation_constraints(root, options, {},
-         {.maximum_expansions=6,.maximum_candidates=24,.maximum_depth=4,.maximum_growth_cells=4}, true);
-     if (search.incumbent && cells(*search.incumbent) < cells(root))
-       root = std::move(*search.incumbent);
-   });
-   for (auto& outcome : ordered_outcomes)
-     if (cells(outcome.node) < cells(artifact) &&
-         std::none_of(result.begin(), result.end(), [&](const auto& old) {
-           return same_layout_search_artifact(old.node, outcome.node);
-         }))
-       result.push_back(std::move(outcome));
+  // In the fast portfolio an expansion is a complete follow-up search, not
+  // a fresh budget per permutation. Use the same width for the two expensive
+  // handoffs. Stable ranking preserves discovery order at equal size.
+  const auto trim_frontier = [&](auto& frontier, const auto& cost) {
+    if (!bounded_transport || frontier.size() <= return_limits.maximum_expansions) return;
+    std::stable_sort(frontier.begin(), frontier.end(), [&](const auto& a, const auto& b) {
+      return cost(a) < cost(b);
+    });
+    frontier.resize(return_limits.maximum_expansions);
+  };
+  if (bounded_transport) {
+    // Smaller closed outcomes already go through the caller's full layout
+    // fixed point. Spend nested search on neutral or growing bridges only
+    // when there is no improving edge to forward. This is a search policy,
+    // not a dominance proof: keep the original portfolio in exhaustive mode.
+    const bool improving = (composed.incumbent && cells(*composed.incumbent) < cells(artifact)) ||
+        std::any_of(ordered_outcomes.begin(), ordered_outcomes.end(),
+            [&](const auto& edge) { return cells(edge.node) < cells(artifact); });
+    if (improving) joint_roots.clear();
+    else trim_frontier(joint_roots, [&](std::size_t index) { return cells(ordered_outcomes[index].node); });
+  }
+  detail::evaluate_layout_jobs(joint_roots.size(), [&](std::size_t index) {
+    auto& root = ordered_outcomes[joint_roots[index]].node;
+    auto search = search_joint_representation_constraints(root, options, {}, nested_limits, true);
+    if (search.incumbent && cells(*search.incumbent) < cells(root))
+      root = std::move(*search.incumbent);
+  });
+  for (auto& outcome : ordered_outcomes)
+    if (cells(outcome.node) < cells(artifact) &&
+        std::none_of(result.begin(), result.end(), [&](const auto& old) {
+          return same_layout_search_artifact(old.node, outcome.node);
+        }))
+      result.push_back(std::move(outcome));
+  // Deduplicate before spending finalization slots. The independent return
+  // composition below owns its own slot, even if a copy alternative is shorter.
+  trim_frontier(result, [](const auto& edge) { return cells(edge.node); });
    if(composed.incumbent && cells(*composed.incumbent)<cells(artifact) &&
       std::none_of(result.begin(),result.end(),[&](const auto& old){
         return same_layout_search_artifact(old.node,*composed.incumbent);

@@ -82702,6 +82702,14 @@ CompileResult close_final_contextual_layout_roots(
   constexpr std::size_t maximum_added_winners = 8;
   std::size_t added_enabling = 0;
   constexpr std::size_t maximum_added_enabling = 8;
+  // Regenerating an ABI or a register assignment must not reset the fast
+  // portfolio's growth allowance. Charge the resolved checkpoint against
+  // the immutable input, not a sibling that may finish in a different order.
+  // Exhaustive search may still pursue independently allocated outliers.
+  const bool bound_replays = comparison_options.fast_candidate_search &&
+      original.steps.size() > program_step_limit_size_for_options(lowering_options);
+  const auto growth = core::joint_representation_search_limits(
+      comparison_options.fast_candidate_search).maximum_growth_cells;
   std::size_t index = 0;
   while (index < seeds.size()) {
     // Jobs do not read the incumbent or append roots. Commit their results in
@@ -82727,8 +82735,8 @@ CompileResult close_final_contextual_layout_roots(
       }
       if (!seed.result.implemented || seed.result.feature_profile != original.feature_profile ||
           effective_optimizer_feature_profile(seed.options) != owning_profile ||
-          (!independent && !core::transaction_growth_fits(
-              static_cast<int>(original.steps.size()), static_cast<int>(seed.result.steps.size()), 4)))
+          ((!independent || bound_replays) && !core::transaction_growth_fits(
+              static_cast<int>(original.steps.size()), static_cast<int>(seed.result.steps.size()), growth)))
         continue;
       // The root owns its ABI and physical model. Only the input and
       // exploration contracts can be refined by the publishing caller.
