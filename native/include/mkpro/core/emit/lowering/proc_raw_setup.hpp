@@ -38,4 +38,8 @@ compile_setup_program_with_preloads(const std::map<std::string, const V2Board*>&
                                     const CompileOptions& options,
                                     std::optional<std::string> expected_mode = std::nullopt);
 
+// Only the delivered Main can discharge outstanding setup-stack differences.
+// Standalone setup emission retains its original stack contract.
+void compact_delivered_setup(CompileResult& result, const CompileOptions& options);
+
 } // namespace mkpro::core::emit::lowering

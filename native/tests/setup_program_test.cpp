@@ -33,6 +33,53 @@ std::vector<int> step_opcodes(const std::vector<ResolvedStep>& steps) {
 
 void setup_program_matches_typescript_contract() {
   const CompileOptions options;
+  for (const std::string raw : {"CE-2", "-CE-2", "DE-2", "-DE-2", "AE-2", "BE-2"}) {
+    CompileResult sample;
+    sample.implemented = true;
+    sample.preloads = {
+        {.register_name = "2", .value = "stack.X", .setup_target_name = "input",
+         .setup_input_values = {0, 3}},
+        {.register_name = "7", .value = "613"},
+        {.register_name = "b", .value = raw},
+        {.register_name = "8", .value = "24"},
+    };
+    sample.setup_program = core::emit::lowering::compile_setup_program_with_preloads(
+        {}, {}, sample.preloads, options);
+    const auto original = step_opcodes(sample.setup_program->steps);
+    const auto prefix = [](int second) {
+      return std::vector<ResolvedStep>{{.address = 0, .opcode = 0x52},
+                                       {.address = 1, .opcode = 0x62},
+                                       {.address = 2, .opcode = second},
+                                       {.address = 3, .opcode = 0x50}};
+    };
+    sample.steps = prefix(0x25);
+    core::emit::lowering::compact_delivered_setup(sample, options);
+    require(step_opcodes(sample.setup_program->steps) == original,
+            "a rotation exposes the discarded operand; keep the original installer");
+    sample.steps = prefix(0x68);
+    core::emit::lowering::compact_delivered_setup(sample, options);
+    const auto candidate = step_opcodes(sample.setup_program->steps);
+    const bool decimal_mask = raw.find_first_of("CD") != std::string::npos;
+    require(candidate.size() + (decimal_mask ? 2U : 0U) == original.size(),
+            "only decimal XOR masks shorten a raw installer: " + raw);
+    for (const std::string entry : {"0", "3"}) {
+      const auto run = [&](const std::vector<int>& program) {
+        emulator::MK61 calc;
+        require(calc.load_program(program).diagnostics.empty(), "load checked raw setup");
+        calc.press_sequence({"9", "В↑", "6", "В↑", entry, "В/О", "С/П"});
+        require(calc.run_until_stable(1000, 6).stopped, "checked raw setup stops");
+        require(calc.load_program(step_opcodes(sample.steps)).diagnostics.empty(), "load entry");
+        calc.press_sequence({"В/О", "С/П"});
+        require(calc.run_until_stable(1000, 6).stopped, "entry stops");
+        std::vector<std::string> observed;
+        for (const auto* reg : {"2", "7", "8", "b", "X", "Y", "Z", "T", "X1"})
+          observed.push_back(calc.read_register(reg));
+        return observed;
+      };
+      require(run(original) == run(candidate), "ROM raw setup handoff: " + raw);
+    }
+  }
+
   const std::vector<PreloadReport> duplicate_preloads = {
       PreloadReport{.register_name = "7", .value = "42", .counts_against_program = false},
       PreloadReport{.register_name = "8", .value = "42", .counts_against_program = false},

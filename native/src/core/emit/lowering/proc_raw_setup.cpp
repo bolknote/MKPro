@@ -7,6 +7,8 @@
 #include "mkpro/core/formal_address.hpp"
 #include "mkpro/core/opcodes.hpp"
 #include "mkpro/core/parser.hpp"
+#include "mkpro/core/stack_value_equivalence.hpp"
+#include "mkpro/core/format.hpp"
 #include "mkpro/core/state_banks.hpp"
 #include "mkpro/core/v2_const.hpp"
 
@@ -2372,13 +2374,68 @@ bool emit_two_value_setup(MachineEmitter& setup, const std::vector<PreloadReport
   return true;
 }
 
-SetupProgramReport
-compile_setup_program_with_preloads(const std::map<std::string, const V2Board*>& boards,
-                                    const std::map<std::string, std::string>& registers,
-                                    const std::vector<PreloadReport>& requested_preloads,
-                                    const CompileOptions& options,
-                                    std::optional<std::string> expected_mode) {
+namespace {
+
+struct RawOperandChoice {
+  std::size_t begin;
+  std::size_t after_store;
+  int mask;
+};
+
+// OR and XOR retain Y on the ROM. Both forms give exactly 8.0h in X
+// before frac, hence identical X and X1 after frac. The old high operand
+// in Y and the entry shadow must not be used by the rest of the installer.
+bool raw_operand_is_dead(const std::vector<MachineItem>& code, std::size_t next,
+                         const std::vector<ResolvedStep>& main) {
+  StackValueEqualityState state{{true, false, true, true}, false, true};
+  bool number = false;
+  for (; next < code.size(); ++next) {
+    const auto& it = code[next];
+    if (it.kind != MachineItemKind::Op || it.manual_interaction) return false;
+    const int c = it.opcode;
+    if (c == 0x50) {
+      if (!state.stack_equal[0] || !state.stack_equal[1] || !state.x1_equal ||
+          !state.x2_equal) return false;
+      // Only a straight-line start (optionally V/O on the empty stack).
+      // Do not infer death from a display or an unknown control transfer.
+      for (std::size_t i = 0; i < main.size(); ++i) {
+        const auto& step = main[i];
+        if (step.address != static_cast<int>(i) || step.address_target) return false;
+        if (!i && step.opcode == 0x52) continue;
+        if (step.opcode < 0x60 || step.opcode > 0x6e) return false;
+        if (transfer_stack_value_equality(state, step.opcode, StackValueEqualityStepKind::Recall)
+            == StackValueEqualityTransfer::Converged) return true;
+      }
+      return false;
+    }
+    StackValueEqualityTransfer status;
+    if (c >= 0 && c <= 9) {
+      status = transfer_decimal_digit_equality(state, number);
+      number = true;
+    } else {
+      if (c == 0x0a && number) continue;
+      const bool store = c >= 0x40 && c <= 0x4e;
+      const bool recall = c >= 0x60 && c <= 0x6e;
+      if (!store && !recall && (c < 0x10 || c > 0x12)) return false;
+      const auto kind = store ? StackValueEqualityStepKind::Store :
+                        recall ? StackValueEqualityStepKind::Recall : StackValueEqualityStepKind::Plain;
+      status = transfer_stack_value_equality(state, c, kind);
+      number = false;
+    }
+    if (status == StackValueEqualityTransfer::Rejected) return false;
+    if (status == StackValueEqualityTransfer::Converged) return true;
+  }
+  return false;
+}
+
+SetupProgramReport build_setup(const std::map<std::string, const V2Board*>& boards,
+                               const std::map<std::string, std::string>& registers,
+                               const std::vector<PreloadReport>& requested_preloads,
+                               const CompileOptions& options,
+                               std::optional<std::string> expected_mode,
+                               const CompileResult* delivered) {
   MachineEmitter setup;
+  std::vector<RawOperandChoice> raw_choices;
   setup.address_space_model =
       address_space_model_for_feature_profile(effective_optimizer_feature_profile(options));
   std::vector<OptimizationReport> optimizations;
@@ -2867,6 +2924,7 @@ compile_setup_program_with_preloads(const std::map<std::string, const V2Board*>&
         // the exponent. Deeper shifts still favor the short mantissas.
         const bool aligned = word->exponent == -2;
         const int base = aligned ? 100 : 10;
+        const auto begin = setup.items.size();
         setup.emit_number(std::to_string(base + 8));
         setup.emit_op(0x0e, "В↑", "raw high bit", std::nullopt, true);
         setup.emit_number(std::to_string(base + (word->digit & 7)));
@@ -2883,6 +2941,14 @@ compile_setup_program_with_preloads(const std::map<std::string, const V2Board*>&
           setup.emit_op(0x0b, "/-/", "negative order", std::nullopt, true);
         }
         emit_setup_store(setup, preload.register_name, setup_display_literal_comment(preload));
+        // 1/8 = 0.125 exactly. XOR its mantissa with 12d, cancelling
+        // the tens and all trailing positions. d must be a decimal key.
+        const int mask = word->digit ^ 5;
+        if (delivered && aligned && mask <= 9 && begin > 0 &&
+            setup.items[begin - 1].kind == MachineItemKind::Op &&
+            setup.items[begin - 1].opcode >= 0x40 && setup.items[begin - 1].opcode <= 0x4e &&
+            setup.items.size() == begin + (word->negative ? 11U : 10U))
+          raw_choices.push_back({begin, setup.items.size(), mask});
         consumed.insert(index);
         continue;
       }
@@ -2998,6 +3064,33 @@ compile_setup_program_with_preloads(const std::map<std::string, const V2Board*>&
     setup.emit_jump(0x51, "БП", reject_input, "restart required after bad setup input");
   }
 
+  if (delivered && !raw_choices.empty()) {
+    // A replay without the source board map is usable only if it regenerated
+    // the entire installed program, including rejection and restart edges.
+    const auto original = resolve_machine_items(setup.items, options);
+    const auto& installed = delivered->setup_program->steps;
+    if (!original.diagnostics.empty() ||
+        !std::equal(original.steps.begin(), original.steps.end(), installed.begin(), installed.end(),
+                    [](const auto& a, const auto& b) {
+                      return a.address == b.address && a.opcode == b.opcode &&
+                             a.address_target == b.address_target;
+                    }))
+      return *delivered->setup_program;
+    for (auto choice = raw_choices.rbegin(); choice != raw_choices.rend(); ++choice) {
+      if (!raw_operand_is_dead(setup.items, choice->after_store, delivered->steps)) continue;
+      MachineEmitter shorter;
+      shorter.emit_number("8");
+      shorter.emit_op(0x23, std::nullopt, "exact reciprocal mantissa", std::nullopt, true);
+      shorter.emit_number(std::to_string(120 + choice->mask));
+      shorter.emit_op(0x39, std::nullopt, "raw digit by mantissa XOR", std::nullopt, true);
+      if (shorter.items.size() != 6U) continue;
+      const auto first = setup.items.begin() + static_cast<std::ptrdiff_t>(choice->begin);
+      std::copy(shorter.items.begin(), shorter.items.end(), first);
+      setup.items.erase(first + 6, first + 8);
+      optimizations.push_back({"setup-reciprocal-mantissa-xor",
+          "Saved two setup cells with exact 1/8 and a decimal XOR mask; proved stack convergence."});
+    }
+  }
   const ResolvedProgram resolved = resolve_machine_items(setup.items, options);
   if (has_input_contracts &&
       (!resolved.diagnostics.empty() || resolved.steps.size() >
@@ -3011,6 +3104,40 @@ compile_setup_program_with_preloads(const std::map<std::string, const V2Board*>&
                     : "initializes compiler-owned preloads",
       .optimizations = std::move(optimizations),
   };
+}
+
+} // namespace
+
+SetupProgramReport
+compile_setup_program_with_preloads(const std::map<std::string, const V2Board*>& boards,
+                                    const std::map<std::string, std::string>& registers,
+                                    const std::vector<PreloadReport>& preloads,
+                                    const CompileOptions& options,
+                                    std::optional<std::string> expected_mode) {
+  return build_setup(boards, registers, preloads, options, std::move(expected_mode), nullptr);
+}
+
+void compact_delivered_setup(CompileResult& result, const CompileOptions& options) {
+  if (!result.implemented || !result.setup_program ||
+      std::none_of(result.preloads.begin(), result.preloads.end(), [](const auto& p) {
+        const auto word = decode_raw_single_hex_word(p.value);
+        return word && word->exponent == -2 && (word->digit ^ 5) <= 9;
+      })) return;
+  const auto model = address_space_model_for_feature_profile(options.feature_profile);
+  try {
+    auto shorter = build_setup({}, result.registers, result.preloads, options,
+                               options.output == OutputFormat::Mk61s ? std::nullopt : result.expected_mode,
+                               &result);
+    if (shorter.steps.size() >= result.setup_program->steps.size() ||
+        std::none_of(shorter.optimizations.begin(), shorter.optimizations.end(),
+                     [](const auto& o) { return o.name == "setup-reciprocal-mantissa-xor"; }))
+      return;
+    result.setup_hex = format_hex_steps(shorter.steps, model);
+    result.setup_listing = format_listing_steps(shorter.steps, model);
+    result.setup_program = std::move(shorter);
+  } catch (const std::invalid_argument&) {
+    // Some installers require the source board definitions. Keep those as-is.
+  }
 }
 
 } // namespace mkpro::core::emit::lowering

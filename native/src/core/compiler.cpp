@@ -83108,6 +83108,7 @@ CompileResult compile_source(std::string source, const CompileOptions& requested
         ? *result.layout_search_continuation->completed_options : lowering_options;
     completed_options.ordinary_decimal_keyboard_input = true;
     remember_completed_optimizer_context(result, completed_options);
+    core::emit::lowering::compact_delivered_setup(result, options);
     result.runtime_cost = runtime_cost_for_result(result);
     refresh_rejection_dependent_reports(result, options);
     write_completed_compile_result_cache(source, options, result);
@@ -83150,6 +83151,7 @@ CompileResult compile_source(std::string source, const CompileOptions& requested
           .reason=selected_bounded ? "cannot replace the better bounded incumbent"
                                   : "selected independently proved exhaustive root"});
     }
+    core::emit::lowering::compact_delivered_setup(result, options);
     write_completed_compile_result_cache(source,options,result);return result;
   };
   const auto close_dead_stack_producers = [&](CompileResult result,
