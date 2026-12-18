@@ -1,5 +1,7 @@
 #include "mkpro/core/indirect_addressing.hpp"
+#include "mkpro/core/emit/lowering/proc_raw_setup.hpp"
 #include "mkpro/core/multirole_word_synthesis.hpp"
+#include "mkpro/core/raw_bcd_unary_selector.hpp"
 #include "mkpro/core/raw_bcd_word.hpp"
 #include "mkpro/emulator/mk61.hpp"
 
@@ -29,9 +31,19 @@ std::vector<std::string> words() {
   return result;
 }
 
+std::vector<std::string> power_seeds() {
+  auto seeds = words();
+  for (int order : {1, 2})
+    for (char digit : std::string("ABCD"))
+      for (bool negative : {false, true})
+        seeds.push_back(std::string(negative ? "-" : "") + digit + ".0FE-" +
+                        std::to_string(order));
+  return seeds;
+}
+
 void complete_rom_product_domain() {
-  for (const auto& word : words()) {
-    const auto decoded = core::decode_raw_single_hex_word(word);
+  for (const auto& word : power_seeds()) {
+    const auto decoded = core::decode_raw_power10_seed(word);
     require(decoded.has_value(), "enumerated word must decode");
     for (int power = -8; power <= 8; ++power) {
       const auto fact = core::evaluate_raw_right_power10_product(power, word);
@@ -75,8 +87,9 @@ void complete_rom_product_domain() {
 }
 
 void complete_rom_direct_selector_domain() {
-  for (const auto& word : words()) {
-    const auto decoded = core::decode_raw_single_hex_word(word);
+  for (const auto& word : power_seeds()) {
+    const auto decoded = core::decode_raw_power10_seed(word);
+    require(decoded.has_value(), "direct selector seed must decode");
     for (int reg = 7; reg <= 14; ++reg) {
       const std::string selector(1, "0123456789abcde"[reg]);
       for (const auto operation : {core::IndirectOperationKind::Flow, core::IndirectOperationKind::Memory}) {
@@ -216,6 +229,146 @@ core::RawWordSynthesisRequest request_for(int coefficient_exponent,
   return request;
 }
 
+void spaced_seed_setup_and_dispatch() {
+  using core::mk61_trig::Function;
+  for (const auto& word : power_seeds()) {
+    const auto seed = core::decode_raw_power10_seed(word);
+    if (!seed || !seed->spaced_f)
+      continue;
+    require(!core::decode_raw_single_hex_word(word) &&
+                !core::evaluate_raw_right_decimal_scale(word),
+            "a power-of-ten proof cannot justify arbitrary decimal multiplication");
+    PreloadReport preload;
+    preload.register_name = "a";
+    preload.value = word;
+    const auto setup = core::emit::lowering::compile_setup_program_with_preloads(
+        {}, {}, {preload}, {});
+    std::vector<int> bytes;
+    for (const auto& step : setup.steps)
+      bytes.push_back(step.opcode);
+    emulator::MK61 calc({.angle_mode = "deg"});
+    require(!bytes.empty() && calc.load_program(bytes).diagnostics.empty(),
+            "spaced seed must have a real installer");
+    calc.press_sequence({"В/О", "С/П"});
+    require(calc.run_until_stable(500, 4).stopped, "raw installer must stop");
+    calc.set_register("b", word);
+    require(calc.read_register("a") == calc.read_register("b"),
+            "setup did not deliver " + word);
+    for (const auto function : {Function::Sin, Function::Tg}) {
+      const auto fact = core::evaluate_raw_bcd_unary_indirect_selector(
+          core::mk61_trig::AngleMode::Deg, function, word, "e");
+      require(fact && fact->actual_flow_target >= 10 && fact->actual_flow_target < 100,
+              "spaced seed must have a checked destination");
+      // Check the significant mantissa before alignment, then exercise the
+      // saved seed and the derived selector twice, without recharging.
+      std::vector<int> program(105, 0x50);
+      program[0] = 0x52;
+      program[1] = 0x6a;
+      program[2] = function == Function::Sin ? 0x1c : 0x1e;
+      program[3] = 0x4e;
+      program[5] = 0xaa;
+      program[6] = 0xae;
+      program[7] = 0xae;
+      program[static_cast<std::size_t>(fact->actual_flow_target)] = 0x52;
+      calc.set_register("c", fact->raw_result);
+      calc.load_program(program);
+      calc.press_sequence({"В/О", "С/П"});
+      require(calc.run_until_stable(500, 4).stopped && calc.program_counter() == "05" &&
+                  calc.read_register("e") == calc.read_register("c"),
+              "installed raw operand has wrong unary image: " + word);
+      calc.press("С/П");
+      require(calc.run_until_stable(500, 4).stopped && calc.program_counter() == "09" &&
+                  calc.read_register("a") == calc.read_register("b"),
+              "repeated dispatch changed an address or seed: " + word);
+      auto request = request_for(seed->exponent + 1, {fact->actual_flow_target});
+      if (function == Function::Sin)
+        for (auto& mode : request.modes)
+          mode.control.back().view = core::RawWordControlView::DegreeSine;
+      const auto solved = core::synthesize_raw_multirole_words(request);
+      require(!solved.exhausted && std::any_of(solved.encodings.begin(), solved.encodings.end(),
+                  [&](const auto& choice) {
+                    return choice.words.at(seed->negative ? 1U : 0U) == word &&
+                           core::certify_raw_multirole_words(choice, request);
+                  }), "joint search must rediscover the installed word: " + word);
+    }
+  }
+  for (const auto* invalid : {"D.0FE-3", "D.0EE-2", "D.00FE-2", "D.0F1E-2", "F.0FE-1"})
+    require(!core::evaluate_raw_right_power10_product(1, invalid),
+            "unproved nibble or order leaked into the product domain");
+}
+
+void addressed_decade_rom_contract() {
+  using namespace mkpro;
+  emulator::MK61 calc({.angle_mode = "deg"});
+  const auto run = [&] {
+    calc.press_sequence({"В/О", "С/П"});
+    require(calc.run_until_stable(500, 4).stopped, "addressed decade ROM probe stalled");
+    return calc.read_register("X");
+  };
+  // Only test same-band translations here. A full-range certificate also
+  // has to establish the bank, the number of debits and the exponent lattice.
+  bool saw_difference = false;
+  for (char high : std::string("ABCD")) {
+    for (int low = 0; low < 100; ++low) {
+      if (low % 10 != 0 && low % 10 != 9)
+        continue;
+      for (bool negative : {false, true}) {
+        const std::string prefix = std::string(negative ? "-" : "") + high;
+        const auto word = prefix + ".F0000" + std::to_string(100 + low).substr(1) + "E-2";
+        require(!core::evaluate_raw_right_power10_product(4, word) &&
+                    !core::evaluate_raw_right_decimal_scale(word),
+                "rounded equality must not become exact product equality");
+        PreloadReport w;
+        w.register_name = "a";
+        w.value = word;
+        const auto setup = core::emit::lowering::compile_setup_program_with_preloads({}, {}, {w}, {});
+        std::vector<int> bytes;
+        for (const auto& step : setup.steps)
+          bytes.push_back(step.opcode);
+        require(calc.load_program(bytes).diagnostics.empty(), "invalid addressed seed setup");
+        run();
+        calc.set_register("b", word);
+        require(calc.read_register("a") == calc.read_register("b"), "incorrect installer: " + word);
+        const auto projection = core::evaluate_indirect_address(
+            "a", word, core::IndirectOperationKind::Flow);
+        require(projection && projection->actual_flow_target == low &&
+                    projection->result_value == word &&
+                    core::indirect_writeback_preserves_literal_word(*projection, word),
+                "unstable low-pair projection: " + word);
+        const auto tangent = core::addressed_decade_tangent(word);
+        require(tangent.has_value(), "missing degree observation");
+        calc.set_register("b", *tangent);
+        calc.load_program({0x6a, 0x1e, 0x50});
+        require(run() == calc.read_register("b"), "degree observation: " + word);
+        calc.load_program({0x61, 0x62, 0x15, 0x6c, 0x12, 0x11, 0x50});
+        calc.set_register("1", "50000");
+        bool matches = true;
+        for (int k = 2; k <= 40; k += 2) {
+          if (k > 20 && k % 4 != 0 && k % 10 != 0)
+            continue;
+          calc.set_register("2", std::to_string(k / 10) + "." + std::to_string(k % 10));
+          calc.set_register("c", prefix + "E-2");
+          const auto old = run();
+          calc.set_register("c", word);
+          const bool same = run() == old;
+          require(k > 20 || same, "short lattice translation: " + word);
+          matches = matches && same;
+        }
+        saw_difference = saw_difference || !matches;
+        require(core::preserves_rounded_decade_update(word, 4, 48000, 52000) == matches,
+                "rounded translation boundary: " + word);
+      }
+    }
+  }
+  require(saw_difference &&
+              !core::preserves_rounded_decade_update("A.F000010E-2", 4, 9999, 50000) &&
+              !core::preserves_rounded_decade_update("B.F000020E-2", 4, 50000, 100000) &&
+              !core::preserves_rounded_decade_update("C.F000020E-2", 3, 25000, 75000) &&
+              !core::decode_addressed_decade("C.F000021E-2") &&
+              !core::decode_addressed_decade("D.F000029E-3"),
+          "unknown lattices, orders and unconstructible mantissas must fail closed");
+}
+
 void synthesis_is_joint_and_independently_checked() {
   auto sine = request_for(-1, {87});
   for (auto& mode : sine.modes)
@@ -291,6 +444,8 @@ int main() {
     complete_rom_product_domain();
     complete_rom_direct_selector_domain();
     fractional_selector_product_observations();
+    spaced_seed_setup_and_dispatch();
+    addressed_decade_rom_contract();
     synthesis_is_joint_and_independently_checked();
     std::cout << "raw_multirole_word_test: ok\n";
     return 0;

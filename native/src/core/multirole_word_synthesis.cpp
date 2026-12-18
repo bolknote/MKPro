@@ -228,7 +228,7 @@ bool bind_raw_target(std::map<std::string, int>& bindings,
 std::optional<std::map<std::string, int>> raw_mode_bindings(
     const std::string& spelling, const RawWordMode& mode,
     mk61_trig::AngleMode angle_mode) {
-  const auto word = decode_raw_single_hex_word(spelling);
+  const auto word = decode_raw_power10_seed(spelling);
   if (!word || word->canonical_word != spelling ||
       (mode.sign && *mode.sign != (word->negative ? -1 : 1)))
     return std::nullopt;
@@ -344,6 +344,23 @@ RawMultiroleWordSynthesisResult synthesize_raw_multirole_words(
             choices[row].push_back({word, *bindings});
         }
       }
+    }
+    // Keep short encodings first. Only the unary control view can benefit
+    // from the extra F: it changes neither the power product nor target 00.
+    const auto& observations = request.modes[row].control;
+    if (std::any_of(observations.begin(), observations.end(), [](const auto& observation) {
+          return observation.view != RawWordControlView::StoredWord;
+        })) {
+      for (int exponent : {1, 2})
+        for (const char digit : std::string("ABCD"))
+          for (const bool negative : {false, true}) {
+            if (!charge()) return result;
+            const auto word = (negative ? "-" : "") + std::string(1, digit) +
+                              ".0FE-" + std::to_string(exponent);
+            const auto bindings = raw_mode_bindings(word, request.modes[row], request.angle_mode);
+            if (bindings)
+              choices[row].push_back({word, *bindings});
+          }
     }
     if (choices[row].empty())
       return result;

@@ -1473,7 +1473,8 @@ std::optional<SignOrbit> sign_orbit(const Image &img, const Graph &graph,
         w.setup_target_name || w.setup_source_line || w.transposed_setup_home ||
         !w.setup_input_values.empty() || w.retunable_natural_fractional_prefix ||
         w.counts_against_program ||
-        (w.value != "-1E-1" && !decode_raw_single_hex_word(w.value)))
+        (w.value != "-1E-1" && !decode_raw_power10_seed(w.value) &&
+         !decode_addressed_decade(w.value)))
       return {};
     orbit.initial = w.value;
   }
@@ -1578,6 +1579,7 @@ std::optional<PhaseCharge> phase_charge(int carrier, int selector, int plain, in
       if (decimal_phase_target(opcode, selector, leaf, model))
         return PhaseCharge{"-1E-1", opcode};
   }
+  std::optional<PhaseCharge> longer;
   for (const int opcode : {0x1e, 0x1c}) {
     const auto request = signed_decade_request(carrier, selector, plain, leaf, model,
                                                *signed_projection(opcode));
@@ -1586,23 +1588,101 @@ std::optional<PhaseCharge> phase_charge(int carrier, int selector, int plain, in
       continue;
     for (const auto& encoding : solutions.encodings) {
       const auto& word = encoding.words.front();
-      if (!compact || log_unit(word))
+      if (compact && !log_unit(word))
+        continue;
+      if (decode_raw_single_hex_word(word))
         return PhaseCharge{word, opcode};
+      if (!longer)
+        longer = PhaseCharge{word, opcode};
     }
   }
-  return {};
+  return longer;
 }
 
 // A continuation reached through the zero underflow has Y=0, X=the
 // negative phase word. A division is total here, not for an arbitrary entry.
 // Only allow the rest of a bounded, memory-neutral decimal accumulator.
+// Resolve the two arms from executable edges. A noncanonical counter may
+// leave a linear block by its own side exit; it is not an ordinary predecessor.
+struct PhaseEdges {
+  std::map<int, int> previous, next, taken;
+  std::map<int, std::set<int>> callers;
+  std::set<int> bare;
+
+  explicit PhaseEdges(const Graph& graph) {
+    const auto record = [](auto& table, int from, int to) {
+      auto [it, fresh] = table.emplace(from, to);
+      if (!fresh && it->second != to)
+        it->second = -1;
+    };
+    for (Id s = 0; s < graph.execution_states.size(); ++s) {
+      const auto& state = graph.execution_states[s];
+      const int pc = state.address;
+      if (state.return_stack.empty())
+        bare.insert(pc);
+      else
+        callers[pc].insert(state.return_stack.back());
+      for (const auto& edge : graph.execution_edges[s]) {
+        const auto& to = graph.execution_states[edge.target_state];
+        if (edge.kind == Edge::Fallthrough && to.address > pc) {
+          record(next, pc, to.address);
+          record(previous, to.address, pc);
+        } else if (edge.kind == Edge::DirectTarget || edge.kind == Edge::IndirectTarget) {
+          record(taken, pc, to.address);
+        }
+      }
+    }
+  }
+
+  static int get(const std::map<int, int>& table, int pc) {
+    const auto it = table.find(pc);
+    return it == table.end() ? -1 : it->second;
+  }
+  int before(int pc) const { return get(previous, pc); }
+  int after(int pc) const { return get(next, pc); }
+  int target(int pc) const { return get(taken, pc); }
+
+  int caller(int pc) const {
+    const auto it = callers.find(pc);
+    return bare.contains(pc) && it != callers.end() && it->second.size() == 1
+        ? *it->second.begin() : -1;
+  }
+};
+
+// A negative result falls through to the report store, a zero result
+// exits through the conditional. The retry enters the same arithmetic
+// after the nonzero divisor has been formed.
+struct CallbackJoin {
+  int split, report, power, divide;
+};
+
+std::optional<CallbackJoin> callback_join(const Image& img, const PhaseEdges& edges, int retry) {
+  const int divide = edges.target(retry);
+  const int power = edges.before(divide);
+  const int report = edges.before(power);
+  const int split = edges.before(report);
+  if (split < 0 || (img.op(split) >> 4) != 7 || img.op(divide) != 0x13 ||
+      img.op(power) != 0x15 || img.op(report) != 0x40 + (img.op(retry) & 15))
+    return {};
+  return CallbackJoin{split, report, power, divide};
+}
+
 bool quotient_return(const Image &img, int pc, const SignOrbit &orbit,
-                     const std::vector<PreloadReport> &words) {
-  if (pc < 0 || img.op(pc) != 0x13 || img.op(pc + 1) != 0x35 || !plain_recall(img.op(pc + 2)) ||
-      img.op(pc + 3) != 0x11 || img.op(pc + 4) != 0x22 || img.op(pc + 5) != 0x10 ||
-      img.op(pc + 6) != 0x52)
+                     const std::vector<PreloadReport> &words, int& end) {
+  if (pc < 0 || img.op(pc++) != 0x13 || img.op(pc++) != 0x35 || !plain_recall(img.op(pc)))
     return false;
-  const int k = img.op(pc + 2) & 15;
+  const int k = img.op(pc++) & 15;
+  if (img.op(pc++) != 0x11)
+    return false;
+  // Both square implementations consume one value and leave a
+  // nonnegative result above the carry. The deeper lanes are private.
+  if (img.op(pc) == 0x22)
+    ++pc;
+  else if (img.op(pc++) != 0x0e || img.op(pc++) != 0x12)
+    return false;
+  end = pc;
+  if (img.op(pc++) != 0x10 || img.op(pc) != 0x52)
+    return false;
   if (k == orbit.carrier)
     return false;
   std::optional<OrdinaryNumericRange> bound;
@@ -1635,14 +1715,18 @@ bool quotient_return(const Image &img, int pc, const SignOrbit &orbit,
 // carry. Thus a nonnegative carry stays nonnegative. It is not necessarily
 // ZERO. The bare (non-returning) caller discards the carry at restart.
 bool bounded_callback_carry(const Image &img, const Graph &graph, const std::vector<bool> &lift,
-                            const SignOrbit &orbit, int store, int target, int retry) {
+                            const SignOrbit &orbit, int store, int target, int retry,
+                            const CallbackJoin& join, int quotient_end) {
   const int selector = img.op(store) & 15;
   if (target < 0 || img.op(target + 4) < 0xb0 || img.op(target + 4) > 0xbe ||
       !plain_recall(img.op(target + 5)) || img.op(target + 6) != 0x37 ||
-      img.op(target + 7) != 0x35 || img.op(target + 8) != 0x70 + orbit.carrier ||
-      img.dest(target + 8) != orbit.target || img.op(target + 9) != 0x40 + (img.op(retry) & 15) ||
-      img.op(target + 10) != 0x15 || img.dest(retry) != target + 11)
+      img.op(target + 7) != 0x35 || img.op(join.split) != 0x70 + orbit.carrier ||
+      img.dest(join.split) != orbit.target || img.dest(retry) != join.divide ||
+      join.split <= target + 7)
     return false;
+  for (int p = target + 8; p < join.split; ++p)
+    if (img.op(p) != 0x54 || !img.unlabelled(p) || img.at(p).manual_interaction)
+      return false;
   // A carry is a repeated suffix of the stack. The prefix above it
   // consists entirely of operands recomputed from unchanged registers.
   // Stop interpreting an invocation at its matched return. No arithmetic
@@ -1688,16 +1772,16 @@ bool bounded_callback_carry(const Image &img, const Graph &graph, const std::vec
     } else if (pc == target) {
       if (depth != 2)
         return false;
-    } else if (pc == target + 8) {
+    } else if (pc == join.split) {
       if (depth != 1)
         return false;
-    } else if (pc == target + 11) {
+    } else if (pc == join.divide) {
       // 10^fraction is in [1,10]. With a center in [0,1] the
       // absolute carry increases by at most four per invocation.
       if (depth != 1)
         return false;
       next = 0;
-    } else if (pc > target + 11 && pc <= target + 16) {
+    } else if (pc > join.divide && pc <= quotient_end) {
       if (depth)
         return false;
     } else if (plain_recall(c)) {
@@ -1719,7 +1803,7 @@ bool bounded_callback_carry(const Image &img, const Graph &graph, const std::vec
           return false;
         next = depth - 1;
       }
-    } else if (c != 0x52 && c != 0x53 && c != 0x51 && !(c >= 0xa7 && c <= 0xae) && !consumer)
+    } else if (c != 0x54 && c != 0x52 && c != 0x53 && c != 0x51 && !(c >= 0xa7 && c <= 0xae) && !consumer)
       return false;
     bool advanced = false;
     for (const auto &edge : graph.execution_edges[s]) {
@@ -1727,7 +1811,7 @@ bool bounded_callback_carry(const Image &img, const Graph &graph, const std::vec
       if (consumer && to.address != target)
         continue;
       int after = next;
-      if (pc == target + 8 && edge.kind == Edge::IndirectTarget)
+      if (pc == join.split && edge.kind == Edge::IndirectTarget)
         after = 0;
       todo.emplace_back(edge.target_state, after);
       advanced = true;
@@ -1914,7 +1998,7 @@ std::optional<LayoutSearchArtifact> fold_terminal_log(
 // A counted reduction needs a bounded quantizer with a preserved
 // operand below X. Verify the exact signed-remainder identity emitted
 // by the decimal remainder pass, not its comment or procedure name.
-bool bounded_remainder_at(const Image &img, int pc, int width) {
+bool bounded_remainder_at(const Image &img, int pc, int width, int* ret = nullptr) {
   if (width < 1 || pc < 0 || img.op(pc++) != 0x34 || img.op(pc++) != width || img.op(pc++) != 0x13 ||
       img.op(pc++) != 0x35)
     return false;
@@ -1926,6 +2010,8 @@ bool bounded_remainder_at(const Image &img, int pc, int width) {
   for (int c : {1, 0x11, 0x35, 1, 0x10, width, 0x12, 0x52})
     if (img.op(pc++) != c)
       return false;
+  if (ret)
+    *ret = pc - 1;
   return true;
 }
 
@@ -2034,18 +2120,28 @@ std::optional<UnitSelectorEntryProof> orbit_entry(const Image &img, const Compil
       !orbit->initial.starts_with('-') || img.op(0) != 0x52 ||
       !exclusive_interior(img, graph, store - 4, store - 1))
     return {};
+  const PhaseEdges edges(graph);
+  const int guard = edges.before(orbit->flip - 2);
+  if (guard < 0 || img.op(guard) != 0x57 || img.op(edges.before(guard)) != 0x11)
+    return {};
+  const int reset = edges.target(guard);
+  const int reload = edges.after(reset);
+  const int exit = edges.after(reload);
+  const bool shared = plain_store(img.op(reset)) && img.op(reload) == 0x60 + r &&
+                      img.op(exit) == 0x52;
   int target = -1;
-  int branch = -1;
+  int branch = shared ? edges.caller(guard) : -1;
+  if (shared && (img.op(branch) < 0x90 || img.op(branch) > 0x93))
+    return {};
   int reject = -1;
-  const bool shared = img.op(img.size()-1) == 0x52 && img.op(img.size()-2) == 0x60 + r;
   for (int p = 0; p < img.size(); ++p) {
     const int c = img.op(p);
-    if (tagged(img.at(p), "phase-retry-branch")) {
+    if (!shared && tagged(img.at(p), "phase-retry-branch")) {
       if (branch >= 0 || c < 0x90 || c > 0x93)
         return {};
       branch = p;
     }
-    if (c == 0x90 + r || (shared && p == img.size()-1)) {
+    if (c == 0x90 + r || (shared && p == exit)) {
       if (reject >= 0 || img.op(p - 1) != 0x60 + r)
         return {};
       reject = p;
@@ -2053,20 +2149,23 @@ std::optional<UnitSelectorEntryProof> orbit_entry(const Image &img, const Compil
     if (c == 0x60 + selector || (c == 0x40 + selector && p != store))
       return {};
     if (c == 0x60 + r && p != orbit->flip - 2 && img.op(p + 1) != 0x90 + r &&
-        !(shared && p == img.size()-2)) {
+        !(shared && p == reload)) {
       if (img.op(p - 1) != 0x15 || img.op(p + 1) != 0x12 || img.op(p + 2) != 0x11 ||
           !exclusive_interior(img, graph, p - 1, p + 2) || target >= 0)
         return {};
       target = p - 1;
     }
     if (c >= 0x70 && (c & 15) == selector &&
-        ((c >> 4 != 8 && c >> 4 != 10) || !tagged(img.at(p), "late-decimal-selector-consumer")))
+        ((c >> 4 != 8 && c >> 4 != 10) || !img.at(p).indirect_flow_targets ||
+         (!shared && !tagged(img.at(p), "late-decimal-selector-consumer"))))
       return {};
   }
-  if (branch < 1 || reject < 2 || target < 0 ||
+  const auto join = callback_join(img, edges, branch);
+  int quotient_end = -1;
+  if (!join || branch < 1 || reject < 2 || target < 0 ||
       img.op(reject - 2) != 0x40 + (img.op(branch) & 15) ||
       !exclusive_interior(img, graph, reject - 2, reject) || !visible_restart(img, 1) ||
-      !quotient_return(img, img.dest(branch), *orbit, delivered.preloads))
+      !quotient_return(img, join->divide, *orbit, delivered.preloads, quotient_end))
     return {};
   const auto underflow = evaluate_indirect_address(
       reg(img.op(branch) & 15), "0", IndirectOperationKind::Flow, graph.address_space_model);
@@ -2098,13 +2197,11 @@ std::optional<UnitSelectorEntryProof> orbit_entry(const Image &img, const Compil
   const bool explicit_sign = img.op(reject + 1) == 0x32 && img.op(reject + 2) == 0x0b &&
       img.op(reject + 3) == 0 && img.op(reject + 4) == 0x50 &&
       img.at(reject + 4).stop_disposition == StopDisposition::Terminal;
-  if (img.op(store - 6) != 0x57 || img.op(store - 7) != 0x11 ||
-      img.at(store - 5).kind != MachineItemKind::Address ||
-      img.label(img.at(store - 5).target) != reject - 2 ||
+  if (reset != reject - 2 ||
       (!explicit_sign && !folded && !logarithm && !shared))
     return {};
   if (shared) {
-    const auto component = retained_component(img, graph, branch, reject, store-6);
+    const auto component = retained_component(img, graph, branch, reject, guard);
     if (!component)
       return {};
     const auto name = reg(component->home);
@@ -2123,7 +2220,7 @@ std::optional<UnitSelectorEntryProof> orbit_entry(const Image &img, const Compil
     const auto &state = graph.execution_states[s];
     for (const auto &edge : graph.execution_edges[s]) {
       const auto &dest = graph.execution_states[edge.target_state];
-      if (dest.address == reject - 2 && state.address != store - 6)
+      if (dest.address == reject - 2 && state.address != guard)
         return {};
       if (state.address == reject && edge.kind == Edge::IndirectTarget &&
           dest.address == orbit->target && !state.return_stack.empty() &&
@@ -2136,16 +2233,16 @@ std::optional<UnitSelectorEntryProof> orbit_entry(const Image &img, const Compil
   // a hidden alias just because the tangent still reaches its target.
   for (int p = 0; p < img.size(); ++p) {
     const int c = img.op(p);
-    if (c >= 0x70 && (c & 15) == r && p != target + 8 && p != reject)
+    if (c >= 0x70 && (c & 15) == r && p != join->split && p != reject)
       return {};
     if (c == 0x60 + r && p != orbit->flip - 2 && p != target + 1 && p != reject - 1)
       return {};
   }
-  if (!saw_retry || !bounded_callback_carry(img, f, lift, *orbit, store, target, branch))
+  if (!saw_retry || !bounded_callback_carry(img, f, lift, *orbit, store, target, branch, *join, quotient_end))
     return {};
   UnitSelectorEntryProof proof{target, {}, img.index(branch)};
   proof.phase_flip = img.index(orbit->flip);
-  proof.phase_branches = {img.index(target + 8), img.index(reject)};
+  proof.phase_branches = {img.index(join->split), img.index(reject)};
   return proof;
 }
 
@@ -3184,6 +3281,912 @@ std::optional<LayoutSearchArtifact> phase_placement(const LayoutSearchArtifact &
 } // namespace
 
 
+namespace {
+
+// A price-neutral exchange in the interior (one short call buys one
+// caller-side reload) can expose a whole private exit for sharing. No
+// relative order between the call, the phase store and the exit is assumed.
+struct PhaseArm {
+  int guard, invoke, retry, entry, carrier;
+  int failure, reload, finish;
+  CallbackJoin join;
+};
+
+struct TailExchange {
+  PhaseArm arm;
+  int call, donor, fallback, displaced, call_target;
+  bool wraps;
+};
+
+const PreloadReport* unique_word(const std::vector<PreloadReport>& words, int r) {
+  const PreloadReport* found = nullptr;
+  for (const auto& w : words) {
+    if (w.register_name != reg(r))
+      continue;
+    if (found || w.counts_against_program || w.setup_source_line || w.setup_target_name ||
+        w.setup_expression || w.setup_expression_text || w.transposed_setup_home ||
+        !w.setup_input_values.empty())
+      return nullptr;
+    found = &w;
+  }
+  return found;
+}
+
+std::string selector_fraction(const std::string& prefix, int target) {
+  return prefix.substr(2, 1) + "." + prefix.substr(3) +
+         std::to_string(100 + target).substr(1) + "E-1";
+}
+
+// This is a separate observation from the rounded accumulator: the
+// displaced selector is used by floor(10^(index * coefficient)). Bound
+// every truncation over the full suffix interval, including tenths.
+bool constant_floor_cells(const std::string& prefix, int width) {
+  if (prefix.size() != 8 || !prefix.starts_with("0.") || width < 1 || width > 4 ||
+      prefix.find_first_not_of("0123456789", 2) != std::string::npos)
+    return false;
+  const int base = std::stoi(prefix.substr(2));
+  constexpr std::array<int, 10> log10_millionths{
+      0, 301030, 477121, 602060, 698970, 778151, 845098, 903090, 954243, 1000000};
+  for (int k = 1; k <= 10 * width; ++k) {
+    bool found = false;
+    for (Id d = 1; d < log10_millionths.size(); ++d)
+      if (base * k > 10 * (log10_millionths[d - 1] + 4) &&
+          (base + 1) * k < 10 * (log10_millionths[d] - 4))
+        found = true;
+    if (!found)
+      return false;
+  }
+  return true;
+}
+
+
+
+std::optional<PhaseArm> phase_arm(const Image& img, const Graph& graph, const PhaseEdges& edges,
+                                  const SignOrbit& orbit, bool compact) {
+  const int guard = edges.before(orbit.flip - 2);
+  const int projection = edges.after(orbit.flip);
+  const int entry = edges.after(projection);
+  const int failure = edges.target(guard);
+  const int continuation = edges.caller(guard);
+  if (img.op(guard) != 0x57 || img.op(projection) != 0x1e || !plain_store(img.op(entry)) ||
+      failure < 0 || !plain_store(img.op(failure)) || continuation < 1 ||
+      img.at(guard + 1).kind != MachineItemKind::Address ||
+      img.label(img.at(guard + 1).target) != failure)
+    return {};
+  const int retry = compact ? edges.after(continuation) : continuation;
+  const int reload = compact ? continuation : edges.after(failure);
+  const int finish = compact ? -1 : edges.after(reload);
+  const int invoke = continuation - 1;
+  if (img.op(invoke) < 0xa7 || img.op(invoke) > 0xae || img.dest(invoke) < 0 ||
+      img.op(retry) < 0x90 || img.op(retry) > 0x93 || img.op(reload) != 0x60 + orbit.carrier ||
+      !img.unlabelled(retry) || !img.unlabelled(reload) || img.at(retry).manual_interaction ||
+      img.at(reload).manual_interaction || img.at(failure).manual_interaction ||
+      (!compact && (img.op(finish) != 0x52 || !exclusive_interior(img, graph, failure, finish))) ||
+      (compact && !exclusive_interior(img, graph, reload, retry)))
+    return {};
+  const auto join = callback_join(img, edges, retry);
+  if (!join || img.op(join->report) != img.op(failure) ||
+      (compact ? join->report != failure
+               : (join->report == failure || !img.unlabelled(join->report) ||
+                  img.op(join->split) != 0x70 + orbit.carrier || img.dest(join->split) != 0)))
+    return {};
+  // The reload is private to the original caller, even if a different
+  // call happens to have the same continuation address in a dark space.
+  bool returned = false;
+  for (const auto& ext : graph.external_entries)
+    if (ext.entry.address == continuation || ext.entry.address == failure)
+      return {};
+  for (Id s = 0; s < graph.execution_states.size(); ++s) {
+    const auto& from = graph.execution_states[s];
+    for (const auto& edge : graph.execution_edges[s]) {
+      const auto& to = graph.execution_states[edge.target_state];
+      if (to.address == continuation) {
+        if (edge.kind != Edge::Return || from.return_stack.size() != 1 ||
+            from.return_stack.back() != continuation || !to.return_stack.empty())
+          return {};
+        returned = true;
+      }
+      if (to.address == failure && from.address != guard &&
+          (!compact || from.address != join->split || edge.kind != Edge::Fallthrough))
+        return {};
+    }
+  }
+  if (!returned)
+    return {};
+  return PhaseArm{guard, invoke, retry, entry, orbit.carrier, failure, reload, finish, *join};
+}
+
+// Every read of a displaced address has to move as a group. In particular
+// the two tests of one reduction need not be adjacent or even be tests of
+// the same kind. A polymorphic target or a memory alias is not transferable.
+std::optional<int> flow_home(const Image& img, const Graph& graph, int home) {
+  int target = -1;
+  for (int p = 0; p < img.size(); ++p) {
+    const int c = img.op(p);
+    if (c == 0x40 + home)
+      return {};
+    if (c < 0x70 || (c & 15) != home)
+      continue;
+    if ((c >> 4) == 11 || (c >> 4) == 13 || img.dest(p) < 0 ||
+        (target != -1 && target != img.dest(p)))
+      return {};
+    target = img.dest(p);
+  }
+  for (const auto& [id, aliases] : graph.indirect_memory_targets) {
+    (void)id;
+    if (aliases.empty() || std::find(aliases.begin(), aliases.end(), home) != aliases.end())
+      return {};
+  }
+  return target >= 0 ? std::optional<int>{target} : std::nullopt;
+}
+
+std::vector<TailExchange> exchange_plans(const Image& img, const Graph& graph,
+                                         const std::vector<PreloadReport>& words,
+                                         const PhaseArm& arm, const SignOrbit& orbit,
+                                         bool compact) {
+  std::vector<TailExchange> plans;
+  const auto model = graph.address_space_model;
+  const int limit = official_program_step_limit(model);
+  const auto* carrier = unique_word(words, arm.carrier);
+  if (!carrier || carrier->value.size() < 2 || carrier->value[0] != '-' ||
+      carrier->value[1] < 'A' || carrier->value[1] > 'D')
+    return plans;
+  const auto initial = carrier->value.substr(0, 2) + "E-2";
+  if (!compact && (carrier->value != initial || orbit.target != 0))
+    return plans;
+  std::vector<int> fallbacks;
+  for (int r = 7; r <= 14; ++r) {
+    if (r == arm.carrier || (compact && img.op(arm.join.split) != 0x70 + r))
+      continue;
+    const auto* word = unique_word(words, r);
+    const auto leaf = flow_home(img, graph, r);
+    if (!word || !leaf || !stable_word(r, word->value, *leaf, model) ||
+        !bounded_remainder_at(img, *leaf, img.op(*leaf + 1)))
+      continue;
+    fallbacks.push_back(r);
+  }
+
+  // Enumerate the legal short-call resources, not just the call that
+  // originally produced the charge. The operand of a side-entry call
+  // cannot be replaced by a canonical register address.
+  for (int donor = 7; donor <= 14; ++donor) {
+    const auto* word = unique_word(words, donor);
+    if (donor == arm.carrier || !word || !word->retunable_natural_fractional_prefix)
+      continue;
+    const auto& prefix = *word->retunable_natural_fractional_prefix;
+    const auto target = flow_home(img, graph, donor);
+    if (!target || *target > 99 || prefix.size() != 8 ||
+        word->value != selector_fraction(prefix, *target) ||
+        !stable_word(donor, word->value, *target, model))
+      continue;
+    const int displaced = compact ? orbit.target : *target;
+    if (displaced < 0 || displaced > 99)
+      continue;
+    const auto combined = carrier->value.substr(0, 2) + ".F0000" +
+                          std::to_string(100 + displaced).substr(1) + "E-2";
+    if (!decode_addressed_decade(combined) || (compact && carrier->value != combined))
+      continue;
+    for (int pc = 0; pc < img.size(); ++pc) {
+      int dest = -1;
+      if (compact) {
+        if (img.op(pc) != 0xa0 + donor)
+          continue;
+        dest = img.dest(pc);
+      } else {
+        if (img.op(pc) != 0x53 || pc + 1 >= img.size() || !img.unlabelled(pc + 1) ||
+            img.at(pc + 1).kind != MachineItemKind::Address || img.at(pc + 1).formal_opcode ||
+            img.at(pc + 1).manual_interaction)
+          continue;
+        dest = img.label(img.at(pc + 1).target);
+      }
+      if (dest < 0 || dest > 99 || img.at(pc).manual_interaction ||
+          !stable_word(donor, selector_fraction(prefix, dest), dest, model))
+        continue;
+      for (int fallback : fallbacks) {
+        if (fallback == donor)
+          continue;
+        plans.push_back({arm, pc, donor, fallback, displaced, dest,
+                         compact && img.size() == limit && img.op(img.size() - 1) != 0x52});
+      }
+    }
+  }
+  return plans;
+}
+
+// Emit in both directions. The inverse is used by the final verifier
+// and derives its choices from the delivered operands, never a saved PC.
+std::optional<LayoutSearchArtifact> exchange_tail(const Image& img,
+    const std::vector<PreloadReport>& words, const TailExchange& plan, bool undo, Model model) {
+  const auto& arm = plan.arm;
+  const auto& dest = img.at(arm.guard + 1).target;
+  if (!std::holds_alternative<std::string>(dest) || img.op(0) != 0x52 || img.unlabelled(0))
+    return {};
+  const auto& name = std::get<std::string>(dest);
+  const auto& zero = img.code[img.start[0]].name;
+  LayoutSearchArtifact out{{}, words, {}};
+  for (auto& w : out.preloads) {
+    if (w.register_name == reg(arm.carrier)) {
+      w.value = w.value.substr(0, 2) +
+                (undo ? "E-2" : ".F0000" + std::to_string(100 + plan.displaced).substr(1) + "E-2");
+    }
+    if (w.register_name == reg(plan.donor))
+      w.value = selector_fraction(*w.retunable_natural_fractional_prefix,
+                                  undo ? plan.displaced : plan.call_target);
+  }
+  std::optional<IrTarget> alternative;
+  if (!undo) {
+    for (int p = 0; p < img.size(); ++p)
+      if (img.op(p) >= 0x70 && (img.op(p) & 15) == plan.fallback && img.dest(p) >= 0) {
+        alternative = img.at(p).indirect_flow_targets->front();
+        break;
+      }
+    if (!alternative)
+      return {};
+  }
+  const int from = undo ? arm.carrier : plan.donor;
+  const int to = undo ? plan.donor : arm.carrier;
+  const auto ret = [] { return MachineItem::op(0x52, opcode_by_code(0x52).name); };
+  std::vector<int> relocated(img.command.size(), -1);
+  int address = 0;
+  bool moved = false;
+  for (int p = 0; p < img.size(); ++p) {
+    if (undo && p == arm.reload)
+      continue;
+    if (!undo && p == arm.failure) {
+      // Only a private entry may disappear, including its sole label.
+      if (img.start[static_cast<Id>(p)] + 1 != img.index(p) || img.code[img.start[static_cast<Id>(p)]].name != name)
+        return {};
+      p = arm.finish;
+      continue;
+    }
+    if (!undo && p == arm.retry) {
+      out.items.push_back(img.at(arm.reload));
+      ++address;
+    }
+    if (!undo && p == arm.join.report)
+      out.items.push_back(MachineItem::label(name));
+    for (Id j = img.start[static_cast<Id>(p)]; j < img.index(p); ++j) {
+      if (undo && p == arm.join.report && img.code[j].name == name)
+        continue;
+      out.items.push_back(img.code[j]);
+    }
+    auto item = img.at(p);
+    const int c = img.op(p);
+    relocated[static_cast<Id>(p)] = address++;
+    if (p == plan.call) {
+      item.opcode = undo ? 0x53 : 0xa0 + plan.donor;
+      item.mnemonic = opcode_by_code(item.opcode).name;
+      if (undo) {
+        const auto label = item.indirect_flow_targets->front();
+        item.indirect_flow_targets.reset();
+        out.items.push_back(std::move(item));
+        out.items.push_back(MachineItem::address(label));
+        ++address;
+        continue;
+      }
+      item.indirect_flow_targets = std::vector<IrTarget>{img.at(p + 1).target};
+      ++p;
+    } else if (p == arm.join.split) {
+      replace_opcode(item, 0x70 + (undo ? arm.carrier : plan.fallback));
+      item.indirect_flow_targets = std::vector<IrTarget>{undo ? IrTarget{zero} : *alternative};
+    } else if (c >= 0x70 && (c & 15) == from) {
+      if (img.dest(p) != plan.displaced)
+        return {};
+      replace_opcode(item, (c & 0xf0) + to);
+      moved = true;
+    } else if (c >= 0x70 && (c & 15) == to) {
+      return {};
+    }
+    out.items.push_back(std::move(item));
+  }
+  if (!moved)
+    return {};
+  // All embedded code addresses, including side entries and indirect
+  // targets, are pinned. Ordinary symbolic operands may move freely.
+  const auto fixed = [&](int pc) {
+    return pc >= 0 && pc < img.size() && relocated[static_cast<Id>(pc)] == pc;
+  };
+  if (!fixed(plan.call_target) || !fixed(plan.displaced) || !fixed(arm.join.power))
+    return {};
+  for (int p = 0; p < img.size(); ++p) {
+    const auto& item = img.at(p);
+    if (item.kind == MachineItemKind::Address &&
+        (item.formal_opcode || !std::holds_alternative<std::string>(item.target)) &&
+        !fixed(img.label(item.target)))
+      return {};
+    if (item.indirect_flow_targets)
+      for (const auto& target : *item.indirect_flow_targets)
+        if (!fixed(img.label(target)))
+          return {};
+  }
+  if (undo) {
+    if (plan.wraps)
+      out.items.push_back(ret());
+    out.items.push_back(MachineItem::label(name));
+    out.items.push_back(img.at(arm.join.report));
+    out.items.push_back(img.at(arm.reload));
+    out.items.push_back(ret());
+  } else {
+    // Removing the private arm does not require a wrapping PC. Only
+    // price a further cell if its actual physical successor is the
+    // common return. The product graph checks that alias below.
+    const Image next(out.items);
+    const int last = next.size() - 1;
+    if (!next.valid || next.op(last) != 0x52)
+      return {};
+    if (last == official_program_step_limit(model) && next.unlabelled(last) &&
+        !next.at(last).manual_interaction && next.at(last).roles.empty() &&
+        next.at(last).semantic_call_origins.empty())
+      out.items.pop_back();
+  }
+  return out;
+}
+
+// Work backwards from a *use*, through every matched caller. A range
+// alone is not a lattice proof: normalized fractions and descending
+// integer counters have different legal successors at FL.
+struct ExponentOrigins {
+  const Image& img;
+  const Graph& flow;
+  const std::vector<std::vector<Id>>& pred;
+  const std::vector<bool>& external;
+  const std::vector<bool>& lift;
+  int width;
+  std::set<int> normalized;
+  std::set<int> aliased;
+
+  // Return the instruction producing a stack lane, not the name of a
+  // register guessed from the caller. A remainder result is a value in
+  // its own right and need never have been stored.
+  std::optional<Id> origin(Id at, int depth) const {
+    for (Id n = 0; n < pred.size(); ++n) {
+      if (external[at] || pred[at].size() != 1)
+        return {};
+      at = pred[at].front();
+      const int pc = flow.execution_states[at].address, op = img.op(pc);
+      if (plain_recall(op) || (op >= 0 && op <= 9 && lift.at(at))) {
+        if (!depth)
+          return at;
+        --depth;
+      } else if (op == 0x10 || op == 0x11 || op == 0x12 || op == 0x13) {
+        if (!depth)
+          return at;
+        if (++depth > 3)
+          return {};
+      } else if (op == 0x0b || op == 0x34 || op == 0x35) {
+        if (!depth)
+          return {};
+      } else if (op != 0x53 && op != 0x52 && op != 0x54 && !(op >= 0xa7 && op <= 0xae) &&
+                 !(op >= 0x87 && op <= 0x8e))
+        return {};
+    }
+    return {};
+  }
+
+  bool admitted(Id producer) const {
+    const auto& states = flow.execution_states;
+    const int pc = states[producer].address;
+    if (normalized.contains(pc))
+      return true;
+    const int op = img.op(pc), home = op & 15;
+    if (op > 0 && op <= width && lift.at(producer))
+      return true;
+    if (!plain_recall(op) || aliased.contains(home))
+      return false;
+    constexpr std::array<int, 4> count{0x5d, 0x5b, 0x58, 0x5a};
+    using Demand = std::pair<Id, bool>;
+    std::set<Demand> seen;
+    std::vector<Demand> todo{{producer, false}};
+    bool seeded = false;
+    while (!todo.empty()) {
+      const auto [use, integral] = todo.back();
+      todo.pop_back();
+      if (!seen.emplace(use, integral).second)
+        continue;
+      if (external[use] || pred[use].empty())
+        return false;
+      for (const auto def : pred[use]) {
+        const int c = img.op(states[def].address);
+        if (c == 0x40 + home) {
+          if (external[def] || pred[def].empty())
+            return false;
+          for (const auto source : pred[def]) {
+            const int where = states[source].address, value = img.op(where);
+            // The return may carry join labels. It still has to receive
+            // this result on every incoming edge of this exact frame.
+            if (!integral && value == 0x52 && !external[source] && !pred[source].empty() &&
+                std::all_of(pred[source].begin(), pred[source].end(), [&](Id previous) {
+                  return normalized.contains(states[previous].address) &&
+                         states[previous].address + 1 == where;
+                }))
+              continue;
+            if (value < 1 || value > width || external[source] || pred[source].empty())
+              return false;
+            // Do not mistake the tail of a multi-digit literal for a seed.
+            if (!lift.at(source))
+              for (const auto previous : pred[source]) {
+                const int before = img.op(states[previous].address);
+                if (!plain_store(before) && !indirect_condition(before) &&
+                    std::find(count.begin(), count.end(), before) == count.end())
+                  return false;
+              }
+          }
+          seeded = true;
+        } else if (home < 4 && c == count[static_cast<Id>(home)]) {
+          for (const auto& edge : flow.execution_edges[def])
+            if (edge.target_state == use && edge.kind != Edge::DirectTarget)
+              return false;
+          todo.emplace_back(def, true);
+        } else {
+          if (c >= 0x70 && (c & 15) == home && home <= 6)
+            return false;
+          todo.emplace_back(def, integral);
+        }
+      }
+    }
+    return seeded;
+  }
+};
+
+// The only permitted ordinary observation of a retuned word is a
+// truncated exponential with an independently certified multiplier.
+// Either operand order is legal. No property of a particular mask,
+// its uses, or the distance to the next loop latch participates.
+bool floor_consumers(const ExponentOrigins& origins, const PhaseEdges& edges,
+                     int donor, const std::string& prefix) {
+  const auto& img = origins.img;
+  if (!constant_floor_cells(prefix, origins.width))
+    return false;
+  for (int p = 0; p < img.size(); ++p) {
+    if (img.op(p) != 0x60 + donor)
+      continue;
+    int factor = edges.before(p), multiply = edges.after(p);
+    if (plain_recall(img.op(multiply))) {
+      factor = multiply;
+      multiply = edges.after(factor);
+    }
+    const int power = edges.after(multiply), floor = edges.after(power);
+    if (!plain_recall(img.op(factor)) || img.op(factor) == img.op(p) ||
+        img.op(multiply) != 0x12 || img.op(power) != 0x15 || img.op(floor) != 0x34 ||
+        !exclusive_interior(img, origins.flow, std::min(p, factor), floor))
+      return false;
+    bool observed = false;
+    for (Id s = 0; s < origins.flow.execution_states.size(); ++s) {
+      if (origins.flow.execution_states[s].address != factor)
+        continue;
+      if (!origins.admitted(s))
+        return false;
+      observed = true;
+    }
+    if (!observed)
+      return false;
+  }
+  return true;
+}
+
+// Prove a unit of progress *between* identical debits, rather than
+// multiplying the rank by the size of the whole indexed bank. Resolve
+// both operands and the post-mutation register in each matched frame.
+bool rounded_indexed_updates(const Image& img, const Graph& flow,
+                              const std::vector<bool>& lift,
+                              const std::vector<PreloadReport>& words,
+                              const std::string& replacement, int exponent,
+                              const PhaseEdges& edges, const TailExchange& plan) {
+  const auto& arm = plan.arm;
+  const int guard = arm.guard, normal = img.dest(arm.join.split);
+  const auto negative = std::string_view(replacement);
+  if (!negative.starts_with('-'))
+    return false;
+  const auto positive = negative.substr(1);
+  const int width = img.op(normal + 1);
+  const int factor = edges.after(exponent), multiply = edges.after(factor);
+  const int update = edges.after(multiply), write = edges.after(update);
+  const int pointer = img.op(write) & 15;
+  const int compare = edges.before(guard), save = edges.before(compare);
+  const int rank_store = edges.before(save), combine = edges.before(rank_store);
+  const int crossing = edges.after(guard);
+  if (pointer > 3 || img.op(write) != 0xb0 + pointer ||
+      img.op(factor) != 0x60 + arm.carrier || img.op(multiply) != 0x12 ||
+      img.op(update) != 0x11 || !exclusive_interior(img, flow, exponent, write) ||
+      img.op(save) != 0x40 + pointer || !bounded_remainder_at(img, normal, width))
+    return false;
+  const auto progress = prove_post_layout_monotone_progress(img.code, flow, lift, words, 200000);
+  if (!progress.witness || progress.exhausted)
+    return false;
+  const auto& rank = *progress.witness;
+  const auto& states = flow.execution_states;
+  if (rank.maximum_traversals > 1000 || states[rank.source_state].address != guard ||
+      states[rank.target_state].address != crossing ||
+      img.op(rank_store) != 0x40 + rank.register_index ||
+      rank.register_index < 7 || img.op(combine) != 0x38 ||
+      img.op(compare) != 0x11 || img.op(guard) != 0x57)
+    return false;
+  const auto initial = evaluate_exact_finite_setup_preload_values(words);
+  const auto targets = flow.indirect_memory_targets.find(img.index(write));
+  if (targets == flow.indirect_memory_targets.end() || targets->second.empty())
+    return false;
+  const auto external = resolve_post_layout_external_entry_contexts(flow);
+  if (!external)
+    return false;
+  std::vector<std::vector<Id>> pred(states.size());
+  for (Id s = 0; s < states.size(); ++s)
+    for (const auto& edge : flow.execution_edges[s])
+      pred[edge.target_state].push_back(s);
+
+  ExponentOrigins origins{img, flow, pred, external->external, lift, width, {}, {}};
+  for (int p = 0; p < img.size(); ++p) {
+    int ret = -1;
+    if (bounded_remainder_at(img, p, width, &ret) && exclusive_interior(img, flow, p, ret - 1))
+      origins.normalized.insert(ret - 1);
+  }
+  for (const auto& [id, aliases] : flow.indirect_memory_targets) {
+    (void)id;
+    if (aliases.empty())
+      return false;
+    origins.aliased.insert(aliases.begin(), aliases.end());
+  }
+  const auto* donor = unique_word(words, plan.donor);
+  if (!donor || !donor->retunable_natural_fractional_prefix ||
+      !floor_consumers(origins, edges, plan.donor, *donor->retunable_natural_fractional_prefix))
+    return false;
+
+  const auto facts = prove_post_layout_bank_stack_numeric_values(
+      img.code, flow, lift, img.command, words, 400000,
+      NumericRangeInputPolicy::ValidatedOrdinaryDecimalInput);
+  if (facts.exhausted)
+    return false;
+  // A second definition of the charge may be a literal, a recall or
+  // a computed value. Prove its actual value on each incoming call.
+  bool charged = false;
+  for (Id s = 0; s < states.size(); ++s) {
+    if (states[s].address != arm.entry)
+      continue;
+    if (external->external[s] || pred[s].empty())
+      return false;
+    for (const auto source : pred[s]) {
+      const int pc = states[source].address;
+      if (pc == edges.before(arm.entry))
+        continue;
+      const auto x = facts.x_before_state.find(source);
+      if (x == facts.x_before_state.end() || !x->second.integral ||
+          x->second.lower != arm.join.power || x->second.upper != arm.join.power ||
+          (img.op(pc) != 0x53 && (img.op(pc) >> 4) != 10))
+        return false;
+      charged = true;
+    }
+  }
+  if (!charged)
+    return false;
+  std::map<int, std::set<Id>> visits;
+  for (Id s = 0; s < states.size(); ++s) {
+    if (states[s].address != write)
+      continue;
+    const auto at = facts.memory_selector_before_state.find(s);
+    if (at == facts.memory_selector_before_state.end())
+      return false;
+    const auto& word = at->second;
+    int bank = -1;
+    if (word.normalized_or_payload)
+      bank = 7; // A canonical logical result starts with 8; predecrement.
+    else if (word.integer_selector_word && word.range && word.range->integral &&
+             word.range->lower == word.range->upper) {
+      const auto resolved = evaluate_indirect_address(
+          reg(pointer), std::to_string(word.range->lower), IndirectOperationKind::Memory,
+          flow.address_space_model);
+      if (resolved && resolved->memory_target)
+        bank = *resolved->memory_target;
+    }
+    if (bank < 4 || bank >= 15 || !initial.contains(bank) || initial.at(bank).empty() ||
+        std::find(targets->second.begin(), targets->second.end(), bank) == targets->second.end())
+      return false;
+    Id entry = s;
+    for (int pc = write - 1; pc >= exponent; --pc) {
+      if (external->external[entry] || pred[entry].size() != 1)
+        return false;
+      entry = pred[entry].front();
+      if (states[entry].address != pc)
+        return false;
+    }
+    const auto arg = origins.origin(entry, 0);
+    const auto accumulator = origins.origin(entry, 1);
+    if (!arg || !origins.admitted(*arg) || !accumulator ||
+        img.op(states[*accumulator].address) != 0x60 + bank)
+      return false;
+    visits[bank].insert(s);
+  }
+  if (visits.size() != targets->second.size())
+    return false;
+  for (int p = 0; p < img.size(); ++p) {
+    const int c = img.op(p);
+    if ((c == 0x40 + rank.register_index && p != rank_store) ||
+        visits.contains(rank.register_index) ||
+        ((plain_store(c) || (c >= 0x70 && (c & 15) <= 6)) && visits.contains(c & 15)) ||
+        ((c >> 4) == 11 && p != write))
+      return false;
+  }
+  for (const auto& [bank, starts] : visits) {
+    std::deque<Id> todo(starts.begin(), starts.end());
+    std::set<Id> seen;
+    while (!todo.empty()) {
+      const Id s = todo.front();
+      todo.pop_front();
+      if (!seen.insert(s).second)
+        continue;
+      for (const auto& edge : flow.execution_edges[s]) {
+        // A witness names one return context. All frames execute the
+        // same OR, unique store and comparison against the retained old
+        // word. Every nonzero arm costs at least one of the SAME 28 bits.
+        if (states[s].address == guard && states[edge.target_state].address == crossing &&
+            edge.kind == rank.edge_kind)
+          continue;
+        if (starts.contains(edge.target_state))
+          return false;
+        todo.push_back(edge.target_state);
+      }
+    }
+    // One update before the first crossing, and one spare unit per
+    // step for both product rounding and alignment in the accumulator.
+    if (width != 2 && width != 4)
+      return false;
+    const auto drift = (static_cast<long long>(std::max<Id>(rank.maximum_traversals, 29)) + 1) *
+                       (width == 2 ? 11 : 1001);
+    for (const auto& seed : initial.at(bank)) {
+      const auto bound = bound_ordinary_decimal(seed);
+      if (!bound || bound->lower < 10000 || bound->upper >= 100000 ||
+          !preserves_rounded_decade_update(negative, width, bound->lower - drift,
+                                           bound->upper + drift) ||
+          !preserves_rounded_decade_update(positive, width, bound->lower - drift,
+                                           bound->upper + drift))
+        return false;
+    }
+  }
+  return !visits.empty();
+}
+
+// Check the real wrap, not an imaginary return past the end of RAM.
+// The dark entry at zero and the ordinary start have distinct counters.
+bool matched_boundary(const Image& img, const Graph& graph, const TailExchange& t) {
+  const int limit = official_program_step_limit(graph.address_space_model);
+  if (!graph.empty_return_target || graph.empty_return_target->address != 1 ||
+      (t.wraps && img.size() != limit))
+    return false;
+  const int wrap = formal_address_successor_opcode(
+      official_address_to_opcode(limit - 1, graph.address_space_model));
+  const int last = img.size() - 1;
+  if (!t.wraps && img.op(last) != 0x52)
+    return false;
+  bool framed = false, bare = false;
+  for (Id s = 0; s < graph.execution_states.size(); ++s) {
+    const auto& state = graph.execution_states[s];
+    const auto& out = graph.execution_edges[s];
+    if (state.address == t.arm.retry && (!state.return_stack.empty() || out.size() != 2))
+      return false;
+    if (state.address != last)
+      continue;
+    if (out.size() != 1 || (t.wraps && out.front().kind != Edge::Fallthrough) ||
+        has_noncanonical_post_layout_counter(state, graph.address_space_model))
+      return false;
+    const auto next = t.wraps ? out.front().target_state : s;
+    const auto& at = graph.execution_states[next];
+    const auto& returns = graph.execution_edges[next];
+    if ((t.wraps && (at.address != 0 || at.formal_opcode != wrap)) ||
+        at.return_stack != state.return_stack ||
+        at.formal_return_stack != state.formal_return_stack || returns.size() != 1 ||
+        returns.front().kind != Edge::Return)
+      return false;
+    const auto& frame = at.return_stack;
+    const int pc = frame.empty() ? graph.empty_return_target->address : frame.back();
+    if (frame.empty()) {
+      bare = true;
+    } else {
+      framed = true;
+    }
+    const auto& to = graph.execution_states[returns.front().target_state];
+    if (to.address != pc || to.return_stack.size() != (frame.empty() ? 0U : frame.size() - 1) ||
+        !std::equal(to.return_stack.begin(), to.return_stack.end(), frame.begin()))
+      return false;
+  }
+  return bare && framed;
+}
+
+// The scratch used for a last-nibble borrow must be dead even on a
+// manual entry. Do not rely on the allocator's "free" register map.
+bool uninitialized_scratch(const Image& img, const Graph& graph,
+                            const std::vector<PreloadReport>& words, int scratch) {
+  for (const auto& w : words)
+    if (w.register_name == reg(scratch))
+      return false;
+  const auto external = resolve_post_layout_external_entry_contexts(graph);
+  if (!external)
+    return false;
+  std::vector<Id> todo;
+  for (Id s = 0; s < graph.execution_states.size(); ++s)
+    if (external->external[s])
+      todo.push_back(s);
+  std::set<Id> seen;
+  constexpr std::array<int, 4> count{0x5d, 0x5b, 0x58, 0x5a};
+  while (!todo.empty()) {
+    const auto s = todo.back();
+    todo.pop_back();
+    if (!seen.insert(s).second)
+      continue;
+    const int c = img.op(graph.execution_states[s].address);
+    if (c == 0x40 + scratch)
+      continue;
+    if (c == 0x60 + scratch || c == count[static_cast<Id>(scratch)] ||
+        (c >= 0x70 && (c & 15) == scratch) || (c >> 4) == 13)
+      return false;
+    for (const auto& edge : graph.execution_edges[s])
+      todo.push_back(edge.target_state);
+  }
+  return !seen.empty();
+}
+
+// Verify the compact form by expanding its *actual* operands into the
+// ordinary phase proof. This reconstructs the original empty/nonempty
+// continuations and their caller frames without trusting any saved PC,
+// candidate flag, or pointer into an earlier compiler artifact.
+std::optional<UnitSelectorEntryProof> verify_tail_plan(
+    const Image& img, const CompileResult& delivered, const Graph& graph, const Graph& flow,
+    const std::vector<bool>& lift, const PhaseEdges& edges, const SignOrbit& orbit,
+    const TailExchange& plan, int selector) {
+  const auto model = graph.address_space_model;
+  const auto& arm = plan.arm;
+  if (!matched_boundary(img, graph, plan) ||
+      (plan.displaced % 10 == 9 && !uninitialized_scratch(img, graph, delivered.preloads, 0)))
+    return {};
+  auto expanded = exchange_tail(img, delivered.preloads, plan, true, model);
+  if (!expanded)
+    return {};
+  const Image old(expanded->items);
+  PostLayoutControlFlowOptions control;
+  control.address_space_model = model;
+  control.empty_return_target = 1;
+  const auto before = shared_post_layout_control_flow(old.code, control);
+  if (!old.valid || !before || !before->proved)
+    return {};
+  const auto projected = shared_post_layout_projected_flow(
+      before, shared_selector_consistent_execution_graph(
+          old.code, before, 20000, SelectorLiteralTransport::ProveStableBranches));
+  if (!projected || !projected->proved)
+    return {};
+  const auto old_lift = analyze_post_layout_automatic_entry_lift_with_indirect_flow_facts(
+      old.code, *projected, 200000);
+  if (!old_lift)
+    return {};
+  CompileResult original;
+  original.preloads = std::move(expanded->preloads);
+  const auto proof = orbit_entry(old, original, *before, *projected, *old_lift, arm.entry, selector);
+  if (!proof || !proof->empty_branch || old.op(old.address[*proof->empty_branch]) != img.op(arm.retry) ||
+      !rounded_indexed_updates(img, flow, lift, delivered.preloads, orbit.initial,
+                               proof->target, edges, plan))
+    return {};
+
+  // The arithmetic callback only observes the charged address. Its
+  // private carry need not agree bitwise. Zero can return via the pure
+  // modulo leaf: its result is bounded, nonnegative and consumed only
+  // as carry, as in bounded_callback_carry. A failed update shares the
+  // report store with X=0 and enters the quotient at 10^0, never 0.
+  // Its bare return is killed by the two prompt recalls. A framed return
+  // reloads the phase before the sign test; neither path reads hidden X.
+  for (const auto& word : {orbit.initial, orbit.initial.substr(1)}) {
+    const auto tg = addressed_decade_tangent(word);
+    if (!tg || !stable_word(selector, *tg, proof->target, model))
+      return {};
+  }
+  UnitSelectorEntryProof answer{proof->target, {}, img.index(arm.retry)};
+  answer.phase_flip = img.index(orbit.flip);
+  answer.phase_branches = {img.index(arm.join.split), img.index(arm.guard)};
+  return answer;
+}
+
+
+std::optional<UnitSelectorEntryProof> checked_tail_entry(
+    const Image& img, const CompileResult& delivered, const Graph& graph, const Graph& flow,
+    const std::vector<bool>& lift, int entry, int selector) {
+  const PhaseEdges edges(graph);
+  const int flip = edges.before(edges.before(entry));
+  if (!plain_store(img.op(flip)))
+    return {};
+  const auto orbit = sign_orbit(img, graph, delivered.preloads, img.op(flip) & 15);
+  if (!orbit || orbit->flip != flip || !decode_addressed_decade(orbit->initial))
+    return {};
+  const auto arm = phase_arm(img, graph, edges, *orbit, true);
+  if (!arm || arm->entry != entry)
+    return {};
+  for (const auto& plan : exchange_plans(img, graph, delivered.preloads, *arm, *orbit, true))
+    if (auto proof = verify_tail_plan(img, delivered, graph, flow, lift, edges, *orbit, plan, selector))
+      return proof;
+  return {};
+}
+} // namespace
+
+std::optional<LayoutSearchArtifact>
+fold_rounded_phase_tail(const CompileResult& delivered, const CompileOptions& options) {
+  if (!options.ordinary_decimal_keyboard_input || !delivered.setup_program ||
+      !delivered.runtime_angle_fixed || delivered.expected_mode != "deg")
+    return {};
+  const auto model =
+      address_space_model_for_feature_profile(effective_optimizer_feature_profile(options));
+  const Image img(delivered.items);
+  if (!img.valid || delivered.steps.size() != img.command.size() ||
+      img.op(0) != 0x52 || !private_scratch(img))
+    return {};
+  std::vector<int> carriers;
+  for (int r = 7; r <= 14; ++r) {
+    const auto* w = unique_word(delivered.preloads, r);
+    if (w && w->value.size() == 5 && w->value.starts_with('-') &&
+        w->value.ends_with("E-2") && w->value[1] >= 'A' && w->value[1] <= 'D')
+      carriers.push_back(r);
+  }
+  if (carriers.empty())
+    return {};
+  PostLayoutControlFlowOptions control;
+  control.address_space_model = model;
+  control.empty_return_target = 1;
+  const auto before = shared_post_layout_control_flow(img.code, control);
+  if (!before || !before->proved)
+    return {};
+  const PhaseEdges edges(*before);
+  const auto source = shared_post_layout_projected_flow(
+      before, shared_selector_consistent_execution_graph(
+          img.code, before, 20000, SelectorLiteralTransport::ProveStableBranches));
+  if (!source || !source->proved)
+    return {};
+  const auto old_lift = analyze_post_layout_automatic_entry_lift_with_indirect_flow_facts(
+      img.code, *source, 200000);
+  if (!old_lift)
+    return {};
+  std::optional<LayoutSearchArtifact> best;
+  auto cost = img.command.size();
+  for (const int carrier : carriers) {
+    const auto orbit = sign_orbit(img, *before, delivered.preloads, carrier);
+    if (!orbit)
+      continue;
+    const auto arm = phase_arm(img, *before, edges, *orbit, false);
+    if (!arm)
+      continue;
+    const int selector = img.op(arm->entry) & 15;
+    if (selector < 7 ||
+        !orbit_entry(img, delivered, *before, *source, *old_lift, arm->entry, selector))
+      continue;
+    for (const auto& plan : exchange_plans(img, *before, delivered.preloads, *arm, *orbit, false)) {
+      auto next = exchange_tail(img, delivered.preloads, plan, false, model);
+      if (!next)
+        continue;
+      const Image packed(next->items);
+      if (!packed.valid || packed.command.size() >= cost ||
+          shared_helper_dual_mode_closure_rejection_reason(next->items, model))
+        continue;
+      const auto g = shared_post_layout_control_flow(next->items, control);
+      if (!g || !g->proved)
+        continue;
+      const auto f = shared_post_layout_projected_flow(
+          g, shared_selector_consistent_execution_graph(
+                 next->items, g, 20000, SelectorLiteralTransport::ProveStableBranches));
+      if (!f || !f->proved)
+        continue;
+      const auto lift = analyze_post_layout_automatic_entry_lift_with_indirect_flow_facts(
+          next->items, *f, 200000);
+      CompileResult candidate;
+      candidate.preloads = next->preloads;
+      if (!lift || !checked_tail_entry(packed, candidate, *g, *f, *lift, arm->entry, selector))
+        continue;
+      cost = packed.command.size();
+      next->optimizations.push_back(
+          {"rounded-phase-tail",
+           "Shared a report continuation; moved the caller reload by shortening the call at " +
+           std::to_string(plan.call) + " through R" + reg(plan.donor) + ". Reassigned target " +
+           std::to_string(plan.displaced) + " to R" + reg(carrier) +
+           " after proving all multiplier origins, both signs and the rounded updates. " +
+           (packed.op(packed.size() - 1) == 0x52 ? "Kept an explicit return."
+                                                : "Proved physical return sharing.")});
+      best = std::move(next);
+    }
+  }
+  return best;
+}
+
 // Limit the speculative source to one pure observation of one scalar with
 // a single definition in a tuple capture. The actual register after a swap
 // is established from the capture's predicate, NOT the allocation report.
@@ -3623,11 +4626,30 @@ close_wrapping_return(const LayoutSearchArtifact& root,
       before->indirect_memory_targets != after->indirect_memory_targets)
     return {};
   const auto model = control.address_space_model;
+  const int wrap = formal_address_successor_opcode(official_address_to_opcode(limit - 1, model));
+  if (formal_address_info(wrap, model).actual != 0 ||
+      before->empty_return_target != after->empty_return_target ||
+      before->maximum_observed_return_depth != after->maximum_observed_return_depth)
+    return {};
+
+  // A logical layout can already contain physical execution windows. Preserve
+  // their byte identities, including the saved PC of a call inside a window.
+  // Only previously unplaced counters acquire canonical encodings.
+  const auto place = [&](std::optional<int>& code, int address) {
+    if (address < 0 || address >= limit)
+      return false;
+    if (!code)
+      code = official_address_to_opcode(address, model);
+    return formal_address_info(*code, model).actual == address;
+  };
   for (Id i = 0; i < before->external_entries.size(); ++i) {
     auto required = before->external_entries[i];
-    if (!required.return_stack.empty() || required.formal_opcode)
+    if (!place(required.formal_opcode, required.entry.address) ||
+        required.formal_return_stack.size() != required.return_stack.size())
       return {};
-    required.formal_opcode = official_address_to_opcode(required.entry.address, model);
+    for (Id j = 0; j < required.return_stack.size(); ++j)
+      if (!place(required.formal_return_stack[j], required.return_stack[j].address))
+        return {};
     if (required != after->external_entries[i])
       return {};
   }
@@ -3635,26 +4657,22 @@ close_wrapping_return(const LayoutSearchArtifact& root,
   std::vector<Id> map;
   for (const auto& state : before->execution_states) {
     auto required = state;
-    for (int pc : state.return_stack)
-      if (pc >= limit)
-        return {};
-    if (state.formal_opcode || state.formal_return_stack.size() != state.return_stack.size())
+    if (state.formal_return_stack.size() != state.return_stack.size())
       return {};
-    for (Id i = 0; i < state.return_stack.size(); ++i) {
-      if (state.formal_return_stack[i])
+    for (Id i = 0; i < state.return_stack.size(); ++i)
+      if (!place(required.formal_return_stack[i], state.return_stack[i]))
         return {};
-      required.formal_return_stack[i] = official_address_to_opcode(state.return_stack[i], model);
-    }
     if (state.address == limit) {
-      if (state.return_stack.empty())
+      // A bare exit may use the same return as a framed one, but only
+      // with the same proved empty-stack continuation in both graphs.
+      if (state.formal_opcode || (state.return_stack.empty() && !before->empty_return_target))
         return {};
       required.item_index = img.index(0);
       required.address = 0;
-      required.formal_opcode =
-          formal_address_successor_opcode(official_address_to_opcode(limit - 1, model));
+      required.formal_opcode = wrap;
       crossed = true;
-    } else
-      required.formal_opcode = official_address_to_opcode(state.address, model);
+    } else if (!place(required.formal_opcode, state.address))
+      return {};
     const auto it =
         std::find(after->execution_states.begin(), after->execution_states.end(), required);
     if (it == after->execution_states.end())
@@ -3673,15 +4691,9 @@ close_wrapping_return(const LayoutSearchArtifact& root,
            has_noncanonical_post_layout_counter(before->execution_states[s],
                                                 control.address_space_model)))
         return {};
-      // In an overlength image an indirect edge is a logical address.
-      // Physical placement adds the canonical counter. Only lift that exact
-      // address, never silently turn a side-space alias into a normal entry.
-      if (e.kind == Edge::IndirectTarget) {
-        const int to = before->execution_states[e.target_state].address;
-        if (to < 0 || to >= limit || e.indirect_formal_opcode)
-          return {};
-        e.indirect_formal_opcode = official_address_to_opcode(to, model);
-      }
+      if (e.kind == Edge::IndirectTarget &&
+          !place(e.indirect_formal_opcode, before->execution_states[e.target_state].address))
+        return {};
       e.target_state = map[e.target_state];
       if (std::find(edges.begin(), edges.end(), e) == edges.end())
         return {};
@@ -3700,9 +4712,15 @@ std::optional<UnitSelectorEntryProof> prove_unit_selector_entry(const CompileRes
     return {};
   const Image img(delivered.items);
   const int store = img.address[store_item];
+  // A rounded phase is identified by its operands. The annotations of
+  // the pass that produced an earlier layout are not a certificate.
+  const auto* signed_word = plain_store(img.op(store - 2))
+      ? unique_word(delivered.preloads, img.op(store - 2) & 15) : nullptr;
+  const bool rounded = signed_word && decode_addressed_decade(signed_word->value).has_value();
   if (!img.valid || store <= 0 || store >= img.size() || img.index(store) != store_item ||
-      !plain_store(img.op(store)) || !tagged(img.at(store), "late-decimal-selector-store") ||
-      !tagged(img.at(store), "selector-sunk-literal-coalesced") ||
+      !plain_store(img.op(store)) ||
+      (!rounded && (!tagged(img.at(store), "late-decimal-selector-store") ||
+                    !tagged(img.at(store), "selector-sunk-literal-coalesced"))) ||
       !private_scratch(img, store >= 2 && tagged(img.at(store - 2), "phase-sign-orbit")) ||
       delivered.steps.size() != img.command.size())
     return {};
@@ -3727,10 +4745,15 @@ std::optional<UnitSelectorEntryProof> prove_unit_selector_entry(const CompileRes
   if (!lift)
     return {};
   Bank bank;
-  const bool phased = store >= 2 && tagged(img.at(store - 2), "phase-sign-orbit");
+  const bool phased = rounded || (store >= 2 && tagged(img.at(store - 2), "phase-sign-orbit"));
   const auto project = [&]() -> std::optional<UnitSelectorEntryProof> {
     if (phased && !options.ordinary_decimal_keyboard_input)
       return {};
+    if (rounded) {
+      if (!options.ordinary_decimal_keyboard_input)
+        return {};
+      return checked_tail_entry(img, delivered, *graph, *f, *lift, store, selector);
+    }
     if (phased)
       return orbit_entry(img, delivered, *graph, *f, *lift, store, selector);
     const auto policy = options.ordinary_decimal_keyboard_input

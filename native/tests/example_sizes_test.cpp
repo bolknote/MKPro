@@ -260,9 +260,9 @@ void example_sizes_match_typescript_baselines() {
       {"podvodnaya-lodka-lazarev", {.cells = 246}},
       // The documented keyboard protocol admits ordinary decimal numbers,
       // without bounds on sign, magnitude or integrality. These options
-      // reproduce the size with both openings, not a stock/expanded hardware
-      // fit. Both opening installations are exercised on ROM below.
-      {"tic-tac-toe-4x4", {.cells = 109, .analysis_budget = 112,
+      // measure the physical stock budget with both opening installations
+      // exercised on ROM below.
+      {"tic-tac-toe-4x4", {.cells = 105, .analysis_budget = 105,
                          .ordinary_decimal_input = true, .output = OutputFormat::Json}},
   };
 
@@ -579,10 +579,19 @@ void example_sizes_match_typescript_baselines() {
     if (name == "tic-tac-toe-4x4") {
       const SizeHelperSummaryReport* packed_score =
           find_size_helper(result, "packed_score accumulator helper");
-      require(packed_score != nullptr && packed_score->body_cells == 8 &&
+      // The straight-line leaf still executes eight commands. The last
+      // one is the shared return at 00, not an eighth private cell.
+      require(result.steps.size() == 105U && has_optimization(result, "rounded-phase-tail") &&
+                  result.steps.front().opcode == 0x52 &&
+                  result.steps[98].opcode == 0x15 && result.steps[99].opcode == 0x13 &&
+                  result.steps[100].opcode == 0x35 &&
+                  (result.steps[101].opcode & 0xf0) == 0x60 &&
+                  result.steps[102].opcode == 0x11 && result.steps[103].opcode == 0x22 &&
+                  result.steps[104].opcode == 0x10,
+              "the accumulator must reach the shared return by physical wrap");
+      require(packed_score != nullptr && packed_score->body_cells == 7 &&
                   !packed_score->details.contains("valueAwareMixedStateTempCarrierNames"),
-              "tic-tac-toe packed_score attribution must stop at its straight-line return "
-              "instead of absorbing caller loop state");
+              "packed_score must not charge the shared return twice or absorb caller loop state");
       const SizeHelperSummaryReport* mark_lines =
           find_size_helper(result, "mark_lines_and_check");
       require(mark_lines != nullptr, "tic-tac-toe should retain its line-update helper");

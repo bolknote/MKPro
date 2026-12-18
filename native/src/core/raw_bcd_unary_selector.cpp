@@ -1,6 +1,7 @@
 #include "mkpro/core/raw_bcd_unary_selector.hpp"
 
 #include "mkpro/core/indirect_addressing.hpp"
+#include "mkpro/core/raw_bcd_word.hpp"
 
 #include <array>
 #include <cctype>
@@ -18,6 +19,7 @@ struct StructuralHexExponentSeed {
   int digit = 0;
   int exponent = 0;
   std::string canonical;
+  bool spaced_f = false;
 };
 
 struct DegRawFact {
@@ -57,6 +59,21 @@ constexpr std::array<std::array<DegRawFact, 4>, 3> kDegSinFacts{{
       {"5.235988E-5", 98}, {"5.235988E-6", 59}}},
 }};
 
+// Indexed by H=A..D and order -1,-2. The selector reads the aligned
+// mantissa; for example the units nibble of an order -4 result is lost.
+constexpr std::array<std::array<DegRawFact, 2>, 4> kSpacedSin{{
+    {{{"2.6179929E-4", 92}, {"2.617993E-5", 99}}},
+    {{{"2.0071272E-3", 72}, {"2.0071286E-4", 28}}},
+    {{{"3.7524491E-3", 91}, {"3.7524578E-4", 57}}},
+    {{{"5.4977597E-3", 97}, {"5.4977869E-4", 86}}},
+}};
+constexpr std::array<std::array<DegRawFact, 2>, 4> kSpacedTg{{
+    {{{"2.617993E-4", 93}, {"2.617993E-5", 99}}},
+    {{{"2.0071312E-3", 12}, {"2.0071286E-4", 28}}},
+    {{{"3.7524754E-3", 54}, {"3.752458E-4", 58}}},
+    {{{"5.4978425E-3", 25}, {"5.4977875E-4", 87}}},
+}};
+
 std::string trim_ascii(std::string value) {
   while (!value.empty() && std::isspace(static_cast<unsigned char>(value.front())) != 0)
     value.erase(value.begin());
@@ -75,6 +92,9 @@ void replace_all(std::string& value, std::string_view from, std::string_view to)
 
 std::optional<StructuralHexExponentSeed> parse_structural_hex_exponent_seed(
     std::string_view raw_seed) {
+  if (const auto word = decode_raw_power10_seed(raw_seed); word && word->spaced_f)
+    return StructuralHexExponentSeed{word->negative, word->digit, word->exponent,
+                                     word->canonical_word, true};
   std::string text = trim_ascii(std::string(raw_seed));
   for (char& ch : text) {
     if (ch >= 'a' && ch <= 'z')
@@ -155,11 +175,13 @@ evaluate_raw_bcd_unary_indirect_selector(mk61_trig::AngleMode mode,
       exponent_index >= kDegTgFacts.at(digit_index).size()) {
     return std::nullopt;
   }
-  if (operation == mk61_trig::Function::Sin && digit_index == 0)
+  const bool sine = operation == mk61_trig::Function::Sin;
+  if (!seed->spaced_f && sine && digit_index == 0)
     return std::nullopt;
-  const DegRawFact& fact = operation == mk61_trig::Function::Sin
-      ? kDegSinFacts.at(digit_index - 1).at(exponent_index)
-      : kDegTgFacts.at(digit_index).at(exponent_index);
+  const DegRawFact& fact = seed->spaced_f
+      ? (sine ? kSpacedSin : kSpacedTg).at(digit_index).at(exponent_index)
+      : (sine ? kDegSinFacts.at(digit_index - 1).at(exponent_index)
+              : kDegTgFacts.at(digit_index).at(exponent_index));
 
   // The table proves the raw unary-to-formal-target identity. Delegate only
   // the formal-address-space mapping to the ordinary indirect evaluator.

@@ -33,6 +33,80 @@ std::optional<RawSingleHexWord> decode_raw_single_hex_word(std::string_view word
       digit, exponent, negative};
 }
 
+std::optional<RawPower10Seed> decode_raw_power10_seed(std::string_view spelling) {
+  if (const auto raw = decode_raw_single_hex_word(spelling))
+    return RawPower10Seed{raw->canonical_word, raw->digit, raw->exponent, raw->negative, false};
+
+  // Only accept the exact, keyboard-constructible family covered by the
+  // product and selector probes. Never strip F or parse it as a decimal.
+  const bool negative = spelling.starts_with('-');
+  const auto body = spelling.substr(negative ? 1U : 0U);
+  if (body.size() != 7U || body[0] < 'A' || body[0] > 'D' ||
+      body.substr(1, 5) != ".0FE-" || (body[6] != '1' && body[6] != '2'))
+    return std::nullopt;
+  return RawPower10Seed{std::string(spelling), 10 + body[0] - 'A', '0' - body[6], negative, true};
+}
+
+std::optional<AddressedDecade> decode_addressed_decade(std::string_view word) {
+  const bool negative = word.starts_with('-');
+  if (negative)
+    word.remove_prefix(1);
+  if (word.size() != 12 || word.front() < 'A' || word.front() > 'D' ||
+      word.substr(1, 6) != ".F0000" || word[7] < '0' || word[7] > '9' ||
+      (word[8] != '0' && word[8] != '9') || word.substr(9) != "E-2")
+    return {};
+  return AddressedDecade{word.front() - 'A' + 10, 10 * (word[7] - '0') + (word[8] - '0'),
+                          negative};
+}
+
+std::optional<std::string> addressed_decade_tangent(std::string_view word) {
+  const auto decoded = decode_addressed_decade(word);
+  if (!decoded)
+    return {};
+  // Complete DEG ROM observations, indexed by H and then by the
+  // constructible suffixes 00,09,10,19,...,90,99. Keep all digits:
+  // sign extension / order alignment is done by the normal decoder.
+  static constexpr const char* image[4][20] = {
+      {"2.6179938E-4", "2.6179954E-4", "2.6179956E-4", "2.6179971E-4",
+       "2.6179973E-4", "2.6179989E-4", "2.617999E-4", "2.6180006E-4",
+       "2.6180008E-4", "2.6180024E-4", "2.6180025E-4", "2.6180041E-4",
+       "2.6180043E-4", "2.6180058E-4", "2.618006E-4", "2.6180076E-4",
+       "2.6180078E-4", "2.6180093E-4", "2.6180095E-4", "2.6180111E-4"},
+      {"4.3633232E-4", "4.3633248E-4", "4.3633249E-4", "4.3633267E-4",
+       "4.3633267E-4", "4.3633284E-4", "4.3633286E-4", "4.3633301E-4",
+       "4.3633303E-4", "4.3633318E-4", "4.363332E-4", "4.3633335E-4",
+       "4.3633337E-4", "4.3633354E-4", "4.3633356E-4", "4.3633369E-4",
+       "4.3633373E-4", "4.3633388E-4", "4.363339E-4", "4.3633406E-4"},
+      {"6.1086533E-4", "6.1086548E-4", "6.1086548E-4", "6.1086563E-4",
+       "6.1086567E-4", "6.1086582E-4", "6.1086582E-4", "6.1086601E-4",
+       "6.1086601E-4", "6.1086616E-4", "6.1086619E-4", "6.1086634E-4",
+       "6.1086638E-4", "6.1086653E-4", "6.1086653E-4", "6.1086672E-4",
+       "6.1086672E-4", "6.1086686E-4", "6.108669E-4", "6.1086705E-4"},
+      {"7.8539831E-4", "7.8539843E-4", "7.8539849E-4", "7.8539862E-4",
+       "7.8539868E-4", "7.853988E-4", "7.853988E-4", "7.8539899E-4",
+       "7.8539899E-4", "7.8539917E-4", "7.8539917E-4", "7.8539936E-4",
+       "7.8539936E-4", "7.8539948E-4", "7.8539954E-4", "7.8539967E-4",
+       "7.8539973E-4", "7.8539985E-4", "7.8539985E-4", "7.8540004E-4"},
+  };
+  const int pair = 2 * (decoded->address / 10) + (decoded->address % 10 == 9 ? 1 : 0);
+  return std::string(decoded->negative ? "-" : "") + image[decoded->digit - 10][pair];
+}
+
+bool preserves_rounded_decade_update(std::string_view word, int width,
+                                     long long lower, long long upper) {
+  const auto seed = decode_addressed_decade(word);
+  if (!seed || (width != 2 && width != 4) || lower > upper || lower < 10000 || upper >= 100000)
+    return false;
+  // Within order 4 the accumulator is an integral number of millesimals.
+  // Aligning the product, adding/subtracting and rounding the discarded
+  // digits commutes with translation by any whole number of these units
+  // provided the updated word stays in the same band. For subtraction
+  // of the signed product, ROM first disagrees at exponent 4, suffix
+  // 49 for a negative factor or 59 for a positive one. Disagreements
+  // at 3.2 and 3.6 lie beyond these cutoffs. Width 2 has none.
+  return width == 2 || seed->address < (seed->negative ? 49 : 59);
+}
+
 std::optional<RawRightDecimalScale> evaluate_raw_right_decimal_scale(
     std::string_view right_word) {
   const auto word = decode_raw_single_hex_word(right_word);
@@ -42,7 +116,7 @@ std::optional<RawRightDecimalScale> evaluate_raw_right_decimal_scale(
 
 std::optional<RawPower10Product> evaluate_raw_right_power10_product(
     int left_exponent, std::string_view right_word) {
-  const auto word = decode_raw_single_hex_word(right_word);
+  const auto word = decode_raw_power10_seed(right_word);
   if (!word || left_exponent < -8 || left_exponent > 8)
     return std::nullopt;
   return RawPower10Product{

@@ -26,6 +26,11 @@ fold_retained_payload_return(const CompileResult& delivered,
                              const CompileOptions& options,
                              const RetainedPayloadPreview& request);
 
+// Exchange a stable selector and a phase projection to close a shared
+// continuation at the physical program boundary. Requires a final reproof.
+std::optional<LayoutSearchArtifact>
+fold_rounded_phase_tail(const CompileResult& delivered, const CompileOptions& options);
+
 // Keep the signed return edge; specialize only its private terminal arm.
 // The caller must certify the emitted installer against the original one.
 std::optional<LayoutSearchArtifact>

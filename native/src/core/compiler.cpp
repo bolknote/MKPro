@@ -109,17 +109,22 @@ struct OptimizerLayoutContinuation {
   // Exact owner of the completed artifact, separate from nonwinning roots.
   // Resuming may change exploration policy, never guess lowering or a model.
   std::optional<CompileOptions> completed_options;
+  // The last physical fallthrough need not exist in another memory
+  // model. Retain the fully priced predecessor, without its frontier.
+  std::shared_ptr<const CompileResult> before_boundary_fold;
 };
 
 namespace {
 
-void remember_completed_optimizer_context(CompileResult& result,
-                                           const CompileOptions& options) {
+void remember_completed_optimizer_context(
+    CompileResult& result, const CompileOptions& options,
+    std::shared_ptr<const CompileResult> before_boundary_fold = {}) {
   if (!result.implemented || result.items.empty()) return;
   auto continuation = std::make_shared<OptimizerLayoutContinuation>();
   if (result.layout_search_continuation)
     continuation->checkpoints = result.layout_search_continuation->checkpoints;
   continuation->completed_options = options;
+  continuation->before_boundary_fold = std::move(before_boundary_fold);
   result.layout_search_continuation = std::move(continuation);
 }
 
@@ -75745,8 +75750,17 @@ materialize_proved_layout_result(const std::string& source,
             return std::nullopt;
           int code = old[i].opcode;
           if (!old[i].address_target) {
-            if ((code >= 0x70 && code <= 0xef) || low_loop_register_for_opcode(code))
+            if (code >= 0x70 && code <= 0xef)
               return std::nullopt;
+            if (const auto counter = low_loop_register_for_opcode(code)) {
+              // The branch and operand must be identical and its implicit
+              // read/write must commute with the home permutation.
+              const auto home = core::register_name_for_index(*counter, candidate.feature_profile);
+              auto moved = home;
+              transpose(moved);
+              if (home != moved || i + 1 >= old.size() || !old[i + 1].address_target)
+                return std::nullopt;
+            }
             const int family = code & 0xf0;
             if (family == 0x40 || family == 0x60) {
               if ((code & 15) == 15 && !feature_profile_has_rf_register(candidate.feature_profile))
@@ -82870,6 +82884,11 @@ std::optional<CompileOptions> completed_optimizer_options_for_testing(
       ? result.layout_search_continuation->completed_options : std::nullopt;
 }
 
+const CompileResult* before_boundary_fold_for_testing(const CompileResult& result) {
+  return result.layout_search_continuation
+      ? result.layout_search_continuation->before_boundary_fold.get() : nullptr;
+}
+
 CompileResult close_final_contextual_layouts_for_testing(
     const std::string& source, CompileResult result,
     const CompileOptions& lowering_options, const CompileOptions& comparison_options) {
@@ -83007,6 +83026,8 @@ CompileResult compile_source(std::string source, const CompileOptions& requested
           FeatureProfile::Standard) {
         const auto stock = compile_source(source, stock_options);
         std::string reason;
+        std::string predecessor_reason;
+        const CompileResult* predecessor = nullptr;
         std::optional<CompileResult> delivered;
         if (!stock.implemented) {
           reason = "stock decimal optimization did not complete";
@@ -83016,9 +83037,17 @@ CompileResult compile_source(std::string source, const CompileOptions& requested
         } else {
           const auto& owner = *stock.layout_search_continuation->completed_options;
           if (effective_optimizer_feature_profile(owner) == FeatureProfile::Standard &&
-              owner.ordinary_decimal_keyboard_input)
+              owner.ordinary_decimal_keyboard_input) {
             delivered = transport_completed_optimizer_root(source, stock, owner, options, &reason);
-          else
+            // A smaller root that relies on PC wrap cannot dominate its
+            // predecessor across models. Transfer the latter from scratch;
+            // never substitute a new boundary into an existing CFG proof.
+            if (!delivered && stock.layout_search_continuation->before_boundary_fold) {
+              predecessor = stock.layout_search_continuation->before_boundary_fold.get();
+              delivered = transport_completed_optimizer_root(
+                  source, *predecessor, owner, options, &predecessor_reason);
+            }
+          } else
             reason = "stock decimal root has a different owning model or input contract";
         }
         const auto incumbent_cells = static_cast<int>(result.steps.size());
@@ -83030,14 +83059,20 @@ CompileResult compile_source(std::string source, const CompileOptions& requested
             .reason = use_stock ? "lost by final size/runtime cost"
                                 : "retained the independently completed target root"});
         decimal_profile_roots.push_back({.site = site, .variant = "transported-stock-decimal-root",
-            .steps = static_cast<int>(stock.steps.size()), .selected = use_stock,
-            .reason = use_stock ? "selected after complete cross-model proof"
+            .steps = static_cast<int>(stock.steps.size()), .selected = use_stock && !predecessor,
+            .reason = predecessor ? std::move(reason)
+                : use_stock ? "selected after complete cross-model proof"
                 : delivered ? "lost by final size/runtime cost" : std::move(reason)});
+        if (predecessor)
+          decimal_profile_roots.push_back({.site = site, .variant = "stock-before-boundary-fold",
+              .steps = static_cast<int>(predecessor->steps.size()), .selected = use_stock,
+              .reason = use_stock ? "selected after independent cross-model proof"
+                  : delivered ? "lost by final size/runtime cost" : std::move(predecessor_reason)});
         if (use_stock)
           result.optimizations.push_back({site,
               "Compared the target decimal result (" + std::to_string(incumbent_cells) +
               " cells) with the independently completed stock decimal result (" +
-              std::to_string(stock.steps.size()) +
+              std::to_string(predecessor ? predecessor->steps.size() : stock.steps.size()) +
               " cells). Selected the proved transfer after regenerating the target listing and setup."});
       }
     }
@@ -83152,6 +83187,38 @@ CompileResult compile_source(std::string source, const CompileOptions& requested
     core::emit::lowering::compact_delivered_setup(result, options);
     result.runtime_cost = runtime_cost_for_result(result);
     refresh_rejection_dependent_reports(result, options);
+    // Close the boundary only after all other layout choices have been
+    // priced. The transformation is independent of how this root arose.
+    if (result.implemented && !options.disable_candidate_search) {
+      if (auto tail = core::fold_rounded_phase_tail(result, completed_options)) {
+        const auto& proof = tail->optimizations.back();
+        SelectedAbsoluteDarkLayout compact{.items = std::move(tail->items),
+            .preloads = std::move(tail->preloads),
+            .optimizations = {{proof.name, proof.detail}}};
+        auto packed = materialize_proved_layout_result(source, result, completed_options, compact);
+        // Do not grow an already fitting pair of programs to move costs
+        // from the main listing to the installer. Permit the trade when
+        // it actually brings a previously oversized program into RAM.
+        const auto capacity = static_cast<std::size_t>(
+            feature_profile_program_step_limit(options.feature_profile));
+        if (packed && packed->implemented && packed->setup_program &&
+            packed->setup_program->steps.size() <= capacity &&
+            ((result.steps.size() > capacity && packed->steps.size() <= capacity) ||
+             (result.setup_program &&
+              packed->setup_program->steps.size() <= result.setup_program->steps.size())) &&
+            candidate_beats_best(*packed, result, options) &&
+            !optimizer_static_gate_rejection_reason(completed_options, *packed)) {
+          result.layout_search_continuation.reset();
+          packed->layout_search_continuation.reset();
+          remember_completed_optimizer_context(
+              *packed, completed_options, std::make_shared<const CompileResult>(std::move(result)));
+          result = std::move(*packed);
+          core::emit::lowering::compact_delivered_setup(result, options);
+          result.runtime_cost = runtime_cost_for_result(result);
+          refresh_rejection_dependent_reports(result, options);
+        }
+      }
+    }
     write_completed_compile_result_cache(source, options, result);
     return result;
   }

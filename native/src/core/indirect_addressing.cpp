@@ -157,15 +157,23 @@ bool contains_hex_alpha(std::string_view value) {
 
 std::optional<SelectorProjection> transform_selector_value(
     std::string_view value, IndirectSelectorMutation mutation) {
-  // A raw single-hex mantissa is not an ordinary decimal scientific literal.
+  if (decode_addressed_decade(value)) {
+    if (mutation != IndirectSelectorMutation::Stable)
+      return std::nullopt;
+    const auto body = value.substr(value.starts_with('-') ? 1U : 0U);
+    return SelectorProjection{lower_ascii(std::string(body.substr(0, 1)) +
+                                          std::string(body.substr(2, 7))),
+                              std::string(value), true};
+  }
+  // A raw power seed is not an ordinary decimal scientific literal.
   // For stable selectors, orders -1..-3 retain all eight mantissa nibbles,
   // including the sign and order, and address their low pair (00). Order -4
   // shifts/sign-fills the word; do not claim preservation for that family.
-  if (const auto word = decode_raw_single_hex_word(value)) {
+  if (const auto word = decode_raw_power10_seed(value)) {
     if (mutation != IndirectSelectorMutation::Stable || word->exponent < -3)
       return std::nullopt;
     const auto digit = static_cast<char>('a' + word->digit - 10);
-    return SelectorProjection{std::string(1, digit) + "0000000",
+    return SelectorProjection{std::string(1, digit) + (word->spaced_f ? "0f00000" : "0000000"),
                               trim_ascii(std::string(value)), true};
   }
   const bool explicit_hex = lower_ascii(trim_ascii(std::string(value))).starts_with("0x");
@@ -290,7 +298,9 @@ int flow_target_from_transformed(std::string_view transformed) {
 int formal_opcode_for_flow_target(std::string_view transformed, int flow_target,
                                   AddressSpaceModel model) {
   const std::string normalized = lower_ascii(trim_ascii(std::string(transformed)));
-  if (contains_hex_alpha(normalized) && integral_tail(normalized))
+  // Only the two consumed nibbles select a raw opcode. Higher nibbles
+  // may carry data; their spelling cannot turn a decimal pair into hex.
+  if (const auto tail = integral_tail(normalized); tail && tail->hex)
     return flow_target;
   return official_address_to_opcode(flow_target, model);
 }
@@ -469,8 +479,11 @@ bool indirect_writeback_preserves_literal_word(
     return false;
   // The selector model retains all eight raw nibbles, sign and order in
   // this no-shift family. Compare complete decoded words, never numbers.
-  if (const auto raw = decode_raw_single_hex_word(original_value)) {
-    const auto after = evaluation.result_value ? decode_raw_single_hex_word(*evaluation.result_value) : std::nullopt;
+  if (decode_addressed_decade(original_value))
+    return evaluation.mutation == IndirectSelectorMutation::Stable &&
+           evaluation.result_value && *evaluation.result_value == original_value;
+  if (const auto raw = decode_raw_power10_seed(original_value)) {
+    const auto after = evaluation.result_value ? decode_raw_power10_seed(*evaluation.result_value) : std::nullopt;
     return raw->exponent >= -3 && after && raw->canonical_word == after->canonical_word;
   }
   const std::string spelling = lower_ascii(trim_ascii(std::string(original_value)));

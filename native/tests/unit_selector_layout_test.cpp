@@ -2,6 +2,7 @@
 #include "mkpro/core/emit/lowering/proc_raw_setup.hpp"
 #include "mkpro/core/opcodes.hpp"
 #include "mkpro/core/unit_selector_layout.hpp"
+#include "mkpro/core/emit/machine_emitter.hpp"
 #include "mkpro/emulator/mk61.hpp"
 #include "test_support.hpp"
 #include <algorithm>
@@ -735,6 +736,77 @@ void contextual_continuations() {
   require(!fold_contextual_continuations(live, cfg), "hidden stack restoration is observable");
 }
 
+void mixed_counter_wrap() {
+  using namespace mkpro;
+  using namespace mkpro::core;
+  LayoutSearchArtifact src;
+  auto& v = src.items;
+  const auto op = [](int c) { return MachineItem::op(c, opcode_by_code(c).name); };
+  v.assign(106, op(0x54));
+  v[0] = op(0x52);
+  // A nested call at EB saves F3, not the canonical spelling of PC 41.
+  v[1] = op(0x53);
+  v[2] = MachineItem::address(39);
+  v[2].formal_opcode = 0xeb;
+  v[39] = op(0x53);
+  v[40] = MachineItem::address(20);
+  v[20] = op(0x61);
+  v[21] = op(1);
+  v[22] = op(0x10);
+  v[23] = op(0x41);
+  v[24] = op(0x52);
+  v[47] = op(0x61);
+  // Visit the last block as a callee and on a bare path. Both transitions
+  // from A4 have to fetch the same return at the physical alias A5.
+  v[3] = op(0x53);
+  v[4] = MachineItem::address(103);
+  v[5] = op(0x57);
+  v[6] = MachineItem::address(103);
+  v[7] = op(0x50);
+  v[7].stop_disposition = StopDisposition::Terminal;
+  v[103] = op(0x62);
+  v[104] = op(0x10);
+  v[105] = op(0x52);
+  PostLayoutControlFlowOptions control;
+  control.empty_return_target = 1;
+  const auto folded = close_wrapping_return(src, control);
+  require(folded && folded->items.size() == 105U, "preserve a side-space call across a cyclic return");
+  const auto flow = build_post_layout_control_flow(folded->items, control);
+  bool dark = false, bare = false, framed = false;
+  for (const auto& state : flow.execution_states) {
+    if (state.address == 20 && !state.formal_return_stack.empty())
+      dark |= state.formal_return_stack.back() == 0xf3;
+    if (state.formal_opcode != 0xa5 || state.address != 0)
+      continue;
+    bare |= state.return_stack.empty();
+    framed |= state.return_stack.size() == 1U && state.return_stack.back() == 5;
+  }
+  require(flow.proved && dark && bare && framed, "lost a counter or a live return context");
+  const auto image = resolve_machine_items(folded->items, CompileOptions{});
+  std::vector<int> bytes;
+  for (const auto& step : image.steps)
+    bytes.push_back(step.opcode);
+  emulator::MK61 calc;
+  require(image.diagnostics.empty() && bytes.size() == 105U && bytes[2] == 0xeb &&
+              calc.load_program(bytes).diagnostics.empty(), "load physical wrap on stock ROM");
+  for (int initial : {-8, 5}) {
+    calc.set_register("1", std::to_string(initial));
+    calc.set_register("2", "7");
+    calc.press_sequence({"В/О", "С/П"});
+    const auto stopped = calc.run_until_stable(3000, 8);
+    require(stopped.stopped && calc.program_counter() == "08" &&
+                calc.display_text() == (initial < 0 ? "1," : "13,") &&
+                calc.read_register("1") == (initial < 0 ? "-6," : "6,"),
+            "an empty return restarts exactly once; a framed return resumes the caller");
+  }
+  auto named = src;
+  named.items[6] = MachineItem::address(105);
+  require(!close_wrapping_return(named, control), "do not erase an independently addressed return");
+  auto different = control;
+  different.empty_return_target.reset();
+  require(!close_wrapping_return(src, different), "a bare return requires its exact continuation");
+}
+
 void retained_terminal_observation() {
   const std::string source = R"(program Record {
   state {
@@ -936,6 +1008,7 @@ void signed_terminal_continuation() {
 }
 
 void exercise() {
+  mixed_counter_wrap();
   retained_terminal_observation();
   exact_integral_setup_literals();
   signed_terminal_continuation();

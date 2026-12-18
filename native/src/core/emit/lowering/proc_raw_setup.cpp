@@ -2916,6 +2916,60 @@ SetupProgramReport build_setup(const std::map<std::string, const V2Board*>& boar
     // Both validators have captured all stack inputs before the first
     // non-stack initializer. A standalone splice has no such guarantee.
     // Keep the address-only recipe below restricted to a folded validator.
+    if (!from_stack && !preload.setup_expression) {
+      if (const auto word = decode_addressed_decade(preload.value)) {
+        // K OR supplies seven nibbles after the implicit leading 8.
+        // A final 9 needs one borrow from the aligned mantissa. R0 must
+        // be uninitialized and proved dead at every main-program entry.
+        const bool borrow = word->address % 10 == 9;
+        if (borrow && (preload.register_name == "0" ||
+                       std::any_of(preloads.begin(), preloads.end(),
+                                   [](const auto& w){ return w.register_name == "0"; })))
+          throw std::invalid_argument("addressed decade needs an unused setup counter");
+        const int right = 100 + 10 * (word->digit & 7) + 7;
+        setup.emit_number(std::to_string(18800000 + (word->address + (borrow ? 1 : 0)) / 10));
+        setup.emit_op(0x0e, "В↑", "raw high bits", std::nullopt, true);
+        setup.emit_number(std::to_string(right));
+        setup.emit_op(0x38, "К ∨", "raw addressed mantissa", std::nullopt, true);
+        setup.emit_op(0x35, "К {x}", "isolate raw mantissa", std::nullopt, true);
+        // After K{x}, VP can resume the preceding digit entry. Commit
+        // the mantissa first, restoring the sign for a positive value.
+        setup.emit_op(0x0b, "/-/", "commit raw mantissa", std::nullopt, true);
+        if (!word->negative)
+          setup.emit_op(0x0b, "/-/", "restore positive mantissa", std::nullopt, true);
+        setup.emit_op(0x0c, "ВП", "shift raw mantissa", std::nullopt, true);
+        setup.emit_op(1, "1", "one decade", std::nullopt, true);
+        setup.emit_op(0x0b, "/-/", "negative exponent", std::nullopt, true);
+        if (borrow) {
+          emit_setup_store(setup, "0", "align mantissa for predecrement");
+          // Both exits coincide. Unlike indirect recall, FL0 does not
+          // observe an unrelated register selected by the raw mantissa.
+          const auto after = setup.fresh_label("setup_borrow_done");
+          setup.emit_jump(0x5d, "F L0", after, "borrow one mantissa unit");
+          setup.emit_label(after, {.hidden = true});
+          emit_setup_recall(setup, "0", "addressed mantissa");
+        }
+        emit_setup_store(setup, preload.register_name, setup_display_literal_comment(preload));
+        consumed.insert(index);
+        continue;
+      }
+      if (const auto seed = decode_raw_power10_seed(preload.value); seed && seed->spaced_f) {
+        // OR skips the leading digit. Pair 8 with H & 7, and 8 with 7
+        // two places later. Extracting the fraction sets the order, so
+        // there is no decimal conversion or exponent re-entry.
+        const int base = seed->exponent == -1 ? 1000 : 10000;
+        setup.emit_number(std::to_string(base + 808));
+        setup.emit_op(0x0e, "В↑", "raw high bits", std::nullopt, true);
+        setup.emit_number(std::to_string(base + 100 * (seed->digit & 7) + 7));
+        setup.emit_op(0x38, "К ∨", "raw spaced mantissa", std::nullopt, true);
+        setup.emit_op(0x35, "К {x}", "isolate raw mantissa", std::nullopt, true);
+        if (seed->negative)
+          setup.emit_op(0x0b, "/-/", "negative raw mantissa", std::nullopt, true);
+        emit_setup_store(setup, preload.register_name, setup_display_literal_comment(preload));
+        consumed.insert(index);
+        continue;
+      }
+    }
     if (has_input_contracts && !from_stack && !preload.setup_expression) {
       if (const auto word = decode_raw_single_hex_word(preload.value);
           word && word->canonical_word == preload.value && word->exponent <= -2) {

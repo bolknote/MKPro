@@ -36,6 +36,7 @@
 
 namespace mkpro {
 std::optional<CompileOptions> completed_optimizer_options_for_testing(const CompileResult& result);
+const CompileResult* before_boundary_fold_for_testing(const CompileResult& result);
 bool refresh_proved_layout_annotations_for_testing(CompileResult& result,const CompileOptions& options);
 }
 
@@ -804,7 +805,8 @@ void achieved_game_size() {
   const auto result=compile_source(source,options);
   require(result.implemented && result.diagnostics.empty(),"actual game must compile without diagnostics");
   require(result.setup_program.has_value(),"the playable artifact must include its opening installer");
-  require(result.setup_program->steps.size() <= 87U, "both eight-digit preloads and the mode guard must fit compactly");
+  require(result.setup_program->steps.size() <= 101U,
+          "the addressed coefficient, both eight-digit preloads and the mode guard must fit");
   std::cout<<"4x4 stock ordinary-decimal: "<<result.steps.size()<<" main, "
            <<result.setup_program->steps.size()<<" setup cells\n";
   if(const auto* dump=std::getenv("MKPRO_NATIVE_CALLBACK_ARTIFACT_DUMP")){
@@ -819,7 +821,10 @@ void achieved_game_size() {
     }
     out<<"]}";
   }
-  require(result.steps.size()<=109U,"stock main size regressed beyond 109 cells");
+  require(result.steps.size()<=105U,"stock main must fit physical program memory");
+  require(std::any_of(result.optimizations.begin(), result.optimizations.end(),
+                      [](const auto& opt){ return opt.name == "rounded-phase-tail"; }),
+          "the compiler must select the checked boundary exchange");
   tests::require_4x4_openings_on_rom(result);
   const auto owner=completed_optimizer_options_for_testing(result);
   require(owner.has_value() && owner->ordinary_decimal_keyboard_input,
@@ -861,6 +866,32 @@ void achieved_game_size() {
     if (proof->phase_flip) {
       require(!proof->discarded_store && proof->phase_branches.size()==2U,
               "both return paths must be certified after eliminating the speculative store");
+      if (result.items.at(proof->phase_branches.back()).opcode == 0x57) {
+        const auto refuse = [&](CompileResult altered, const std::string& reason) {
+          altered.steps = resolve_machine_items(altered.items, *owner).steps;
+          require(!core::prove_unit_selector_entry(altered, *owner, item) &&
+                  optimizer_static_proof_gate_rejection_reason_for_testing(*owner, altered),
+                  reason);
+        };
+        auto invalid = result;
+        for (auto& word : invalid.preloads)
+          if (word.register_name == result.registers.at("best_y"))
+            word.value = "1";
+        refuse(std::move(invalid), "a borrowed suffix still needs the initial payload");
+        invalid = result;
+        for (auto& word : invalid.preloads)
+          if (word.register_name == result.registers.at("lines_4")) {
+            word.value = "9000";
+            word.setup_expression = false;
+            word.setup_expression_text.reset();
+          }
+        refuse(std::move(invalid), "a smaller bank crosses the rounded product boundary");
+        invalid = result;
+        const auto recall = *proof->empty_branch - 1;
+        invalid.items.at(recall).opcode = 0x60;
+        invalid.items.at(recall).mnemonic = opcode_by_code(0x60).name;
+        refuse(std::move(invalid), "the caller must reload the signed phase");
+      }
       if (result.items.at(proof->phase_branches.back()).opcode == 0x52) {
         const auto end = proof->phase_branches.back();
         const auto expect_rejected = [&](CompileResult altered, const std::string& reason) {
@@ -959,17 +990,102 @@ void achieved_game_size() {
   require(stock_root != expanded.candidates.end() &&
       stock_root->steps == static_cast<int>(result.steps.size()),
       "expanded decimal search must compare the completed stock decimal artifact");
+  const auto* portable = before_boundary_fold_for_testing(result);
+  require(portable && portable->steps.size() == result.steps.size() + 4 &&
+              portable->setup_program && portable->setup_program->steps.size() <= 87U &&
+              !optimizer_static_proof_gate_rejection_reason_for_testing(*owner, *portable),
+          "the boundary fold must retain the independently proved unwrapped root");
+  // Change instruction order and erase family markers without changing
+  // dataflow. Neither an optimizer log nor the original block layout
+  // may be needed to find and independently certify the alternative.
+  auto alternate = *portable;
+  alternate.optimizations.clear();
+  auto factor = alternate.items.size();
+  for (std::size_t i = 0; i < alternate.items.size(); ++i) {
+    auto& roles = alternate.items[i].roles;
+    std::erase_if(roles, [&](const std::string& role) {
+      if (role.starts_with("retunable-natural-fractional-selector:")) {
+        factor = i;
+        return true;
+      }
+      return role.starts_with("late-decimal-selector-") ||
+             role.starts_with("selector-sunk-literal-") ||
+             role == "phase-retry-branch" || role == "phase-sign-orbit";
+    });
+  }
+  require(factor > 0 && factor < alternate.items.size() &&
+              alternate.items[factor-1].kind == MachineItemKind::Op,
+          "expected two multiplier operands");
+  std::swap(alternate.items[factor-1], alternate.items[factor]);
+  const auto try_fold = [&](CompileResult& root) {
+    const auto resolved = resolve_machine_items(root.items, *owner);
+    require(resolved.diagnostics.empty(), "variant must still be a resolvable layout");
+    root.steps = resolved.steps;
+    return core::fold_rounded_phase_tail(root, *owner);
+  };
+  auto reordered = try_fold(alternate);
+  require(reordered.has_value(), "a commuted multiply without pass markers must still fold");
+  auto delivered = result;
+  delivered.items = reordered->items;
+  delivered.preloads = reordered->preloads;
+  delivered.steps = resolve_machine_items(delivered.items, *owner).steps;
+  require(delivered.steps.size() == result.steps.size() && delivered.preloads == result.preloads,
+          "the commuted expression must preserve the installer and the physical return");
+  const auto checked = [&](const CompileResult& candidate) {
+    for (std::size_t i = 0; i < candidate.items.size(); ++i)
+      if (candidate.items[i].kind == MachineItemKind::Op &&
+          core::prove_unit_selector_entry(candidate, *owner, i))
+        return true;
+    return false;
+  };
+  require(checked(delivered), "the operand-only phase certificate must be reconstructible");
+  tests::require_4x4_openings_on_rom(delivered);
+  auto unknown = alternate;
+  unknown.items[factor].opcode = 0x63; // typed input, not a proved counter
+  unknown.items[factor].mnemonic = opcode_by_code(0x63).name;
+  require(!try_fold(unknown), "an unproved multiplier cannot reuse a retuned selector");
+
+  // A different implementation of the arithmetic operation changes the
+  // tail length. The continuation is still shareable but the PC no longer
+  // wraps at its return: it must pay one explicit return instruction.
+  const auto square = std::find_if(alternate.items.begin(), alternate.items.end(),
+      [](const auto& cell) { return cell.kind == MachineItemKind::Op && cell.opcode == 0x22; });
+  require(square != alternate.items.end(), "expected a squared carry");
+  *square = MachineItem::op(0x0e, opcode_by_code(0x0e).name);
+  alternate.items.insert(square + 1, MachineItem::op(0x12, opcode_by_code(0x12).name));
+  const auto longer = try_fold(alternate);
+  require(longer.has_value(), "an explicit-return exchange must not require a fixed overflow");
+  delivered.items = longer->items;
+  delivered.preloads = longer->preloads;
+  delivered.steps = resolve_machine_items(delivered.items, *owner).steps;
+  require(delivered.steps.size() + 3 == alternate.steps.size() &&
+              delivered.steps.back().opcode == 0x52 && checked(delivered),
+          "the non-wrapping continuation must keep and prove the explicit return");
+
+  require(!stock_root->selected && !stock_root->reason.empty() &&
+              !core::transport_layout_search_artifact(
+                  {result.items, result.preloads, result.optimizations},
+                  FeatureProfile::Standard, expanded_options.feature_profile),
+          "an earlier PC wrap must not be transported as an ordinary fallthrough");
+  const auto fallback = std::find_if(expanded.candidates.begin(), expanded.candidates.end(),
+      [](const auto& candidate) {
+        return candidate.site == "ordinary-decimal-profile-search" &&
+            candidate.variant == "stock-before-boundary-fold";
+      });
+  require(fallback != expanded.candidates.end() &&
+              fallback->steps == static_cast<int>(portable->steps.size()),
+          "expanded search must independently compare the portable root");
   require(expanded.steps.size() <= 109U,
-          "expanded decimal main regressed beyond 109 cells: " + stock_root->reason);
-  require(expanded.setup_program && expanded.setup_program->steps.size() <= 90U,
-          "the extra negative unit must fit in three installer cells");
-  require(expanded.steps.size() <= result.steps.size(),
-      "expanded decimal result must not lose a portable size win: " + stock_root->reason);
-  if (stock_root->selected) {
+          "expanded decimal main regressed beyond 109 cells: " + fallback->reason);
+  require(expanded.setup_program && expanded.setup_program->steps.size() <= 87U,
+          "the unwrapped phase still needs its compact 87-cell installer");
+  require(expanded.steps.size() <= portable->steps.size(),
+      "expanded decimal result must not lose a portable size win: " + fallback->reason);
+  if (fallback->selected) {
     require(std::any_of(expanded.optimizations.begin(), expanded.optimizations.end(),
         [](const auto& report) { return report.name == "optimizer-root-memory-model-transport"; }),
         "a selected stock decimal root must carry its independent cross-model certificate");
-    require_transported_listing(result, expanded, expanded_options);
+    require_transported_listing(*portable, expanded, expanded_options);
     const auto delivered_owner = completed_optimizer_options_for_testing(expanded);
     require(delivered_owner && effective_optimizer_feature_profile(*delivered_owner) ==
                 expanded_options.feature_profile &&

@@ -22,7 +22,7 @@ struct RawBcdUnaryIndirectSelectorResult {
 };
 
 // DEG mode over a signed, single-hex-digit exponent seed (A..D for F tg,
-// B..D for F sin), exponent -1..-4, followed by
+// B..D for F sin), exponent -1..-4, or signed H.0F (H=A..D, order -1/-2), followed by
 // indirect flow through a stable R7..Re selector. Unsupported modes,
 // operations, seed shapes, and mutating selectors return nullopt.
 std::optional<RawBcdUnaryIndirectSelectorResult>
