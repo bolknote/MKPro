@@ -464,6 +464,51 @@ void transport_encoding_contract() {
   expanded = stock;
   ++expanded.address;
   require(!transported_step_matches(stock, expanded), "moved instruction");
+
+  // A logical call enters the expanded window. Its nested indirect call
+  // stops for input with both the low and high return PCs still live.
+  using namespace mkpro::core;
+  std::vector<MachineItem> code;
+  const auto emit = [&](int op) { code.push_back(MachineItem::op(op, opcode_by_code(op).name)); };
+  emit(0x53);
+  code.push_back(MachineItem::address(std::string("outer")));
+  emit(0x50);
+  code.back().stop_disposition = StopDisposition::Terminal;
+  while (code.size() < 10U) emit(0x54);
+  emit(0x50);
+  code.back().stop_disposition = StopDisposition::Resumable;
+  emit(0x52);
+  while (code.size() < 110U) emit(0x54);
+  code.push_back(MachineItem::label("outer"));
+  emit(0xa7);
+  code.back().indirect_flow_targets = std::vector<IrTarget>{10};
+  emit(0x52);
+  const auto transfer = [&](const std::vector<MachineItem>& items) {
+    return transport_layout_search_artifact(
+        {items, {{.register_name = "7", .value = "10"}}, {}},
+        FeatureProfile::Standard, FeatureProfile::Mk61SMiniExpanded);
+  };
+  const auto physical = transfer(code);
+  require(physical.has_value(), "both live return frames must transfer across the window");
+  CompileOptions target;
+  target.feature_profile = FeatureProfile::Mk61SMiniExpanded;
+  const auto image = resolve_machine_items(physical->items, target);
+  require(image.diagnostics.empty() && image.steps.size() == 112U && image.steps[1].opcode == 0xb0,
+          "logical entry at 110 must become the ordinary B0 operand");
+  PostLayoutControlFlowOptions control;
+  control.address_space_model = AddressSpaceModel::Mk61SMiniExpanded;
+  const auto graph = build_post_layout_control_flow(physical->items, control);
+  require(graph.proved && graph.external_entries.size() == 2U &&
+              graph.external_entries.back().formal_opcode == 0x11 &&
+              graph.external_entries.back().formal_return_stack ==
+                  std::vector<std::optional<int>>{0x02, 0xb1},
+          "resume must preserve both physical return addresses, including B1");
+  // A literal B0 is not the same request as the logical address 110.
+  // Both destinations are executable, but on stock this byte enters PC 05.
+  code[5] = MachineItem::op(0x52, opcode_by_code(0x52).name);
+  code[1] = MachineItem::address(5);
+  code[1].formal_opcode = 0xb0;
+  require(!transfer(code), "an explicit short-side entry may not become an ordinary high PC");
 }
 
 void temporary_selector_call_contract() {
@@ -774,7 +819,7 @@ void achieved_game_size() {
     }
     out<<"]}";
   }
-  require(result.steps.size()<=113U,"stock main size regressed beyond 113 cells");
+  require(result.steps.size()<=109U,"stock main size regressed beyond 109 cells");
   tests::require_4x4_openings_on_rom(result);
   const auto owner=completed_optimizer_options_for_testing(result);
   require(owner.has_value() && owner->ordinary_decimal_keyboard_input,
@@ -816,6 +861,28 @@ void achieved_game_size() {
     if (proof->phase_flip) {
       require(!proof->discarded_store && proof->phase_branches.size()==2U,
               "both return paths must be certified after eliminating the speculative store");
+      if (result.items.at(proof->phase_branches.back()).opcode == 0x52) {
+        const auto end = proof->phase_branches.back();
+        const auto expect_rejected = [&](CompileResult altered, const std::string& reason) {
+          const auto image = resolve_machine_items(altered.items, *owner);
+          require(image.diagnostics.empty(), "the modified program must still assemble");
+          altered.steps = image.steps;
+          require(!core::prove_unit_selector_entry(altered, *owner, item) &&
+                  optimizer_static_proof_gate_rejection_reason_for_testing(*owner, altered),
+                  reason);
+        };
+        auto invalid = result;
+        invalid.items.at(end-1).opcode = 0x60 + (invalid.items.at(end-1).opcode + 1) % 15;
+        invalid.items.at(end-1).mnemonic = opcode_by_code(invalid.items.at(end-1).opcode).name;
+        expect_rejected(std::move(invalid), "the shared exit must recall the signed carrier");
+        invalid = result;
+        const auto payload = invalid.registers.at("best_y");
+        auto init = std::find_if(invalid.preloads.begin(), invalid.preloads.end(),
+                                 [&](const auto& w){ return w.register_name == payload; });
+        require(init != invalid.preloads.end(), "the empty first scan needs its initial value");
+        init->value = "1";
+        expect_rejected(std::move(invalid), "the retained component needs the declared seed");
+      }
       const auto flip = *proof->phase_flip;
       auto changed = result;
       changed.items.at(flip-1).opcode=0x32;
@@ -886,11 +953,14 @@ void achieved_game_size() {
       expanded.feature_profile == expanded_options.feature_profile &&
       expanded.budget == expanded_options.budget && has_input_contract(expanded),
       "expanded profile must retain its delivery and decimal input contracts");
-  std::cout << "4x4 MK-61S ordinary-decimal: " << expanded.steps.size() << " cells\n";
+  std::cout << "4x4 MK-61S ordinary-decimal: " << expanded.steps.size() << " main, "
+            << (expanded.setup_program ? expanded.setup_program->steps.size() : 0U)
+            << " setup cells\n";
   require(stock_root != expanded.candidates.end() &&
       stock_root->steps == static_cast<int>(result.steps.size()),
       "expanded decimal search must compare the completed stock decimal artifact");
-  require(expanded.steps.size() <= 112U, "expanded decimal main exceeds physical memory");
+  require(expanded.steps.size() <= 109U,
+          "expanded decimal main regressed beyond 109 cells: " + stock_root->reason);
   require(expanded.setup_program && expanded.setup_program->steps.size() <= 90U,
           "the extra negative unit must fit in three installer cells");
   require(expanded.steps.size() <= result.steps.size(),
@@ -900,7 +970,13 @@ void achieved_game_size() {
         [](const auto& report) { return report.name == "optimizer-root-memory-model-transport"; }),
         "a selected stock decimal root must carry its independent cross-model certificate");
     require_transported_listing(result, expanded, expanded_options);
+    const auto delivered_owner = completed_optimizer_options_for_testing(expanded);
+    require(delivered_owner && effective_optimizer_feature_profile(*delivered_owner) ==
+                expanded_options.feature_profile &&
+                !optimizer_static_proof_gate_rejection_reason_for_testing(*delivered_owner, expanded),
+            "the final proof must belong to the delivered address space");
   }
+  tests::require_4x4_openings_on_rom(expanded);
 }
 void shared_unit_definition_and_numeric_epoch() {
   using namespace mkpro::core;

@@ -217,6 +217,20 @@ core::RawWordSynthesisRequest request_for(int coefficient_exponent,
 }
 
 void synthesis_is_joint_and_independently_checked() {
+  auto sine = request_for(-1, {87});
+  for (auto& mode : sine.modes)
+    mode.control.back().view = core::RawWordControlView::DegreeSine;
+  const auto shifted = core::synthesize_raw_multirole_words(sine);
+  require(!shifted.exhausted && shifted.encodings.size() == 1 &&
+              shifted.encodings.front().words == std::vector<std::string>{"DE-2", "-DE-2"} &&
+              core::certify_raw_multirole_words(shifted.encodings.front(), sine) &&
+              !core::certify_raw_multirole_words(shifted.encodings.front(), request_for(-1, {87})),
+          "changing the projection must invalidate an otherwise identical selector proof");
+  auto alternate = request_for(0, {14, 39, 83});
+  for (auto& mode : alternate.modes)
+    mode.control.back().view = core::RawWordControlView::DegreeSine;
+  require(core::synthesize_raw_multirole_words(alternate).encodings.size() == 3,
+          "sine must solve multiple coefficients and unrelated layouts");
   auto request = request_for(-1, {88});
   const auto result = core::synthesize_raw_multirole_words(request);
   require(result.encodings.size() == 1U && !result.exhausted &&

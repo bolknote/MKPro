@@ -735,6 +735,41 @@ void contextual_continuations() {
   require(!fold_contextual_continuations(live, cfg), "hidden stack restoration is observable");
 }
 
+void retained_terminal_observation() {
+  const std::string source = R"(program Record {
+  state {
+    greatest: packed = 2
+    sample: packed = 2
+    row: packed = 3
+    column: packed = 1
+    chosen: packed = 0
+    retained: packed = 0
+  }
+  if sample == greatest {
+    chosen = row
+    retained = column
+  }
+  preview(grid_norm(retained))
+  halt(0)
+})";
+  const auto request = defer_retained_payload_preview(source);
+  require(request && request->field == "retained" && request->coordinate == "column" &&
+              request->projected_source.size() == source.size() &&
+              request->projected_source.find("halt(0)") == source.find("halt(0)") &&
+              !defer_retained_payload_preview(request->projected_source),
+          "defer only the typed projection and retain source coordinates");
+  const auto reject = [&](const std::string& part, const std::string& replacement) {
+    auto other = source;
+    other.replace(other.find(part), part.size(), replacement);
+    require(!defer_retained_payload_preview(other), "cannot defer: " + replacement);
+  };
+  reject("grid_norm(retained)", "grid_norm(chosen)");
+  reject("grid_norm(retained)", "retained");
+  reject("retained: packed = 0", "retained: packed = 1");
+  reject("preview(", "retained = row\n  preview(");
+  reject("halt(0)", "halt(1)");
+}
+
 void signed_terminal_continuation() {
   const PostLayoutControlFlowOptions control{.empty_return_target = 1};
   LayoutSearchArtifact root;
@@ -764,6 +799,44 @@ void signed_terminal_continuation() {
   input.setup_target_name = "selector";
   input.setup_input_values = {0, 3};
   root.preloads.push_back({.register_name = "9", .value = "-DE-2"});
+  // A product equivalent to 10^-1 is not sufficient. Compare the exact
+  // terminal X:Y and the signed carrier after a return AND a later halt.
+  for (const std::string magnitude : {"1E-1", "AE-2", "BE-2", "CE-2", "DE-2"}) {
+    auto probe = root;
+    probe.preloads.back().value = "-" + magnitude;
+    const auto compact = fold_contextual_continuations(probe, control);
+    const bool exact = magnitude == "1E-1" || magnitude == "AE-2";
+    require(compact.has_value() == exact, "only an exact logarithmic unit may replace sign/negate");
+    if (!compact)
+      continue;
+    require(compact->preloads == probe.preloads && compact->items.size() + 1 == probe.items.size() &&
+                compact->items.at(compact->items.size() - 3).opcode == 0x17,
+            "a logarithmic terminal needs no spare register");
+    emulator::MK61 expected;
+    expected.set_register("7", "-1.0").set_register("9", magnitude);
+    for (const LayoutSearchArtifact* code : {static_cast<const LayoutSearchArtifact*>(&probe),
+                                             &*compact}) {
+      std::vector<int> bytes;
+      for (const auto& cell : code->items)
+        if (cell.kind != MachineItemKind::Label)
+          bytes.push_back(cell.kind == MachineItemKind::Address ? 6 : cell.opcode);
+      emulator::MK61 calc;
+      calc.set_register("9", probe.preloads.back().value);
+      require(calc.load_program(bytes).diagnostics.empty(), "load signed orbit on ROM");
+      calc.press_sequence({"В/О", "С/П"});
+      require(calc.run_until_stable(3000, 8).stopped &&
+                  calc.read_register("9") == expected.read_register("9") &&
+                  calc.read_register("X") == expected.read_register("0") &&
+                  calc.read_register("Y") == expected.read_register("7"),
+              "both edges of the orbit must preserve the marker and return context");
+    }
+    auto bypass = probe;
+    bypass.items.insert(bypass.items.end() - 3, MachineItem::label("alternate"));
+    require(!fold_contextual_continuations(bypass, control), "do not remove a branch destination");
+    auto resumable = probe;
+    resumable.items.back().stop_disposition = StopDisposition::Resumable;
+    require(!fold_contextual_continuations(resumable, control), "resumption can expose last X");
+  }
   const auto folded = fold_signed_terminal_continuation(root, control, {"7"});
   require(folded && folded->items.size() + 1 == root.items.size() &&
               folded->preloads.back().register_name == "8",
@@ -793,6 +866,64 @@ void signed_terminal_continuation() {
   }
   require(!fold_signed_terminal_continuation(root, control, {"7","8","a","b","c","d","e"}),
           "the standard calculator cannot silently allocate Rf");
+  // The only available home is an address register on the other arm.
+  // Its incoming contents are dead there, but not on the signed exit.
+  const std::set<std::string> only_eight{"7","9","a","b","c","d","e"};
+  const auto command = [](int code) { return MachineItem::op(code, opcode_by_code(code).name); };
+  auto fork = root;
+  auto jump = command(0x88);
+  jump.indirect_flow_targets = std::vector<IrTarget>{std::string("other_stop")};
+  auto halt = command(0x50);
+  halt.stop_disposition = StopDisposition::Terminal;
+  halt.roles = {kTypedDisplayObservationRole};
+  fork.items.insert(fork.items.begin() + 2,
+                    {command(0x62), command(0x5e), MachineItem::address(std::string("signed")),
+                     command(7), command(0x48), jump, MachineItem::label("other_stop"), halt,
+                     MachineItem::label("signed")});
+  const auto shared = fold_signed_terminal_continuation(fork, control, only_eight);
+  require(shared && shared->items.size() + 1 == fork.items.size() &&
+              shared->preloads.back().register_name == "8",
+          "the startup literal and a later independent selector can share a home");
+  for (int choice : {0, 3}) {
+    std::vector<std::string> reference;
+    for (const auto* image : {static_cast<const LayoutSearchArtifact*>(&fork), &*shared}) {
+      emulator::MK61 calc;
+      std::vector<int> bytes;
+      for (const auto& it : image->items) {
+        if (it.kind == MachineItemKind::Op)
+          bytes.push_back(it.opcode);
+        if (it.kind == MachineItemKind::Address)
+          bytes.push_back(std::get<std::string>(it.target) == "signed" ? 0x08 : 0x13);
+      }
+      require(calc.load_program(bytes).diagnostics.empty(), "load the two selector epochs");
+      calc.set_register("2", std::to_string(choice)).set_register("9", "-DE-2");
+      if (image == &*shared)
+        calc.set_register("8", shared->preloads.back().value);
+      calc.press_sequence({"В/О", "С/П"});
+      require(calc.run_until_stable(3000, 8).stopped, "both selector epochs must stop");
+      std::vector<std::string> observed{calc.read_register("X"), calc.read_register("Y"),
+                                        calc.read_register("9")};
+      if (choice == 0) {
+        require(calc.program_counter() == "08", "the initialized selector must reach its own exit");
+        observed.push_back(calc.read_register("8"));
+      } else {
+        require(calc.program_counter() == (image == &*shared ? "18" : "19"),
+                "the signed path must take the shortened terminal exit");
+      }
+      if (reference.empty())
+        reference = observed;
+      else
+        require(reference == observed, "installing a private literal changed a visible result");
+    }
+  }
+  auto exposed = fork;
+  exposed.items[5] = command(0x68);
+  require(!fold_signed_terminal_continuation(exposed, control, only_eight),
+          "an incoming selector value may not be read before the first write");
+  auto overwritten = root;
+  overwritten.items.insert(overwritten.items.begin() + 2, command(0x48));
+  require(!fold_signed_terminal_continuation(overwritten, control, only_eight),
+          "a write reaching the terminal read invalidates the initial value");
   auto changed = root;
   changed.items.back().stop_disposition = StopDisposition::Resumable;
   require(!fold_signed_terminal_continuation(changed, control, {}), "resumable terminal exposes Z");
@@ -805,6 +936,7 @@ void signed_terminal_continuation() {
 }
 
 void exercise() {
+  retained_terminal_observation();
   exact_integral_setup_literals();
   signed_terminal_continuation();
   contextual_continuations();

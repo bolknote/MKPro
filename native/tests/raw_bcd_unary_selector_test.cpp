@@ -82,6 +82,39 @@ const core::RawBcdUnaryIndirectSelectorResult& require_result(
   return *result;
 }
 
+void check_repeated_sine_selector(const std::string& seed) {
+  const auto fact = core::evaluate_raw_bcd_unary_indirect_selector(
+      AngleMode::Deg, Function::Sin, seed, "e");
+  const auto& expected = require_result(fact, seed);
+  std::vector<int> program(105, 0x50);
+  // Charge the word once. Call twice, then jump without regenerating the
+  // word: the first indirect fetch may align or sign-fill the mantissa.
+  program[0] = 0x6a;
+  program[1] = 0x1c;
+  program[2] = 0x4e;
+  program[3] = 0x50;
+  program[4] = 0x51;
+  program[5] = 0x20;
+  program[20] = 0xae;
+  program[21] = 0xae;
+  program[22] = 0x8e;
+  const int destination = expected.actual_flow_target;
+  program.at(static_cast<std::size_t>(destination + 1)) = 0x52;
+  emulator::MK61 calc({.extended = true, .angle_mode = "deg"});
+  require(calc.load_program(program).diagnostics.empty(), "load sine selector probe");
+  calc.set_register("a", seed);
+  calc.press_sequence({"В/О", "С/П"});
+  require(calc.run_until_stable(800, 4).stopped &&
+              canonical_emulator_number(calc.read_register("e")) == expected.raw_result,
+          seed + " raw sine differs from ROM");
+  for (int visit = 0; visit < 3; ++visit) {
+    calc.press("С/П");
+    require(calc.run_until_stable(800, 4).stopped &&
+                std::stoi(calc.program_counter()) == destination + 1,
+            seed + " sine target changed on visit " + std::to_string(visit));
+  }
+}
+
 } // namespace
 
 void raw_bcd_unary_selector_matches_emulator_oracle() {
@@ -89,6 +122,10 @@ void raw_bcd_unary_selector_matches_emulator_oracle() {
   for (const std::string& digit : digits) {
     for (int exponent = 1; exponent <= 4; ++exponent) {
       const std::string magnitude_seed = digit + "E-" + std::to_string(exponent);
+      if (digit != "A") {
+        check_repeated_sine_selector(magnitude_seed);
+        check_repeated_sine_selector("-" + magnitude_seed);
+      }
       const auto positive = core::evaluate_raw_bcd_unary_indirect_selector(
           AngleMode::Deg, Function::Tg, magnitude_seed, "e");
       const auto negative = core::evaluate_raw_bcd_unary_indirect_selector(
@@ -135,7 +172,15 @@ void raw_bcd_unary_selector_matches_emulator_oracle() {
                .has_value(),
           "GRAD Ftg seed should fail closed");
   require(!core::evaluate_raw_bcd_unary_indirect_selector(
-               AngleMode::Deg, Function::Sin, "ГE-2", "e")
+               AngleMode::Deg, Function::Sin, "AE-2", "e")
+               .has_value(),
+          "sine of an A seed has no sign-invariant projection");
+  require(!core::evaluate_raw_bcd_unary_indirect_selector(
+               AngleMode::Rad, Function::Sin, "ГE-2", "e")
+               .has_value(),
+          "sine identities are degree-only");
+  require(!core::evaluate_raw_bcd_unary_indirect_selector(
+               AngleMode::Deg, Function::Cos, "ГE-2", "e")
                .has_value(),
           "unsupported unary operation should fail closed");
   require(!core::evaluate_raw_bcd_unary_indirect_selector(

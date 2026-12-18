@@ -7,6 +7,8 @@
 #include "mkpro/core/raw_bcd_word.hpp"
 #include "mkpro/core/natural_target_component_layout.hpp"
 #include "mkpro/core/opcodes.hpp"
+#include "mkpro/core/parser.hpp"
+#include "mkpro/core/emit/lowering/expr.hpp"
 #include "mkpro/core/post_layout_numeric_ranges.hpp"
 #include "mkpro/core/post_layout_progress_bounds.hpp"
 #include "mkpro/core/shared_helper_dual_mode_layout.hpp"
@@ -1470,7 +1472,8 @@ std::optional<SignOrbit> sign_orbit(const Image &img, const Graph &graph,
     if (!orbit.initial.empty() || w.setup_expression || w.setup_expression_text ||
         w.setup_target_name || w.setup_source_line || w.transposed_setup_home ||
         !w.setup_input_values.empty() || w.retunable_natural_fractional_prefix ||
-        w.counts_against_program || !decode_raw_single_hex_word(w.value))
+        w.counts_against_program ||
+        (w.value != "-1E-1" && !decode_raw_single_hex_word(w.value)))
       return {};
     orbit.initial = w.value;
   }
@@ -1516,8 +1519,16 @@ std::optional<SignOrbit> sign_orbit(const Image &img, const Graph &graph,
   return orbit;
 }
 
+std::optional<RawWordControlView> signed_projection(int opcode) {
+  switch (opcode) {
+  case 0x1e: return RawWordControlView::DegreeTangent;
+  case 0x1c: return RawWordControlView::DegreeSine;
+  default: return {};
+  }
+}
+
 RawWordSynthesisRequest signed_decade_request(int carrier, int selector, int plain, int derived,
-                                              Model model) {
+                                              Model model, RawWordControlView view) {
   RawWordSynthesisRequest request;
   for (const int sign : {-1, 1}) {
     auto &mode = request.modes.emplace_back();
@@ -1525,12 +1536,61 @@ RawWordSynthesisRequest signed_decade_request(int carrier, int selector, int pla
     mode.control.push_back(
         {RawWordControlView::StoredWord, {"return", reg(carrier), {plain}, model}, sign});
     mode.control.push_back(
-        {RawWordControlView::DegreeTangent, {"leaf", reg(selector), {derived}, model}, {}});
+        {view, {"leaf", reg(selector), {derived}, model}, {}});
     for (int e = -6; e <= 7; ++e)
       mode.right_products.push_back({e, e - 1, sign});
   }
   request.transitions = {{0, 1}, {1, 0}};
   return request;
+}
+
+// The control and arithmetic observations belong to the same word. In
+// particular, equal right products do not imply equal logarithms or equal
+// dispatch targets. Keep the explicit terminal arm as the fallback.
+struct PhaseCharge {
+  std::string initial;
+  int opcode;
+};
+
+bool log_unit(const std::string& initial) {
+  // Normalized 10^-1, and its single-A ROM representation. Do not extend
+  // this to B..D: the multiplication rule does not hold for F lg.
+  return initial == "-1E-1" || initial == "-AE-2";
+}
+
+bool decimal_phase_target(int opcode, int selector, int target, Model model) {
+  // Only total, bounded images: the charged word is also the bottom
+  // carry on a callback path. Both signs have to select the same leaf.
+  if (opcode != 0x1c && opcode != 0x1d && opcode != 0x1e)
+    return false;
+  const ProjectionInput both{Amplitude::Tenth, true, true};
+  for (const auto& view : projections)
+    if (view.opcode == opcode && projected_address(view, both, selector, model) == target)
+      return true;
+  return false;
+}
+
+std::optional<PhaseCharge> phase_charge(int carrier, int selector, int plain, int leaf,
+                                        Model model, bool compact) {
+  if (compact && stable_word(carrier, "-1E-1", plain, model) &&
+      stable_word(carrier, "1E-1", plain, model)) {
+    for (const int opcode : {0x1c, 0x1d, 0x1e})
+      if (decimal_phase_target(opcode, selector, leaf, model))
+        return PhaseCharge{"-1E-1", opcode};
+  }
+  for (const int opcode : {0x1e, 0x1c}) {
+    const auto request = signed_decade_request(carrier, selector, plain, leaf, model,
+                                               *signed_projection(opcode));
+    const auto solutions = synthesize_raw_multirole_words(request);
+    if (solutions.exhausted)
+      continue;
+    for (const auto& encoding : solutions.encodings) {
+      const auto& word = encoding.words.front();
+      if (!compact || log_unit(word))
+        return PhaseCharge{word, opcode};
+    }
+  }
+  return {};
 }
 
 // A continuation reached through the zero underflow has Y=0, X=the
@@ -1719,11 +1779,64 @@ bool isolated_terminal_arm(const Image& img, const Graph& graph, int split, int 
   return returned && terminated;
 }
 
+// Borrow just the initial lifetime of a physical home.  In each matched
+// call context a direct store ends that lifetime.  An existing reader
+// (including a control selector) needs a store on EVERY incoming path;
+// conversely, the new reader must never see a store.  Do not assume a
+// restart or an external continuation re-runs the installer.
+bool initial_epoch_separated(const Image& img, const Graph& graph, int home, int use) {
+  enum : unsigned { installed = 1, replaced = 2 };
+  std::vector<unsigned> incoming(graph.execution_states.size());
+  std::deque<Id> todo;
+  const auto merge = [&](Id s, unsigned epoch) {
+    if ((incoming[s] | epoch) != incoming[s]) {
+      incoming[s] |= epoch;
+      todo.push_back(s);
+    }
+  };
+  for (const auto& entry : graph.external_entries) {
+    bool found = false;
+    for (Id s = 0; s < graph.execution_states.size(); ++s) {
+      const auto& st = graph.execution_states[s];
+      if (st.item_index != entry.entry.item_index || !st.return_stack.empty())
+        continue;
+      found = true;
+      merge(s, entry.kind == ExternalEntryKind::Main ? unsigned{installed}
+                                                     : unsigned{installed | replaced});
+    }
+    if (!found || !entry.return_stack.empty())
+      return false;
+  }
+  bool reaches_use = false;
+  while (!todo.empty()) {
+    const Id s = todo.front();
+    todo.pop_front();
+    const auto& st = graph.execution_states[s];
+    const int pc = st.address, c = img.op(pc);
+    if (c < 0 || st.item_index != img.index(pc))
+      return false;
+    unsigned epoch = incoming[s];
+    if (pc == use) {
+      if (epoch != installed)
+        return false;
+      reaches_use = true;
+    } else if (c == 0x40 + home) {
+      epoch = replaced;
+    } else if ((c == 0x60 + home || (c >= 0x70 && (c & 15) == home)) &&
+               epoch != replaced) {
+      return false;
+    }
+    for (const auto& edge : graph.execution_edges[s])
+      merge(edge.target_state, epoch);
+  }
+  return reaches_use;
+}
+
 // A pending logical image is not evidence that a physical home is free.
-// Check direct access, indexed aliases and mutable control operands as
-// well as the actual installed word.  The extra home is data-only.
+// Indexed aliases remain a barrier, even if a direct use appears disjoint.
 bool terminal_unit_home(const Image& img, const Graph& graph,
-                        const std::vector<PreloadReport>& words, int home, int use) {
+                        const std::vector<PreloadReport>& words, int home, int use,
+                        bool installing = false) {
   if (home < 7 || home > (graph.address_space_model == Model::Mk61SMiniExpanded ? 15 : 14))
     return false;
   int loads = 0;
@@ -1736,13 +1849,19 @@ bool terminal_unit_home(const Image& img, const Graph& graph,
       return false;
     ++loads;
   }
-  if (loads != (use < 0 ? 0 : 1))
+  if (loads != (installing ? 0 : 1) || use < 0 ||
+      img.op(use) != (installing ? 0x32 : 0x60 + home))
     return false;
+  bool shared = false;
   for (int p = 0; p < img.size(); ++p) {
     const int c = img.op(p);
     if (c == 0x40 + home || (c == 0x60 + home && p != use) ||
-        (c >= 0x70 && (c & 15) == home))
-      return false;
+        (c >= 0x70 && (c & 15) == home)) {
+      if (img.at(p).manual_interaction || img.at(p).borrowed_entry_phase_selector ||
+          img.at(p).formal_opcode)
+        return false;
+      shared = true;
+    }
     if (c >= 0 && ((c >> 4) == 11 || (c >> 4) == 13)) {
       const auto it = graph.indirect_memory_targets.find(img.index(p));
       if (it == graph.indirect_memory_targets.end() || it->second.empty() ||
@@ -1750,14 +1869,164 @@ bool terminal_unit_home(const Image& img, const Graph& graph,
         return false;
     }
   }
+  return !shared || initial_epoch_separated(img, graph, home, use);
+}
+
+// On the taken edge we must keep the original word, not its product or
+// sign. On the other edge the value is positive and the terminal observer
+// reads just X and Y. F lg(10^-1) produces the negative unit in one cell.
+std::optional<LayoutSearchArtifact> fold_terminal_log(
+    const LayoutSearchArtifact& root, const Image& img,
+    const PostLayoutControlFlowOptions& control) {
+  const int split = img.size() - 5;
+  if (split < 1 || img.op(split) < 0x97 || img.op(split) > 0x9e ||
+      img.op(split - 1) != img.op(split) - 0x30 || img.op(split + 1) != 0x32 ||
+      img.op(split + 2) != 0x0b || !img.unlabelled(split + 2) ||
+      !removable(img, split + 1) || !removable(img, split + 2) ||
+      !control.empty_return_target || !private_scratch(img, true))
+    return {};
+  const auto flow = shared_post_layout_control_flow(root.items, control);
+  if (!flow || !flow->proved || !exclusive_interior(img, *flow, split - 1, split) ||
+      !isolated_terminal_arm(img, *flow, split, split + 4))
+    return {};
+  const int carrier = img.op(split) & 15;
+  const auto orbit = sign_orbit(img, *flow, root.preloads, carrier);
+  if (!orbit || !log_unit(orbit->initial))
+    return {};
+  auto out = root;
+  replace_opcode(out.items[img.index(split + 1)], 0x17);
+  out.items.erase(out.items.begin() + static_cast<std::ptrdiff_t>(img.index(split + 2)));
+  const Image next(out.items);
+  const auto after = shared_post_layout_control_flow(out.items, control);
+  if (!after || !after->proved || !isolated_terminal_arm(next, *after, split, split + 3) ||
+      !sign_orbit(next, *after, out.preloads, carrier) ||
+      shared_helper_dual_mode_closure_rejection_reason(out.items, control.address_space_model))
+    return {};
+  const auto projected = shared_selector_consistent_execution_graph(
+      out.items, after, 20000, SelectorLiteralTransport::ProveStableBranches);
+  if (!projected || !projected->proved)
+    return {};
+  out.optimizations.push_back({"signed-terminal-log",
+      "Used the positive decade of a signed orbit to display -1; retained every return edge."});
+  return out;
+}
+
+// A counted reduction needs a bounded quantizer with a preserved
+// operand below X. Verify the exact signed-remainder identity emitted
+// by the decimal remainder pass, not its comment or procedure name.
+bool bounded_remainder_at(const Image &img, int pc, int width) {
+  if (width < 1 || pc < 0 || img.op(pc++) != 0x34 || img.op(pc++) != width || img.op(pc++) != 0x13 ||
+      img.op(pc++) != 0x35)
+    return false;
+  // width * (frac(r-1)+1) maps both signs to (0,width]. The preceding
+  // integer quotient can lose a decimal place. Require the complete
+  // tenths lattice, not just integral test cases, to admit the shift.
+  if (100 % width || width % 2 || width > 7)
+    return false;
+  for (int c : {1, 0x11, 0x35, 1, 0x10, width, 0x12, 0x52})
+    if (img.op(pc++) != c)
+      return false;
   return true;
+}
+
+// A failed, uncalled update has a different continuation from a failed
+// call. The former can expose a retained tuple component via the prompt.
+// Reconstruct the component's physical lifetime from the delivered code,
+// including the counter latch, the normalization call and all aliases.
+struct RetainedComponent {
+  int home;
+  int coordinate;
+  int width;
+  int predicate;
+};
+
+std::optional<RetainedComponent> retained_component(const Image& img, const Graph& graph,
+                                                    int branch, int split, int guard) {
+  if (branch < 1 || split < 3 || guard < 1 || guard + 1 >= split || !graph.empty_return_target ||
+      graph.empty_return_target->address != 1 || !visible_restart(img, 1) || img.op(3) != 0x50 ||
+      img.at(3).stop_disposition != StopDisposition::Resumable ||
+      img.op(2) != img.op(split - 2) + 0x20 || img.op(branch - 1) < 0xa7 ||
+      img.op(branch - 1) > 0xae || img.op(guard) != 0x57 ||
+      img.label(img.at(guard + 1).target) != split - 2)
+    return {};
+  const int enter = img.dest(branch - 1);
+  if (enter < 2 || enter + 4 >= guard || !plain_recall(img.op(enter - 1)) || img.op(enter) < 0xa7 ||
+      img.op(enter) > 0xae || img.op(enter + 1) != img.op(1) - 0x20 ||
+      img.op(enter + 2) != img.op(2) || img.op(enter + 3) != img.op(enter) ||
+      img.dest(enter + 3) != img.dest(enter))
+    return {};
+  const int home = img.op(enter - 1) & 15, y = img.op(1) & 15;
+  if (home < 7 || home > 14 || y > 3 || img.op(2) == img.op(1))
+    return {};
+  const int normal = img.dest(enter);
+  if (normal < 0 || !bounded_remainder_at(img, normal, img.op(normal + 1)) ||
+      !exclusive_interior(img, graph, normal, normal + 10))
+    return {};
+  // There must be a single write to the saved component, immediately
+  // from the same descending induction variable displayed on return.
+  int put = -1;
+  for (int p = 0; p < img.size(); ++p) {
+    const int c = img.op(p);
+    if (c == 0x40 + home) {
+      if (put >= 0)
+        return {};
+      put = p;
+    }
+    if ((c >= 0x70 && (c & 15) == home) || (c == 0x60 + home && p != enter - 1))
+      return {};
+    if (p > enter + 1 && p < guard && (c == 0x40 + y || (c >= 0x70 && (c & 15) == y)))
+      return {};
+  }
+  for (const auto& [id, aliases] : graph.indirect_memory_targets) {
+    (void)id;
+    if (aliases.empty() || std::find(aliases.begin(), aliases.end(), home) != aliases.end() ||
+        std::find(aliases.begin(), aliases.end(), y) != aliases.end())
+      return {};
+  }
+  const int cmp = put - 4;
+  constexpr std::array<int, 4> count{0x5d, 0x5b, 0x58, 0x5a};
+  if (cmp < 4 || put >= enter - 1 || img.op(put - 1) != 0x60 + y ||
+      img.op(put + 1) != count[static_cast<Id>(y)] || img.op(cmp - 3) != 0x36 ||
+      img.op(cmp - 1) != 0x11 || (img.op(cmp) >> 4) != 14 || img.dest(cmp) != put + 1 ||
+      !plain_recall(img.op(cmp + 1)) || !plain_store(img.op(cmp + 2)) ||
+      !exclusive_interior(img, graph, cmp, put))
+    return {};
+  // For a bare entry the only argument is the retained word. A framed
+  // entry has the user's input instead and may never take the bare exit.
+  bool bare = false, called = false;
+  for (Id s = 0; s < graph.execution_states.size(); ++s) {
+    const auto& from = graph.execution_states[s];
+    for (const auto& edge : graph.execution_edges[s]) {
+      const auto& to = graph.execution_states[edge.target_state];
+      if (to.address == enter && to.return_stack.empty() &&
+          (edge.kind != Edge::Fallthrough || from.address != enter - 1))
+        return {};
+      if (to.address == split - 2 && (edge.kind != Edge::DirectTarget || from.address != guard))
+        return {};
+      if (from.address != split || edge.kind != Edge::Return)
+        continue;
+      if (!to.return_stack.empty())
+        return {};
+      if (from.return_stack.empty() && to.address == graph.empty_return_target->address)
+        bare = true;
+      else if (from.return_stack.size() == 1 && from.return_stack.back() == branch &&
+               to.address == branch)
+        called = true;
+      else
+        return {};
+    }
+  }
+  if (!bare || !called)
+    return {};
+  return RetainedComponent{home, y, img.op(normal + 1), cmp};
 }
 
 std::optional<UnitSelectorEntryProof> orbit_entry(const Image &img, const CompileResult &delivered,
                                                   const Graph &graph, const Graph &f,
                                                   const std::vector<bool> &lift, int store,
                                                   int selector) {
-  if (store < 7 || img.op(store - 1) != 0x1e || !plain_store(img.op(store - 2)))
+  const auto projection = signed_projection(img.op(store - 1));
+  if (store < 7 || !plain_store(img.op(store - 2)))
     return {};
   const int r = img.op(store - 2) & 15;
   const auto orbit = sign_orbit(img, graph, delivered.preloads, r);
@@ -1768,6 +2037,7 @@ std::optional<UnitSelectorEntryProof> orbit_entry(const Image &img, const Compil
   int target = -1;
   int branch = -1;
   int reject = -1;
+  const bool shared = img.op(img.size()-1) == 0x52 && img.op(img.size()-2) == 0x60 + r;
   for (int p = 0; p < img.size(); ++p) {
     const int c = img.op(p);
     if (tagged(img.at(p), "phase-retry-branch")) {
@@ -1775,14 +2045,15 @@ std::optional<UnitSelectorEntryProof> orbit_entry(const Image &img, const Compil
         return {};
       branch = p;
     }
-    if (c == 0x90 + r) {
+    if (c == 0x90 + r || (shared && p == img.size()-1)) {
       if (reject >= 0 || img.op(p - 1) != 0x60 + r)
         return {};
       reject = p;
     }
     if (c == 0x60 + selector || (c == 0x40 + selector && p != store))
       return {};
-    if (c == 0x60 + r && p != orbit->flip - 2 && img.op(p + 1) != 0x90 + r) {
+    if (c == 0x60 + r && p != orbit->flip - 2 && img.op(p + 1) != 0x90 + r &&
+        !(shared && p == img.size()-2)) {
       if (img.op(p - 1) != 0x15 || img.op(p + 1) != 0x12 || img.op(p + 2) != 0x11 ||
           !exclusive_interior(img, graph, p - 1, p + 2) || target >= 0)
         return {};
@@ -1801,12 +2072,20 @@ std::optional<UnitSelectorEntryProof> orbit_entry(const Image &img, const Compil
       reg(img.op(branch) & 15), "0", IndirectOperationKind::Flow, graph.address_space_model);
   if (!underflow || underflow->actual_flow_target != img.dest(branch))
     return {};
-  const auto request =
-      signed_decade_request(r, selector, orbit->target, target, graph.address_space_model);
-  if (!certify_raw_multirole_words({{orbit->initial, orbit->initial.substr(1)},
-                                    {{"return", orbit->target}, {"leaf", target}}},
-                                   request))
-    return {};
+  if (orbit->initial == "-1E-1") {
+    if (!decimal_phase_target(img.op(store - 1), selector, target, graph.address_space_model))
+      return {};
+  } else {
+    if (!projection)
+      return {};
+    const auto request =
+        signed_decade_request(r, selector, orbit->target, target, graph.address_space_model,
+                              *projection);
+    if (!certify_raw_multirole_words({{orbit->initial, orbit->initial.substr(1)},
+                                      {{"return", orbit->target}, {"leaf", target}}},
+                                     request))
+      return {};
+  }
   // All negative returns must go through the reset of the countdown home.
   // Neither the plain return nor the computed dispatch may be an unproved
   // entry into the middle of this sequence.
@@ -1814,14 +2093,32 @@ std::optional<UnitSelectorEntryProof> orbit_entry(const Image &img, const Compil
   const bool folded = unit >= 7 && unit <= 15 &&
       isolated_terminal_arm(img, graph, reject, reject + 3) &&
       terminal_unit_home(img, graph, delivered.preloads, unit, reject + 1);
+  const bool logarithm = img.op(reject + 1) == 0x17 && log_unit(orbit->initial) &&
+      isolated_terminal_arm(img, graph, reject, reject + 3);
   const bool explicit_sign = img.op(reject + 1) == 0x32 && img.op(reject + 2) == 0x0b &&
       img.op(reject + 3) == 0 && img.op(reject + 4) == 0x50 &&
       img.at(reject + 4).stop_disposition == StopDisposition::Terminal;
   if (img.op(store - 6) != 0x57 || img.op(store - 7) != 0x11 ||
       img.at(store - 5).kind != MachineItemKind::Address ||
-      img.label(img.at(store - 5).target) != reject - 2 || (!explicit_sign && !folded))
+      img.label(img.at(store - 5).target) != reject - 2 ||
+      (!explicit_sign && !folded && !logarithm && !shared))
     return {};
-  bool saw_retry = false;
+  if (shared) {
+    const auto component = retained_component(img, graph, branch, reject, store-6);
+    if (!component)
+      return {};
+    const auto name = reg(component->home);
+    const auto& words = delivered.preloads;
+    const auto seed = std::find_if(words.begin(), words.end(),
+        [&](const auto& w){ return w.register_name == name; });
+    if (seed == words.end() || seed->value != "0" || seed->setup_expression ||
+        seed->setup_target_name || seed->setup_expression_text || seed->counts_against_program ||
+        seed->setup_source_line || seed->transposed_setup_home || !seed->setup_input_values.empty() ||
+        seed->retunable_natural_fractional_prefix ||
+        std::any_of(seed+1, words.end(), [&](const auto& w){ return w.register_name == name; }))
+      return {};
+  }
+  bool saw_retry = shared;
   for (Id s = 0; s < graph.execution_states.size(); ++s) {
     const auto &state = graph.execution_states[s];
     for (const auto &edge : graph.execution_edges[s]) {
@@ -2051,22 +2348,8 @@ std::optional<PhaseRegions> paired_regions(const Image &img, const LayoutSearchA
                       carrier, selector, payload, retry, anchor,   inner,  *scan,  marker};
 }
 
-// A counted reduction needs a bounded quantizer with a preserved
-// operand below X. Verify the exact signed-remainder identity emitted
-// by the decimal remainder pass, not its comment or procedure name.
-bool bounded_remainder(const Image &img, int pc, int width) {
-  if (pc < 0 || img.op(pc++) != 0x34 || img.op(pc++) != width || img.op(pc++) != 0x13 ||
-      img.op(pc++) != 0x35)
-    return false;
-  // width * (frac(r-1)+1) maps both signs to (0,width]. The preceding
-  // integer quotient can lose a decimal place. Require the complete
-  // tenths lattice, not just integral test cases, to admit the shift.
-  if (100 % width || width % 2 || width > 7)
-    return false;
-  for (int c : {1, 0x11, 0x35, 1, 0x10, width, 0x12, 0x52})
-    if (img.op(pc++) != c)
-      return false;
-  return pc == img.size();
+bool bounded_remainder(const Image& img, int pc, int width) {
+  return pc + 12 == img.size() && bounded_remainder_at(img, pc, width);
 }
 
 // The first translation proof sees a recurrent bank with unknown sign.
@@ -2732,6 +3015,8 @@ std::optional<LayoutSearchArtifact> phase_placement(const LayoutSearchArtifact &
   flip.source_line = img.at(a.unit + 1).source_line;
   if (const auto& source = img.at(a.unit + 1).comment; source && source->starts_with("set "))
     flip.comment = source->substr(0, source->find(" from X parameter")) + " as signed coefficient";
+  // Select the operation and the word together once all entry PCs are known.
+  const auto projection_index = prefix.size();
   emit(op(0x1e));
   for (int p = a.unit + 3; p < terminal; ++p) {
     if (p == a.inner)
@@ -2749,6 +3034,7 @@ std::optional<LayoutSearchArtifact> phase_placement(const LayoutSearchArtifact &
   enum Part { Normal, Product, Failure };
   std::optional<int> refined_ceiling;
   std::array<Part, 3> order{Normal, Product, Failure};
+  std::optional<LayoutSearchArtifact> incumbent;
   do {
     prefix = saved;
     int cells = static_cast<int>(std::count_if(prefix.begin(), prefix.end(), [](const auto &it) {
@@ -2809,12 +3095,14 @@ std::optional<LayoutSearchArtifact> phase_placement(const LayoutSearchArtifact &
       if (accumulate > *refined_ceiling)
         continue;
     }
-    const auto request = signed_decade_request(a.carrier, a.selector, 0, update, model);
-    const auto solutions = synthesize_raw_multirole_words(request);
-    if (solutions.exhausted || solutions.encodings.empty())
+    const auto compact = phase_charge(a.carrier, a.selector, 0, update, model, true);
+    const auto choice = compact ? compact :
+        phase_charge(a.carrier, a.selector, 0, update, model, false);
+    if (!choice)
       continue;
+    replace_opcode(prefix[projection_index], choice->opcode);
     auto out = LayoutSearchArtifact{prefix, root.preloads, root.optimizations};
-    out.preloads[home.at(a.carrier)].value = solutions.encodings.front().words.front();
+    out.preloads[home.at(a.carrier)].value = choice->initial;
     out.preloads[home.at(latch_reg)].value = *gate;
     for (auto &it : out.items) {
       if (it.kind != MachineItemKind::Op)
@@ -2879,15 +3167,191 @@ std::optional<LayoutSearchArtifact> phase_placement(const LayoutSearchArtifact &
     bound->optimizations.push_back(
         {"joint-phase-continuation-layout",
          "Threaded a returning and a falling-through update through a signed coefficient; "
-         "solved its raw right product, zero transfer, tangent selector, loop latch and "
+         "solved its right product, zero transfer, trigonometric selector, loop latch and "
          "translated reduction seed in a single placement."});
-    return bound;
+    // A compact arm may impose a different projection and hence a different
+    // order. Do not stop at the first viable geometry.
+    if (compact) {
+      if (auto folded = fold_terminal_log(*bound, next, control))
+        return folded;
+    }
+    if (!incumbent)
+      incumbent = std::move(bound);
   } while (std::next_permutation(order.begin(), order.end()));
-  return {};
+  return incumbent;
 }
 
 } // namespace
 
+
+// Limit the speculative source to one pure observation of one scalar with
+// a single definition in a tuple capture. The actual register after a swap
+// is established from the capture's predicate, NOT the allocation report.
+std::optional<RetainedPayloadPreview> defer_retained_payload_preview(const std::string& source) {
+  if (source.find("preview") == std::string::npos ||
+      (source.find("grid_norm") == std::string::npos &&
+       source.find("grid_wrap") == std::string::npos))
+    return {};
+  try {
+    const auto tree = parse_program(source);
+    if (!tree.v2)
+      return {};
+    const auto& program = *tree.v2;
+    using Block = std::vector<V2Statement>;
+    std::vector<const Block*> blocks{&program.body};
+    for (const auto& rule : program.rules)
+      blocks.push_back(&rule.body);
+    const V2Statement* preview = nullptr;
+    int stop = 0;
+    for (Id n = 0; n < blocks.size(); ++n) {
+      const auto& block = *blocks[n];
+      for (Id i = 0; i < block.size(); ++i) {
+        const auto& s = block[i];
+        if (s.kind == "v2_stop") {
+          if (preview || !i || s.target != "0" || s.items || block[i - 1].kind != "v2_preview" ||
+              !block[i - 1].expr)
+            return {};
+          stop = s.line;
+          preview = &block[i - 1];
+        }
+        if (!s.cases.empty() || s.otherwise || !s.lines.empty() || !s.outputs.empty() ||
+            !s.clobbers.empty())
+          return {};
+        for (const auto* b : {&s.body, &s.then_body, &s.else_body})
+          if (!b->empty())
+            blocks.push_back(b);
+      }
+    }
+    if (!preview || preview->line < 1 || stop <= preview->line)
+      return {};
+    const auto e = parse_expression(*preview->expr);
+    const auto width = emit::grid_norm_call_width(e.args);
+    if (e.kind != "call" || (e.callee != "grid_norm" && e.callee != "grid_wrap") || !width ||
+        e.args.front().kind != "identifier")
+      return {};
+    const auto& field = e.args.front().name;
+    const auto init = std::ranges::find(program.state, field, &V2StateField::name);
+    if (init == program.state.end() || init->bank || init->initial_stack || init->initial != "0")
+      return {};
+    for (const auto& rule : program.rules)
+      if (std::ranges::find(rule.params, field) != rule.params.end())
+        return {};
+    const V2Statement* write = nullptr;
+    const V2Statement* capture = nullptr;
+    for (const auto* block : blocks) {
+      for (const auto& s : *block) {
+        if (s.target == field) {
+          if (write || s.kind != "v2_assign" || !s.expr)
+            return {};
+          write = &s;
+        }
+        if (s.kind == "v2_if" && !s.negated && s.predicate && s.predicate->kind == "v2_compare" &&
+            s.predicate->op == "==" && s.else_body.empty() && s.then_body.size() == 2 &&
+            s.then_body.front().kind == "v2_assign" && s.then_body.back().target == field)
+          capture = &s;
+      }
+    }
+    if (!capture || write != &capture->then_body.back())
+      return {};
+    const auto rhs = parse_expression(*write->expr);
+    if (rhs.kind != "identifier" || rhs.name == field)
+      return {};
+    // The compiler caches and replays whole source inputs. Preserve offsets
+    // and source-line identities; decline multiline or compound statements.
+    Id begin = 0;
+    for (int line = 1; line < preview->line; ++line) {
+      begin = source.find('\n', begin);
+      if (begin == std::string::npos)
+        return {};
+      ++begin;
+    }
+    const Id end = source.find('\n', begin);
+    if (end == std::string::npos)
+      return {};
+    const auto compact = [](std::string value) {
+      std::erase_if(value, [](char c) { return c == ' ' || c == '\t' || c == '\r'; });
+      return value;
+    };
+    if (compact(source.substr(begin, end - begin)) != "preview(" + compact(*preview->expr) + ")")
+      return {};
+    RetainedPayloadPreview result{source, field, rhs.name, *width, capture->line, stop};
+    result.projected_source.replace(begin, end - begin, end - begin, ' ');
+    return result;
+  } catch (const ParseError&) {
+    return {};
+  }
+}
+
+std::optional<LayoutSearchArtifact>
+fold_retained_payload_return(const CompileResult& delivered, const CompileOptions& options,
+                             const RetainedPayloadPreview& request) {
+  if (!options.ordinary_decimal_keyboard_input || !delivered.implemented ||
+      !delivered.setup_program || !delivered.registers.contains(request.coordinate) ||
+      !delivered.registers.contains(request.field))
+    return {};
+  const Image img(delivered.items);
+  const int split = img.size() - 5;
+  if (!img.valid || split < 3 || img.op(split) < 0x97 || img.op(split) > 0x9e ||
+      img.op(split + 1) != 0x32 || img.op(split + 2) != 0x0b ||
+      img.at(split + 4).source_line != request.stop_line)
+    return {};
+  PostLayoutControlFlowOptions control;
+  control.address_space_model =
+      address_space_model_for_feature_profile(effective_optimizer_feature_profile(options));
+  control.empty_return_target = 1;
+  const auto before = shared_post_layout_control_flow(img.code, control);
+  if (!before || !before->proved || !isolated_terminal_arm(img, *before, split, split + 4))
+    return {};
+  int branch = -1, guard = -1;
+  for (int p = 0; p < split; ++p) {
+    if (!tagged(img.at(p), "late-decimal-selector-store"))
+      continue;
+    const auto proof = prove_unit_selector_entry(delivered, options, img.index(p));
+    if (!proof || !proof->phase_flip || !proof->empty_branch)
+      continue;
+    if (branch != -1)
+      return {};
+    branch = img.address.at(*proof->empty_branch);
+    guard = img.address.at(*proof->phase_flip) - 4;
+  }
+  if (branch < 0 || guard < 0)
+    return {};
+
+  LayoutSearchArtifact out{delivered.items, delivered.preloads, {}};
+  out.items.resize(img.index(split) + 1);
+  out.items.back() = MachineItem::op(0x52, opcode_by_code(0x52).name);
+  out.items.back().source_line = request.stop_line;
+  const Image next(out.items);
+  const auto after = shared_post_layout_control_flow(out.items, control);
+  if (!next.valid || !after || !after->proved ||
+      shared_helper_dual_mode_closure_rejection_reason(out.items, control.address_space_model))
+    return {};
+  const auto witness = retained_component(next, *after, branch, split, guard);
+  if (!witness || witness->width != request.width ||
+      next.at(witness->predicate).source_line != request.capture_line ||
+      delivered.registers.at(request.coordinate) != reg(witness->coordinate))
+    return {};
+  const auto name = reg(witness->home);
+  for (const auto& w : out.preloads)
+    if (w.register_name == name)
+      return {};
+  // The relaxed root could eliminate the initialization on the first
+  // unsuccessful scan. Restore the source seed in its actual physical home.
+  auto& initial = out.preloads.emplace_back();
+  initial.register_name = name;
+  initial.value = "0";
+  initial.lowered_data_value = initial.value;
+  const auto projected = shared_selector_consistent_execution_graph(
+      out.items, after, 20000, SelectorLiteralTransport::ProveStableBranches);
+  if (!projected || !projected->proved)
+    return {};
+  out.optimizations.push_back(
+      {"retained-payload-return",
+       "Recovered the normalized retained component in R" + name +
+           " at a zero result. A single return selects the retry or the typed X:Y prompt "
+           "by its verified caller frame; restored the initial component in setup."});
+  return out;
+}
 
 std::optional<LayoutSearchArtifact>
 fold_contextual_continuations(const LayoutSearchArtifact& root,
@@ -2900,6 +3364,8 @@ fold_contextual_continuations(const LayoutSearchArtifact& root,
   if (!img.valid || last < 3 || !continuation_exit(img, last) ||
       !private_scratch(img, true) || !continuation_cell(img.at(last)))
     return {};
+  if (auto folded = fold_terminal_log(root, img, control))
+    return folded;
   int entry = last;
   while (entry > 0 && img.unlabelled(entry) && last - entry < 24)
     --entry;
@@ -3001,7 +3467,8 @@ fold_signed_terminal_continuation(const LayoutSearchArtifact& root,
     return {};
   const int end = control.address_space_model == Model::Mk61SMiniExpanded ? 15 : 14;
   for (int r = 7; r <= end; ++r) {
-    if (reserved.contains(reg(r)) || !terminal_unit_home(img, *flow, root.preloads, r, -1))
+    if (reserved.contains(reg(r)) ||
+        !terminal_unit_home(img, *flow, root.preloads, r, split + 1, true))
       continue;
     auto out = root;
     // A bare "-1" is also the spelling of a non-decimal program address.
@@ -3023,8 +3490,8 @@ fold_signed_terminal_continuation(const LayoutSearchArtifact& root,
         shared_helper_dual_mode_closure_rejection_reason(out.items, control.address_space_model))
       continue;
     out.optimizations.push_back({"signed-terminal-continuation-fold",
-        "Kept the signed return and folded the positive terminal arm to R" + reg(r) +
-        "=-1.0 followed by zero; only the terminal XY pair survives."});
+        "Kept the signed return and read the initial value of R" + reg(r) +
+        "=-1.0 on the terminal arm; checked all writes and selector reads in each return context."});
     return out;
   }
   return {};
@@ -3236,8 +3703,7 @@ std::optional<UnitSelectorEntryProof> prove_unit_selector_entry(const CompileRes
   if (!img.valid || store <= 0 || store >= img.size() || img.index(store) != store_item ||
       !plain_store(img.op(store)) || !tagged(img.at(store), "late-decimal-selector-store") ||
       !tagged(img.at(store), "selector-sunk-literal-coalesced") ||
-      !private_scratch(img, img.op(store - 1) == 0x1e && store >= 2 &&
-                                tagged(img.at(store - 2), "phase-sign-orbit")) ||
+      !private_scratch(img, store >= 2 && tagged(img.at(store - 2), "phase-sign-orbit")) ||
       delivered.steps.size() != img.command.size())
     return {};
   const int selector = img.op(store) & 15;

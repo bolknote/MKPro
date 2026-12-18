@@ -17,7 +17,9 @@ namespace mkpro::tests {
 class PendingRomOverlay {
   std::vector<int> main_,worker_;
   std::set<int> incoming_,outgoing_;
-  int first_=0,base_=0;
+  int first_=0;
+  std::map<int,int> worker_pc_;
+  std::set<int> internal_gates_;
   std::map<int,int> gate_to_entry_;
   int terminal_ = -1;
   bool active_=false;
@@ -44,6 +46,7 @@ public:
     }
     must(address==n,"compiled image and command addresses disagree");
     core::PostLayoutControlFlowOptions c;c.empty_return_target=1;
+    c.address_space_model=address_space_model_for_feature_profile(r.feature_profile);
     auto g=core::shared_post_layout_control_flow(r.items,c);
     auto sel=core::shared_selector_consistent_execution_graph(r.items,g,20000,core::SelectorLiteralTransport::ProveStableBranches);
     auto f=core::shared_post_layout_projected_flow(g,sel);
@@ -95,6 +98,22 @@ public:
         first_=cut;
       }
     }
+    // A selector store can itself lie beyond the first ROM page. Include
+    // the last addressable helper as well, so all of its return frames are
+    // resident in the same page as the caller.
+    if(first_ >= limit) {
+      int helper = 0;
+      for(std::size_t s=0;s<f->execution_states.size();++s) {
+        if(f->execution_states[s].address < first_) continue;
+        for(const auto& e:f->execution_edges[s]) {
+          const int to=f->execution_states[e.target_state].address;
+          if(e.kind==core::PostLayoutExecutionEdgeKind::IndirectTarget && to<limit-1)
+            helper=std::max(helper,to);
+        }
+      }
+      must(helper>0,"no addressable worker helper");
+      first_=helper;
+    }
     if(!first_){
       // Separate selector and data literals need not carry the literal-sinking
       // annotation. Find a single shared store reached both by a call and by
@@ -139,7 +158,8 @@ public:
     for(int a:incoming_) {
       int gate=a;
       if(a>=limit-1){
-        must(terminal_>=0,"unreachable entry gate");
+        // Every displaced gate is checked against its direct operand below.
+        // An independent returning arm can need one just like a terminal arm.
         gate=first_;
         while(gate<limit-1 && (incoming_.contains(gate)||gate_to_entry_.contains(gate)))++gate;
         must(gate<limit-1,"insufficient resident entry gates");
@@ -157,7 +177,14 @@ public:
         must(e.kind==core::PostLayoutExecutionEdgeKind::DirectTarget && from.operand_item_index &&
              !r.items.at(*from.operand_item_index).formal_opcode &&
              addresses.at(*from.operand_item_index)<first_,"not a relocatable direct worker target");
-        rebase[addresses.at(*from.operand_item_index)] = entry_to_gate.at(to);
+        const int operand = addresses.at(*from.operand_item_index);
+        // Check the real target byte before substituting the stock-ROM gate.
+        // A logical overflow in the stock listing has no such byte yet.
+        if (n <= official_program_step_limit(c.address_space_model))
+          must(main_.at(static_cast<std::size_t>(operand)) ==
+                   official_address_to_opcode(to, c.address_space_model),
+               "worker relocation would conceal a wrong physical address");
+        rebase[operand] = entry_to_gate.at(to);
       }
     }
     for(int a:outgoing_){must(a>=0&&a<first_&&a<=99,"return gate not keyboard-addressable in main image");occupied.insert(a);}
@@ -170,8 +197,12 @@ public:
       if(st.operand_item_index&&addresses.at(*st.operand_item_index)<first_)occupied.insert(addresses.at(*st.operand_item_index));
       for(auto e:f->execution_edges[s]){
         const int target=f->execution_states[e.target_state].address;
-        must(target<first_||e.kind!=core::PostLayoutExecutionEdgeKind::IndirectTarget,
-             "an indirect worker transfer would use an unrelocated address");
+        if(target>=first_ && e.kind==core::PostLayoutExecutionEdgeKind::IndirectTarget) {
+          must(st.address>=first_ && target<limit-1 && target<=99 && !e.indirect_formal_opcode,
+               "an indirect worker target has no canonical gate");
+          internal_gates_.insert(target);
+          occupied.insert(target);
+        }
         must(target<first_||st.address>=first_||e.kind==core::PostLayoutExecutionEdgeKind::Return,
              "a resident worker helper would enter an unrelocated tail");
         if(outgoing_.contains(target)){
@@ -179,12 +210,35 @@ public:
         todo.push_back(e.target_state);
       }
     }
-    const int span=n-first_;
-    for(int start=2;start+span<=std::min(first_,100);++start){
-      bool free=true;for(int a=start;a<start+span;++a)free=free&&!occupied.contains(a);
-      if(free){base_=start;break;}
+    // Never cut a fallthrough or a call/return pair. Prefer a single
+    // window; otherwise pack independent chains in decreasing length.
+    const auto place=[&](int from,int end) {
+      for(int start=2;start+end-from<=std::min(first_,100);++start) {
+        const auto next=occupied.lower_bound(start);
+        if(next!=occupied.end() && *next<start+end-from) continue;
+        for(int p=from;p<end;++p) {
+          worker_pc_.emplace(p,start+p-from);
+          occupied.insert(start+p-from);
+        }
+        return true;
+      }
+      return false;
+    };
+    const auto resident=occupied;
+    if(!place(first_,n)) {
+      std::vector<std::pair<int,int>> chains;
+      int begin=first_;
+      for(int p=first_;p<n;++p) {
+        const auto& step=r.steps.at(static_cast<std::size_t>(p));
+        if(p+1!=n && (step.address_target ||
+            (step.opcode!=0x52 && (step.opcode<0x80 || step.opcode>0x8e)))) continue;
+        chains.emplace_back(p+1-begin,begin);
+        begin=p+1;
+      }
+      std::sort(chains.rbegin(),chains.rend());
+      for(const auto& [length,from]:chains)
+        must(place(from,from+length),"no independent stock-ROM window");
     }
-    must(base_>0,"no independent stock-ROM window");
     main_.resize(static_cast<std::size_t>(limit));worker_=main_;
     for(std::size_t i=0;i<r.items.size();++i){
       const auto& it=r.items[i];int a=addresses[i];
@@ -193,19 +247,20 @@ public:
       if(it.kind==MachineItemKind::Address){
         if(auto l=std::get_if<std::string>(&it.target);l&&labels.at(*l)>=first_){
           must(!it.formal_opcode,"cannot move a required side-space operand");
-          byte=official_address_to_opcode(base_+labels.at(*l)-first_);
+          byte=official_address_to_opcode(worker_pc_.at(labels.at(*l)));
         }
       }
-      worker_.at(static_cast<std::size_t>(base_+a-first_))=byte;
+      worker_.at(static_cast<std::size_t>(worker_pc_.at(a)))=byte;
     }
     for(const auto& [operand, gate] : rebase) {
-      must(!occupied.contains(operand),"resident trampoline overlaps a worker command");
+      must(!resident.contains(operand),"resident trampoline overlaps a worker command");
       main_.at(static_cast<std::size_t>(operand))=official_address_to_opcode(gate);
     }
     for(const auto& [gate, entry]:gate_to_entry_){
       (void)entry;
       main_.at(static_cast<std::size_t>(gate))=0x50;
     }
+    for(int gate:internal_gates_)worker_.at(static_cast<std::size_t>(gate))=0x50;
     for(int a:outgoing_)worker_.at(static_cast<std::size_t>(a))=0x50;
   }
   void install(emulator::MK61& m){active_=false;must(m.load_program(main_).diagnostics.empty(),"main page truncated");}
@@ -214,10 +269,12 @@ public:
       must(m.run_until_stable(30000,8).stopped,"compiled ROM did not stop");
       const auto stop=pc(m.program_counter())-1;
       if(!active_&&gate_to_entry_.contains(stop)){
-        must(m.load_program(worker_).diagnostics.empty(),"worker page truncated");active_=true;go(m,base_+gate_to_entry_.at(stop)-first_);
+        must(m.load_program(worker_).diagnostics.empty(),"worker page truncated");active_=true;go(m,worker_pc_.at(gate_to_entry_.at(stop)));
+      }else if(active_&&internal_gates_.contains(stop)){
+        go(m,worker_pc_.at(stop));
       }else if(active_&&outgoing_.contains(stop)){
         must(m.load_program(main_).diagnostics.empty(),"main page truncated");active_=false;go(m,stop);
-      }else {must(!active_ || (terminal_>=0 && stop==base_+terminal_-first_), "unexpected halt inside worker");return;}
+      }else {must(!active_ || (terminal_>=0 && stop==worker_pc_.at(terminal_)), "unexpected halt inside worker");return;}
     }
     throw std::runtime_error("ROM page transfer budget exhausted");
   }

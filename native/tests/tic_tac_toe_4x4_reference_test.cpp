@@ -186,14 +186,15 @@ void input_ui_number(emulator::MK61& calc, std::string value) {
     calc.press("/-/");
 }
 
-void enter_x(emulator::MK61& calc, const std::string& x, std::string_view context) {
+void enter_x(emulator::MK61& calc, const std::string& x, std::string_view context,
+             const std::string& destination = "3") {
   input_ui_number(calc, x);
   calc.press("ПП");
   run_to_stop(calc, context);
   require(calc.program_counter() == "05",
-          std::string(context) + " should execute only X->П 3 and stop at PC 05");
-  require(read_integer(calc, "3") == std::stoi(x),
-          std::string(context) + " should store the entered X coordinate in R3");
+          std::string(context) + " should execute only the X store and stop at PC 05");
+  require(read_integer(calc, destination) == std::stoi(x),
+          std::string(context) + " should store the entered X coordinate in R" + destination);
 }
 
 void enter_y_and_run(emulator::MK61& calc, const std::string& y, std::string_view context) {
@@ -585,6 +586,16 @@ void tic_tac_toe_4x4_manual_ui_contract_probe_matches_emulator() {
                           "zero boundary normalized-alias retry");
 }
 
+static std::string x_entry_home(const CompileResult& compiled) {
+  // The reference uses R3. A different allocation must still perform the
+  // typed first-phase store at the very same single-step boundary.
+  const int opcode = compiled.steps.at(4).opcode;
+  const auto& home = compiled.registers.at("x");
+  require(opcode == 0x43 || opcode == 0x40 + register_index(home),
+          "PP must store X in the reference home or the allocated coordinate");
+  return opcode == 0x43 ? "3" : home;
+}
+
 static void check_paged_gameplay(const CompileResult& compiled,emulator::MK61& player,
                                  emulator::MK61& oracle,int choice) {
   PendingRomOverlay pages(compiled);pages.install(player);
@@ -594,14 +605,18 @@ static void check_paged_gameplay(const CompileResult& compiled,emulator::MK61& p
       compact(player.read_register("Y"))==compact(oracle.read_register("Y"));};
   require(same_pair()&&same_board(),"generated main must show the original opening for "+std::to_string(choice));
   const auto turn=[&](int x,int y){
-    enter_x(oracle,std::to_string(x),"oracle X");enter_x(player,std::to_string(x),"compiled X");
+    enter_x(oracle,std::to_string(x),"oracle X");enter_x(player,std::to_string(x),"compiled X",x_entry_home(compiled));
     input_ui_number(oracle,std::to_string(y));oracle.press("С/П");run_to_stop(oracle,"oracle turn");
     input_ui_number(player,std::to_string(y));player.press("С/П");pages.until_visible(player);
     require(same_board(),"board mismatch after "+std::to_string(x)+":"+std::to_string(y)+" opening "+std::to_string(choice));
     if(compact(oracle.display_text())=="0,"){
       require(board_signature(oracle).back()=="8,","zero reply must coincide with the exhausted occupancy mask");
-      require(compact(oracle.display_text())=="0," && compact(player.display_text())=="0," &&
-              read_integer(player,"Y")==-1,"draw must stop at zero and retain the empty-score marker in Y");
+      require(compact(player.display_text())=="0," && same_pair(),
+              "draw must show zero and the same retained coordinate in Y as the original");
+      if (std::any_of(compiled.optimizations.begin(), compiled.optimizations.end(),
+                      [](const auto& opt){ return opt.name == "retained-payload-return"; }))
+        require(player.program_counter()==oracle.program_counter(),
+                "the shared empty return must stop at the reference prompt");
       return true;
     }
     require(player.program_counter()=="04"&&same_pair(),"reply mismatch after "+std::to_string(x)+":"+
@@ -646,7 +661,7 @@ void require_4x4_openings_on_rom(const CompileResult& compiled) {
   player.set_register("6", "44445.4");
   player.set_register("7", "45444.4");
   player.set_register(compiled.registers.at("occupied"), "8.36C8");
-  enter_x(player, "2", "last bank X");
+  enter_x(player, "2", "last bank X", x_entry_home(compiled));
   input_ui_number(player, "1");
   player.press("С/П");
   pages.until_visible(player);

@@ -192,6 +192,7 @@ bool valid_raw_request(const RawWordSynthesisRequest& request) {
         return false;
       switch (observation.view) {
       case RawWordControlView::StoredWord: break;
+      case RawWordControlView::DegreeSine:
       case RawWordControlView::DegreeTangent:
         if (request.angle_mode != mk61_trig::AngleMode::Deg) return false;
         break;
@@ -243,19 +244,25 @@ std::optional<std::map<std::string, int>> raw_mode_bindings(
     const auto& address = observation.address;
     std::string decoded = spelling;
     int decoded_sign = word->negative ? -1 : 1;
-    if (observation.view == RawWordControlView::DegreeTangent) {
+    std::optional<int> expected_target;
+    if (observation.view != RawWordControlView::StoredWord) {
+      const auto function = observation.view == RawWordControlView::DegreeSine
+                                ? mk61_trig::Function::Sin
+                                : mk61_trig::Function::Tg;
       const auto unary = evaluate_raw_bcd_unary_indirect_selector(
-          angle_mode, mk61_trig::Function::Tg, spelling, address.selector, address.model);
+          angle_mode, function, spelling, address.selector, address.model);
       if (!unary)
         return std::nullopt;
       decoded = unary->raw_result;
       decoded_sign = decoded == "0" ? 0 : (decoded.starts_with("-") ? -1 : 1);
+      expected_target = unary->actual_flow_target;
     }
     if (observation.sign && *observation.sign != decoded_sign)
       return std::nullopt;
     const auto flow = evaluate_indirect_address(
         address.selector, decoded, IndirectOperationKind::Flow, address.model);
     if (!flow || !flow->actual_flow_target || !flow->result_value ||
+        (expected_target && *flow->actual_flow_target != *expected_target) ||
         std::find(address.targets.begin(), address.targets.end(), *flow->actual_flow_target) ==
             address.targets.end())
       return std::nullopt;

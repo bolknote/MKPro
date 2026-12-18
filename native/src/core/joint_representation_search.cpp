@@ -88,6 +88,50 @@ int cells(const LayoutSearchArtifact& artifact) {
       [](const MachineItem& item) { return item.kind != MachineItemKind::Label; }));
 }
 
+// Oversized layouts carry logical PCs, except where an instruction supplies
+// an actual counter byte (in particular, a side-space entry). Materialize
+// only the former in the destination window. This is a private copy of the
+// source proof; the independently explored destination must still match it
+// exactly, including fetch identities, resume points and labelled edges.
+bool materialize_logical_counters(AuthoritativePostLayoutControlFlow& flow,
+                                  AddressSpaceModel destination) {
+  const auto lift = [&](std::optional<int>& code, int address) {
+    if (address < 0 || address >= official_program_step_limit(destination))
+      return false;
+    if (!code) {
+      code = official_address_to_opcode(address, destination);
+      return true;
+    }
+    const auto from = formal_address_info(*code, flow.address_space_model);
+    const auto to = formal_address_info(*code, destination);
+    return from.actual == address && to.actual == address && from.kind == to.kind &&
+           from.one_command == to.one_command && from.extra == to.extra;
+  };
+  for (auto& entry : flow.external_entries) {
+    if (!lift(entry.formal_opcode, entry.entry.address) ||
+        entry.formal_return_stack.size() != entry.return_stack.size())
+      return false;
+    for (std::size_t i = 0; i < entry.return_stack.size(); ++i)
+      if (!lift(entry.formal_return_stack[i], entry.return_stack[i].address))
+        return false;
+  }
+  for (auto& state : flow.execution_states) {
+    if (!lift(state.formal_opcode, state.address) ||
+        state.formal_return_stack.size() != state.return_stack.size())
+      return false;
+    for (std::size_t i = 0; i < state.return_stack.size(); ++i)
+      if (!lift(state.formal_return_stack[i], state.return_stack[i]))
+        return false;
+  }
+  for (auto& edges : flow.execution_edges)
+    for (auto& edge : edges)
+      if (edge.kind == PostLayoutExecutionEdgeKind::IndirectTarget &&
+          (edge.target_state >= flow.execution_states.size() ||
+           !lift(edge.indirect_formal_opcode, flow.execution_states[edge.target_state].address)))
+        return false;
+  return true;
+}
+
 // Re-enter symbolic data optimization without erasing real layout contracts.
 // Only obsolete per-pass cell-number provenance is discarded. Executable
 // operands, raw instructions, dark aliases and malformed/stale charges remain
@@ -261,14 +305,17 @@ std::optional<LayoutSearchArtifact> transport_layout_search_artifact(
   PostLayoutControlFlowOptions flow_options;
   flow_options.address_space_model = source_model;
   flow_options.empty_return_target = 1;
-  const auto before = build_post_layout_control_flow(*normalized, flow_options);
+  auto before = build_post_layout_control_flow(*normalized, flow_options);
   flow_options.address_space_model = target_model;
   const auto after = build_post_layout_control_flow(*normalized, flow_options);
-  // Require identity, including encoded counters, fetched operand identities,
-  // manual observations and every return frame. Logical oversized code stays
-  // logical in both graphs; crossing a physical-window boundary is not guessed.
-  if (!before.proved || !after.proved ||
-      before.external_entries != after.external_entries ||
+  if (!before.proved || !after.proved)
+    return reject("memory transport requires two proved control-flow graphs");
+  const int length = cells(artifact);
+  if (length > official_program_step_limit(source_model) &&
+      length <= official_program_step_limit(target_model) &&
+      !materialize_logical_counters(before, target_model))
+    return reject("a counter or return frame changes meaning in the destination window");
+  if (before.external_entries != after.external_entries ||
       before.indirect_flow_targets != after.indirect_flow_targets ||
       before.indirect_memory_targets != after.indirect_memory_targets ||
       before.empty_return_target != after.empty_return_target ||

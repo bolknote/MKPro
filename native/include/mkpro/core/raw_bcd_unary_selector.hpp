@@ -21,8 +21,8 @@ struct RawBcdUnaryIndirectSelectorResult {
   int actual_flow_target = 0;
 };
 
-// First fail-closed family: F tg in DEG mode over a signed, single-hex-digit
-// exponent seed A..D (MK-61 glyphs A, B, C, Г), exponent -1..-4, followed by
+// DEG mode over a signed, single-hex-digit exponent seed (A..D for F tg,
+// B..D for F sin), exponent -1..-4, followed by
 // indirect flow through a stable R7..Re selector. Unsupported modes,
 // operations, seed shapes, and mutating selectors return nullopt.
 std::optional<RawBcdUnaryIndirectSelectorResult>

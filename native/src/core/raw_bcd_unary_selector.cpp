@@ -20,7 +20,7 @@ struct StructuralHexExponentSeed {
   std::string canonical;
 };
 
-struct DegTgRawFact {
+struct DegRawFact {
   std::string_view magnitude;
   int flow_target = 0;
 };
@@ -29,7 +29,7 @@ struct DegTgRawFact {
 // the significant-digit count and exponent participate in the later indirect
 // microcode. The table is exhaustively checked against the emulator oracle in
 // raw_bcd_unary_selector_test.cpp.
-constexpr std::array<std::array<DegTgRawFact, 4>, 4> kDegTgFacts{{
+constexpr std::array<std::array<DegRawFact, 4>, 4> kDegTgFacts{{
     {{{"0", 0}, {"0", 0}, {"0", 0}, {"0", 0}}},
     {{{"1.7453309E-3", 9},
       {"1.7453292E-4", 29},
@@ -43,6 +43,18 @@ constexpr std::array<std::array<DegTgRawFact, 4>, 4> kDegTgFacts{{
       {"5.235988E-4", 88},
       {"5.2359878E-5", 98},
       {"5.2359878E-6", 59}}},
+}};
+
+// The selector reads the mantissa after aligning the exponent, not the
+// last two printed digits. A is excluded: its sine does not have the same
+// indirect destination on the two signs.
+constexpr std::array<std::array<DegRawFact, 4>, 3> kDegSinFacts{{
+    {{{"1.7453283E-3", 83}, {"1.7453292E-4", 29},
+      {"1.7453292E-5", 32}, {"1.7453292E-6", 53}}},
+    {{{"3.4906514E-3", 14}, {"3.4906584E-4", 58},
+      {"3.4906585E-5", 65}, {"3.4906585E-6", 6}}},
+    {{{"5.2359639E-3", 39}, {"5.2359875E-4", 87},
+      {"5.235988E-5", 98}, {"5.235988E-6", 59}}},
 }};
 
 std::string trim_ascii(std::string value) {
@@ -127,7 +139,8 @@ evaluate_raw_bcd_unary_indirect_selector(mk61_trig::AngleMode mode,
                                          std::string_view raw_seed,
                                          std::string_view selector,
                                          AddressSpaceModel model) {
-  if (mode != mk61_trig::AngleMode::Deg || operation != mk61_trig::Function::Tg)
+  if (mode != mk61_trig::AngleMode::Deg ||
+      (operation != mk61_trig::Function::Tg && operation != mk61_trig::Function::Sin))
     return std::nullopt;
 
   const std::optional<StructuralHexExponentSeed> seed =
@@ -142,7 +155,11 @@ evaluate_raw_bcd_unary_indirect_selector(mk61_trig::AngleMode mode,
       exponent_index >= kDegTgFacts.at(digit_index).size()) {
     return std::nullopt;
   }
-  const DegTgRawFact& fact = kDegTgFacts.at(digit_index).at(exponent_index);
+  if (operation == mk61_trig::Function::Sin && digit_index == 0)
+    return std::nullopt;
+  const DegRawFact& fact = operation == mk61_trig::Function::Sin
+      ? kDegSinFacts.at(digit_index - 1).at(exponent_index)
+      : kDegTgFacts.at(digit_index).at(exponent_index);
 
   // The table proves the raw unary-to-formal-target identity. Delegate only
   // the formal-address-space mapping to the ordinary indirect evaluator.

@@ -82084,6 +82084,7 @@ std::optional<CompileResult> transport_completed_optimizer_root(
                 "cross-model opcode/selector/execution/return identity and regenerated "
                 "setup, addresses and public reports without changing its cell count.",
   });
+  remember_completed_optimizer_context(*candidate, delivered_options);
   return candidate;
 }
 
@@ -83095,6 +83096,38 @@ CompileResult compile_source(std::string source, const CompileOptions& requested
         }
       }
     }
+    // Search a second lifetime graph for an explicitly normalized terminal
+    // payload. Its provisional stop is NOT equivalent to the original. Never
+    // publish that intermediate or replay its unclosed layout checkpoints.
+    if (result.implemented && !options.disable_candidate_search && result.setup_program &&
+        result.steps.size() > static_cast<std::size_t>(
+            feature_profile_program_step_limit(options.feature_profile))) {
+      if (const auto request = core::defer_retained_payload_preview(source)) {
+        auto provisional = compile_source(request->projected_source, options);
+        if (provisional.implemented && provisional.layout_search_continuation &&
+            provisional.layout_search_continuation->completed_options) {
+          const auto owner = *provisional.layout_search_continuation->completed_options;
+          if (auto folded = core::fold_retained_payload_return(provisional, owner, *request)) {
+            const auto& report = folded->optimizations.back();
+            provisional.registers.at(request->field) = folded->preloads.back().register_name;
+            SelectedAbsoluteDarkLayout placement{.items = std::move(folded->items),
+                .preloads = std::move(folded->preloads),
+                .optimizations = {{report.name, report.detail}}};
+            auto linked = materialize_proved_layout_result(source, provisional, owner, placement);
+            if (linked && linked->implemented && linked->setup_program &&
+                linked->setup_program->steps.size() <= static_cast<std::size_t>(
+                    feature_profile_program_step_limit(options.feature_profile)) &&
+                candidate_beats_best(*linked, result, options) &&
+                !optimizer_static_gate_rejection_reason(owner, *linked)) {
+              linked->layout_search_continuation.reset();
+              remember_completed_optimizer_context(*linked, owner);
+              result = std::move(*linked);
+            }
+          }
+        }
+      }
+    }
+
     for (auto& profile_report : decimal_profile_roots)
       append_candidate_report_once(result.candidates, std::move(profile_report));
     const auto delivered_size = static_cast<int>(result.steps.size());

@@ -279,7 +279,8 @@ bool verify_final_artifact(const std::vector<MachineItem>& items,
                            std::size_t continuation_entry_item_index,
                            std::size_t selector_target_item_index, int seed_register_index,
                            int selector_register_index, int factor_register_index,
-                           PackedDeltaFactorMaterialization materialization, int expected_cells,
+                           PackedDeltaFactorMaterialization materialization,
+                           mk61_trig::Function operation, int expected_cells,
                            int expected_materializer_address, int expected_target_address,
                            std::vector<std::string>& reasons) {
   const ArtifactIndex index = index_artifact(items);
@@ -310,10 +311,10 @@ bool verify_final_artifact(const std::vector<MachineItem>& items,
                 0x60 + seed_register_index,
                 0x0b,
                 0x40 + seed_register_index,
-                0x1e,
+                static_cast<int>(operation),
                 0x40 + selector_register_index};
   } else {
-    expected = {0x60 + seed_register_index,     0x0b, 0x40 + seed_register_index,  0x1e,
+    expected = {0x60 + seed_register_index,     0x0b, 0x40 + seed_register_index, static_cast<int>(operation),
                 0x40 + selector_register_index, 0x32, 0x40 + factor_register_index};
   }
   std::size_t cursor = materializer_begin_item_index;
@@ -609,7 +610,7 @@ PhaseSelectorMaterializerResult rewrite_phase_selector_materializer(
                                          "store alternating raw phase seed R" + seed,
                                          "phase-selector-seed-store:" + seed, source_line, true));
   materialized.push_back(
-      materialized_op(0x1e, "materialize raw unary phase selector",
+      materialized_op(static_cast<int>(raw_selector.unary_operation), "materialize raw unary phase selector",
                       "phase-selector-raw-unary:" + selector + ":" +
                           std::to_string(result.verification.output_target_address),
                       source_line, true));
@@ -654,7 +655,7 @@ PhaseSelectorMaterializerResult rewrite_phase_selector_materializer(
   if (!materializer_begin.has_value() ||
       !verify_final_artifact(rewritten, *materializer_begin, continuation_entry, selector_target,
                              seed_index, selector_index, factor_index, factor.materialization,
-                             result.verification.output_cells,
+                             raw_selector.unary_operation, result.verification.output_cells,
                              result.verification.materializer_address,
                              result.verification.output_target_address, final_reasons)) {
     result.verification.reasons.insert(result.verification.reasons.end(), final_reasons.begin(),
@@ -676,7 +677,8 @@ std::vector<PhaseSelectorMaterializerResult> synthesize_phase_selector_materiali
   std::vector<PhaseSelectorMaterializerResult> results;
   if ((initial_factor != -1 && initial_factor != 1) ||
       !environment.seed_preload_store_item_indices.empty() ||
-      environment.unary_operation != mk61_trig::Function::Tg)
+      (environment.unary_operation != mk61_trig::Function::Tg &&
+       environment.unary_operation != mk61_trig::Function::Sin))
     return results;
   const auto selector = normalized_register(environment.selector_register);
   if (!selector)
@@ -686,7 +688,10 @@ std::vector<PhaseSelectorMaterializerResult> synthesize_phase_selector_materiali
   for (const int sign : {initial_factor, -initial_factor}) {
     RawWordMode mode;
     mode.sign = sign;
-    mode.control.push_back({RawWordControlView::DegreeTangent,
+    const auto view = environment.unary_operation == mk61_trig::Function::Sin
+                          ? RawWordControlView::DegreeSine
+                          : RawWordControlView::DegreeTangent;
+    mode.control.push_back({view,
                            {"phase-destination", *selector,
                             {relocation.expected_output_target_address}, options.address_space_model},
                            sign});

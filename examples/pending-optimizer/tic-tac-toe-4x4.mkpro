@@ -38,6 +38,9 @@ program TicTacToe4x4 {
   }
 
   fn draw() {
+    // An empty scan keeps the previous selection. The original returns
+    // through the normal prompt with X = 0 and its normalized row in Y.
+    preview(grid_norm(best_y))
     halt(0)
   }
 

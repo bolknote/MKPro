@@ -6,6 +6,26 @@
 
 namespace mkpro::core {
 
+// A candidate may postpone a pure, terminal preview until physical homes
+// are known. The projected source alone is NOT an implementation of the
+// input program. Only a closed, rechecked return may discharge the request.
+struct RetainedPayloadPreview {
+  std::string projected_source;
+  std::string field;
+  std::string coordinate;
+  int width;
+  int capture_line;
+  int stop_line;
+};
+
+std::optional<RetainedPayloadPreview>
+defer_retained_payload_preview(const std::string& source);
+
+std::optional<LayoutSearchArtifact>
+fold_retained_payload_return(const CompileResult& delivered,
+                             const CompileOptions& options,
+                             const RetainedPayloadPreview& request);
+
 // Keep the signed return edge; specialize only its private terminal arm.
 // The caller must certify the emitted installer against the original one.
 std::optional<LayoutSearchArtifact>

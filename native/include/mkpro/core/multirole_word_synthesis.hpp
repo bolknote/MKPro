@@ -45,7 +45,7 @@ bool certify_multirole_words(
     const std::vector<std::vector<std::string>>& consumer_values,
     const std::vector<FiniteWordAddressDomain>& addresses);
 
-enum class RawWordControlView { StoredWord, DegreeTangent };
+enum class RawWordControlView { StoredWord, DegreeTangent, DegreeSine };
 
 struct RawWordControlObservation {
   RawWordControlView view = RawWordControlView::StoredWord;
