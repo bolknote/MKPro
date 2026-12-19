@@ -82920,18 +82920,19 @@ CompileResult compile_source(std::string source, const CompileOptions& requested
   const CompileOptions options = apply_source_feature_profile_hint(source, requested_options);
   if(auto cached=read_completed_compile_result_cache(source,options))return *cached;
   if (!options.guarded_copy_order && !options.disable_candidate_search) {
-    std::size_t alternatives = 0;
+    std::vector<core::detail::GuardedExchange> exchanges;
     try {
       auto parsed = parse_program(source);
       if (parsed.v2) {
         (void)core::fold_top_level_constant_choices(*parsed.v2);
         lower_small_case_matches(*parsed.v2);
-        alternatives = core::detail::canonicalize_guarded_copies(*parsed.v2);
+        core::detail::canonicalize_guarded_copies(*parsed.v2, 0, &exchanges);
       }
     } catch (const ParseError&) {
       // The regular compilation below owns source diagnostics.
     }
-    if (alternatives) {
+    if (!exchanges.empty()) {
+      core::detail::order_guarded_exchanges(exchanges);
       auto fixed = options;
       fixed.guarded_copy_order = 0;
       auto winner = compile_source(source, fixed);
@@ -82943,10 +82944,10 @@ CompileResult compile_source(std::string source, const CompileOptions& requested
                             ? *winner.layout_search_continuation->completed_options : fixed;
       const bool entered = lower_ascii(source).find("entered") != std::string::npos;
       const auto capacity = program_step_limit_size_for_options(options);
-      const auto limit = std::min<std::size_t>(alternatives, 4);
-      for (std::size_t i = 1; i <= limit && winner.implemented; ++i) {
+      for (const auto& exchange : exchanges) {
+        if (!winner.implemented) break;
         auto trial = root;
-        trial.guarded_copy_order = i;
+        trial.guarded_copy_order = exchange.id;
         trial.analysis = options.analysis;
         trial.budget = options.budget;
         auto candidate = compile_source_once(source, trial, entered, true, true);

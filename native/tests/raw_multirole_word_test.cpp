@@ -335,6 +335,11 @@ void addressed_decade_rom_contract() {
                     projection->result_value == word &&
                     core::indirect_writeback_preserves_literal_word(*projection, word),
                 "unstable low-pair projection: " + word);
+        const auto sine = core::addressed_decade_sine(word);
+        require(sine.has_value(), "missing degree sine observation");
+        calc.set_register("b", *sine);
+        calc.load_program({0x6a, 0x1c, 0x50});
+        require(run() == calc.read_register("b"), "degree sine observation: " + word);
         const auto tangent = core::addressed_decade_tangent(word);
         require(tangent.has_value(), "missing degree observation");
         calc.set_register("b", *tangent);

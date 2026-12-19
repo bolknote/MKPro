@@ -15,8 +15,27 @@ namespace mkpro::core::detail {
 // helper discovery and the emitter the same representative. The next
 // scalar-copy reads are *priority hints*, never a liveness proof: do not
 // propagate values, delete a store, or move anything across the guard.
-inline std::size_t canonicalize_guarded_copies(V2Program& program,
-                                                std::size_t alternative = 0) {
+struct GuardedExchange {
+  std::size_t id;
+  std::size_t position;
+  bool groups_reads;
+  bool readback;
+};
+
+// Visit one exchange per arm before spending another round on a long arm.
+// Do not use enumeration order as a cutoff: an allocation win need not have
+// a local saving, so even exchanges tied on both hints get a layout trial.
+inline void order_guarded_exchanges(std::vector<GuardedExchange>& choices) {
+  std::stable_sort(choices.begin(), choices.end(), [](const auto& a, const auto& b) {
+    if (a.position != b.position) return a.position < b.position;
+    if (a.groups_reads != b.groups_reads) return a.groups_reads;
+    return a.readback && !b.readback;
+  });
+}
+
+inline std::size_t canonicalize_guarded_copies(
+    V2Program& program, std::size_t alternative = 0,
+    std::vector<GuardedExchange>* choices = nullptr) {
   // A bounded neighbourhood, not a Cartesian product of unrelated arms.
   // Enumerate adjacent transpositions, including those with tied priorities.
   std::size_t alternatives = 0;
@@ -54,9 +73,21 @@ inline std::size_t canonicalize_guarded_copies(V2Program& program,
       std::stable_sort(arm.begin(), arm.end(), [&](const auto& a, const auto& b) {
         return priority(a) > priority(b);
       });
-    for (std::size_t i = 1; i < arm.size(); ++i)
-      if (++alternatives == alternative)
-        std::swap(arm[i - 1], arm[i]);
+    std::size_t selected = 0;
+    for (std::size_t i = 1; i < arm.size(); ++i) {
+      ++alternatives;
+      if (choices) {
+        const auto& left = arm[i - 1];
+        const auto& right = arm[i];
+        const bool groups_reads = left.expr != right.expr &&
+            ((i > 1 && arm[i - 2].expr == right.expr) ||
+             (i + 1 < arm.size() && arm[i + 1].expr == left.expr));
+        choices->push_back({alternatives, i, groups_reads, priority(left) != priority(right)});
+      }
+      if (alternatives == alternative) selected = i;
+    }
+    if (selected)
+      std::swap(arm[selected - 1], arm[selected]);
     return true;
   };
 

@@ -4,6 +4,7 @@
 #include "mkpro/core/unit_selector_layout.hpp"
 #include "mkpro/core/detail/straight_line_values.hpp"
 #include "mkpro/core/detail/guarded_copy_order.hpp"
+#include "mkpro/core/detail/guarded_selection.hpp"
 #include "mkpro/core/detail/indexed_value_flow.hpp"
 #include "mkpro/core/detail/stack_value_flow.hpp"
 #include "mkpro/core/flow_sensitive_call_domains.hpp"
@@ -814,6 +815,56 @@ void mixed_counter_wrap() {
   require(!close_wrapping_return(src, different), "a bare return requires its exact continuation");
 }
 
+void selection_value_proofs() {
+  using namespace mkpro::core::detail;
+  const auto trace = [](std::initializer_list<int> ops) {
+    StackValueFlow flow;
+    int pc = 0;
+    for (const int op : ops) require(flow.step(pc++, op), "model selection step");
+    return flow;
+  };
+  const auto score = reduction_score(trace({0x68, 0x36, 0x54, 0x48, 0x14, 0x11}));
+  require(score && score->home == 8 && score->read == 0 && score->write == 3,
+          "recover a scheduled winner and a reversed equality difference");
+  require(!reduction_score(trace({0x68, 0x36, 0x47, 0x11})) &&
+              !reduction_score(trace({0x68, 0x14, 0x36, 0x48, 0x11})) &&
+              !reduction_score(trace({0x68, 0x36, 0x48, 0x0e, 0x11})),
+          "neither another home, the incumbent nor a duplicate is the candidate");
+  require(shared_union_store(trace({0x38, 0x41, 0x54, 0x49}), 9, 1) == 1 &&
+              shared_union_store(trace({0x38, 0x49, 0x41}), 9, 1) == 2 &&
+              !shared_union_store(trace({0x38, 0x49, 0x14, 0x41}), 9, 1),
+          "both writes must store the union, in either order");
+  GuardedTransfer copies;
+  require(copies.step(10, 0x65) && copies.step(11, 0x48) && copies.step(12, 0x68) &&
+              copies.step(13, 0x4a) && copies.copy(5, 10) == 13 && !copies.copy(8, 10),
+          "track a non-counter source through an intermediate register");
+  require(copies.step(14, 0x45) && !copies.copy(5, 10),
+          "a clobbered source is not an immutable transfer");
+  require(zero_falls_through(0x5e) == true && zero_falls_through(0xed) == true &&
+              zero_falls_through(0x57) == false && zero_falls_through(0x78) == false &&
+              !zero_falls_through(0x59).has_value(), "zero edge follows the machine predicate");
+
+  emulator::MK61 calc;
+  for (const bool reverse : {false, true}) {
+    for (int candidate : {1, 2, 3}) {
+      std::vector<int> ops{0x63, 0x68, 0x36, 0x48, reverse ? 0x14 : 0x54, 0x11,
+                           0x5e, 0x10, 0x65, 0x49, 0x50};
+      require(calc.load_program(ops).diagnostics.empty(), "load comparison");
+      calc.set_register("3", std::to_string(candidate));
+      calc.set_register("8", "2");
+      calc.set_register("5", "7");
+      calc.set_register("9", "1");
+      calc.set_register("a", std::to_string(std::max(candidate, 2)));
+      calc.set_register("b", candidate >= 2 ? "7" : "1");
+      calc.press_sequence({"В/О", "С/П"});
+      require(calc.run_until_stable(500, 4).stopped &&
+                  calc.read_register("8") == calc.read_register("a") &&
+                  calc.read_register("9") == calc.read_register("b"),
+              "ROM: compare the winner with the candidate, including ties");
+    }
+  }
+}
+
 void guarded_copy_scheduling() {
   const auto schedule = [](const std::string& assignments, std::size_t alternative = 0) {
     auto tree = parse_program(R"(program Transfer {
@@ -853,6 +904,45 @@ void guarded_copy_scheduling() {
   const auto overwritten = schedule("    first = a\n    second = b\n    first = c");
   require(overwritten.then_body.front().target == "first" && overwritten.then_body.back().expr == "c",
           "a repeated destination must keep its last writer");
+  auto many = parse_program(R"(program Schedule {
+  state {
+    a: packed = 2
+    b: packed = 3
+    c: packed = 4
+    p: packed = 0
+    q: packed = 0
+    r: packed = 0
+    s: packed = 0
+    t: packed = 0
+    u: packed = 0
+  }
+  if a == c {
+    p = a
+    q = b
+  }
+  if b == c {
+    p = a
+    q = b
+    r = a
+    s = c
+    t = b
+    u = a
+  }
+  halt(p)
+})");
+  require(many.v2.has_value(), "parse independent guard schedules");
+  auto replay = *many.v2;
+  std::vector<mkpro::core::detail::GuardedExchange> trials;
+  require(mkpro::core::detail::canonicalize_guarded_copies(*many.v2, 0, &trials) == 6,
+          "all adjacent transpositions are available");
+  mkpro::core::detail::order_guarded_exchanges(trials);
+  require(trials.size() == 6 && trials[0].groups_reads && trials[0].id == 1 &&
+              trials[1].id == 6 && trials.back().id == 5,
+          "each arm gets a trial before a long arm's remaining exchanges");
+  mkpro::core::detail::canonicalize_guarded_copies(replay, trials[1].id);
+  require(replay.body.front().then_body.front().target == "q" &&
+              replay.body[1].then_body.front().target == "p",
+          "replaying a late exchange must leave the other arm alone");
   const auto computed = schedule("    first = a\n    second = b + 1");
   require(computed.then_body[0].target == "first", "do not move a computation across a copy");
 }
@@ -1327,6 +1417,7 @@ void exercise() {
   mixed_counter_wrap();
   retained_terminal_observation();
   guarded_copy_scheduling();
+  selection_value_proofs();
   indexed_flow_and_explicit_scores();
   return_display_paths();
   exact_integral_setup_literals();

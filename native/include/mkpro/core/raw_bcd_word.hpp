@@ -40,6 +40,7 @@ struct AddressedDecade {
 };
 
 std::optional<AddressedDecade> decode_addressed_decade(std::string_view word);
+std::optional<std::string> addressed_decade_sine(std::string_view word);
 std::optional<std::string> addressed_decade_tangent(std::string_view word);
 
 // Exponents are integral or width * k/10, 0 < k <= 10. Bounds are for

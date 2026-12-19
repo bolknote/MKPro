@@ -73,8 +73,9 @@ public:
       lanes_ = {make(op, b, a), c, d, d};
     } else if (op == 0x15 || op == 0x34 || op == 0x35) {
       lanes_[0] = make(op, a, a);
-    } else if (op == 0x38) {
-      // MK-61 bitwise union leaves the old Y below its result.
+    } else if (op == 0x36 || op == 0x38) {
+      // Kmax and bitwise union leave the old Y below their result.
+      // Keep operand order: in particular, do not assume mathematical max.
       lanes_[0] = make(op, b, a);
     } else {
       return false;

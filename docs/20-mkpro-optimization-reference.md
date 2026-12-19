@@ -6734,8 +6734,11 @@ This is not a bound for unrestricted keyboard input.
 
 Independent scalar copies inside a guarded arm have distinct destinations
 and no destination occurs as a source. The readback order seeds allocation.
-Bounded adjacent exchanges replay allocation and final layout independently;
-only strictly smaller, proof-valid results can displace the incumbent.
+Each adjacent exchange gets an independent allocation and final layout
+trial. The search visits one pair per arm per round, preferring clustered
+reads and different readback priorities. It does not truncate by source
+order or form a Cartesian product. Only strictly smaller, proof-valid
+results can displace the incumbent.
 Dependent transfers and calculations keep their order.
 
 A terminal observation may be deferred through a private temporary, a

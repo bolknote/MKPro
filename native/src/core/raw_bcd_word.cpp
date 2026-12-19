@@ -59,14 +59,49 @@ std::optional<AddressedDecade> decode_addressed_decade(std::string_view word) {
                           negative};
 }
 
-std::optional<std::string> addressed_decade_tangent(std::string_view word) {
+namespace {
+using DegreeImage = const char* [4][20];
+
+std::optional<std::string> addressed_degree(std::string_view word, const DegreeImage& image) {
   const auto decoded = decode_addressed_decade(word);
   if (!decoded)
     return {};
   // Complete DEG ROM observations, indexed by H and then by the
   // constructible suffixes 00,09,10,19,...,90,99. Keep all digits:
   // sign extension / order alignment is done by the normal decoder.
-  static constexpr const char* image[4][20] = {
+  const int pair = 2 * (decoded->address / 10) + (decoded->address % 10 == 9 ? 1 : 0);
+  return std::string(decoded->negative ? "-" : "") + image[decoded->digit - 10][pair];
+}
+} // namespace
+
+std::optional<std::string> addressed_decade_sine(std::string_view word) {
+  static constexpr DegreeImage image = {
+      {"2.6179937E-4", "2.6179954E-4", "2.6179955E-4", "2.6179971E-4",
+       "2.6179972E-4", "2.6179989E-4", "2.6179989E-4", "2.6180006E-4",
+       "2.6180007E-4", "2.6180024E-4", "2.6180024E-4", "2.6180041E-4",
+       "2.6180042E-4", "2.6180058E-4", "2.6180059E-4", "2.6180076E-4",
+       "2.6180077E-4", "2.6180093E-4", "2.6180094E-4", "2.6180111E-4"},
+      {"4.363323E-4", "4.3633244E-4", "4.3633246E-4", "4.3633263E-4",
+       "4.3633263E-4", "4.363328E-4", "4.3633282E-4", "4.3633299E-4",
+       "4.3633299E-4", "4.3633314E-4", "4.3633316E-4", "4.3633331E-4",
+       "4.3633333E-4", "4.363335E-4", "4.3633354E-4", "4.3633368E-4",
+       "4.3633369E-4", "4.3633385E-4", "4.3633387E-4", "4.3633402E-4"},
+      {"6.1086526E-4", "6.1086541E-4", "6.1086541E-4", "6.1086552E-4",
+       "6.108656E-4", "6.1086575E-4", "6.1086575E-4", "6.1086593E-4",
+       "6.1086593E-4", "6.1086608E-4", "6.1086612E-4", "6.1086627E-4",
+       "6.108663E-4", "6.1086645E-4", "6.1086645E-4", "6.108666E-4",
+       "6.108666E-4", "6.1086675E-4", "6.1086683E-4", "6.1086698E-4"},
+      {"7.8539812E-4", "7.8539825E-4", "7.8539831E-4", "7.8539843E-4",
+       "7.8539849E-4", "7.8539862E-4", "7.8539862E-4", "7.853988E-4",
+       "7.853988E-4", "7.8539899E-4", "7.8539899E-4", "7.8539917E-4",
+       "7.8539917E-4", "7.853993E-4", "7.8539936E-4", "7.8539948E-4",
+       "7.8539954E-4", "7.8539967E-4", "7.8539967E-4", "7.8539985E-4"},
+  };
+  return addressed_degree(word, image);
+}
+
+std::optional<std::string> addressed_decade_tangent(std::string_view word) {
+  static constexpr DegreeImage image = {
       {"2.6179938E-4", "2.6179954E-4", "2.6179956E-4", "2.6179971E-4",
        "2.6179973E-4", "2.6179989E-4", "2.617999E-4", "2.6180006E-4",
        "2.6180008E-4", "2.6180024E-4", "2.6180025E-4", "2.6180041E-4",
@@ -88,8 +123,7 @@ std::optional<std::string> addressed_decade_tangent(std::string_view word) {
        "7.8539936E-4", "7.8539948E-4", "7.8539954E-4", "7.8539967E-4",
        "7.8539973E-4", "7.8539985E-4", "7.8539985E-4", "7.8540004E-4"},
   };
-  const int pair = 2 * (decoded->address / 10) + (decoded->address % 10 == 9 ? 1 : 0);
-  return std::string(decoded->negative ? "-" : "") + image[decoded->digit - 10][pair];
+  return addressed_degree(word, image);
 }
 
 bool preserves_rounded_decade_update(std::string_view word, int width,
