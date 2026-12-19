@@ -1083,6 +1083,14 @@ add_test(NAME mkpro.nullable_callback_projection_achieved_4x4_size
 set_tests_properties(mkpro.nullable_callback_projection_achieved_4x4_size PROPERTIES
   WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/..")
 
+foreach(variant IN ITEMS permutation inverted)
+  add_test(NAME mkpro.retained_payload_variant_${variant}
+    COMMAND mkpro_nullable_callback_projection_tests --retained-variant ${variant})
+  set_tests_properties(mkpro.retained_payload_variant_${variant} PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/.." RUN_SERIAL TRUE
+    ENVIRONMENT "MKPRO_NATIVE_LAYOUT_JOBS=1" LABELS "compiler;emulator;slow")
+endforeach()
+
 add_executable(mkpro_toggle_numeric_transport_tests tests/toggle_numeric_transport_test.cpp)
 target_link_libraries(mkpro_toggle_numeric_transport_tests PRIVATE mkpro_debug)
 mkpro_configure_target(mkpro_toggle_numeric_transport_tests)

@@ -6728,6 +6728,27 @@ APIs keep their conservative alias and rounding contracts. A read-only high
 register invariant requires preservation of the complete preload machine word
 through indirect writeback, not merely equality of its numeric value.
 
+Before helper discovery and allocation, order independent scalar copies in
+a guarded arm by their following readback uses. This preference never
+establishes independence: the destinations must be distinct and none may
+be a source in that arm. Keep dependent writes and computations in order.
+Complementing a negated equality or inequality preserves operand order.
+
+A retained terminal observation may be deferred while searching for a
+shorter layout. Find the observed scalar's unique guarded copy, including
+copies in either arm or a uniquely invoked helper, and retain its declared
+initial value. The speculative input is reparsed: its AST must be the
+original AST minus exactly the observation. It is not a deliverable program.
+
+To discharge the observation, follow the empty-frame return to its typed
+prompt in the final CFG. Symbolically track the displayed registers and
+the two deeper stack lanes through recalls, exchanges and direct control
+flow. Bind the report and normalized component to these producers, prove
+the retained copy by register value flow up to the actual skip target,
+and check the initial word, aliases and framed retry separately. A stop
+position, the order of parallel copies or a source-line match alone never
+certifies an observation.
+
 The complete-source regression for `tic-tac-toe-4x4.mkpro` measures 120 cells
 with `analysis`, planning budget 999999, the stock register profile and the
 explicit ordinary-decimal contract, versus the independently completed

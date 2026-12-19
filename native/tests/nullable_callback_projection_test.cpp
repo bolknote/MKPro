@@ -797,6 +797,49 @@ void require_transported_listing(const mkpro::CompileResult& stock,
           "an apparently well-encoded branch may not bypass the input contract");
 }
 
+void retained_source_variant(const std::string& variant) {
+  std::ifstream input(std::string(MKPRO_CALLBACK_REPO_ROOT) + "/examples/pending-optimizer/tic-tac-toe-4x4.mkpro");
+  require(input.good(), "the stock source must be available");
+  std::string source{std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>()};
+  const auto replace = [&](const std::string& part, const std::string& replacement) {
+    const auto pos = source.find(part);
+    require(pos != std::string::npos && source.find(part, pos + part.size()) == std::string::npos,
+            "ambiguous source variation: " + part);
+    source.replace(pos, part.size(), replacement);
+  };
+  if (variant == "permutation") {
+    replace("slot = x\n            best_y = y", "best_y = y\n            slot = x");
+  } else {
+    require(variant == "inverted", "unknown retained observation test");
+    replace("if score == best_score {", "unless score != best_score {");
+    replace("preview(grid_norm(best_y))", "preview( grid_norm( best_y ) ) // row kept on stack");
+    replace("fn draw() {", "fn exhausted() {");
+    replace("      draw()", "      exhausted()");
+  }
+  const auto deferred = core::defer_retained_payload_preview(source);
+  require(deferred && deferred->field == "best_y" && deferred->coordinate == "y",
+          "the changed source must still identify the actual saved value");
+  CompileOptions options;
+  options.ordinary_decimal_keyboard_input = true;
+  options.budget = 105;
+  const auto result = compile_source(source, options);
+  std::cout << "4x4 " << variant << ": " << result.steps.size() << " main, "
+            << (result.setup_program ? result.setup_program->steps.size() : 0U)
+            << " setup cells" << std::endl;
+  require(result.implemented && result.diagnostics.empty() &&
+              result.feature_profile == FeatureProfile::Standard &&
+              result.steps.size() <= 105 && result.setup_program &&
+              result.setup_program->steps.size() <= 105,
+          "the variant must fit stock hardware, including its separate setup");
+  require(std::any_of(result.optimizations.begin(), result.optimizations.end(),
+                      [](const auto& opt) { return opt.name == "retained-payload-return"; }),
+          "the variant must discharge the retained observation");
+  const auto owner = completed_optimizer_options_for_testing(result);
+  require(owner && !optimizer_static_proof_gate_rejection_reason_for_testing(*owner, result),
+          "the delivered variant must pass its own static gate");
+  tests::require_4x4_openings_on_rom(result);
+}
+
 void achieved_game_size() {
   const std::string path=std::string(MKPRO_CALLBACK_REPO_ROOT)+"/examples/pending-optimizer/tic-tac-toe-4x4.mkpro";
   std::ifstream stream(path);require(stream.good(),"actual unchanged game source must be available");
@@ -1237,6 +1280,10 @@ int main(int argc,char** argv) {
     guarded_decimal_entry_contract();
     transport_encoding_contract();
     temporary_selector_call_contract();
+    if (argc == 3 && std::string(argv[1]) == "--retained-variant") {
+      retained_source_variant(argv[2]);
+      return 0;
+    }
     if(argc==2 && std::string(argv[1])=="--game"){achieved_game_size();return 0;}
     shared_unit_definition_and_numeric_epoch();
     zero_entry_proof();final_null_entry_proof();ordinary_leaf_alias_annotations();register_domain_queries();canonical_zero_rom();memory_abi_proof_and_rom();recall_fl_epoch_proof_and_rom();zero_literal_rematerialization_and_rom();lazy_unit_projection_indirect_call_proof_and_rom();

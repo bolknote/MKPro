@@ -2,6 +2,8 @@
 #include "mkpro/core/emit/lowering/proc_raw_setup.hpp"
 #include "mkpro/core/opcodes.hpp"
 #include "mkpro/core/unit_selector_layout.hpp"
+#include "mkpro/core/detail/guarded_copy_order.hpp"
+#include "mkpro/core/parser.hpp"
 #include "mkpro/core/emit/machine_emitter.hpp"
 #include "mkpro/emulator/mk61.hpp"
 #include "test_support.hpp"
@@ -807,6 +809,44 @@ void mixed_counter_wrap() {
   require(!close_wrapping_return(src, different), "a bare return requires its exact continuation");
 }
 
+void guarded_copy_scheduling() {
+  const auto schedule = [](const std::string& assignments) {
+    auto tree = parse_program(R"(program Transfer {
+  state {
+    a: packed = 2
+    b: packed = 3
+    c: packed = 4
+    first: packed = 0
+    second: packed = 0
+    third: packed = 0
+  }
+  unless a != b {
+)" + assignments + R"(
+  }
+  c = second
+  a = third
+  b = first
+  halt(b)
+})");
+    require(tree.v2.has_value(), "transfer example must parse");
+    mkpro::core::detail::canonicalize_guarded_copies(*tree.v2);
+    return tree.v2->body.front();
+  };
+  const auto parallel = schedule("    first = a\n    second = b\n    third = c");
+  require(!parallel.negated && parallel.predicate && parallel.predicate->op == "==" &&
+              parallel.then_body.size() == 3 && parallel.then_body[0].target == "second" &&
+              parallel.then_body[1].target == "third" && parallel.then_body[2].target == "first",
+          "order independent copies by readback, not source names or tuple size");
+  const auto dependent = schedule("    first = a\n    second = first");
+  require(dependent.then_body[0].target == "first" && dependent.then_body[1].expr == "first",
+          "a read of an earlier destination cannot commute");
+  const auto overwritten = schedule("    first = a\n    second = b\n    first = c");
+  require(overwritten.then_body.front().target == "first" && overwritten.then_body.back().expr == "c",
+          "a repeated destination must keep its last writer");
+  const auto computed = schedule("    first = a\n    second = b + 1");
+  require(computed.then_body[0].target == "first", "do not move a computation across a copy");
+}
+
 void retained_terminal_observation() {
   const std::string source = R"(program Record {
   state {
@@ -835,11 +875,75 @@ void retained_terminal_observation() {
     other.replace(other.find(part), part.size(), replacement);
     require(!defer_retained_payload_preview(other), "cannot defer: " + replacement);
   };
-  reject("grid_norm(retained)", "grid_norm(chosen)");
+  const auto discover = [&](const std::string& part, const std::string& replacement) {
+    auto other = source;
+    other.replace(other.find(part), part.size(), replacement);
+    return defer_retained_payload_preview(other);
+  };
+  const auto first = discover("grid_norm(retained)", "grid_norm(chosen)");
+  require(first && first->coordinate == "row" && first->field == "chosen",
+          "follow the observed field even when it is the first of several copies");
+  const auto seeded = discover("retained: packed = 0", "retained: packed = 1");
+  require(seeded && seeded->initial_value == "1" && request->initial_value == "0",
+          "the declared seed, not a default word, must travel with the observation");
+  const auto reordered = discover("    chosen = row\n    retained = column",
+                                  "    retained = column\n    chosen = row\n    sample = greatest");
+  require(reordered && reordered->coordinate == "column",
+          "other definitions in a guarded block do not select the observed copy");
+  const auto inverted = discover("if sample == greatest {", "unless sample != greatest {");
+  require(inverted && inverted->field == request->field,
+          "negation does not change the identity of the captured field");
+  const auto with_else = discover("    chosen = row", "    chosen = row\n  } else {");
+  require(with_else && with_else->coordinate == "column", "track copies on either arm");
+  const auto annotated = discover("preview(grid_norm(retained))",
+                                  "preview( grid_norm( retained ) ) // terminal Y");
+  require(annotated && annotated->projected_source.find("halt(0)") != std::string::npos,
+          "the AST, not the physical spelling of a line, selects the projection");
+  const auto other_stop = discover("  if sample == greatest {",
+      "  if sample < 0 {\n    halt(9)\n  }\n  if sample == greatest {");
+  require(other_stop && other_stop->projected_source.find("halt(9)") != std::string::npos,
+          "an independent terminal must remain intact");
   reject("grid_norm(retained)", "retained");
-  reject("retained: packed = 0", "retained: packed = 1");
+  reject("retained: packed = 0", "retained: packed = 9");
+  reject("retained = column", "retained = column + 1");
   reject("preview(", "retained = row\n  preview(");
   reject("halt(0)", "halt(1)");
+}
+
+void return_display_paths() {
+  const auto trace = [](const std::vector<int>& bytes, bool typed = true) {
+    std::vector<MachineItem> items;
+    for (const int code : bytes)
+      items.push_back(MachineItem::op(code, opcode_by_code(code).name));
+    items.back().stop_disposition = StopDisposition::Terminal;
+    if (typed)
+      items.back().roles.push_back(kTypedDisplayObservationRole);
+    const auto graph = build_post_layout_control_flow(items, {.empty_return_target = 1});
+    require(graph.proved, "the synthetic return path must be reachable");
+    return prove_return_display(items, graph);
+  };
+  const std::vector<int> direct{0x52, 0x62, 0x68, 0x50};
+  const std::vector<int> shifted{0x52, 0x54, 0x68, 0x62, 0x14, 0x50};
+  const auto a = trace(direct), b = trace(shifted);
+  require(a && b && a->x == 8 && a->y == 2 && b->x == a->x && b->y == a->y &&
+          a->stop_item != b->stop_item, "follow the two producers to the actual stop");
+  const auto display = [](const std::vector<int>& bytes) {
+    emulator::MK61 calc({.angle_mode = "deg"});
+    require(calc.load_program(bytes).diagnostics.empty(), "prompt must fit stock ROM");
+    calc.set_register("2", "3").set_register("8", "6");
+    calc.press_sequence({"В/О", "С/П"});
+    require(calc.run_until_stable(500, 4).stopped, "return path must stop");
+    return std::pair{calc.read_register("X"), calc.read_register("Y")};
+  };
+  const auto values = display(direct);
+  require(values.first.starts_with("6,") && values.second.starts_with("3,") &&
+          display(shifted) == values, "two different prompt schedules must agree on ROM");
+  require(!trace(direct, false), "a stop without a typed observation is not a prompt proof");
+  require(!trace({0x52, 0x62, 0x68, 0x48, 0x50}), "reject a side effect before the stop");
+  require(!trace({0x52, 0x61, 0x62, 0x68, 0x50}), "do not lose another stack lane");
+  const auto wrong = trace({0x52, 0x68, 0x62, 0x50});
+  require(wrong && wrong->x != a->x && wrong->y != a->y,
+          "using the same registers in reverse does not establish pair equality");
 }
 
 void signed_terminal_continuation() {
@@ -1010,6 +1114,8 @@ void signed_terminal_continuation() {
 void exercise() {
   mixed_counter_wrap();
   retained_terminal_observation();
+  guarded_copy_scheduling();
+  return_display_paths();
   exact_integral_setup_literals();
   signed_terminal_continuation();
   contextual_continuations();

@@ -2015,6 +2015,14 @@ bool bounded_remainder_at(const Image &img, int pc, int width, int* ret = nullpt
   return true;
 }
 
+int remainder_width(const Image& img, int pc, int* ret = nullptr) {
+  for (const int width : {2, 4})
+    if (bounded_remainder_at(img, pc, width, ret))
+      return width;
+  return 0;
+}
+
+
 // A failed, uncalled update has a different continuation from a failed
 // call. The former can expose a retained tuple component via the prompt.
 // Reconstruct the component's physical lifetime from the delivered code,
@@ -2026,74 +2034,107 @@ struct RetainedComponent {
   int predicate;
 };
 
+// Recover the guarded definition by value, not by a fixed offset from the
+// branch. Independent copies may be permuted or dead copies may disappear.
+// The latch is the actual skip target, not the command after the home store.
+std::optional<int> guarded_copy(const Image& img, const Graph& graph, int put,
+                                int counter, int before_use) {
+  constexpr std::array<int, 4> count{0x5d, 0x5b, 0x58, 0x5a};
+  if (counter < 0 || counter >= static_cast<int>(count.size()) || put < 1)
+    return {};
+  const auto transfer = [](int op) {
+    return plain_recall(op) || plain_store(op) || op == 0x54;
+  };
+  int predicate = put - 1;
+  while (predicate >= 0 && transfer(img.op(predicate)))
+    --predicate;
+  if (predicate < 4 || (img.op(predicate) >> 4) != 14)
+    return {};
+  const int latch = img.dest(predicate);
+  if (latch <= put || latch >= before_use ||
+      img.op(latch) != count[static_cast<Id>(counter)] ||
+      !exclusive_interior(img, graph, predicate, latch - 1))
+    return {};
+
+  const PhaseEdges edges(graph);
+  const int difference = edges.before(predicate);
+  if (img.op(difference) != 0x11)
+    return {};
+  const int selected = edges.before(difference);
+  if (selected < 0 || img.op(edges.before(selected)) != 0x36)
+    return {};
+  std::array<int, 16> origin;
+  std::iota(origin.begin(), origin.end(), 0);
+  int x = -1;
+  for (int p = predicate + 1; p < latch; ++p) {
+    const int op = img.op(p);
+    const auto r = static_cast<Id>(op & 15);
+    if (plain_recall(op)) {
+      x = origin[r];
+    } else if (plain_store(op)) {
+      if (x < 0 || (op & 15) == counter || (p == put && x != counter))
+        return {};
+      origin[r] = x;
+    } else if (op != 0x54) {
+      return {};
+    }
+  }
+  return predicate;
+}
+
 std::optional<RetainedComponent> retained_component(const Image& img, const Graph& graph,
                                                     int branch, int split, int guard) {
-  if (branch < 1 || split < 3 || guard < 1 || guard + 1 >= split || !graph.empty_return_target ||
-      graph.empty_return_target->address != 1 || !visible_restart(img, 1) || img.op(3) != 0x50 ||
-      img.at(3).stop_disposition != StopDisposition::Resumable ||
-      img.op(2) != img.op(split - 2) + 0x20 || img.op(branch - 1) < 0xa7 ||
-      img.op(branch - 1) > 0xae || img.op(guard) != 0x57 ||
-      img.label(img.at(guard + 1).target) != split - 2)
+  const auto display = prove_return_display(img.code, graph);
+  if (!display || display->x == display->y || display->y > 3 ||
+      img.code[display->stop_item].stop_disposition != StopDisposition::Resumable ||
+      branch < 1 || split < 0 || guard < 1 || img.op(branch - 1) < 0xa7 ||
+      img.op(branch - 1) > 0xae || img.op(guard) != 0x57)
+    return {};
+  const PhaseEdges edges(graph);
+  const int report = edges.target(guard);
+  if (img.op(report) != 0x40 + display->x)
+    return {};
+  const int reload = edges.after(report);
+  if (reload < 0 || edges.after(reload) != split)
     return {};
   const int enter = img.dest(branch - 1);
-  if (enter < 2 || enter + 4 >= guard || !plain_recall(img.op(enter - 1)) || img.op(enter) < 0xa7 ||
-      img.op(enter) > 0xae || img.op(enter + 1) != img.op(1) - 0x20 ||
-      img.op(enter + 2) != img.op(2) || img.op(enter + 3) != img.op(enter) ||
-      img.dest(enter + 3) != img.dest(enter))
-    return {};
-  const int home = img.op(enter - 1) & 15, y = img.op(1) & 15;
-  if (home < 7 || home > 14 || y > 3 || img.op(2) == img.op(1))
+  if (img.op(enter) < 0xa7 || img.op(enter) > 0xae)
     return {};
   const int normal = img.dest(enter);
-  if (normal < 0 || !bounded_remainder_at(img, normal, img.op(normal + 1)) ||
-      !exclusive_interior(img, graph, normal, normal + 10))
+  int last = -1;
+  const int width = remainder_width(img, normal, &last);
+  if (!width || !exclusive_interior(img, graph, normal, last - 1))
     return {};
-  // There must be a single write to the saved component, immediately
-  // from the same descending induction variable displayed on return.
-  int put = -1;
-  for (int p = 0; p < img.size(); ++p) {
-    const int c = img.op(p);
-    if (c == 0x40 + home) {
-      if (put >= 0)
-        return {};
-      put = p;
-    }
-    if ((c >= 0x70 && (c & 15) == home) || (c == 0x60 + home && p != enter - 1))
-      return {};
-    if (p > enter + 1 && p < guard && (c == 0x40 + y || (c >= 0x70 && (c & 15) == y)))
-      return {};
-  }
-  for (const auto& [id, aliases] : graph.indirect_memory_targets) {
-    (void)id;
-    if (aliases.empty() || std::find(aliases.begin(), aliases.end(), home) != aliases.end() ||
-        std::find(aliases.begin(), aliases.end(), y) != aliases.end())
-      return {};
-  }
-  const int cmp = put - 4;
-  constexpr std::array<int, 4> count{0x5d, 0x5b, 0x58, 0x5a};
-  if (cmp < 4 || put >= enter - 1 || img.op(put - 1) != 0x60 + y ||
-      img.op(put + 1) != count[static_cast<Id>(y)] || img.op(cmp - 3) != 0x36 ||
-      img.op(cmp - 1) != 0x11 || (img.op(cmp) >> 4) != 14 || img.dest(cmp) != put + 1 ||
-      !plain_recall(img.op(cmp + 1)) || !plain_store(img.op(cmp + 2)) ||
-      !exclusive_interior(img, graph, cmp, put))
-    return {};
-  // For a bare entry the only argument is the retained word. A framed
-  // entry has the user's input instead and may never take the bare exit.
+
+  // On the bare path the call receives the retained value. A framed call
+  // instead normalizes manual input. Recover the return site from the actual
+  // pushed continuation and check the two distinct exits in the same graph.
+  const int y = display->y;
+  int read = -1, write = -1;
   bool bare = false, called = false;
   for (Id s = 0; s < graph.execution_states.size(); ++s) {
     const auto& from = graph.execution_states[s];
     for (const auto& edge : graph.execution_edges[s]) {
       const auto& to = graph.execution_states[edge.target_state];
-      if (to.address == enter && to.return_stack.empty() &&
-          (edge.kind != Edge::Fallthrough || from.address != enter - 1))
-        return {};
-      if (to.address == split - 2 && (edge.kind != Edge::DirectTarget || from.address != guard))
+      if (to.address == enter && to.return_stack.empty()) {
+        if (edge.kind != Edge::Fallthrough || !plain_recall(img.op(from.address)) ||
+            (read >= 0 && read != from.address))
+          return {};
+        read = from.address;
+      }
+      if (from.address == enter) {
+        if (to.address != normal || to.return_stack.size() != from.return_stack.size() + 1 ||
+            (write >= 0 && write != to.return_stack.back()))
+          return {};
+        write = to.return_stack.back();
+      }
+      if (to.address == report && (edge.kind != Edge::DirectTarget || from.address != guard))
         return {};
       if (from.address != split || edge.kind != Edge::Return)
         continue;
       if (!to.return_stack.empty())
         return {};
-      if (from.return_stack.empty() && to.address == graph.empty_return_target->address)
+      if (from.return_stack.empty() && to.item_index == graph.empty_return_target->item_index)
         bare = true;
       else if (from.return_stack.size() == 1 && from.return_stack.back() == branch &&
                to.address == branch)
@@ -2102,9 +2143,44 @@ std::optional<RetainedComponent> retained_component(const Image& img, const Grap
         return {};
     }
   }
-  if (!bare || !called)
+  if (!bare || !called || read < 0 || img.op(write) != 0x40 + y)
     return {};
-  return RetainedComponent{home, y, img.op(normal + 1), cmp};
+  const int other = edges.after(write);
+  if (img.op(other) != 0x60 + display->x)
+    return {};
+  const int second = edges.after(other);
+  if (img.op(second) != img.op(enter) || img.dest(second) != normal || second >= guard)
+    return {};
+  const int home = img.op(read) & 15;
+  if (home < 7 || home > 14)
+    return {};
+  int put = -1;
+  for (int p = 0; p < img.size(); ++p) {
+    const int c = img.op(p);
+    if (c == 0x40 + home) {
+      if (put >= 0)
+        return {};
+      put = p;
+    }
+    if ((c >= 0x70 && (c & 15) == home) || (c == 0x60 + home && p != read))
+      return {};
+    if (p > write && p < guard && (c == 0x40 + y || (c >= 0x70 && (c & 15) == y)))
+      return {};
+  }
+  for (const auto& [id, aliases] : graph.indirect_memory_targets) {
+    (void)id;
+    if (aliases.empty() || std::find(aliases.begin(), aliases.end(), home) != aliases.end() ||
+        std::find(aliases.begin(), aliases.end(), y) != aliases.end())
+      return {};
+  }
+  const auto predicate = guarded_copy(img, graph, put, y, read);
+  if (!predicate)
+    return {};
+  return RetainedComponent{home, y, width, *predicate};
+}
+
+bool retained_seed(const std::string& value, int width) {
+  return value.size() == 1 && value.front() >= '0' && value.front() - '0' <= width;
 }
 
 std::optional<UnitSelectorEntryProof> orbit_entry(const Image &img, const CompileResult &delivered,
@@ -2164,7 +2240,9 @@ std::optional<UnitSelectorEntryProof> orbit_entry(const Image &img, const Compil
   int quotient_end = -1;
   if (!join || branch < 1 || reject < 2 || target < 0 ||
       img.op(reject - 2) != 0x40 + (img.op(branch) & 15) ||
-      !exclusive_interior(img, graph, reject - 2, reject) || !visible_restart(img, 1) ||
+      !exclusive_interior(img, graph, reject - 2, reject) ||
+      (!shared && (!graph.empty_return_target ||
+                   !visible_restart(img, graph.empty_return_target->address))) ||
       !quotient_return(img, join->divide, *orbit, delivered.preloads, quotient_end))
     return {};
   const auto underflow = evaluate_indirect_address(
@@ -2208,7 +2286,8 @@ std::optional<UnitSelectorEntryProof> orbit_entry(const Image &img, const Compil
     const auto& words = delivered.preloads;
     const auto seed = std::find_if(words.begin(), words.end(),
         [&](const auto& w){ return w.register_name == name; });
-    if (seed == words.end() || seed->value != "0" || seed->setup_expression ||
+    if (seed == words.end() || !retained_seed(seed->value, component->width) ||
+        seed->lowered_data_value != seed->value || seed->setup_expression ||
         seed->setup_target_name || seed->setup_expression_text || seed->counts_against_program ||
         seed->setup_source_line || seed->transposed_setup_home || !seed->setup_input_values.empty() ||
         seed->retunable_natural_fractional_prefix ||
@@ -4187,99 +4266,250 @@ fold_rounded_phase_tail(const CompileResult& delivered, const CompileOptions& op
   return best;
 }
 
-// Limit the speculative source to one pure observation of one scalar with
-// a single definition in a tuple capture. The actual register after a swap
-// is established from the capture's predicate, NOT the allocation report.
-std::optional<RetainedPayloadPreview> defer_retained_payload_preview(const std::string& source) {
-  if (source.find("preview") == std::string::npos ||
-      (source.find("grid_norm") == std::string::npos &&
-       source.find("grid_wrap") == std::string::npos))
+// The return stack selects a continuation, not a byte offset within the
+// prompt. A proof must cover every empty-frame instance of its entry.
+std::optional<ReturnDisplay> prove_return_display(
+    const std::vector<MachineItem>& items, const AuthoritativePostLayoutControlFlow& graph) {
+  if (!graph.proved || !graph.empty_return_target ||
+      graph.execution_edges.size() != graph.execution_states.size())
     return {};
+  std::optional<ReturnDisplay> result;
+  const auto& states = graph.execution_states;
+  for (Id entry = 0; entry < states.size(); ++entry) {
+    if (states[entry].item_index != graph.empty_return_target->item_index ||
+        !states[entry].return_stack.empty())
+      continue;
+
+    // Negative symbols are the original X,Y,Z,T. The prompt must replace
+    // exactly two lanes: a matching display with a different stack is not
+    // evidence of an equivalent continuation.
+    std::array<int, 4> lanes{-1, -2, -3, -4};
+    Id at = entry;
+    for (Id hops = 0; ; ++hops) {
+      if (hops >= states.size() || at >= states.size())
+        return {};
+      const auto& state = states[at];
+      if (!state.return_stack.empty() || !state.formal_return_stack.empty() ||
+          has_noncanonical_post_layout_counter(state, graph.address_space_model) ||
+          state.item_index >= items.size())
+        return {};
+      const auto& item = items[state.item_index];
+      if (item.kind != MachineItemKind::Op || item.raw)
+        return {};
+      const int op = item.opcode;
+      if (op == 0x50) {
+        const bool prompt = item.stop_disposition == StopDisposition::Resumable &&
+                            item.manual_interaction &&
+                            item.manual_interaction->kind == ManualInteractionAnchorKind::PromptStop;
+        if ((!prompt && item.stop_disposition != StopDisposition::Terminal) ||
+            !tagged(item, kTypedDisplayObservationRole) ||
+            lanes[0] < 0 || lanes[1] < 0 || lanes[2] != -1 || lanes[3] != -2)
+          return {};
+        const ReturnDisplay observed{lanes[0], lanes[1], state.item_index};
+        if (result && *result != observed)
+          return {};
+        result = observed;
+        break;
+      }
+      if (item.manual_interaction)
+        return {};
+      if (plain_recall(op))
+        lanes = {op & 15, lanes[0], lanes[1], lanes[2]};
+      else if (op == 0x14 && lanes[0] >= 0 && lanes[1] >= 0)
+        std::swap(lanes[0], lanes[1]);
+      else if (op != 0x54 && op != 0x51)
+        return {};
+      const auto& out = graph.execution_edges[at];
+      if (out.size() != 1 ||
+          out.front().kind != (op == 0x51 ? Edge::DirectTarget : Edge::Fallthrough))
+        return {};
+      at = out.front().target_state;
+    }
+  }
+  return result;
+}
+
+namespace {
+
+using PreviewBlock = std::vector<V2Statement>;
+
+// A site is identified by its AST owner and slot. Physical line numbers
+// only bridge to the parser and the emitted source provenance.
+struct ObservationSite {
+  PreviewBlock* block;
+  Id slot;
+  int condition;
+  const V2Rule* rule;
+  const V2Statement& statement() const { return block->at(slot); }
+};
+
+struct ObservationIndex {
+  std::vector<ObservationSite> terminals;
+  std::map<std::string, std::vector<ObservationSite>> writes;
+  std::map<std::string, std::vector<ObservationSite>> calls;
+
+  bool collect(PreviewBlock& block, const V2Rule* rule, int condition = 0) {
+    for (Id i = 0; i < block.size(); ++i) {
+      auto& stmt = block[i];
+      if (!stmt.lines.empty() || !stmt.outputs.empty() || !stmt.clobbers.empty() ||
+          !stmt.cases.empty() || stmt.otherwise)
+        return false; // no complete definition set for opaque or detached actions
+      const ObservationSite site{&block, i, condition, rule};
+      if (stmt.kind == "v2_preview" && i + 1 < block.size() && block[i + 1].kind == "v2_stop")
+        terminals.push_back(site);
+      if (stmt.kind == "v2_invoke") {
+        const auto callee = stmt.name.value_or(stmt.target.value_or(""));
+        calls[callee].push_back(site);
+      } else if (stmt.target && stmt.kind != "v2_stop" && stmt.kind != "v2_show") {
+        writes[*stmt.target].push_back(site);
+      }
+      const int branch = stmt.predicate ? stmt.line : condition;
+      if (!collect(stmt.body, rule, condition) || !collect(stmt.then_body, rule, branch) ||
+          !collect(stmt.else_body, rule, branch))
+        return false;
+    }
+    return true;
+  }
+
+  // Follow unique calls as well as local definitions. A helper reached
+  // from two different contexts cannot inherit either controlling predicate.
+  int controlling_condition(ObservationSite site) const {
+    std::set<const V2Rule*> seen;
+    while (!site.condition && site.rule) {
+      if (!site.rule->params.empty() || !seen.insert(site.rule).second)
+        return 0;
+      const auto it = calls.find(site.rule->name);
+      if (it == calls.end() || it->second.size() != 1)
+        return 0;
+      site = it->second.front();
+    }
+    return site.condition;
+  }
+};
+
+// Only exact, nonnegative integer literals in the quantizer's domain are
+// portable to an immutable initial word. In particular do not fold a signed
+// zero, raw BCD, setup expression or stack input through host floating point.
+std::optional<std::string> observation_literal(const std::optional<std::string>& text,
+                                               int line, int maximum) {
+  if (!text)
+    return {};
+  const auto expr = parse_expression(*text, line);
+  if (expr.kind != "number")
+    return {};
+  const std::string_view raw = expr.raw;
+  const auto dot = raw.find('.');
+  if (dot != std::string_view::npos && raw.find_first_not_of('0', dot + 1) != std::string_view::npos)
+    return {};
+  const auto digits = raw.substr(0, dot);
+  if (digits.empty() || digits.find_first_not_of("0123456789") != std::string_view::npos)
+    return {};
+  int value = 0;
+  for (const char digit : digits) {
+    value = value * 10 + (digit - '0');
+    if (value > maximum)
+      return {};
+  }
+  return std::to_string(value);
+}
+
+std::optional<RetainedPayloadPreview> retained_observation(
+    const V2Program& program, const ObservationIndex& index, const ObservationSite& site) {
+  const auto& observation = site.statement();
+  const auto& stop = site.block->at(site.slot + 1);
+  // A bare failed update leaves zero in the report register. The Y
+  // projection must be exactly the quantizer later proved at the call.
+  if (!observation.expr || stop.items || !observation_literal(stop.target, stop.line, 0))
+    return {};
+  const auto projection = parse_expression(*observation.expr, observation.line);
+  if (projection.kind != "call" ||
+      (projection.callee != "grid_norm" && projection.callee != "grid_wrap") ||
+      projection.args.empty() || projection.args.front().kind != "identifier")
+    return {};
+  const auto width = emit::grid_norm_call_width(projection.args);
+  if (!width || *width <= 0 || *width > 9)
+    return {};
+  const auto& field = projection.args.front().name;
+  const auto definition = index.writes.find(field);
+  if (definition == index.writes.end() || definition->second.size() != 1)
+    return {};
+  const auto& site_of_copy = definition->second.front();
+  const auto& copy = site_of_copy.statement();
+  const int condition = index.controlling_condition(site_of_copy);
+  if (!condition || copy.kind != "v2_assign" || !copy.expr)
+    return {};
+  const auto value = parse_expression(*copy.expr, copy.line);
+  if (value.kind != "identifier" || value.name == field)
+    return {};
+  for (const auto& rule : program.rules)
+    if (std::ranges::find(rule.params, field) != rule.params.end() ||
+        std::ranges::find(rule.params, value.name) != rule.params.end())
+      return {};
+  const auto saved = std::ranges::find(program.state, field, &V2StateField::name);
+  const auto origin = std::ranges::find(program.state, value.name, &V2StateField::name);
+  if (saved == program.state.end() || saved->bank || saved->initial_stack ||
+      origin == program.state.end() || origin->bank)
+    return {};
+  const auto seed = observation_literal(saved->initial, saved->line, *width);
+  if (!seed)
+    return {};
+  return RetainedPayloadPreview{{}, field, value.name, *width, condition, stop.line, *seed};
+}
+
+// Keep source offsets for cached optimizer roots. Use parser locations, not
+// a spelling of preview(expr); accept the projection only if reparsing it
+// gives the exact AST obtained by removing this one observation.
+bool project_observation(const std::string& source, V2Program& program,
+                         const ObservationSite& site, RetainedPayloadPreview& request) {
+  const int first = site.statement().line;
+  if (first < 1 || request.stop_line <= first)
+    return false;
+  auto& projected = request.projected_source;
+  projected = source;
+  int line = 1;
+  for (char& c : projected) {
+    if (line == request.stop_line)
+      break;
+    if (c == '\n')
+      ++line;
+    else if (line >= first && c != '\r')
+      c = ' ';
+  }
+  if (line != request.stop_line)
+    return false;
+  site.block->erase(site.block->begin() + static_cast<std::ptrdiff_t>(site.slot));
+  const auto replay = parse_program(projected);
+  return replay.v2 && v2_program_to_json(*replay.v2) == v2_program_to_json(program);
+}
+
+} // namespace
+
+std::optional<RetainedPayloadPreview> defer_retained_payload_preview(const std::string& source) {
   try {
-    const auto tree = parse_program(source);
+    auto tree = parse_program(source);
     if (!tree.v2)
       return {};
-    const auto& program = *tree.v2;
-    using Block = std::vector<V2Statement>;
-    std::vector<const Block*> blocks{&program.body};
-    for (const auto& rule : program.rules)
-      blocks.push_back(&rule.body);
-    const V2Statement* preview = nullptr;
-    int stop = 0;
-    for (Id n = 0; n < blocks.size(); ++n) {
-      const auto& block = *blocks[n];
-      for (Id i = 0; i < block.size(); ++i) {
-        const auto& s = block[i];
-        if (s.kind == "v2_stop") {
-          if (preview || !i || s.target != "0" || s.items || block[i - 1].kind != "v2_preview" ||
-              !block[i - 1].expr)
-            return {};
-          stop = s.line;
-          preview = &block[i - 1];
-        }
-        if (!s.cases.empty() || s.otherwise || !s.lines.empty() || !s.outputs.empty() ||
-            !s.clobbers.empty())
-          return {};
-        for (const auto* b : {&s.body, &s.then_body, &s.else_body})
-          if (!b->empty())
-            blocks.push_back(b);
-      }
-    }
-    if (!preview || preview->line < 1 || stop <= preview->line)
+    auto& program = *tree.v2;
+    ObservationIndex index;
+    if (!index.collect(program.body, nullptr))
       return {};
-    const auto e = parse_expression(*preview->expr);
-    const auto width = emit::grid_norm_call_width(e.args);
-    if (e.kind != "call" || (e.callee != "grid_norm" && e.callee != "grid_wrap") || !width ||
-        e.args.front().kind != "identifier")
-      return {};
-    const auto& field = e.args.front().name;
-    const auto init = std::ranges::find(program.state, field, &V2StateField::name);
-    if (init == program.state.end() || init->bank || init->initial_stack || init->initial != "0")
-      return {};
-    for (const auto& rule : program.rules)
-      if (std::ranges::find(rule.params, field) != rule.params.end())
+    for (auto& rule : program.rules)
+      if (!index.collect(rule.body, &rule))
         return {};
-    const V2Statement* write = nullptr;
-    const V2Statement* capture = nullptr;
-    for (const auto* block : blocks) {
-      for (const auto& s : *block) {
-        if (s.target == field) {
-          if (write || s.kind != "v2_assign" || !s.expr)
-            return {};
-          write = &s;
-        }
-        if (s.kind == "v2_if" && !s.negated && s.predicate && s.predicate->kind == "v2_compare" &&
-            s.predicate->op == "==" && s.else_body.empty() && s.then_body.size() == 2 &&
-            s.then_body.front().kind == "v2_assign" && s.then_body.back().target == field)
-          capture = &s;
-      }
+    std::optional<RetainedPayloadPreview> request;
+    const ObservationSite* selected = nullptr;
+    for (const auto& site : index.terminals) {
+      auto candidate = retained_observation(program, index, site);
+      if (!candidate)
+        continue;
+      if (selected)
+        return {}; // no unique observation to discharge
+      selected = &site;
+      request = std::move(candidate);
     }
-    if (!capture || write != &capture->then_body.back())
+    if (!selected || !project_observation(source, program, *selected, *request))
       return {};
-    const auto rhs = parse_expression(*write->expr);
-    if (rhs.kind != "identifier" || rhs.name == field)
-      return {};
-    // The compiler caches and replays whole source inputs. Preserve offsets
-    // and source-line identities; decline multiline or compound statements.
-    Id begin = 0;
-    for (int line = 1; line < preview->line; ++line) {
-      begin = source.find('\n', begin);
-      if (begin == std::string::npos)
-        return {};
-      ++begin;
-    }
-    const Id end = source.find('\n', begin);
-    if (end == std::string::npos)
-      return {};
-    const auto compact = [](std::string value) {
-      std::erase_if(value, [](char c) { return c == ' ' || c == '\t' || c == '\r'; });
-      return value;
-    };
-    if (compact(source.substr(begin, end - begin)) != "preview(" + compact(*preview->expr) + ")")
-      return {};
-    RetainedPayloadPreview result{source, field, rhs.name, *width, capture->line, stop};
-    result.projected_source.replace(begin, end - begin, end - begin, ' ');
-    return result;
+    return request;
   } catch (const ParseError&) {
     return {};
   }
@@ -4290,23 +4520,26 @@ fold_retained_payload_return(const CompileResult& delivered, const CompileOption
                              const RetainedPayloadPreview& request) {
   if (!options.ordinary_decimal_keyboard_input || !delivered.implemented ||
       !delivered.setup_program || !delivered.registers.contains(request.coordinate) ||
-      !delivered.registers.contains(request.field))
+      !delivered.registers.contains(request.field) ||
+      !retained_seed(request.initial_value, request.width))
     return {};
   const Image img(delivered.items);
-  const int split = img.size() - 5;
-  if (!img.valid || split < 3 || img.op(split) < 0x97 || img.op(split) > 0x9e ||
-      img.op(split + 1) != 0x32 || img.op(split + 2) != 0x0b ||
-      img.at(split + 4).source_line != request.stop_line)
+  // Only erase a private suffix. Its start is the failure continuation
+  // selected by the guard, not a fixed distance from the end of RAM.
+  const int stop = img.size() - 1;
+  if (!img.valid || img.op(stop) != 0x50 || img.at(stop).source_line != request.stop_line ||
+      img.at(stop).stop_disposition != StopDisposition::Terminal)
     return {};
   PostLayoutControlFlowOptions control;
   control.address_space_model =
       address_space_model_for_feature_profile(effective_optimizer_feature_profile(options));
   control.empty_return_target = 1;
   const auto before = shared_post_layout_control_flow(img.code, control);
-  if (!before || !before->proved || !isolated_terminal_arm(img, *before, split, split + 4))
+  if (!before || !before->proved)
     return {};
+  const PhaseEdges edges(*before);
   int branch = -1, guard = -1;
-  for (int p = 0; p < split; ++p) {
+  for (int p = 0; p < stop; ++p) {
     if (!tagged(img.at(p), "late-decimal-selector-store"))
       continue;
     const auto proof = prove_unit_selector_entry(delivered, options, img.index(p));
@@ -4315,9 +4548,24 @@ fold_retained_payload_return(const CompileResult& delivered, const CompileOption
     if (branch != -1)
       return {};
     branch = img.address.at(*proof->empty_branch);
-    guard = img.address.at(*proof->phase_flip) - 4;
+    const int flip = img.address.at(*proof->phase_flip);
+    if (flip < 2)
+      return {};
+    guard = edges.before(flip - 2);
   }
   if (branch < 0 || guard < 0)
+    return {};
+  const int report = edges.target(guard);
+  if (!plain_store(img.op(report)))
+    return {};
+  const int reload = edges.after(report);
+  if (!plain_recall(img.op(reload)))
+    return {};
+  const int split = edges.after(reload);
+  // The selector proof above certifies the zero-producing terminal arm.
+  // Never reuse a branch that belongs to another stop or another phase.
+  if (split < 0 || split >= stop || img.op(split) < 0x97 || img.op(split) > 0x9e ||
+      img.op(stop - 1) != 0 || !isolated_terminal_arm(img, *before, split, stop))
     return {};
 
   LayoutSearchArtifact out{delivered.items, delivered.preloads, {}};
@@ -4342,7 +4590,7 @@ fold_retained_payload_return(const CompileResult& delivered, const CompileOption
   // unsuccessful scan. Restore the source seed in its actual physical home.
   auto& initial = out.preloads.emplace_back();
   initial.register_name = name;
-  initial.value = "0";
+  initial.value = request.initial_value;
   initial.lowered_data_value = initial.value;
   const auto projected = shared_selector_consistent_execution_graph(
       out.items, after, 20000, SelectorLiteralTransport::ProveStableBranches);

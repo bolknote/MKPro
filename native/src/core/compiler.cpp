@@ -1,6 +1,7 @@
 #include "mkpro/core/unit_selector_layout.hpp"
 #include "mkpro/core/callee_hole_boundary_normalization.hpp"
 #include "mkpro/core/guarded_tuple_witness.hpp"
+#include "mkpro/core/detail/guarded_copy_order.hpp"
 #include "mkpro/core/passes/selector_charge_literal_sinking.hpp"
 #include "mkpro/core/compiler.hpp"
 #include "mkpro/core/finalization_direct_flow.hpp"
@@ -53694,6 +53695,7 @@ CompileResult compile_source_once(std::string source, const CompileOptions& requ
   }
   (void)core::fold_top_level_constant_choices(*ast.v2);
   lower_small_case_matches(*ast.v2);
+  core::detail::canonicalize_guarded_copies(*ast.v2);
   const bool factored_witnessed_processor = options.witnessed_bitmap_processors &&
       core::factor_witnessed_bitmap_processors(*ast.v2, options.ordinary_decimal_keyboard_input);
   const std::optional<ParametricSiblingSynthesis> parametric_siblings =
@@ -76908,6 +76910,7 @@ CompileResult compile_source_for_optimizer_profile(
     if (ast.v2.has_value()) {
       (void)core::fold_top_level_constant_choices(*ast.v2);
       lower_small_case_matches(*ast.v2);
+      core::detail::canonicalize_guarded_copies(*ast.v2);
       {
         auto witness_probe=*ast.v2;
         may_share_witnessed_processor=core::factor_witnessed_bitmap_processors(
@@ -83004,8 +83007,14 @@ CompileResult compile_source(std::string source, const CompileOptions& requested
     // The input-contract edge may expose a different helper ABI and placement.
     // Price the compound continuation on that completed artifact, rather than
     // stopping after its independently profitable first transformation.
+    // A contextual improvement is input to the remaining passes, not a
+    // delivery decision. In particular a retained payload can still need
+    // the boundary fold. Keep the requested budget for search and ranking,
+    // but do not discard an intermediate solely because it exceeds it.
+    auto placement_options = options;
+    placement_options.analysis = true;
     result = close_final_contextual_layout_roots(
-        source, std::move(result), lowering_options, options);
+        source, std::move(result), lowering_options, placement_options);
     // Keep root prices outside the artifact while closing its placement:
     // materialization rebuilds the public reports from the final instructions.
     std::vector<CandidateReport> decimal_profile_roots;
@@ -83138,7 +83147,7 @@ CompileResult compile_source(std::string source, const CompileOptions& requested
         result.steps.size() > static_cast<std::size_t>(
             feature_profile_program_step_limit(options.feature_profile))) {
       if (const auto request = core::defer_retained_payload_preview(source)) {
-        auto provisional = compile_source(request->projected_source, options);
+        auto provisional = compile_source(request->projected_source, placement_options);
         if (provisional.implemented && provisional.layout_search_continuation &&
             provisional.layout_search_continuation->completed_options) {
           const auto owner = *provisional.layout_search_continuation->completed_options;
@@ -83183,6 +83192,8 @@ CompileResult compile_source(std::string source, const CompileOptions& requested
             result.layout_search_continuation->completed_options
         ? *result.layout_search_continuation->completed_options : lowering_options;
     completed_options.ordinary_decimal_keyboard_input = true;
+    completed_options.analysis = options.analysis;
+    completed_options.budget = options.budget;
     remember_completed_optimizer_context(result, completed_options);
     core::emit::lowering::compact_delivered_setup(result, options);
     result.runtime_cost = runtime_cost_for_result(result);
@@ -83217,6 +83228,18 @@ CompileResult compile_source(std::string source, const CompileOptions& requested
           result.runtime_cost = runtime_cost_for_result(result);
           refresh_rejection_dependent_reports(result, options);
         }
+      }
+    }
+    // Do not publish a planning-only overrun as an executable program.
+    if (!options.analysis && result.implemented) {
+      const auto limit = options.budget && *options.budget > 0
+          ? static_cast<std::size_t>(*options.budget)
+          : program_step_limit_size_for_options(options);
+      if (result.steps.size() > limit) {
+        result.implemented = false;
+        result.diagnostics.push_back(diagnostic(DiagnosticSeverity::Error, "BUDGET_EXCEEDED",
+            "Final program needs " + std::to_string(result.steps.size()) +
+            " cells; budget is " + std::to_string(limit) + "."));
       }
     }
     write_completed_compile_result_cache(source, options, result);

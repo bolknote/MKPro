@@ -16,7 +16,20 @@ struct RetainedPayloadPreview {
   int width;
   int capture_line;
   int stop_line;
+  std::string initial_value;
 };
+
+// Symbolic X:Y at the typed stop reached by a bare return. The item
+// identity is for the current placement only; no fixed prompt PC is assumed.
+struct ReturnDisplay {
+  int x;
+  int y;
+  std::size_t stop_item;
+  bool operator==(const ReturnDisplay&) const = default;
+};
+
+std::optional<ReturnDisplay> prove_return_display(
+    const std::vector<MachineItem>& items, const AuthoritativePostLayoutControlFlow& graph);
 
 std::optional<RetainedPayloadPreview>
 defer_retained_payload_preview(const std::string& source);
