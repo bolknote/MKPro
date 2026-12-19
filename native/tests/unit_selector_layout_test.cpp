@@ -5,6 +5,7 @@
 #include "mkpro/core/detail/straight_line_values.hpp"
 #include "mkpro/core/detail/guarded_copy_order.hpp"
 #include "mkpro/core/detail/indexed_value_flow.hpp"
+#include "mkpro/core/detail/stack_value_flow.hpp"
 #include "mkpro/core/flow_sensitive_call_domains.hpp"
 #include "mkpro/core/constant_folder.hpp"
 #include "mkpro/core/parser.hpp"
@@ -941,6 +942,30 @@ void retained_terminal_observation() {
 }
 
 void indexed_flow_and_explicit_scores() {
+  using Values = mkpro::core::detail::StackValueFlow;
+  Values values;
+  // No bitmap or power operation here: use the general producer graph for
+  // an expression spilled to a temporary, then consumed by another sum.
+  int pc = 0;
+  for (const int op : {0x65, 0x69, 0x12, 0x4c, 0x61, 0x6c, 0x10})
+    require(values.step(pc++, op), "ordinary straight-line arithmetic must be traceable");
+  const auto product = values.writes().at(0).value;
+  require(values.has_operands(product, 0x12, Values::initial(5), Values::initial(9)) &&
+              values.has_operands(values.top(), 0x10, Values::initial(1), product) &&
+              values.reads().back().value == product && values.lanes()[1] == product,
+          "a spilled result must retain its exact producer and rounding boundary");
+  require(!values.step(pc, 0x50) && !values.step(pc, 0xb1),
+          "a stop or an unproved alias must end a straight-line proof");
+
+  const auto residue = [](int width) {
+    const std::vector<int> ops{0x34, width, 0x13, 0x35, 1, 0x11, 0x35, 1, 0x10, width, 0x12, 0x52};
+    return mkpro::core::detail::stack_values::signed_residue(0, width, [&](int p) {
+      return ops.at(static_cast<std::size_t>(p));
+    });
+  };
+  require(residue(5) == 11 && residue(8) == 11 && residue(3) < 0,
+          "the signed lattice must cover finite fractions only, including rounded eighths");
+
   using Flow = mkpro::core::detail::IndexedValueFlow;
   const auto next = [](int p) { return p + 1; };
   const auto debit = [&](std::vector<int> ops) {

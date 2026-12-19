@@ -6750,6 +6750,27 @@ all four stack lanes and use matched execution states to prove the guarded
 copy, the preserved value reaching the branch, and the distinct framed retry.
 No physical order of copy instructions or fixed prompt address is required.
 
+For a checked bitmap update and an admitted update, find the reaching
+snapshot and union from the comparison, not from statement offsets. Cross
+only independent scalar transfers. A shared procedure may have zero or
+more arguments; evaluating them before the guard must be inert and must
+not read either changed operand. Each membership test starts a new set of
+component origins. Kill overwritten copies, intersect origins at joins and
+invalidate the witness on a bitmap write. A saved mask must be derived
+from one complete admission, never two successful tests in different turns.
+
+Trace the displayed value back from every reaching register definition,
+through the actual return frame to the normalized operand. Direct and
+stable indirect calls may use different helpers with the same signed
+residue and stack certificate. The decimal lattice includes all coarser
+rounded fractions as well as exact ones. A typed, possibly rounded input
+does not by itself certify an integral coordinate.
+
+A shared four-lane value graph numbers register versions and arithmetic
+results, including stores followed by reloads. Keep each rounding point
+distinct. Check the memory effects and remaining stack lanes separately
+from the desired result expression.
+
 For rounded indexed updates, trace the exponential, the charged factor and
 the bank operand to the subtraction. Independently prove the union reaching
 both stores and the comparison using the progress witness. Operand exchange

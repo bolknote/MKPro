@@ -2022,7 +2022,7 @@ bool bounded_remainder_at(const Image& img, int pc, int width, int* ret = nullpt
 }
 
 int remainder_width(const Image& img, int pc, int* ret = nullptr) {
-  for (const int width : {2, 4})
+  for (int width = 1; width <= 9; ++width)
     if (bounded_remainder_at(img, pc, width, ret))
       return width;
   return 0;
@@ -2060,32 +2060,161 @@ struct RetainedFlow {
 
   int pc(Id state) const { return graph.execution_states[state].address; }
 
-  bool available(int def, int use, int r) const {
+  // Walk every reaching definition of a displayed home in the execution
+  // graph. Different call frames may have different physical definitions.
+  std::optional<std::vector<Id>> definitions(int use, int r) const {
     constexpr std::array<int, 4> count{0x5d, 0x5b, 0x58, 0x5a};
-    std::vector<Id> todo;
+    std::vector<Id> todo, stores;
     for (Id s = 0; s < incoming.size(); ++s)
       if (pc(s) == use) todo.push_back(s);
     std::vector<bool> seen(incoming.size());
-    bool reached = false;
     while (!todo.empty()) {
       const auto s = todo.back();
       todo.pop_back();
       if (seen[s]) continue;
       seen[s] = true;
-      if (pc(s) == def) {
-        reached = true;
-        continue;
-      }
       const auto& state = graph.execution_states[s];
       const int c = img.op(state.address);
       if (external.contains(state.item_index) || incoming[s].empty() ||
           has_noncanonical_post_layout_counter(state, graph.address_space_model) ||
-          c < 0 || c == 0x50 || c == 0x40 + r || (c >= 0x70 && (c & 15) == r) ||
+          c < 0 || c == 0x50 || (c >= 0x70 && (c & 15) == r) ||
           (r < 4 && c == count[static_cast<Id>(r)]))
-        return false;
+        return {};
+      if (c == 0x40 + r) {
+        stores.push_back(s);
+        continue;
+      }
       todo.insert(todo.end(), incoming[s].begin(), incoming[s].end());
     }
-    return reached;
+    if (stores.empty()) return {};
+    return stores;
+  }
+
+  static bool call(int op) {
+    return op == 0x53 || (op >= 0xa7 && op <= 0xae);
+  }
+
+  // Follow the matched edge, never the address immediately preceding a
+  // continuation. A transparent trampoline neither defines X nor pushes a
+  // new frame. A cycle, extra entry or ambiguous producer is not a proof.
+  std::optional<Id> producer(Id use) const {
+    for (Id n = 0; n < incoming.size(); ++n) {
+      if (incoming[use].size() != 1 || external.contains(graph.execution_states[use].item_index))
+        return {};
+      use = incoming[use].front();
+      const int op = img.op(pc(use));
+      if (op < 0) return {};
+      if (op != 0x54 && op != 0x51) return use;
+      if (img.at(pc(use)).manual_interaction || graph.execution_edges[use].size() != 1)
+        return {};
+    }
+    return {};
+  }
+
+  // Bind the normalized value written to a register to its real operand.
+  // The return instruction must pop the actual suspended continuation,
+  // and the entire helper must satisfy the signed-residue stack ABI.
+  struct Projection {
+    Id invocation;
+    int width;
+  };
+  std::optional<Projection> projection(Id store) const {
+    const auto ret = producer(store);
+    if (!ret || img.op(pc(*ret)) != 0x52) return {};
+    const auto& exit = graph.execution_edges[*ret];
+    if (exit.size() != 1 || exit.front().kind != Edge::Return) return {};
+    const auto& frames = graph.execution_states[*ret].return_stack;
+    if (frames.empty() || frames.back() != pc(exit.front().target_state)) return {};
+    Id head = *ret;
+    for (int steps = 0; steps < img.size(); ++steps) {
+      if (incoming[head].size() != 1 || external.contains(graph.execution_states[head].item_index))
+        return {};
+      const Id prior = incoming[head].front();
+      const auto& state = graph.execution_states[prior];
+      if (call(img.op(pc(prior)))) {
+        if (state.return_stack != graph.execution_states[store].return_stack ||
+            frames.size() != state.return_stack.size() + 1 ||
+            graph.execution_edges[prior].size() != 1)
+          return {};
+        int last = -1;
+        const int width = remainder_width(img, pc(head), &last);
+        if (!width || last != pc(*ret) || !exclusive_interior(img, graph, pc(head), last - 1))
+          return {};
+        return Projection{prior, width};
+      }
+      if (pc(prior) + 1 != pc(head) || state.return_stack != frames ||
+          graph.execution_edges[prior].size() != 1)
+        return {};
+      head = prior;
+    }
+    return {};
+  }
+
+  // The sibling display component can use a different equivalent helper.
+  // Its call must get the right operand and the same three deeper lanes.
+  bool sibling(Id store, int source, int width) const {
+    using Flow = detail::StackValueFlow;
+    Flow values;
+    Id at = store;
+    for (Id n = 0; n < incoming.size(); ++n) {
+      const auto& out = graph.execution_edges[at];
+      if (out.size() != 1) return false;
+      at = out.front().target_state;
+      const int op = img.op(pc(at));
+      if (op < 0 || img.at(pc(at)).manual_interaction) return false;
+      if (call(op)) {
+        const auto& targets = graph.execution_edges[at];
+        if (targets.size() != 1 || values.reads().size() != 1 ||
+            values.lanes() != Flow::Lanes{Flow::initial(source), Flow::x, Flow::y, Flow::z})
+          return false;
+        const Id dest = targets.front().target_state;
+        int ret = -1;
+        return graph.execution_states[dest].return_stack.size() ==
+                   graph.execution_states[at].return_stack.size() + 1 &&
+               bounded_remainder_at(img, pc(dest), width, &ret) &&
+               exclusive_interior(img, graph, pc(dest), ret - 1);
+      }
+      if (op == 0x51) continue;
+      if ((!plain_recall(op) && !Flow::transport(op)) || !values.step(pc(at), op))
+        return false;
+    }
+    return false;
+  }
+
+  // On the zero edge the displayed value must be the incoming X. Prove
+  // its single write through copies rather than demanding store/recall at
+  // two fixed positions. The retry path still needs its own reload.
+  bool report_path(Id split, int guard, int display) const {
+    using Flow = detail::StackValueFlow;
+    std::vector<Id> path;
+    Id cursor = split;
+    while (path.size() < incoming.size()) {
+      if (incoming[cursor].size() != 1 ||
+          external.contains(graph.execution_states[cursor].item_index))
+        return false;
+      const Id from = incoming[cursor].front();
+      if (pc(from) == guard) {
+        if (!std::ranges::any_of(graph.execution_edges[from], [&](const auto& e) {
+              return e.target_state == cursor && e.kind == Edge::DirectTarget;
+            })) return false;
+        Flow values;
+        for (auto it = path.rbegin(); it != path.rend(); ++it) {
+          const int op = img.op(pc(*it));
+          if (op < 0 || img.at(pc(*it)).manual_interaction) return false;
+          if (op == 0x51) continue;
+          if ((!plain_recall(op) && !plain_store(op) && !Flow::transport(op)) ||
+              !values.step(pc(*it), op))
+            return false;
+        }
+        return values.writes().size() == 1 && values.writes().front().reg == display &&
+               values.writes().front().value == Flow::x && values.reads().size() == 1 &&
+               values.lanes() == Flow::Lanes{values.reads().front().value, Flow::x, Flow::y, Flow::z};
+      }
+      if (graph.execution_edges[from].size() != 1) return false;
+      path.push_back(from);
+      cursor = from;
+    }
+    return false;
   }
 
   // Prove the value at every dynamic occurrence of the store. A pure
@@ -2094,6 +2223,7 @@ struct RetainedFlow {
     constexpr std::array<int, 4> count{0x5d, 0x5b, 0x58, 0x5a};
     if (counter < 0 || counter >= static_cast<int>(count.size()) || put < 0)
       return {};
+    const PhaseEdges edges(graph);
     std::optional<int> guard;
     for (Id s = 0; s < incoming.size(); ++s) {
       if (pc(s) != put) continue;
@@ -2106,7 +2236,7 @@ struct RetainedFlow {
         path.push_back(cursor);
         const auto previous = incoming[cursor].front();
         const int c = img.op(pc(previous));
-        if (c >= 0 && (c >> 4) == 14) {
+        if (c == 0x5e || (c >= 0 && (c >> 4) == 14)) {
           if (guard && *guard != pc(previous)) return {};
           guard = pc(previous);
           if (!std::ranges::any_of(graph.execution_edges[previous], [&](const auto& e) {
@@ -2117,7 +2247,7 @@ struct RetainedFlow {
         }
         cursor = previous;
       }
-      const int latch = img.dest(*guard);
+      const int latch = img.op(*guard) == 0x5e ? edges.target(*guard) : img.dest(*guard);
       if (img.op(latch) != count[static_cast<Id>(counter)]) return {};
       std::reverse(path.begin(), path.end());
       cursor = s;
@@ -2127,124 +2257,108 @@ struct RetainedFlow {
         cursor = out.front().target_state;
         if (pc(cursor) != latch) path.push_back(cursor);
       }
-      std::array<int, 16> origin;
-      std::iota(origin.begin(), origin.end(), 0);
-      std::array<int, 4> stack{-1, -1, -1, -1};
+      using Flow = detail::StackValueFlow;
+      Flow values;
       for (const Id step : path) {
         const auto& state = graph.execution_states[step];
-        if (has_noncanonical_post_layout_counter(state, graph.address_space_model) ||
+        const int op = img.op(state.address);
+        if (op < 0 || has_noncanonical_post_layout_counter(state, graph.address_space_model) ||
             img.at(state.address).manual_interaction)
           return {};
-        const int op = img.op(state.address);
-        const auto r = static_cast<Id>(op & 15);
-        if (plain_recall(op)) {
-          stack = {origin[r], stack[0], stack[1], stack[2]};
-        } else if (plain_store(op)) {
-          if (stack[0] < 0 || (op & 15) == counter ||
-              (state.address == put && stack[0] != counter))
-            return {};
-          origin[r] = stack[0];
-        } else if (op == 0x14) {
-          std::swap(stack[0], stack[1]);
-        } else if (op != 0x54 && op != 0x51) {
+        if (op == 0x51) continue;
+        if ((!plain_recall(op) && !plain_store(op) && !Flow::transport(op)) ||
+            !values.step(state.address, op))
           return {};
-        }
+        if (plain_store(op) && (values.top() < Flow::initial(0) ||
+            (op & 15) == counter ||
+            (state.address == put && values.top() != Flow::initial(counter))))
+          return {};
       }
     }
     if (!guard) return {};
-    // The branch must still be the witnessed equality comparison. Trace
-    // through copies of X (stores do not pop it), never count them.
-    const PhaseEdges edges(graph);
-    int prior = edges.before(*guard);
-    while (img.op(prior) == 0x54) prior = edges.before(prior);
-    if (img.op(prior) != 0x11) return {};
-    prior = edges.before(prior);
-    while (plain_store(img.op(prior)) || img.op(prior) == 0x54)
-      prior = edges.before(prior);
-    if (img.op(prior) != 0x36) return {};
-    return guard;
+    // Recover both operands of the equality test through the same
+    // stack/register semantics as indexed updates. Only equality can
+    // disregard the orientation of a subtraction.
+    std::vector<int> slice;
+    for (int prior = edges.before(*guard); prior >= 0 && slice.size() < img.command.size();
+         prior = edges.before(prior)) {
+      const int op = img.op(prior);
+      if (op == 0x36) {
+        using Flow = detail::StackValueFlow;
+        Flow values;
+        for (auto it = slice.rbegin(); it != slice.rend(); ++it) {
+          if (!values.step(*it, img.op(*it)) ||
+              (plain_store(img.op(*it)) && values.top() != Flow::x))
+            return {};
+        }
+        if (values.operations() == 1 &&
+            values.has_unordered_operands(values.top(), 0x11, Flow::x, Flow::y))
+          return guard;
+        return {};
+      }
+      if (op < 0 || img.at(prior).manual_interaction ||
+          (op != 0x11 && !plain_store(op) && !detail::StackValueFlow::transport(op)))
+        return {};
+      slice.push_back(prior);
+    }
+    return {};
   }
 };
 
 std::optional<RetainedComponent> retained_component(const Image& img, const Graph& graph,
                                                     int branch, int split, int guard) {
   const auto display = prove_return_display(img.code, graph);
-  if (!display || display->x == display->y || display->y > 3 ||
+  if (!display || !graph.empty_return_target || display->x == display->y ||
+      display->y < 0 || display->y > 3 ||
       img.code[display->stop_item].stop_disposition != StopDisposition::Resumable ||
-      branch < 1 || split < 0 || guard < 1 || img.op(branch - 1) < 0xa7 ||
-      img.op(branch - 1) > 0xae || img.op(guard) != 0x57)
-    return {};
-  const PhaseEdges edges(graph);
-  const int report = edges.target(guard);
-  if (img.op(report) != 0x40 + display->x)
-    return {};
-  const int reload = edges.after(report);
-  if (reload < 0 || edges.after(reload) != split)
-    return {};
-  const int enter = img.dest(branch - 1);
-  if (img.op(enter) < 0xa7 || img.op(enter) > 0xae)
-    return {};
-  const int normal = img.dest(enter);
-  int last = -1;
-  const int width = remainder_width(img, normal, &last);
-  if (!width || !exclusive_interior(img, graph, normal, last - 1))
-    return {};
-
-  // On the bare path the call receives the retained value. A framed call
-  // instead normalizes manual input. Recover the return site from the actual
-  // pushed continuation and check the two distinct exits in the same graph.
-  const int y = display->y;
-  int read = -1, write = -1;
-  bool bare = false, called = false;
-  for (Id s = 0; s < graph.execution_states.size(); ++s) {
-    const auto& from = graph.execution_states[s];
-    for (const auto& edge : graph.execution_edges[s]) {
-      const auto& to = graph.execution_states[edge.target_state];
-      if (to.address == enter && to.return_stack.empty()) {
-        if (edge.kind != Edge::Fallthrough || !plain_recall(img.op(from.address)) ||
-            (read >= 0 && read != from.address))
-          return {};
-        read = from.address;
-      }
-      if (from.address == enter) {
-        if (to.address != normal || to.return_stack.size() != from.return_stack.size() + 1 ||
-            (write >= 0 && write != to.return_stack.back()))
-          return {};
-        write = to.return_stack.back();
-      }
-      if (to.address == report && (edge.kind != Edge::DirectTarget || from.address != guard))
-        return {};
-      if (from.address != split || edge.kind != Edge::Return)
-        continue;
-      if (!to.return_stack.empty())
-        return {};
-      if (from.return_stack.empty() && to.item_index == graph.empty_return_target->item_index)
-        bare = true;
-      else if (from.return_stack.size() == 1 && from.return_stack.back() == branch &&
-               to.address == branch)
-        called = true;
-      else
-        return {};
-    }
-  }
-  if (!bare || !called || read < 0 || img.op(write) != 0x40 + y)
+      branch < 0 || img.op(split) != 0x52 || img.op(guard) != 0x57)
     return {};
   const RetainedFlow paths(img, graph);
-  if (!paths.available(write, guard, y))
-    return {};
-  const auto next_operand = [&](int pc) {
-    for (int n = 0; n < img.size(); ++n) {
-      pc = img.op(pc) == 0x51 ? edges.target(pc) : edges.after(pc);
-      if (img.op(pc) != 0x54 && img.op(pc) != 0x51) return pc;
+  bool bare = false, called = false;
+  for (Id s = 0; s < graph.execution_states.size(); ++s) {
+    const auto& state = graph.execution_states[s];
+    if (state.address != split) continue;
+    const auto& out = graph.execution_edges[s];
+    if (out.size() != 1 || out.front().kind != Edge::Return ||
+        !paths.report_path(s, guard, display->x))
+      return {};
+    const auto& to = graph.execution_states[out.front().target_state];
+    if (!to.return_stack.empty()) return {};
+    if (state.return_stack.empty() && to.item_index == graph.empty_return_target->item_index)
+      bare = true;
+    else if (state.return_stack.size() == 1 && state.return_stack.back() == branch &&
+             to.address == branch)
+      called = true;
+    else
+      return {};
+  }
+  const int y = display->y;
+  const auto stores = paths.definitions(guard, y);
+  if (!bare || !called || !stores) return {};
+  int read = -1, width = 0;
+  bool framed_input = false;
+  for (Id store : *stores) {
+    const auto projection = paths.projection(store);
+    if (!projection || (width && projection->width != width) ||
+        !paths.sibling(store, display->x, projection->width))
+      return {};
+    width = projection->width;
+    const auto origin = paths.producer(projection->invocation);
+    if (!origin) return {};
+    const auto& frames = graph.execution_states[store].return_stack;
+    const int from = paths.pc(*origin);
+    if (frames.empty()) {
+      if (!plain_recall(img.op(from)) || (read >= 0 && read != from)) return {};
+      read = from;
+    } else {
+      if (frames.size() != 1 || frames.back() != branch || !RetainedFlow::call(img.op(from)) ||
+          !graph.execution_states[*origin].return_stack.empty() ||
+          graph.execution_edges[*origin].size() != 1)
+        return {};
+      framed_input = true;
     }
-    return -1;
-  };
-  const int other = next_operand(write);
-  if (img.op(other) != 0x60 + display->x)
-    return {};
-  const int second = next_operand(other);
-  if (img.op(second) != img.op(enter) || img.dest(second) != normal)
-    return {};
+  }
+  if (read < 0 || !framed_input) return {};
   const int home = img.op(read) & 15;
   if (home < 7 || home > 14)
     return {};

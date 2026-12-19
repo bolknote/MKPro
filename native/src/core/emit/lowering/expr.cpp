@@ -1112,6 +1112,10 @@ std::optional<Expression> packed_grid_expression_macro(const std::string& name,
   return packed_grid_expression_macro_impl(name, args, packed_score_center);
 }
 
+bool grid_norm_uses_fractional_remainder(int width) {
+  return width == k_default_board_width;
+}
+
 std::optional<int> grid_norm_call_width(const std::vector<Expression>& args) {
   return grid_norm_call_width_impl(args);
 }
@@ -1148,10 +1152,9 @@ void emit_grid_norm_body(ExpressionEmitApi& api, int width, bool finite_domain_b
   const std::string done = api.emitter.fresh_label("grid_norm_done");
 
   api.emitter.emit_op(0x34, "К [x]", "grid_norm integer part");
-  if (width == k_default_board_width) {
-    // Preserve the original MK-61 width-four UI arithmetic byte-for-byte:
-    // division by four has exactly the signed .00/.25/.50/.75 remainder shape
-    // used by the reference program.
+  if (grid_norm_uses_fractional_remainder(width)) {
+    // The default operation exposes the rounded quotient to the caller.
+    // Do not replace it with a multiply-back subtraction on large inputs.
     api.emit_number_or_preload(width_literal, "grid_norm width divisor", std::nullopt,
                                std::nullopt);
     api.emitter.emit_op(0x13, "/", "grid_norm quotient");
@@ -1671,7 +1674,7 @@ std::optional<bool> lower_calculator_builtin_call_to_x(ExpressionEmitApi& api,
       return false;
     }
     const bool finite_domain_branchless = context.finite_grid_norm_domains.contains(*width);
-    if (!finite_domain_branchless && *width != k_default_board_width &&
+    if (!finite_domain_branchless && !grid_norm_uses_fractional_remainder(*width) &&
         !api.ensure_hidden_register("__grid_norm_dividend")) {
       return false;
     }
@@ -1737,7 +1740,7 @@ std::optional<bool> lower_calculator_builtin_call_to_x(ExpressionEmitApi& api,
     context.optimizations.push_back(OptimizationReport{
         .name = "packed-grid-primitive-lowering",
         .detail =
-            "Lowered " + expression.callee + "() to reusable 4x4 grid/packed-line arithmetic.",
+            "Lowered " + expression.callee + "() to reusable packed-grid arithmetic.",
     });
     if (callee == "digit_at" || callee == "packed_digit") {
       context.optimizations.push_back(OptimizationReport{
@@ -1773,7 +1776,7 @@ std::optional<bool> lower_calculator_builtin_call_to_x(ExpressionEmitApi& api,
     context.optimizations.push_back(OptimizationReport{
         .name = "packed-grid-primitive-lowering",
         .detail =
-            "Lowered " + expression.callee + "() to reusable 4x4 grid/packed-line arithmetic.",
+            "Lowered " + expression.callee + "() to reusable packed-grid arithmetic.",
     });
     context.optimizations.push_back(OptimizationReport{
         .name = "exact-decimal-digit-extraction",

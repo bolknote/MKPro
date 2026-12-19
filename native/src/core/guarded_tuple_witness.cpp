@@ -1,5 +1,7 @@
 #include "mkpro/core/guarded_tuple_witness.hpp"
 
+#include "mkpro/core/emit/lowering/expr.hpp"
+#include "mkpro/core/helper_semantic_alias.hpp"
 #include "mkpro/core/parser.hpp"
 
 #include <algorithm>
@@ -16,12 +18,24 @@ namespace {
 
 using Block = std::vector<V2Statement>;
 using Names = std::set<std::string>;
-struct Shape {
+struct Update {
+  std::size_t write, call;
+};
+
+// A candidate records the actual definitions and consumers. Its indices
+// are used only for the final splice, after proving all entry paths.
+struct Processor {
   std::string board, mask, snapshot;
-  V2Statement *checked = nullptr, *unchecked = nullptr;
-  Block* work = nullptr;
-  V2Statement* first = nullptr;
-  std::vector<std::size_t> updates;
+  Block* outer;
+  std::size_t save, write, guard;
+  Block* work;
+  std::size_t first;
+  std::vector<Update> updates;
+  V2Statement& checked() const { return outer->at(guard); }
+  V2Statement& invocation() const { return work->at(first); }
+  const Block& reject() const {
+    return work == &checked().then_body ? checked().else_body : checked().then_body;
+  }
 };
 
 bool call(const Expression& e, const char* op, std::size_t n) {
@@ -33,62 +47,155 @@ std::string id(const Expression& e) {
 bool scalar(const V2Program& p, const std::string& name) {
   return std::ranges::any_of(p.state, [&](const auto& f) { return f.name == name && !f.bank; });
 }
-bool union_of(const V2Statement& s, const std::string& board, const std::string& mask) {
-  if (s.kind != "v2_assign" || s.target != board || !s.expr)
+bool references(const Expression& e, const std::string& name);
+
+// These expressions can be evaluated on the formerly rejected path. No
+// calls, indexing, arithmetic (even apparently constant), or stack input.
+bool inert_value(const Expression& e, const V2Program& p) {
+  if (e.kind == "number" ||
+      (e.kind == "unary" && e.op == "-" && e.expr && e.expr->kind == "number"))
+    return true;
+  return e.kind == "identifier" && (scalar(p, e.name) ||
+      std::ranges::any_of(p.consts, [&](const auto& c) { return c.name == e.name; }));
+}
+
+// A move barrier is conservative: only scalar transfers disjoint from the
+// protected values can be crossed. Their order relative to each other stays
+// unchanged. In particular we never move a test past a call or an input.
+bool independent(const V2Statement& s, const V2Program& p, const Names& protected_names) {
+  if (s.kind != "v2_assign" || !s.target || !s.expr || !scalar(p, *s.target) ||
+      protected_names.contains(*s.target))
     return false;
-  const auto e = parse_expression(*s.expr);
-  return call(e, "bit_or", 2) && id(e.args[0]) == board && id(e.args[1]) == mask;
+  const auto rhs = parse_expression(*s.expr);
+  return inert_value(rhs, p) && !protected_names.contains(id(rhs));
 }
-bool literal(const std::string& text) {
-  const auto e = parse_expression(text);
-  return e.kind == "number" ||
-         (e.kind == "unary" && e.op == "-" && e.expr && e.expr->kind == "number");
-}
-// Separate the snapshot/checked entry from a second, unchecked update followed
-// by the same continuation. No numerical value, loop size or user name is a key.
-std::optional<Shape> find_shape(Block& b, const V2Program& p) {
-  for (std::size_t i = 2; i < b.size(); ++i) {
-    auto& check = b[i];
-    const auto& save = b[i - 2];
-    auto& put = b[i - 1];
-    if (check.kind != "v2_if" || !check.predicate || save.kind != "v2_assign" || !save.target ||
-        !save.expr || !put.target || !put.expr || check.negated)
-      continue;
-    const auto& pred = *check.predicate;
-    const auto board = *put.target, snap = *save.target;
-    if (pred.kind != "v2_compare" || (pred.op != "==" && pred.op != "!=") ||
-        !((pred.left == snap && pred.right == board) ||
-          (pred.right == snap && pred.left == board)) ||
-        id(parse_expression(*save.expr)) != board || snap == board || !scalar(p, board) ||
-        !scalar(p, snap))
-      continue;
-    const auto e = parse_expression(*put.expr);
-    if (!call(e, "bit_or", 2))
-      continue;
-    const auto mask = id(e.args[1]);
-    if (!scalar(p, mask) || mask == snap || mask == board || !union_of(put, board, mask))
-      continue;
-    auto& work = pred.op == "==" ? check.else_body : check.then_body;
-    if (work.size() < 3 || work[0].kind != "v2_invoke" || !work[0].name ||
-        work[0].args.size() != 1 || !literal(work[0].args[0]))
-      continue;
-    std::vector<std::size_t> updates;
-    for (std::size_t j = 1; j + 1 < work.size(); ++j) {
-      auto& second = work[j + 1];
-      if (union_of(work[j], board, mask) && second.kind == "v2_invoke" &&
-          second.name == work[0].name && second.args.size() == 1 && literal(second.args[0]))
-        updates.push_back(j);
-    }
-    if (!updates.empty()) {
-      const auto j = updates.front();
-      return Shape{board, mask, snap, &check, &work[j], &work, &work[0], std::move(updates)};
-    }
+
+std::optional<std::size_t> reaching_write(const Block& block, std::size_t use,
+                                          const std::string& name, const V2Program& p,
+                                          const Names& protected_names) {
+  while (use) {
+    const auto& s = block[--use];
+    if (s.kind == "v2_assign" && s.target == name && s.expr)
+      return use;
+    if (!independent(s, p, protected_names))
+      break;
   }
-  for (auto& s : b)
-    for (auto* children : {&s.body, &s.then_body, &s.else_body})
-      if (auto shape = find_shape(*children, p))
-        return shape;
   return {};
+}
+
+// Determine which scalar locations the continuation might observe, including
+// through nested procedures. Only called for straight-line scalar prefixes.
+bool touches(const Block& block, const V2Program& p, const Names& names, Names& visiting) {
+  const auto reads = [&](const std::string& text) {
+    if (text.empty()) return false;
+    const auto e = parse_expression(text);
+    return std::ranges::any_of(names, [&](const auto& n) { return references(e, n); });
+  };
+  for (const auto& s : block) {
+    if ((s.expr && reads(*s.expr)) || (s.target && reads(*s.target)) ||
+        std::ranges::any_of(s.args, reads) ||
+        (s.predicate && (reads(s.predicate->left) || reads(s.predicate->right) ||
+                         reads(s.predicate->item))))
+      return true;
+    if (s.kind == "v2_invoke") {
+      if (!s.name || !visiting.insert(*s.name).second)
+        return true;
+      const auto rule = std::ranges::find(p.rules, *s.name, &V2Rule::name);
+      if (rule == p.rules.end() || touches(rule->body, p, names, visiting))
+        return true;
+      visiting.erase(*s.name);
+    } else if (s.kind != "v2_if" && s.kind != "v2_assign" && s.kind != "v2_update")
+      return true;
+    for (const auto* child : {&s.body, &s.then_body, &s.else_body})
+      if (touches(*child, p, names, visiting)) return true;
+  }
+  return false;
+}
+
+std::optional<Processor> processor_at(Block& block, std::size_t guard, const V2Program& p,
+                                      const std::string& board, const std::string& snapshot) {
+  if (board == snapshot || !scalar(p, board) || !scalar(p, snapshot))
+    return {};
+  Names pinned{board, snapshot};
+  const auto write = reaching_write(block, guard, board, p, pinned);
+  if (!write) return {};
+  const auto save = reaching_write(block, *write, snapshot, p, pinned);
+  if (!save || id(parse_expression(*block[*save].expr)) != board) return {};
+
+  const auto update = parse_expression(*block[*write].expr);
+  if (!call(update, "bit_or", 2)) return {};
+  const std::size_t operand = id(update.args[0]) == board ? 0u : 1u;
+  const auto mask = id(update.args[1 - operand]);
+  if (id(update.args[operand]) != board || !scalar(p, mask) || !pinned.insert(mask).second)
+    return {};
+  for (auto k = *write + 1; k < guard; ++k)
+    if (!independent(block[k], p, pinned)) return {};
+
+  auto& test = block[guard];
+  auto& work = ((test.predicate->op == "!=") != test.negated) ? test.then_body : test.else_body;
+  Names crossed;
+  std::size_t first = 0;
+  while (first < work.size() && independent(work[first], p, pinned)) {
+    const auto& s = work[first++];
+    crossed.insert(*s.target);
+    const auto source = id(parse_expression(*s.expr));
+    if (!source.empty()) crossed.insert(source);
+  }
+  if (first == work.size() || work[first].kind != "v2_invoke" || !work[first].name)
+    return {};
+  const auto marker = std::ranges::find(p.rules, *work[first].name, &V2Rule::name);
+  if (marker == p.rules.end()) return {};
+  const auto compatible = [&](const V2Statement& s) {
+    if (s.kind != "v2_invoke" || s.name != work[first].name ||
+        s.args.size() != marker->params.size())
+      return false;
+    return std::ranges::all_of(s.args, [&](const auto& arg) {
+      const auto e = parse_expression(arg);
+      return inert_value(e, p) && id(e) != board && id(e) != snapshot;
+    });
+  };
+  if (!compatible(work[first])) return {};
+  if (!crossed.empty()) {
+    Names visiting;
+    if (touches(marker->body, p, crossed, visiting) ||
+        std::ranges::any_of(work[first].args, [&](const auto& s) {
+          return crossed.contains(id(parse_expression(s)));
+        }))
+      return {};
+  }
+
+  Processor result{board, mask, snapshot, &block, *save, *write, guard, &work, first, {}};
+  for (auto i = first + 1; i < work.size(); ++i) {
+    if (!compatible(work[i])) continue;
+    const auto def = reaching_write(work, i, board, p, pinned);
+    if (!def || *def <= first) continue;
+    const auto other = parse_expression(*work[*def].expr);
+    // Keep operand order even for a nominally commutative machine operation.
+    if (call(other, update.callee.c_str(), update.args.size()) &&
+        id(other.args[operand]) == board && id(other.args[1 - operand]) == mask)
+      result.updates.push_back({*def, i});
+  }
+  if (result.updates.empty()) return {};
+  return result;
+}
+
+template<class Accept>
+bool visit_processors(Block& block, const V2Program& p, const Accept& accept) {
+  for (std::size_t i = 0; i < block.size(); ++i) {
+    auto& s = block[i];
+    if (s.kind == "v2_if" && s.predicate && s.predicate->kind == "v2_compare" &&
+        (s.predicate->op == "==" || s.predicate->op == "!=")) {
+      const auto a = id(parse_expression(s.predicate->left));
+      const auto b = id(parse_expression(s.predicate->right));
+      for (const bool reverse : {false, true}) {
+        auto candidate = processor_at(block, i, p, reverse ? b : a, reverse ? a : b);
+        if (candidate && accept(*candidate)) return true;
+      }
+    }
+    for (auto* child : {&s.body, &s.then_body, &s.else_body})
+      if (visit_processors(*child, p, accept)) return true;
+  }
+  return false;
 }
 
 // A deliberately small, fail-closed interpreter for a bounded scan. It tracks
@@ -142,24 +249,37 @@ Number arithmetic(const std::string& op, Number a, Number b) {
 struct Tuple {
   enum class Mask { Cell, Bit } kind = Mask::Cell;
   std::array<Names, 2> components;
+  // Subsets copied since this particular membership check succeeded. They
+  // are killed with their reaching definitions and intersected at joins.
+  std::array<Names, 2> captured;
   Names masks;
+  bool complete() const {
+    return !captured.front().empty() && (kind == Mask::Bit || !captured.back().empty());
+  }
   bool live() const {
     return !components[0].empty() && (kind == Mask::Bit || !components[1].empty());
   }
   void forget(const std::string& n) {
     for (auto& a : components)
       a.erase(n);
+    for (auto& a : captured)
+      a.erase(n);
     masks.erase(n);
   }
-  void copy(const std::string& to, const std::string& from) {
+  bool copy(const std::string& to, const std::string& from) {
     if (to == from)
-      return;
+      return false;
     forget(to);
-    for (auto& a : components)
-      if (a.contains(from))
-        a.insert(to);
+    bool copied = false;
+    for (std::size_t i = 0; i < components.size(); ++i) {
+      if (!components[i].contains(from)) continue;
+      components[i].insert(to);
+      captured[i].insert(to);
+      copied = true;
+    }
     if (masks.contains(from))
       masks.insert(to);
+    return copied && complete();
   }
   bool matches(const Expression& e) const {
     if (kind == Mask::Bit)
@@ -183,8 +303,10 @@ void join_tuple(Tuple& a, const Tuple& b) {
     a = {};
     return;
   }
-  for (std::size_t i = 0; i < 2; ++i)
+  for (std::size_t i = 0; i < a.components.size(); ++i) {
     intersect(a.components[i], b.components[i]);
+    intersect(a.captured[i], b.captured[i]);
+  }
   intersect(a.masks, b.masks);
 }
 void append(Paths& paths, State s) {
@@ -212,7 +334,7 @@ void append(Paths& paths, State s) {
 }
 struct Proof {
   const V2Program& p;
-  const Shape& shape;
+  const Processor& shape;
   bool ordinary;
   std::map<std::string, Expression> parsed;
   std::map<std::string, V2StateBankField> banks;
@@ -220,10 +342,10 @@ struct Proof {
   std::size_t fuel = 40000;
   bool valid = true;
   std::set<const V2Statement*> entries, seen;
-  explicit Proof(const V2Program& program, const Shape& candidate, bool decimal)
+  explicit Proof(const V2Program& program, const Processor& candidate, bool decimal)
       : p(program), shape(candidate), ordinary(decimal) {
-    for (auto i : candidate.updates)
-      entries.insert(&(*candidate.work)[i]);
+    for (const auto& update : candidate.updates)
+      entries.insert(&(*candidate.work)[update.write]);
   }
   const Expression& expr(const std::string& text) {
     auto [it, fresh] = parsed.try_emplace(text);
@@ -258,8 +380,29 @@ struct Proof {
     }
     if (call(e, "entered", 0) && ordinary)
       return Range{-1e99, 1e99};
-    if (call(e, "grid_norm", 1) && value(e.args[0], s))
-      return Range{-8, 8};
+    if (e.callee == "grid_norm" || e.callee == "grid_wrap") {
+      const auto width = emit::grid_norm_call_width(e.args);
+      if (!width || *width <= 0 || e.args.empty()) return {};
+      const auto input = value(e.args.front(), s);
+      if (!input) return {};
+      // Reuse the helper's decimal certificate. A singleton interval alone
+      // does not prove that the division, remainder and correction were exact.
+      if (integer(input) && input->lo != 0) {
+        const auto n = static_cast<std::int64_t>(input->lo);
+        if (helper_semantic_decimal_execution_exact(
+                helper_semantic_one_based_modulo(helper_semantic_input(), *width),
+                {n, n, true})) {
+          const auto r = n % *width;
+          return exact(static_cast<int>(r > 0 ? r : r + *width));
+        }
+      }
+      // Only a fractional remainder bounds an arbitrarily large typed
+      // dividend without a subtraction/cancellation proof. Keep both signs
+      // and the full correction, and never infer integrality from this bound.
+      if (!emit::grid_norm_uses_fractional_remainder(*width)) return {};
+      const double limit = 2.0 * *width;
+      return Range{-limit, limit};
+    }
     if (call(e, "packed_digit", 2) && inside(value(e.args[0], s), -1e30, 1e30) &&
         inside(value(e.args[1], s), -20, 20))
       return Range{-11, 11};
@@ -305,7 +448,8 @@ struct Proof {
     else
       s.numbers.erase(name);
     s.saved.copy(name, id(e));
-    s.admitted.copy(name, id(e));
+    if (s.admitted.copy(name, id(e)))
+      s.saved = s.admitted;
     if (masked)
       s.saved.masks.insert(name);
     if (name == shape.board) {
@@ -348,10 +492,11 @@ struct Proof {
   }
   void admit(const V2Statement& st, State& s, bool then_arm) {
     const auto& c = *st.predicate;
-    if (!s.canonical || c.kind != "v2_compare" || c.right != "0" ||
+    if (!s.canonical || c.kind != "v2_compare" ||
         (c.op != "==" && c.op != "!=") || ((then_arm != st.negated) != (c.op == "==")))
       return;
-    const auto& f = expr(c.left);
+    if (c.right != "0" && c.left != "0") return;
+    const auto& f = expr(c.right == "0" ? c.left : c.right);
     const Expression* index = nullptr;
     const Expression* row = nullptr;
     if ((call(f, "bit_has", 2) || call(f, "cell_has", 3)) && id(f.args[0]) == shape.board) {
@@ -397,7 +542,7 @@ struct Proof {
     if (e.kind == "binary")
       return e.left && e.right && known_pure(*e.left) && known_pure(*e.right);
     static const Names pure{"frac",       "bit_and", "bit_or",   "cell_mask",
-                            "grid_norm",  "sqr",     "max",      "packed_digit",
+                            "grid_norm",  "grid_wrap", "sqr", "max", "packed_digit",
                             "packed_add", "bit_has", "cell_has", "bit_mask"};
     return e.kind == "call" && pure.contains(e.callee) &&
            std::ranges::all_of(e.args, [&](const auto& a) { return known_pure(a); });
@@ -461,21 +606,8 @@ struct Proof {
               s.saved = {};
             }
             put(s, id(t), e, value(e, s));
-            if (s.admitted.kind == Tuple::Mask::Bit && !id(e).empty() &&
-                s.admitted.components[0].contains(id(e)))
-              s.saved = s.admitted;
-            // Atomic parallel capture: reject partial/crossed coordinates
-            // rather than joining unrelated per-register facts.
-            if (i > 0 && s.admitted.live() && b[i - 1].kind == "v2_assign" && b[i - 1].target &&
-                b[i - 1].expr && id(e) != "" && *b[i - 1].target != *st.target) {
-              auto a = id(expr(*b[i - 1].expr));
-              const auto& d = *b[i - 1].target;
-              for (std::size_t k = 0; k < 2; ++k)
-                if (s.admitted.components[k].contains(a) && s.admitted.components[k].contains(d) &&
-                    s.admitted.components[1 - k].contains(id(e))) {
-                  s.saved = s.admitted;
-                }
-            }
+            // put() follows component origins across intervening assignments,
+            // rather than recovering a tuple from adjacent source statements.
           }
         } else if (st.kind == "v2_update" && st.target && st.expr && st.op &&
                    (*st.op == "+=" || *st.op == "-=") && scalar(p, *st.target) &&
@@ -615,7 +747,7 @@ bool references(const Expression& e, const std::string& name) {
       return true;
   return std::ranges::any_of(e.args, [&](const auto& a) { return references(a, name); });
 }
-bool private_snapshot(const Block& b, const Shape& shape) {
+bool private_snapshot(const Block& b, const Processor& shape) {
   const auto reads = [&](const std::string& s) {
     return !s.empty() && references(parse_expression(s), shape.snapshot);
   };
@@ -626,7 +758,7 @@ bool private_snapshot(const Block& b, const Shape& shape) {
          reads(*st.target)) ||
         std::ranges::any_of(st.args, reads))
       return false;
-    if (&st != shape.checked && st.predicate &&
+    if (&st != &shape.checked() && st.predicate &&
         (reads(st.predicate->left) || reads(st.predicate->right)))
       return false;
     if (st.items)
@@ -642,7 +774,7 @@ bool private_snapshot(const Block& b, const Shape& shape) {
   }
   return true;
 }
-bool preserves_comparison(const Block& b, const V2Program& p, const Shape& shape, Names& active) {
+bool preserves_comparison(const Block& b, const V2Program& p, const Processor& shape, Names& active) {
   for (const auto& st : b) {
     if (st.kind == "v2_invoke" && st.name) {
       auto r = std::ranges::find(p.rules, *st.name, &V2Rule::name);
@@ -676,15 +808,11 @@ bool terminates(const Block& b, const V2Program& p, Names& active) {
   active.erase(*last.name);
   return result;
 }
-} // namespace
 
-bool factor_witnessed_bitmap_processors(V2Program& p, bool ordinary_keyboard) {
-  try {
-    auto shape = find_shape(p.body, p);
-    if (!shape)
-      return false;
-    auto marker = std::ranges::find(p.rules, *shape->first->name, &V2Rule::name);
-    if (marker == p.rules.end() || marker->params.size() != 1)
+bool factor_processor(V2Program& p, const Processor& candidate, bool ordinary_keyboard) {
+    const auto* shape = &candidate;
+    auto marker = std::ranges::find(p.rules, *shape->invocation().name, &V2Rule::name);
+    if (marker == p.rules.end() || marker->params.size() != shape->invocation().args.size())
       return false;
     Names names;
     for (const auto& board : p.boards)
@@ -722,7 +850,7 @@ bool factor_witnessed_bitmap_processors(V2Program& p, bool ordinary_keyboard) {
     V2Rule worker;
     worker.name = helper;
     worker.params = marker->params;
-    worker.line = shape->first->line;
+    worker.line = shape->invocation().line;
     V2Statement snapshot;
     snapshot.kind = "v2_assign";
     snapshot.target = shape->snapshot;
@@ -737,11 +865,10 @@ bool factor_witnessed_bitmap_processors(V2Program& p, bool ordinary_keyboard) {
     check.line = worker.line;
     check.predicate = V2Predicate{
         .kind = "v2_compare", .left = shape->snapshot, .op = "!=", .right = shape->board};
-    const auto& reject = shape->checked->predicate->op == "==" ? shape->checked->then_body
-                                                               : shape->checked->else_body;
+    const auto& reject = shape->reject();
     Names terminal_calls;
     const bool terminal = terminates(reject, p, terminal_calls);
-    worker.body = {std::move(snapshot), *shape->unchecked};
+    worker.body = {std::move(snapshot), shape->work->at(shape->updates.front().write)};
     if (terminal) {
       check.predicate->op = "==";
       check.then_body = reject;
@@ -751,38 +878,43 @@ bool factor_witnessed_bitmap_processors(V2Program& p, bool ordinary_keyboard) {
       check.then_body = marker->body;
       worker.body.push_back(std::move(check));
     }
-    // Make all edits using statement identity, not line numbers (macros and
-    // generated statements need not have unique source locations).
-    auto first_call = *shape->first;
+    // The dependency checks allow us to sink each union to its consumer.
+    // Edit in reverse order; no proof failure below this point can leave
+    // partially rewritten source. No source line is an instruction identity.
+    auto first_call = shape->invocation();
     first_call.name = helper;
-    for (auto j = shape->updates.rbegin(); j != shape->updates.rend(); ++j) {
-      (*shape->work)[*j + 1].name = helper;
-      shape->work->erase(shape->work->begin() + static_cast<std::ptrdiff_t>(*j));
+    auto& work = *shape->work;
+    for (auto it = shape->updates.rbegin(); it != shape->updates.rend(); ++it) {
+      work[it->call].name = helper;
+      work.erase(work.begin() + static_cast<std::ptrdiff_t>(it->write));
     }
-    shape->work->erase(shape->work->begin());
-    const auto splice = [&](Block& b, const auto& self) -> bool {
-      for (std::size_t i = 0; i < b.size(); ++i) {
-        if (&b[i] == shape->checked) {
-          b[i - 2] = std::move(first_call);
-          if (terminal) {
-            Block tail = std::move(*shape->work);
-            auto at = b.erase(b.begin() + static_cast<std::ptrdiff_t>(i - 1),
-                              b.begin() + static_cast<std::ptrdiff_t>(i + 1));
-            b.insert(at, std::make_move_iterator(tail.begin()),
-                     std::make_move_iterator(tail.end()));
-          } else
-            b.erase(b.begin() + static_cast<std::ptrdiff_t>(i - 1));
-          return true;
-        }
-        for (auto* sub : {&b[i].body, &b[i].then_body, &b[i].else_body})
-          if (self(*sub, self))
-            return true;
-      }
-      return false;
-    };
-    (void)splice(p.body, splice);
+    work.erase(work.begin() + static_cast<std::ptrdiff_t>(shape->first));
+    auto& block = *shape->outer;
+    auto at = block.begin() + static_cast<std::ptrdiff_t>(shape->guard);
+    if (terminal) {
+      Block tail = std::move(work);
+      at = block.erase(at);
+      at = block.insert(at, std::make_move_iterator(tail.begin()),
+                        std::make_move_iterator(tail.end()));
+    }
+    block.insert(at, std::move(first_call));
+    block.erase(block.begin() + static_cast<std::ptrdiff_t>(shape->write));
+    block.erase(block.begin() + static_cast<std::ptrdiff_t>(shape->save));
     p.rules.push_back(std::move(worker));
     return true;
+}
+} // namespace
+
+bool factor_witnessed_bitmap_processors(V2Program& p, bool ordinary_keyboard) {
+  try {
+    const auto attempt = [&](const Processor& candidate) {
+      return factor_processor(p, candidate, ordinary_keyboard);
+    };
+    if (visit_processors(p.body, p, attempt)) return true;
+    const auto count = p.rules.size();
+    for (std::size_t i = 0; i < count; ++i)
+      if (visit_processors(p.rules[i].body, p, attempt)) return true;
+    return false;
   } catch (const ParseError&) {
     return false;
   } catch (const std::invalid_argument&) {

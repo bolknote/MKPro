@@ -27,7 +27,8 @@ constexpr int limit = 1000000;
 
 inline Value exact(int n) { return {Kind::Bounded, n, n}; }
 
-struct Evaluation {
+template<int Unit>
+struct DecimalEvaluation {
   int width;
   int residue;
   bool observed = false;
@@ -41,7 +42,7 @@ struct Evaluation {
     }
     if (op == 0x35 && x.kind == Kind::Quotient) {
       observed = true;
-      return Value{Kind::Bounded, -scale, scale};
+      return Value{Kind::Bounded, -Unit, Unit};
     }
     if (x.kind != Kind::Bounded)
       return {};
@@ -50,9 +51,9 @@ struct Evaluation {
     if (op == 0x22)
       return product(x, x, true);
     if (op == 0x34)
-      return Value{Kind::Bounded, x.lower / scale * scale, x.upper / scale * scale};
+      return Value{Kind::Bounded, x.lower / Unit * Unit, x.upper / Unit * Unit};
     if (op == 0x35)
-      return x.lower == x.upper ? exact(x.lower % scale) : Value{Kind::Bounded, -scale, scale};
+      return x.lower == x.upper ? exact(x.lower % Unit) : Value{Kind::Bounded, -Unit, Unit};
     return {};
   }
 
@@ -63,24 +64,24 @@ struct Evaluation {
         Wide(y.upper) * x.lower, Wide(y.upper) * x.upper};
     const auto [low, high] = std::minmax_element(endpoints.begin(), endpoints.end());
     const Wide lo = same && x.lower <= 0 && x.upper >= 0 ? 0 : *low;
-    if (width && (lo != *high || lo % scale))
+    if (width && (lo != *high || lo % Unit))
       return {};
-    if (lo < -Wide(limit) * scale || *high > Wide(limit) * scale)
+    if (lo < -Wide(limit) * Unit || *high > Wide(limit) * Unit)
       return {};
-    return Value{Kind::Bounded, static_cast<int>((lo - (lo < 0 ? scale - 1 : 0)) / scale),
-                 static_cast<int>((*high + (*high > 0 ? scale - 1 : 0)) / scale)};
+    return Value{Kind::Bounded, static_cast<int>((lo - (lo < 0 ? Unit - 1 : 0)) / Unit),
+                 static_cast<int>((*high + (*high > 0 ? Unit - 1 : 0)) / Unit)};
   }
 
   std::optional<Value> binary(int op, Value y, Value x) {
     if (op == 0x13 && y.kind == Kind::Integer && x.kind == Kind::Bounded &&
-        x.lower == width * scale && x.lower == x.upper && width)
+        x.lower == width * Unit && x.lower == x.upper && width)
       return Value{Kind::Ratio};
     if (op == 0x13 && y.kind == Kind::Numerator && x.kind == Kind::Divisor)
       return Value{Kind::Quotient};
     if (op == 0x10 && x.kind == Kind::Carry)
       std::swap(y, x);
     if (op == 0x10 && y.kind == Kind::Carry && x.kind == Kind::Bounded &&
-        x.lower >= 0 && x.upper <= 4 * scale)
+        x.lower >= 0 && x.upper <= 4 * Unit)
       return Value{Kind::Sum};
     if (y.kind != Kind::Bounded || x.kind != Kind::Bounded)
       return {};
@@ -91,8 +92,8 @@ struct Evaluation {
     if (op == 0x12)
       return product(y, x, y.origin >= 0 && y.origin == x.origin);
     if (op == 0x13 && x.lower == x.upper && x.lower != 0 && y.lower == y.upper &&
-        (y.lower * scale) % x.lower == 0)
-      return exact(y.lower * scale / x.lower);
+        (y.lower * Unit) % x.lower == 0)
+      return exact(y.lower * Unit / x.lower);
     return {};
   }
 
@@ -123,7 +124,7 @@ struct Evaluation {
       } else if (op <= 9 && digit_lifts) {
         // Only a new, lifted single digit. Do not silently interpret
         // concatenated mantissas or a digit after ENTER as a push.
-        stack = {exact(op * scale), x, y, z};
+        stack = {exact(op * Unit), x, y, z};
         stack[0].origin = pc;
       } else {
         const bool pair = op >= 0x10 && op <= 0x13;
@@ -143,25 +144,35 @@ struct Evaluation {
   }
 };
 
-// int(X)/w can lose one decimal place on the eight-digit machine. The
-// signed fractions of the exact quotient and the tenths of the rounded
-// one cover all cases, including zero and the negative endpoint aliases.
+using Evaluation = DecimalEvaluation<scale>;
+
+// The divisor must be a single key with a finite fraction lattice.
+// Include every possible coarser decimal fraction after eight-digit
+// rounding. For example eighths need hundredths as well as tenths.
 template<class Fetch>
 int signed_residue(int begin, int width, const Fetch& fetch) {
-  if (width != 2 && width != 4)
+  constexpr int precision = 1000;
+  if (width <= 0 || width > 9 || precision % width != 0)
     return -1;
   int ret = -1;
-  for (int r = 1 - scale; r < scale; ++r) {
-    if (r % (scale / width) && r % (scale / 10))
-      continue;
-    Evaluation proof{width, r};
+  const auto check = [&](int r) {
+    DecimalEvaluation<precision> proof{width, r};
     Stack stack{{{Kind::Input}, {Kind::Y}, {Kind::Z}, {Kind::T}}};
     ret = proof.evaluate(begin, stack, fetch, [](int) -> std::optional<Value> { return {}; });
-    const int expected = (r > 0 ? r : r + scale) * width;
-    if (ret < 0 || stack[0].kind != Kind::Bounded || stack[0].lower != expected ||
-        stack[0].upper != expected || stack[1].kind != Kind::Y ||
-        stack[2].kind != Kind::Z || stack[3].kind != Kind::Z)
-      return -1;
+    const int expected = (r > 0 ? r : r + precision) * width;
+    return ret >= 0 && stack[0].kind == Kind::Bounded && stack[0].lower == expected &&
+           stack[0].upper == expected && stack[1].kind == Kind::Y &&
+           stack[2].kind == Kind::Z && stack[3].kind == Kind::Z;
+  };
+  if (!check(0)) return -1;
+  const int rounded = (precision / 10) % width == 0 ? 10 : 100;
+  for (int i = 1; i < rounded; ++i) {
+    const int r = i * (precision / rounded);
+    if (!check(r) || !check(-r)) return -1;
+  }
+  for (int i = 1; i < width; ++i) {
+    const int r = i * (precision / width);
+    if (r % (precision / rounded) && (!check(r) || !check(-r))) return -1;
   }
   return ret;
 }

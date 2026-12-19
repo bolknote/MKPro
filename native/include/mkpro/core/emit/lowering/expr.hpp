@@ -41,6 +41,7 @@ std::optional<std::size_t> packed_grid_macro_arity(const std::string& name);
 std::optional<Expression> packed_grid_expression_macro(const std::string& name,
     const std::vector<Expression>& args, std::string_view packed_score_center = {});
 std::optional<int> grid_norm_call_width(const std::vector<Expression>& args);
+bool grid_norm_uses_fractional_remainder(int width);
 std::string grid_norm_use_count_key(int width);
 void emit_grid_norm_body(ExpressionEmitApi& api, int width, bool finite_domain_branchless = false);
 

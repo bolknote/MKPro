@@ -106,6 +106,45 @@ void test() {
               "bank bound changed on ROM");
     }
   require(accepts(sample), "unconditionally terminating no-capture arm must admit the saved tuple");
+  const auto separated = replace(sample, "chosen_row = row",
+                                 "chosen_row = row\n      total += 0");
+  require(accepts(separated), "a disjoint calculation must not destroy a pending component");
+  require(!accepts(replace(separated, "total += 0", "chosen_row = 5")),
+          "a killed first definition cannot complete a tuple");
+  require(!accepts(replace(separated, "total += 0", "col = 3")),
+          "the second operand must still be the one that was tested");
+  require(!accepts(replace(separated, "total += 0\n      chosen_col = col",
+      "col = 2\n      unless frac(bit_and(squares, cell_mask(row, col))) {\n"
+      "        chosen_col = col\n      }\n      else {\n        halt(7)\n      }")),
+          "components of two different admissions must never be joined");
+
+  auto distributed = replace(separated, "before = squares",
+                             "before = squares\n    chosen_col = 0");
+  distributed = replace(distributed, "if before == squares {",
+                        "chosen_row = 0\n    unless squares != before {");
+  distributed = replace(distributed, "account(-5)", "chosen_col = 0\n      account(-5)");
+  distributed = replace(distributed, "account(2)", "chosen_row = 0\n      account(2)");
+  require(accepts(distributed), "independent moves and a complemented guard are legal");
+  require(!accepts(replace(distributed, "chosen_row = 0\n    unless", "probe = 1\n    unless")),
+          "cannot delay a union through a mask clobber");
+  require(!accepts(replace(distributed, "chosen_col = 0\n      account", "total = 0\n      account")),
+          "the worker cannot cross a write to its accumulator");
+  auto pair = replace(sample, "account(-5)", "account(-5, row)");
+  pair = replace(pair, "account(2)", "account(2, col)");
+  pair = replace(pair, "fn account(amount)", "fn account(amount, extra)");
+  require(accepts(pair), "shared continuations may have multiple inert arguments");
+  require(!accepts(replace(pair, "account(2, col)", "account(2, squares)")),
+          "a call argument cannot observe the moved update");
+  auto zero = replace(sample, "account(-5)", "account()");
+  zero = replace(zero, "account(2)", "account()");
+  zero = replace(zero, "fn account(amount)", "fn account()");
+  require(accepts(replace(zero, "total += amount", "total += 1")),
+          "an update worker need not have a parameter");
+  for (const auto& rhs : {"grid_wrap(7, 5)", "grid_norm(10, 8)"})
+    require(accepts(replace(sample, "row = 2", std::string("row = ") + rhs)),
+            "an exact residue must supply the actual scalar index");
+  require(!accepts(replace(sample, "row = 2", "row = grid_norm(8, 8)")),
+          "an exact residue outside the mask payload is still invalid");
   for (const auto& [a, b] : std::vector<std::pair<std::string, std::string>>{
            {"chosen_col = col", "chosen_col = row"},
            {"col = 1", "col = 5"},
@@ -129,6 +168,12 @@ void test() {
                      "/examples/tic-tac-toe-4x4.mkpro");
   const std::string actual{std::istreambuf_iterator<char>(file), {}};
   require(!actual.empty(), "missing game source");
+  require(accepts(replace(actual, "if previous_occupied == occupied {",
+                          "unless occupied != previous_occupied {"), true),
+          "the checked entry may invert its predicate and exchange operands");
+  require(accepts(replace(actual, "slot = x\n            best_y = y",
+                          "slot = x\n            report = 0\n            best_y = y"), true),
+          "a third independent store must not split an admitted coordinate pair");
   require(accepts(actual, true),
           "descending ranked scan must establish the retained tuple on both openings");
   require(!accepts(actual, false),
@@ -158,6 +203,12 @@ void test() {
   auto plain_options = options;
   plain_options.witnessed_bitmap_processors = false;
   const auto plain_flat = compile_source(bitmap, plain_options);
+  const auto plain_distributed = compile_source(distributed, plain_options);
+  const auto folded_distributed = compile_source(distributed, options);
+  require(plain_distributed.implemented && folded_distributed.implemented &&
+              std::ranges::any_of(folded_distributed.optimizations, [](const auto& o) {
+                return o.name == "guarded-tuple-processor";
+              }), "the interleaved source must actually use a shared worker");
   require(plain_flat.implemented, "untransformed flat bitmap must compile");
   for (const auto& [board, expected] :
        std::vector<std::pair<std::string, int>>{{"8", 9}, {"8.4", 7}, {"8.1", -3}}) {
@@ -193,6 +244,9 @@ void test() {
   for (const auto& [board, expected] :
        std::vector<std::pair<std::string, int>>{{"8", 9}, {"8.1", -3}, {"8.01", 7}}) {
     const auto baseline = play(original, board), changed = play(candidate, board);
+    require(play(plain_distributed, board) == baseline &&
+                play(folded_distributed, board) == baseline,
+            "independent transfers must preserve all three ROM exits: " + board);
     require(changed == baseline && std::stoi(changed) == expected,
             "ROM outcome mismatch for " + board + ": " + baseline + " / " + changed);
   }
