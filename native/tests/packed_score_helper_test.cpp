@@ -125,9 +125,9 @@ program SingleUsePackedScoreAggregate {
     score: packed = 0
   }
   fn score_move() {
-    score = packed_score(a, x) + packed_score(b, y)
-    score += packed_score(c, line)
-    score += packed_score(d, line)
+    score = packed_score(a, x, 0.41200076) + packed_score(b, y, 0.41200076)
+    score += packed_score(c, line, 0.41200076)
+    score += packed_score(d, line, 0.41200076)
   }
   loop {
     score_move()
@@ -151,7 +151,7 @@ program PackedScoreDirectExpressionAccumulator {
     c: packed = 44446.4
   }
   loop {
-    halt(packed_score(a, 1) + packed_score(b, 2) + packed_score(c, 3))
+    halt(packed_score(a, 1, 0.41200076) + packed_score(b, 2, 0.41200076) + packed_score(c, 3, 0.41200076))
   }
 }
 )mkpro",
@@ -197,8 +197,8 @@ program PackedScoreRepeatedExpressionAccumulator {
     c: packed = 44446.4
   }
   loop {
-    preview(sum(packed_score(a, 1), packed_score(b, 2), packed_score(c, 3)))
-    halt(sum(packed_score(a, 1), packed_score(b, 2), packed_score(c, 3)))
+    preview(sum(packed_score(a, 1, 0.41200076), packed_score(b, 2, 0.41200076), packed_score(c, 3, 0.41200076)))
+    halt(sum(packed_score(a, 1, 0.41200076), packed_score(b, 2, 0.41200076), packed_score(c, 3, 0.41200076)))
   }
 }
 )mkpro",
@@ -227,7 +227,7 @@ program PackedScoreExplicitSumAccumulator {
     c: packed = 44446.4
   }
   loop {
-    halt(sum(base, packed_score(a, 1), packed_score(b, 2), 0, packed_score(c, 3)))
+    halt(sum(base, packed_score(a, 1, 0.41200076), packed_score(b, 2, 0.41200076), 0, packed_score(c, 3, 0.41200076)))
   }
 }
 )mkpro",
@@ -254,7 +254,7 @@ program PackedScoreDirectExpressionAccumulatorWithZero {
     c: packed = 44446.4
   }
   loop {
-    halt(0 + packed_score(a, 1) + packed_score(b, 2) + 0 + packed_score(c, 3))
+    halt(0 + packed_score(a, 1, 0.41200076) + packed_score(b, 2, 0.41200076) + 0 + packed_score(c, 3, 0.41200076))
   }
 }
 )mkpro",
@@ -287,7 +287,7 @@ program PackedScoreDirectExpressionAccumulatorWithInitial {
     c: packed = 44446.4
   }
   loop {
-    halt(base + packed_score(a, 1) + packed_score(b, 2) + packed_score(c, 3))
+    halt(base + packed_score(a, 1, 0.41200076) + packed_score(b, 2, 0.41200076) + packed_score(c, 3, 0.41200076))
   }
 }
 )mkpro",
@@ -319,7 +319,7 @@ program PackedScoreSmallSignedDirectExpressionAccumulator {
     c: packed = 44446.4
   }
   loop {
-    halt(base + packed_score(a, 1) - packed_score(b, 2) + packed_score(c, 3))
+    halt(base + packed_score(a, 1, 0.41200076) - packed_score(b, 2, 0.41200076) + packed_score(c, 3, 0.41200076))
   }
 }
 )mkpro",
@@ -388,7 +388,7 @@ program PackedScoreSignedDirectExpressionAccumulator {
     j: packed = 44453.4
   }
   loop {
-    halt(base + packed_score(a, 1) - packed_score(b, 2) + packed_score(c, 3) - packed_score(d, 4) + packed_score(e, 5) - packed_score(f, 6) + packed_score(g, 7) - packed_score(h, 8) + packed_score(i, 1) - packed_score(j, 2))
+    halt(base + packed_score(a, 1, 0.41200076) - packed_score(b, 2, 0.41200076) + packed_score(c, 3, 0.41200076) - packed_score(d, 4, 0.41200076) + packed_score(e, 5, 0.41200076) - packed_score(f, 6, 0.41200076) + packed_score(g, 7, 0.41200076) - packed_score(h, 8, 0.41200076) + packed_score(i, 1, 0.41200076) - packed_score(j, 2, 0.41200076))
   }
 }
 )mkpro",
@@ -466,7 +466,7 @@ program PackedScoreDirectExpressionAccumulatorWithNegativeInitial {
     c: packed = 44446.4
   }
   loop {
-    halt(packed_score(a, 1) + packed_score(b, 2) + packed_score(c, 3) - penalty)
+    halt(packed_score(a, 1, 0.41200076) + packed_score(b, 2, 0.41200076) + packed_score(c, 3, 0.41200076) - penalty)
   }
 }
 )mkpro",
@@ -501,7 +501,7 @@ program PackedScoreDirectExpressionAccumulatorWithIndexedInitial {
     c: packed = 44446.4
   }
   loop {
-    halt(sum(bonus[selector], packed_score(a, 1), packed_score(b, 2), packed_score(c, 3)))
+    halt(sum(bonus[selector], packed_score(a, 1, 0.41200076), packed_score(b, 2, 0.41200076), packed_score(c, 3, 0.41200076)))
   }
 }
 )mkpro",
@@ -536,7 +536,7 @@ program PackedScoreDirectExpressionAccumulatorWithLateIndexedInitial {
     c: packed = 44446.4
   }
   loop {
-    halt(sum(packed_score(a, 1), packed_score(b, 2), bonus[selector], packed_score(c, 3)))
+    halt(sum(packed_score(a, 1, 0.41200076), packed_score(b, 2, 0.41200076), bonus[selector], packed_score(c, 3, 0.41200076)))
   }
 }
 )mkpro",
@@ -572,7 +572,7 @@ program PackedScoreDirectExpressionAccumulatorWithExpressionIndex {
     y: counter 0..7 = 3
   }
   loop {
-    halt(packed_score(line, x + y - 1) + packed_score(line, x + y) + packed_score(line, x + y + 1))
+    halt(packed_score(line, x + y - 1, 0.41200076) + packed_score(line, x + y, 0.41200076) + packed_score(line, x + y + 1, 0.41200076))
   }
 }
 )mkpro",
@@ -601,7 +601,7 @@ program PackedScoreDirectExpressionAccumulatorWithExpressionLine {
     slot: counter 0..7 = 4
   }
   loop {
-    halt(packed_score(a + b, slot) + packed_score(a + c, slot) + packed_score(a + b + c, slot))
+    halt(packed_score(a + b, slot, 0.41200076) + packed_score(a + c, slot, 0.41200076) + packed_score(a + b + c, slot, 0.41200076))
   }
 }
 )mkpro",
@@ -629,7 +629,7 @@ program PackedScoreDirectExpressionAccumulatorWithDynamicBankLine {
     slot: counter 0..7 = 4
   }
   loop {
-    halt(sum(packed_score(lines[selector], slot), packed_score(lines[selector], slot + 1), packed_score(lines[selector], slot + 2)))
+    halt(sum(packed_score(lines[selector], slot, 0.41200076), packed_score(lines[selector], slot + 1, 0.41200076), packed_score(lines[selector], slot + 2, 0.41200076)))
   }
 }
 )mkpro",
@@ -660,7 +660,7 @@ program PackedScoreAssignmentAccumulator {
     value: packed = 0
   }
   loop {
-    value = packed_score(a, 1) + packed_score(b, 2) + packed_score(c, 3)
+    value = packed_score(a, 1, 0.41200076) + packed_score(b, 2, 0.41200076) + packed_score(c, 3, 0.41200076)
     halt(value)
   }
 }
@@ -693,9 +693,9 @@ program PackedScoreStatementAccumulator {
     score: packed = 0
   }
   loop {
-    score = packed_score(line, slot)
-    score = score + packed_score(line, slot)
-    score += packed_score(line, slot)
+    score = packed_score(line, slot, 0.41200076)
+    score = score + packed_score(line, slot, 0.41200076)
+    score += packed_score(line, slot, 0.41200076)
     halt(score)
   }
 }
@@ -722,9 +722,9 @@ program PackedScoreSumContinuationStatementAccumulator {
     score: packed = 0
   }
   loop {
-    score = packed_score(line, slot)
-    score = sum(score, packed_score(line, slot), 0)
-    score = sum(packed_score(line, slot), score)
+    score = packed_score(line, slot, 0.41200076)
+    score = sum(score, packed_score(line, slot, 0.41200076), 0)
+    score = sum(packed_score(line, slot, 0.41200076), score)
     halt(score)
   }
 }
@@ -762,9 +762,9 @@ program PackedScoreContinuationInitialAccumulator {
     bonus_b: packed = 3
   }
   loop {
-    score = packed_score(line, slot_a)
-    score = sum(score, bonus_a, packed_score(line, slot_b))
-    score += sum(bonus_b, packed_score(line, slot_c), packed_score(line, slot_d))
+    score = packed_score(line, slot_a, 0.41200076)
+    score = sum(score, bonus_a, packed_score(line, slot_b, 0.41200076))
+    score += sum(bonus_b, packed_score(line, slot_c, 0.41200076), packed_score(line, slot_d, 0.41200076))
     halt(score)
   }
 }
@@ -803,9 +803,9 @@ program PackedScoreContinuationNegativeInitialAccumulator {
     penalty: packed = 2
   }
   loop {
-    score = packed_score(line, slot_a)
-    score = score + packed_score(line, slot_b) - penalty
-    score += packed_score(line, slot_c)
+    score = packed_score(line, slot_a, 0.41200076)
+    score = score + packed_score(line, slot_b, 0.41200076) - penalty
+    score += packed_score(line, slot_c, 0.41200076)
     halt(score)
   }
 }
@@ -842,26 +842,26 @@ program PackedScoreSignedStatementSequenceAccumulator {
     score: packed = 0
   }
   loop {
-    score = base + packed_score(line, slot)
-    score += packed_score(line, slot)
-    score -= packed_score(line, slot)
-    score += packed_score(line, slot)
-    score -= packed_score(line, slot)
-    score += packed_score(line, slot)
-    score -= packed_score(line, slot)
-    score += packed_score(line, slot)
-    score -= packed_score(line, slot)
-    score += packed_score(line, slot)
-    score -= packed_score(line, slot)
-    score += packed_score(line, slot)
-    score -= packed_score(line, slot)
-    score += packed_score(line, slot)
-    score -= packed_score(line, slot)
-    score += packed_score(line, slot)
-    score -= packed_score(line, slot)
-    score += packed_score(line, slot)
-    score -= packed_score(line, slot)
-    score -= packed_score(line, slot)
+    score = base + packed_score(line, slot, 0.41200076)
+    score += packed_score(line, slot, 0.41200076)
+    score -= packed_score(line, slot, 0.41200076)
+    score += packed_score(line, slot, 0.41200076)
+    score -= packed_score(line, slot, 0.41200076)
+    score += packed_score(line, slot, 0.41200076)
+    score -= packed_score(line, slot, 0.41200076)
+    score += packed_score(line, slot, 0.41200076)
+    score -= packed_score(line, slot, 0.41200076)
+    score += packed_score(line, slot, 0.41200076)
+    score -= packed_score(line, slot, 0.41200076)
+    score += packed_score(line, slot, 0.41200076)
+    score -= packed_score(line, slot, 0.41200076)
+    score += packed_score(line, slot, 0.41200076)
+    score -= packed_score(line, slot, 0.41200076)
+    score += packed_score(line, slot, 0.41200076)
+    score -= packed_score(line, slot, 0.41200076)
+    score += packed_score(line, slot, 0.41200076)
+    score -= packed_score(line, slot, 0.41200076)
+    score -= packed_score(line, slot, 0.41200076)
     halt(score)
   }
 }
@@ -899,9 +899,9 @@ program PackedScoreSmallSignedStatementSequenceFallback {
     score: packed = 0
   }
   loop {
-    score = packed_score(a, 1)
-    score += packed_score(b, 2)
-    score -= packed_score(c, 3)
+    score = packed_score(a, 1, 0.41200076)
+    score += packed_score(b, 2, 0.41200076)
+    score -= packed_score(c, 3, 0.41200076)
     halt(score)
   }
 }
@@ -932,11 +932,11 @@ program PackedScoreContinuationStandaloneAddendsAccumulator {
     penalty: packed = 2
   }
   loop {
-    score = packed_score(line, slot_a)
+    score = packed_score(line, slot_a, 0.41200076)
     score += bonus
-    score += packed_score(line, slot_b)
+    score += packed_score(line, slot_b, 0.41200076)
     score -= penalty
-    score = score + packed_score(line, slot_c)
+    score = score + packed_score(line, slot_c, 0.41200076)
     halt(score)
   }
 }
@@ -981,10 +981,10 @@ program PackedScoreContinuationUnsafeStandaloneAddend {
     score: packed = 0
   }
   loop {
-    score = packed_score(line, slot_a)
+    score = packed_score(line, slot_a, 0.41200076)
     score += bonus_bank[pick]
-    score += packed_score(line, slot_b)
-    score += packed_score(line, slot_c)
+    score += packed_score(line, slot_b, 0.41200076)
+    score += packed_score(line, slot_c, 0.41200076)
     halt(score)
   }
 }
@@ -1008,8 +1008,8 @@ program PackedScoreNestedBinaryContinuation {
     score: packed = 0
   }
   loop {
-    score = packed_score(line, slot_a)
-    score = score + packed_score(line, slot_b) + packed_score(line, slot_c)
+    score = packed_score(line, slot_a, 0.41200076)
+    score = score + packed_score(line, slot_b, 0.41200076) + packed_score(line, slot_c, 0.41200076)
     halt(score)
   }
 }
@@ -1043,7 +1043,7 @@ program PackedScoreSelfAssignmentAccumulator {
     score: packed = 7
   }
   loop {
-    score = score + packed_score(line, slot_a) + packed_score(line, slot_b) + packed_score(line, slot_c)
+    score = score + packed_score(line, slot_a, 0.41200076) + packed_score(line, slot_b, 0.41200076) + packed_score(line, slot_c, 0.41200076)
     halt(score)
   }
 }
@@ -1078,7 +1078,7 @@ program PackedScoreSelfAssignmentInitialAccumulator {
     bonus: packed = 3
   }
   loop {
-    score = sum(score, bonus, packed_score(line, slot_a), packed_score(line, slot_b), packed_score(line, slot_c))
+    score = sum(score, bonus, packed_score(line, slot_a, 0.41200076), packed_score(line, slot_b, 0.41200076), packed_score(line, slot_c, 0.41200076))
     halt(score)
   }
 }
@@ -1114,9 +1114,9 @@ program PackedScoreZeroStartedStatementAccumulator {
   }
   loop {
     score = 0
-    score += packed_score(line, slot)
-    score += packed_score(line, slot)
-    score += packed_score(line, slot)
+    score += packed_score(line, slot, 0.41200076)
+    score += packed_score(line, slot, 0.41200076)
+    score += packed_score(line, slot, 0.41200076)
     halt(score)
   }
 }
@@ -1149,9 +1149,9 @@ program PackedScoreUpdateStartedStatementAccumulator {
     score: packed = 7
   }
   loop {
-    score += packed_score(line, slot)
-    score += packed_score(line, slot)
-    score += packed_score(line, slot)
+    score += packed_score(line, slot, 0.41200076)
+    score += packed_score(line, slot, 0.41200076)
+    score += packed_score(line, slot, 0.41200076)
     halt(score)
   }
 }
@@ -1193,16 +1193,16 @@ program PackedScoreAccumulatorSeedsFromPlannedStandaloneHelper {
     value: packed = 0
   }
   loop {
-    value = packed_score(a, 1) + packed_score(b, 2)
-    value += packed_score(c, 3)
-    preview(packed_score(d, 4))
-    preview(packed_score(e, 5))
-    preview(packed_score(f, 6))
-    preview(packed_score(g, 7))
-    preview(packed_score(h, 8))
-    preview(packed_score(i, 1))
-    preview(packed_score(j, 2))
-    preview(packed_score(k, 3))
+    value = packed_score(a, 1, 0.41200076) + packed_score(b, 2, 0.41200076)
+    value += packed_score(c, 3, 0.41200076)
+    preview(packed_score(d, 4, 0.41200076))
+    preview(packed_score(e, 5, 0.41200076))
+    preview(packed_score(f, 6, 0.41200076))
+    preview(packed_score(g, 7, 0.41200076))
+    preview(packed_score(h, 8, 0.41200076))
+    preview(packed_score(i, 1, 0.41200076))
+    preview(packed_score(j, 2, 0.41200076))
+    preview(packed_score(k, 3, 0.41200076))
     halt(value)
   }
 }
@@ -1237,8 +1237,8 @@ program PackedScoreAccumulatorReusesPaidHelperForPair {
     extra: packed = 0
   }
   loop {
-    value = packed_score(a, 1) + packed_score(b, 2) + packed_score(c, 3)
-    extra = packed_score(d, 4) + packed_score(e, 5)
+    value = packed_score(a, 1, 0.41200076) + packed_score(b, 2, 0.41200076) + packed_score(c, 3, 0.41200076)
+    extra = packed_score(d, 4, 0.41200076) + packed_score(e, 5, 0.41200076)
     halt(value + extra)
   }
 }
@@ -1274,8 +1274,8 @@ program PackedScoreAccumulatorReusesPlannedHelperForEarlierPair {
     extra: packed = 0
   }
   loop {
-    extra = packed_score(d, 4) + packed_score(e, 5)
-    value = packed_score(a, 1) + packed_score(b, 2) + packed_score(c, 3)
+    extra = packed_score(d, 4, 0.41200076) + packed_score(e, 5, 0.41200076)
+    value = packed_score(a, 1, 0.41200076) + packed_score(b, 2, 0.41200076) + packed_score(c, 3, 0.41200076)
     halt(value + extra)
   }
 }
@@ -1321,10 +1321,10 @@ program PackedScoreAccumulatorSearchesRepeatedPairs {
     fourth: packed = 0
   }
   loop {
-    first = packed_score(a, 1) + packed_score(b, 2)
-    second = packed_score(c, 3) + packed_score(d, 4)
-    third = packed_score(e, 5) + packed_score(f, 6)
-    fourth = packed_score(g, 1) + packed_score(h, 2)
+    first = packed_score(a, 1, 0.41200076) + packed_score(b, 2, 0.41200076)
+    second = packed_score(c, 3, 0.41200076) + packed_score(d, 4, 0.41200076)
+    third = packed_score(e, 5, 0.41200076) + packed_score(f, 6, 0.41200076)
+    fourth = packed_score(g, 1, 0.41200076) + packed_score(h, 2, 0.41200076)
     halt(first + second + third + fourth)
   }
 }
@@ -1374,11 +1374,11 @@ program PackedScoreXParamAccumulatorHelper {
   loop {
     score = 0
     normalize(x + y)
-    score += packed_score(a, line)
+    score += packed_score(a, line, 0.41200076)
     normalize(x - y)
-    score += packed_score(b, line)
+    score += packed_score(b, line, 0.41200076)
     normalize(y + 1)
-    score += packed_score(c, line)
+    score += packed_score(c, line, 0.41200076)
     halt(score)
   }
 
@@ -1419,11 +1419,11 @@ program PackedScoreXParamSignedAccumulatorHelper {
   loop {
     score = 0
     normalize(x + y)
-    score -= packed_score(a, line)
+    score -= packed_score(a, line, 0.41200076)
     normalize(x - y)
-    score -= packed_score(b, line)
+    score -= packed_score(b, line, 0.41200076)
     normalize(y + 1)
-    score -= packed_score(c, line)
+    score -= packed_score(c, line, 0.41200076)
     halt(score)
   }
 
@@ -1499,9 +1499,9 @@ program PackedScoreXParamMixedPrefixAccumulatorHelper {
   loop {
     score = 0
     normalize(x + y)
-    score += sum(bonus, packed_score(a, 1), packed_score(b, line))
+    score += sum(bonus, packed_score(a, 1, 0.41200076), packed_score(b, line, 0.41200076))
     normalize(x - y)
-    score = score + packed_score(c, 2) + packed_score(d, line)
+    score = score + packed_score(c, 2, 0.41200076) + packed_score(d, line, 0.41200076)
     halt(score)
   }
 
@@ -1551,11 +1551,11 @@ program PackedScoreXParamExpressionLineAccumulatorHelper {
   loop {
     score = 0
     normalize(x + y)
-    score += packed_score(a + offset_a, line)
+    score += packed_score(a + offset_a, line, 0.41200076)
     normalize(x - y)
-    score += packed_score(b + offset_b, line)
+    score += packed_score(b + offset_b, line, 0.41200076)
     normalize(y + 1)
-    score += packed_score(c + offset_c, line)
+    score += packed_score(c + offset_c, line, 0.41200076)
     halt(score)
   }
 
@@ -1602,11 +1602,11 @@ program PackedScoreXParamReturnedIndexExpressionAccumulatorHelper {
   loop {
     score = 0
     normalize(x + y)
-    score += packed_score(a + offset_a, line + 1)
+    score += packed_score(a + offset_a, line + 1, 0.41200076)
     normalize(x - y)
-    score += packed_score(b + offset_b, line + 1)
+    score += packed_score(b + offset_b, line + 1, 0.41200076)
     normalize(y + 1)
-    score += packed_score(c + offset_c, line + 1)
+    score += packed_score(c + offset_c, line + 1, 0.41200076)
     halt(score)
   }
 
@@ -1663,11 +1663,11 @@ program PackedScoreXParamInitialAddendAccumulatorHelper {
   loop {
     score = 0
     normalize(x + y)
-    score += sum(bonus_a, packed_score(a + offset_a, line))
+    score += sum(bonus_a, packed_score(a + offset_a, line, 0.41200076))
     normalize(x - y)
-    score = sum(score, bonus_b, packed_score(b + offset_b, line))
+    score = sum(score, bonus_b, packed_score(b + offset_b, line, 0.41200076))
     normalize(y + 1)
-    score = score + bonus_c + packed_score(c + offset_c, line)
+    score = score + bonus_c + packed_score(c + offset_c, line, 0.41200076)
     halt(score)
   }
 
@@ -1720,11 +1720,11 @@ program PackedScoreXParamNegativeInitialAddendAccumulatorHelper {
   loop {
     score = 0
     normalize(x + y)
-    score += sum(bonus_a - penalty_a, packed_score(a + offset_a, line))
+    score += sum(bonus_a - penalty_a, packed_score(a + offset_a, line, 0.41200076))
     normalize(x - y)
-    score = sum(score, bonus_b - penalty_b, packed_score(b + offset_b, line))
+    score = sum(score, bonus_b - penalty_b, packed_score(b + offset_b, line, 0.41200076))
     normalize(y + 1)
-    score = score + bonus_c - penalty_c + packed_score(c + offset_c, line)
+    score = score + bonus_c - penalty_c + packed_score(c + offset_c, line, 0.41200076)
     halt(score)
   }
 
@@ -1766,8 +1766,8 @@ program PackedScoreMixedAccumulatorSingletonReuse {
     extra: packed = 0
   }
   loop {
-    value = packed_score(a, 1) + packed_score(b, 2) + packed_score(c, 3)
-    extra = packed_score(d, 4)
+    value = packed_score(a, 1, 0.41200076) + packed_score(b, 2, 0.41200076) + packed_score(c, 3, 0.41200076)
+    extra = packed_score(d, 4, 0.41200076)
     halt(value + extra)
   }
 }
@@ -1802,8 +1802,8 @@ program PackedScoreMixedAccumulatorFallback {
     extra: packed = 0
   }
   loop {
-    value = packed_score(a, 1) + packed_score(b, 2) + packed_score(c, 3)
-    extra = packed_score(d, 4)
+    value = packed_score(a, 1, 0.41200076) + packed_score(b, 2, 0.41200076) + packed_score(c, 3, 0.41200076)
+    extra = packed_score(d, 4, 0.41200076)
     halt(value + extra)
   }
 }

@@ -505,7 +505,7 @@ void negative_divisor_enclosure() {
 }
 void pending_decimal_size_baseline() {
   std::ifstream input(std::string(MKPRO_ORDER_REDUCTION_SOURCE_ROOT) +
-      "/examples/pending-optimizer/tic-tac-toe-4x4.mkpro");
+      "/examples/tic-tac-toe-4x4.mkpro");
   require(input.good(), "pending source must exist");
   const std::string source((std::istreambuf_iterator<char>(input)), std::istreambuf_iterator<char>());
   CompileOptions options;

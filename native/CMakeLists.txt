@@ -804,7 +804,7 @@ target_link_libraries(mkpro_hardware_allocation_tests PRIVATE mkpro_debug)
 mkpro_configure_target(mkpro_hardware_allocation_tests)
 add_test(NAME mkpro.hardware_allocation_compiler_and_rom COMMAND mkpro_hardware_allocation_tests)
 add_test(NAME mkpro.hardware_allocation_pending_reduction COMMAND mkpro_hardware_allocation_tests
-  "${CMAKE_CURRENT_SOURCE_DIR}/../examples/pending-optimizer/tic-tac-toe-4x4.mkpro")
+  "${CMAKE_CURRENT_SOURCE_DIR}/../examples/tic-tac-toe-4x4.mkpro")
 
 add_executable(mkpro_guarded_definition_web_tests tests/guarded_definition_web_test.cpp)
 target_link_libraries(mkpro_guarded_definition_web_tests PRIVATE mkpro_debug)
@@ -1083,7 +1083,7 @@ add_test(NAME mkpro.nullable_callback_projection_achieved_4x4_size
 set_tests_properties(mkpro.nullable_callback_projection_achieved_4x4_size PROPERTIES
   WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/..")
 
-foreach(variant IN ITEMS permutation inverted)
+foreach(variant IN ITEMS permutation inverted helper temporary blocks)
   add_test(NAME mkpro.retained_payload_variant_${variant}
     COMMAND mkpro_nullable_callback_projection_tests --retained-variant ${variant})
   set_tests_properties(mkpro.retained_payload_variant_${variant} PROPERTIES

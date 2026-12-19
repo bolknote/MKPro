@@ -418,11 +418,11 @@ program OpaqueLedgerNormalizerAccumulator {
   }
 
   loop {
-    checksum = packed_score(ledger_a, column) + packed_score(ledger_b, column)
+    checksum = packed_score(ledger_a, column, 0.41200076) + packed_score(ledger_b, column, 0.41200076)
     canonicalize(column)
-    checksum += packed_score(ledger_c, normalized_column)
+    checksum += packed_score(ledger_c, normalized_column, 0.41200076)
     canonicalize(column)
-    checksum += packed_score(ledger_d, normalized_column)
+    checksum += packed_score(ledger_d, normalized_column, 0.41200076)
     halt(checksum)
   }
 

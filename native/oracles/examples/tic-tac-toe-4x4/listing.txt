@@ -1,0 +1,214 @@
+# Setup Listing
+ Step | Code | Command                 | Comment
+------+------+-------------------------+----------------
+   -- |   -  | enter y                 | enter one of {0, 4} in X
+   -- |   -  | enter display_x         | enter one of {0, 4} in X
+   00 |  42  | X→П 2                   | setup y
+   01 |  43  | X→П 3                   | capture checked stack.X alias
+   02 |  48  | X→П 8                   | zero arm of checked input
+   03 |  57  | F x≠0                   | zero input also initializes dependent value
+   04 |  16  | 16                      | zero input also initializes dependent value
+   05 |  04  | 4                       |
+   06 |  11  | −                       | compare setup input
+   07 |  48  | X→П 8                   | checked difference; setup comparison error padding
+   08 |  5E  | F x=0                   | reject stack.X
+   09 |  97  | 97                      | reject stack.X
+   10 |  08  | 8                       |
+   11 |  0A  | .                       |
+   12 |  00  | 0                       |
+   13 |  00  | 0                       |
+   14 |  00  | 0                       |
+   15 |  08  | 8                       |
+   16 |  49  | X→П 9                   | finite setup initializer
+   17 |  07  | 7                       |
+   18 |  16  | F eˣ                    | expected_mode("deg") probe
+   19 |  1D  | F cos                   | expected_mode("deg") cosine
+   20 |  18  | F ln                    | expected_mode("deg") domain guard
+   21 |  00  | 0                       |
+   22 |  41  | X→П 1                   | setup R1
+   23 |  08  | 8                       |
+   24 |  08  | 8                       |
+   25 |  08  | 8                       |
+   26 |  08  | 8                       |
+   27 |  08  | 8                       |
+   28 |  08  | 8                       |
+   29 |  03  | 3                       |
+   30 |  04  | 4                       |
+   31 |  4B  | X→П b                   | setup Rb
+   32 |  04  | 4                       |
+   33 |  01  | 1                       |
+   34 |  02  | 2                       |
+   35 |  00  | 0                       |
+   36 |  00  | 0                       |
+   37 |  00  | 0                       |
+   38 |  07  | 7                       |
+   39 |  06  | 6                       |
+   40 |  0C  | ВП                      | exponent
+   41 |  08  | 8                       |
+   42 |  0B  | /-/                     | negative exponent
+   43 |  4E  | X→П e                   | setup Re
+   44 |  02  | 2                       |
+   45 |  02  | 2                       |
+   46 |  06  | 6                       |
+   47 |  00  | 0                       |
+   48 |  00  | 0                       |
+   49 |  00  | 0                       |
+   50 |  05  | 5                       |
+   51 |  08  | 8                       |
+   52 |  0C  | ВП                      | exponent
+   53 |  08  | 8                       |
+   54 |  0B  | /-/                     | negative exponent
+   55 |  4D  | X→П d                   | setup Rd
+   56 |  01  | 1                       |
+   57 |  08  | 8                       |
+   58 |  08  | 8                       |
+   59 |  00  | 0                       |
+   60 |  00  | 0                       |
+   61 |  00  | 0                       |
+   62 |  00  | 0                       |
+   63 |  03  | 3                       |
+   64 |  0E  | В↑                      | raw high bits
+   65 |  01  | 1                       |
+   66 |  05  | 5                       |
+   67 |  07  | 7                       |
+   68 |  38  | К ∨                     | raw addressed mantissa
+   69 |  35  | К {x}                   | isolate raw mantissa
+   70 |  0B  | /-/                     | commit raw mantissa
+   71 |  0C  | ВП                      | shift raw mantissa
+   72 |  01  | 1                       | one decade
+   73 |  0B  | /-/                     | negative exponent
+   74 |  40  | X→П 0                   | align mantissa for predecrement
+   75 |  5D  | F L0                    | borrow one mantissa unit
+   76 |  77  | 77                      | borrow one mantissa unit
+   77 |  60  | П→X 0                   | addressed mantissa
+   78 |  4C  | X→П c                   | setup Rc
+   79 |  02  | 2                       |
+   80 |  05  | 5                       |
+   81 |  00  | 0                       |
+   82 |  62  | П→X 2                   | recall y
+   83 |  12  | ×                       | expr *
+   84 |  04  | 4                       |
+   85 |  04  | 4                       |
+   86 |  04  | 4                       |
+   87 |  04  | 4                       |
+   88 |  04  | 4                       |
+   89 |  0A  | .                       |
+   90 |  04  | 4                       |
+   91 |  10  | +                       | expr +
+   92 |  44  | X→П 4                   | setup lines_4
+   93 |  45  | X→П 5                   | setup lines_5
+   94 |  46  | X→П 6                   | setup lines_6
+   95 |  47  | X→П 7                   | setup lines_7
+   96 |  50  | С/П                     | setup complete
+   97 |  29  | К √                     | invalid setup input
+   98 |  54  | К НОП                   | setup error resume padding
+   99 |  51  | БП                      | restart required after bad setup input
+   A0 |  97  | 97                      | restart required after bad setup input
+
+# Main Listing
+ Step | Code  | Command                 | Comment
+------+-------+-------------------------+----------------
+   00 | 52    | В/О                     | transparent empty-stack startup return to physical 01; callee-hole leaf entry __nullable_callback_plain_return
+   01 | 62    | П→X 2                   | recall y
+   02 | 63    | П→X 3                   | display __inline_show_55_0 source
+   03 | 50    | С/П                     | show __inline_show_55_0
+   04 | 43    | X→П 3                   | set x
+   05 | AB    | К ПП b                  | preloaded Rb=88888834 indirect-target=34
+   06 | 6C    | П→X c                   |
+   07 | 93    | К x≥0 3                 |
+   08 | 04    | 4                       |
+   09 | 41    | X→П 1                   | set x
+   10 | 04    | 4                       |
+   11 | 42    | X→П 2                   | set y
+   12 | 53    | ПП                      | expr cell_mask(x, y) stack entry
+   13 | EB    | EB                      | divergent side-space helper entry
+   14 | 37    | К ∧                     | bit_and()
+   15 | 35    | К {x}                   | frac()
+   16 | EC    | К x=0 c                 | preloaded Rc=-D.F000029E-2 indirect-target=29 shifted-forward indirect flow
+   17 | 09 08 | 98                      | callee-hole selector-value=98 indirect-target=98
+   19 | AD    | К ПП d                  | callee-hole charge-entry call; proof=__callee_hole_helper_0; selector=a; entry-repair=sunk-literal; proc call candidate_score; preloaded Rd=2.2600058E-1 indirect-target=58 shifted-forward indirect flow
+   20 | 60    | П→X 0                   | recall best_score
+   21 | 36    | К max                   | max-assignment update
+   22 | 40    | X→П 0                   | set best_score
+   23 | 11    | −                       | max-assignment equality compare
+   24 | EC    | К x=0 c                 | preloaded Rc=-D.F000029E-2 indirect-target=29 shifted-forward indirect flow
+   25 | 61    | П→X 1                   | recall x
+   26 | 43    | X→П 3                   | set slot
+   27 | 62    | П→X 2                   | recall y
+   28 | 48    | X→П 8                   | set best_y
+   29 | 58    | F L2                    | counted while y
+   30 | 12    | 12                      | counted while y
+   31 | 5B    | F L1                    | counted while x
+   32 | 10    | 10                      | counted while x
+   33 | 68    | П→X 8                   | recall best_score
+   34 | AE    | К ПП e                  | preloaded Re=4.1200076E-1 indirect-target=76
+   35 | 42    | X→П 2                   | set y
+   36 | 63    | П→X 3                   | recall x
+   37 | AE    | К ПП e                  | preloaded Re=4.1200076E-1 indirect-target=76
+   38 | 41    | X→П 1                   | shared helper argument store
+   39 | 69    | П→X 9                   | recall occupied
+   40 | 61    | П→X 1                   |
+   41 | 15    | F 10ˣ                   | stack-resident pow10
+   42 | 62    | П→X 2                   | recall y
+   43 | 6D    | П→X d                   | preload const 0.226
+   44 | 12    | ×                       | expr *
+   45 | 15    | F 10ˣ                   | pow10()
+   46 | 34    | К [x]                   | int()
+   47 | 10    | +                       | expr +
+   48 | 38    | К ∨                     | retained-operand update; shared official helper continuation
+   49 | 49    | X→П 9                   | set occupied; shared official helper continuation
+   50 | 40    | X→П 0                   | set slot; shared official helper continuation
+   51 | 11    | −                       | compare previous and updated state
+   52 | 57    | F x≠0                   |
+   53 | 97    | 97                      |
+   54 | 6C    | П→X c                   |
+   55 | 0B    | /-/                     |
+   56 | 4C    | X→П c                   | set best_score as signed coefficient
+   57 | 1E    | F tg                    |
+   58 | 4A    | X→П a                   | callee-hole charge-entry store; proof=__callee_hole_helper_0; selector=a; entry-repair=sunk-literal
+   59 | 67    | П→X 7                   | preload indexed value lines_7 for mark_one
+   60 | 61    | П→X 1                   | recall x
+   61 | AA    | К ПП a                  | callee-hole indirect call; proof=__callee_hole_helper_0; leaf-targets=88:__fn_mark_one,98:__packed_score_accumulator
+   62 | 66    | П→X 6                   | preload indexed value lines_6 for mark_one
+   63 | 62    | П→X 2                   | recall y
+   64 | AA    | К ПП a                  | callee-hole indirect call; proof=__callee_hole_helper_0; leaf-targets=88:__fn_mark_one,98:__packed_score_accumulator
+   65 | 65    | П→X 5                   | preload indexed value lines_5 for mark_one
+   66 | 62    | П→X 2                   | recall y
+   67 | 53    | ПП                      |
+   68 | 72    | 72                      |
+   69 | 64    | П→X 4                   | preload indexed value lines_4 for mark_one
+   70 | 62    | П→X 2                   | recall y
+   71 | 0B    | /-/                     | sum/difference tail canonicalization
+   72 | 61    | П→X 1                   | recall x
+   73 | 10    | +                       | sum/difference tail canonicalization
+   74 | AE    | К ПП e                  | preloaded Re=4.1200076E-1 indirect-target=76
+   75 | 8A    | К БП a                  | callee-hole indirect call; proof=__callee_hole_helper_0; leaf-targets=88:__fn_mark_one,98:__packed_score_accumulator
+   76 | 34    | К [x]                   | grid_norm integer part
+   77 | 04    | 4                       | grid_norm width divisor
+   78 | 13    | ÷                       | grid_norm quotient
+   79 | 35    | К {x}                   | grid_norm signed fraction
+   80 | 01    | 1                       | exact decimal signed remainder correction
+   81 | 11    | −                       | exact decimal signed remainder correction
+   82 | 35    | К {x}                   | exact decimal signed remainder correction
+   83 | 01    | 1                       | exact decimal signed remainder correction
+   84 | 10    | +                       | exact decimal signed remainder correction
+   85 | 04    | 4                       | grid_norm width divisor
+   86 | 12    | ×                       | exact decimal signed remainder correction
+   87 | 52    | В/О                     | grid_norm helper return
+   88 | 15    | F 10ˣ                   | stack-carried packed digit pow10; callee-hole leaf entry __fn_mark_one; callee-hole call-origin=proc call mark_one
+   89 | 6C    | П→X c                   | recall best_score
+   90 | 12    | ×                       |
+   91 | 11    | −                       |
+   92 | B0    | К X→П 0                 | predecrement indexed packed digit update store through 0 lines; indirect-memory-targets=4,5,6,7
+   93 | 6B    | П→X b                   | preload const 88888834
+   94 | 37    | К ∧                     | cached expression operand К ∧
+   95 | 35    | К {x}                   | frac()
+   96 | 7E    | К x≠0 e                 | preloaded Re=4.1200076E-1 indirect-target=76 indirect flow
+   97 | 43    | X→П 3                   | set display_x
+   98 | 15    | F 10ˣ                   | packed_score accumulator helper pow10; callee-hole leaf entry __packed_score_accumulator; callee-hole call-origin=packed_score accumulator helper
+   99 | 13    | ÷                       | packed_score accumulator helper divide
+   A0 | 35    | К {x}                   | packed_score accumulator helper frac
+   A1 | 6E    | П→X e                   | preload const 0.41200076
+   A2 | 11    | −                       | packed_score accumulator helper center
+   A3 | 22    | F x²                    | packed_score accumulator helper square
+   A4 | 10    | +                       | packed_score accumulator helper add

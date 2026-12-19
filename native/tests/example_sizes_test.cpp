@@ -1,3 +1,4 @@
+#include "example_input_contract.hpp"
 #include "mkpro/compiler.hpp"
 
 #include "test_support.hpp"
@@ -147,10 +148,6 @@ CompileResult compile_example(const std::filesystem::path& path, bool analysis_b
   return compile_example(path, options);
 }
 
-std::size_t example_steps(const std::filesystem::path& path, bool analysis_budgeted) {
-  return compile_example(path, analysis_budgeted).steps.size();
-}
-
 
 const SizeSelectedOptimizationReport* find_size_selected_optimization(
     const CompileResult& result, const std::string& variant) {
@@ -244,6 +241,7 @@ void example_sizes_match_typescript_baselines() {
       {"sea-battle", 67},
       {"teleport", 96},
       {"tic-tac-toe", 105},
+      {"tic-tac-toe-4x4", 105},
       {"tiny-game", 23},
       {"treasure-hunter-2", 103},
       {"wumpus", 105},
@@ -252,18 +250,11 @@ void example_sizes_match_typescript_baselines() {
   struct PendingSizeBaseline {
     std::size_t cells;
     int analysis_budget = 999999;
-    bool ordinary_decimal_input = false;
     OutputFormat output = OutputFormat::Listing;
   };
   const std::map<std::string, PendingSizeBaseline> PENDING_BASELINE{
       {"nekromant", {.cells = 138}},
       {"podvodnaya-lodka-lazarev", {.cells = 246}},
-      // The documented keyboard protocol admits ordinary decimal numbers,
-      // without bounds on sign, magnitude or integrality. These options
-      // measure the physical stock budget with both opening installations
-      // exercised on ROM below.
-      {"tic-tac-toe-4x4", {.cells = 105, .analysis_budget = 105,
-                         .ordinary_decimal_input = true, .output = OutputFormat::Json}},
   };
 
   const std::filesystem::path root = std::filesystem::current_path();
@@ -294,9 +285,9 @@ void example_sizes_match_typescript_baselines() {
   const bool progress = std::getenv("MKPRO_NATIVE_EXAMPLE_PROGRESS") != nullptr;
   const bool size_only = std::getenv("MKPRO_NATIVE_EXAMPLE_SIZE_ONLY") != nullptr;
   require(example_matches_selection("tic-tac-toe", "tic-tac-toe", nullptr) &&
-              !example_matches_selection("pending-optimizer/tic-tac-toe-4x4",
+              !example_matches_selection("tic-tac-toe-4x4",
                                          "tic-tac-toe", nullptr) &&
-              example_matches_selection("pending-optimizer/tic-tac-toe-4x4",
+              example_matches_selection("tic-tac-toe-4x4",
                                         nullptr, "tic-tac-toe") &&
               !example_matches_selection("clock", "human", "clock") &&
               example_matches_selection("clock", nullptr, nullptr),
@@ -332,7 +323,130 @@ void example_sizes_match_typescript_baselines() {
                 << std::endl;
     }
     const std::filesystem::path path = examples_root / (name + ".mkpro");
-    const std::size_t actual = example_steps(path, /*analysis_budgeted=*/false);
+    auto input = example_options(path);
+    if (input.ordinary_decimal_keyboard_input) {
+      input.analysis = true;
+      input.output = OutputFormat::Json;
+    }
+    const auto measured = compile_example(path, input);
+    const std::size_t actual = measured.steps.size();
+    if (input.ordinary_decimal_keyboard_input)
+      require(has_optimization(measured, "ordinary-decimal-keyboard-input-contract"),
+              "example must report its measured decimal keyboard contract: " + name);
+    if (name == "tic-tac-toe-4x4")
+      require_4x4_openings_on_rom(measured);
+    if (!size_only && name == "tic-tac-toe-4x4") {
+      const auto& result = measured;
+      const SizeHelperSummaryReport* packed_score =
+          find_size_helper(result, "packed_score accumulator helper");
+      // The straight-line leaf still executes eight commands. The last
+      // one is the shared return at 00, not an eighth private cell.
+      require(result.steps.size() == 105U && has_optimization(result, "rounded-phase-tail") &&
+                  result.steps.front().opcode == 0x52 &&
+                  result.steps[98].opcode == 0x15 && result.steps[99].opcode == 0x13 &&
+                  result.steps[100].opcode == 0x35 &&
+                  (result.steps[101].opcode & 0xf0) == 0x60 &&
+                  result.steps[102].opcode == 0x11 && result.steps[103].opcode == 0x22 &&
+                  result.steps[104].opcode == 0x10,
+              "the accumulator must reach the shared return by physical wrap");
+      require(packed_score != nullptr && packed_score->body_cells == 7 &&
+                  !packed_score->details.contains("valueAwareMixedStateTempCarrierNames"),
+              "packed_score must not charge the shared return twice or absorb caller loop state");
+      const SizeHelperSummaryReport* mark_lines =
+          find_size_helper(result, "mark_lines_and_check");
+      require(mark_lines != nullptr, "tic-tac-toe should retain its line-update helper");
+      const auto& mark_details = mark_lines->details;
+      const auto detail_has_name = [&](const std::string& key, const std::string& field) {
+        const auto found = mark_details.find(key);
+        return found != mark_details.end() &&
+               ("," + found->second + ",").find("," + field + ",") != std::string::npos;
+      };
+      const bool control_crossing =
+          mark_details.contains("valueAwareMixedStateControlCrossingNames") &&
+          mark_details.at("valueAwareMixedStateControlCrossingNames") == "best_score" &&
+          mark_details.contains("valueAwareMixedStateLifetimeStatus") &&
+          mark_details.at("valueAwareMixedStateLifetimeStatus") ==
+              "crosses-control-flow-or-external-entry" &&
+          mark_details.contains("valueAwareSchedulerPlanStatus") &&
+          mark_details.at("valueAwareSchedulerPlanStatus") ==
+              "control-crossing-state-not-stack-carrier";
+      // The ordinary-call layout stores the sign here and reads it in mark_one;
+      // the callee-hole layout additionally exposes a mixed control-crossing
+      // lifetime. Both require persistent storage, not a removable local value.
+      const bool nested_input =
+          mark_details.contains("valueAwareNestedCallInputNames") &&
+          mark_details.at("valueAwareNestedCallInputNames") == "best_score" &&
+          mark_details.contains("valueAwareSchedulerPlanStatus") &&
+          (mark_details.at("valueAwareSchedulerPlanStatus") ==
+               "blocked-by-stack-mutating-callee" ||
+           (mark_details.at("valueAwareSchedulerPlanStatus") ==
+                "nested-call-inputs-not-direct-scheduler-savings" &&
+            mark_details.contains("valueAwareSchedulerTrafficShape") &&
+            mark_details.at("valueAwareSchedulerTrafficShape") ==
+                "nested-call-inputs-only" &&
+            mark_details.contains("valueAwareEstimatedNetSavingsExcludes") &&
+            mark_details.at("valueAwareEstimatedNetSavingsExcludes") ==
+                "persistent-nested-call-input-stores"));
+      // The faithful response protocol adds a persistent output to this helper.
+      // Its report can now discuss other stack inputs (such as Y) as well as
+      // the sign. A positive gross estimate for those inputs is not permission
+      // to remove best_score: the complete callee-ABI cost still blocks it.
+      const bool nested_input_with_output =
+          detail_has_name("valueAwareNestedCallInputNames", "best_score") &&
+          detail_has_name("valueAwareStateOutputNames", "display_x") &&
+          !detail_has_name("valueAwareProfitableStackInputNames", "best_score") &&
+          !detail_has_name("valueAwareSuggestedResidentInputNames", "best_score") &&
+          mark_details.contains("valueAwareStateOutputPlanStatus") &&
+          mark_details.at("valueAwareStateOutputPlanStatus") == "requires-persistent-state-store" &&
+          mark_details.contains("valueAwareSchedulerPlanStatus") &&
+          ((mark_details.at("valueAwareSchedulerPlanStatus") == "callee-abi-lower-bound-not-positive" &&
+            mark_details.contains("valueAwareCalleeAbiNetAfterLowerBoundCells") &&
+            std::stoi(mark_details.at("valueAwareCalleeAbiNetAfterLowerBoundCells")) <= 0) ||
+           (mark_details.at("valueAwareSchedulerPlanStatus") ==
+                "no-profitable-stack-input-materialization" &&
+            mark_details.contains("valueAwareProfitableStackInputCount") &&
+            mark_details.at("valueAwareProfitableStackInputCount") == "0" &&
+            mark_details.contains("valueAwareEstimatedNetSavingsAfterMaterialization") &&
+            std::stoi(mark_details.at("valueAwareEstimatedNetSavingsAfterMaterialization")) <= 0) ||
+           (mark_details.at("valueAwareSchedulerPlanStatus") == "blocked-by-stack-mutating-callee" &&
+            mark_details.contains("valueAwareEstimatedNetSavingsAfterMaterialization") &&
+            std::stoi(mark_details.at("valueAwareEstimatedNetSavingsAfterMaterialization")) <= 0));
+      const bool old_nonpositive_model =
+          (control_crossing || nested_input) &&
+          mark_details.contains("valueAwareEstimatedNetSavingsAfterMaterialization") &&
+          std::stoi(mark_details.at("valueAwareEstimatedNetSavingsAfterMaterialization")) <= 0;
+      // Prefix placement can end this helper before its shared consumer.
+      // Its persistent argument then becomes output state of the short helper,
+      // not a removable local input. Require the explicit persistent-store
+      // classification and zero/nonpositive net estimate, not the old boundary.
+      const bool persistent_continuation_output =
+          detail_has_name("valueAwareStateOutputNames", "best_score") &&
+          !detail_has_name("valueAwareProfitableStackInputNames", "best_score") &&
+          !detail_has_name("valueAwareSuggestedResidentInputNames", "best_score") &&
+          mark_details.contains("valueAwareStateOutputPlanStatus") &&
+          mark_details.at("valueAwareStateOutputPlanStatus") == "requires-persistent-state-store" &&
+          mark_details.contains("valueAwareSchedulerPlanStatus") &&
+          mark_details.at("valueAwareSchedulerPlanStatus") == "requires-persistent-state-store" &&
+          mark_details.contains("valueAwareEstimatedNetSavingsExcludes") &&
+          mark_details.at("valueAwareEstimatedNetSavingsExcludes") == "persistent-state-output-stores" &&
+          mark_details.contains("valueAwareStateOutputCells") &&
+          std::stoi(mark_details.at("valueAwareStateOutputCells")) > 0 &&
+          mark_details.contains("valueAwareEstimatedNetSavingsAfterMaterialization") &&
+          std::stoi(mark_details.at("valueAwareEstimatedNetSavingsAfterMaterialization")) <= 0;
+      require((old_nonpositive_model || nested_input_with_output || persistent_continuation_output) &&
+                  !detail_has_name("valueAwareMixedStateTempCarrierNames", "best_score"),
+              "tic-tac-toe best_score must remain persistent across nested calls "
+              "instead of being reported as a removable local stack carrier");
+      const SizeOpportunityReport* mark_lines_traffic =
+          find_size_opportunity_detail(result, "helper-register-traffic", "helperLabel",
+                                       "mark_lines_and_check");
+      require(mark_lines_traffic != nullptr && mark_lines_traffic->savings <= 0 &&
+                  mark_lines_traffic->details.contains("sizeImpactStatus") &&
+                  mark_lines_traffic->details.at("sizeImpactStatus") ==
+                      "estimated-nonpositive-net",
+              "tic-tac-toe persistent best_score traffic must remain a nonpositive-saving "
+              "blocker instead of a positive optimizer opportunity");
+    }
     // Hardware capacity is independent of regenerated exact-size snapshots.
     require(actual <= 105U, "standard MK-61 example exceeds 105 cells: " + name +
                                " actual=" + std::to_string(actual));
@@ -565,128 +679,12 @@ void example_sizes_match_typescript_baselines() {
     CompileOptions options;
     options.analysis = true;
     options.budget = expected.analysis_budget;
-    options.ordinary_decimal_keyboard_input = expected.ordinary_decimal_input;
     options.output = expected.output;
     const CompileResult result = compile_example(path, options);
     record_size_mismatch("pending example", name, expected.cells, result.steps.size());
-    if (name == "tic-tac-toe-4x4")
-      require_4x4_openings_on_rom(result);
-    if (expected.ordinary_decimal_input)
-      require(has_optimization(result, "ordinary-decimal-keyboard-input-contract"),
-              "pending example must report its measured decimal keyboard contract: " + name);
     if (size_only)
       continue;
-    if (name == "tic-tac-toe-4x4") {
-      const SizeHelperSummaryReport* packed_score =
-          find_size_helper(result, "packed_score accumulator helper");
-      // The straight-line leaf still executes eight commands. The last
-      // one is the shared return at 00, not an eighth private cell.
-      require(result.steps.size() == 105U && has_optimization(result, "rounded-phase-tail") &&
-                  result.steps.front().opcode == 0x52 &&
-                  result.steps[98].opcode == 0x15 && result.steps[99].opcode == 0x13 &&
-                  result.steps[100].opcode == 0x35 &&
-                  (result.steps[101].opcode & 0xf0) == 0x60 &&
-                  result.steps[102].opcode == 0x11 && result.steps[103].opcode == 0x22 &&
-                  result.steps[104].opcode == 0x10,
-              "the accumulator must reach the shared return by physical wrap");
-      require(packed_score != nullptr && packed_score->body_cells == 7 &&
-                  !packed_score->details.contains("valueAwareMixedStateTempCarrierNames"),
-              "packed_score must not charge the shared return twice or absorb caller loop state");
-      const SizeHelperSummaryReport* mark_lines =
-          find_size_helper(result, "mark_lines_and_check");
-      require(mark_lines != nullptr, "tic-tac-toe should retain its line-update helper");
-      const auto& mark_details = mark_lines->details;
-      const auto detail_has_name = [&](const std::string& key, const std::string& field) {
-        const auto found = mark_details.find(key);
-        return found != mark_details.end() &&
-               ("," + found->second + ",").find("," + field + ",") != std::string::npos;
-      };
-      const bool control_crossing =
-          mark_details.contains("valueAwareMixedStateControlCrossingNames") &&
-          mark_details.at("valueAwareMixedStateControlCrossingNames") == "best_score" &&
-          mark_details.contains("valueAwareMixedStateLifetimeStatus") &&
-          mark_details.at("valueAwareMixedStateLifetimeStatus") ==
-              "crosses-control-flow-or-external-entry" &&
-          mark_details.contains("valueAwareSchedulerPlanStatus") &&
-          mark_details.at("valueAwareSchedulerPlanStatus") ==
-              "control-crossing-state-not-stack-carrier";
-      // The ordinary-call layout stores the sign here and reads it in mark_one;
-      // the callee-hole layout additionally exposes a mixed control-crossing
-      // lifetime. Both require persistent storage, not a removable local value.
-      const bool nested_input =
-          mark_details.contains("valueAwareNestedCallInputNames") &&
-          mark_details.at("valueAwareNestedCallInputNames") == "best_score" &&
-          mark_details.contains("valueAwareSchedulerPlanStatus") &&
-          (mark_details.at("valueAwareSchedulerPlanStatus") ==
-               "blocked-by-stack-mutating-callee" ||
-           (mark_details.at("valueAwareSchedulerPlanStatus") ==
-                "nested-call-inputs-not-direct-scheduler-savings" &&
-            mark_details.contains("valueAwareSchedulerTrafficShape") &&
-            mark_details.at("valueAwareSchedulerTrafficShape") ==
-                "nested-call-inputs-only" &&
-            mark_details.contains("valueAwareEstimatedNetSavingsExcludes") &&
-            mark_details.at("valueAwareEstimatedNetSavingsExcludes") ==
-                "persistent-nested-call-input-stores"));
-      // The faithful response protocol adds a persistent output to this helper.
-      // Its report can now discuss other stack inputs (such as Y) as well as
-      // the sign. A positive gross estimate for those inputs is not permission
-      // to remove best_score: the complete callee-ABI cost still blocks it.
-      const bool nested_input_with_output =
-          detail_has_name("valueAwareNestedCallInputNames", "best_score") &&
-          detail_has_name("valueAwareStateOutputNames", "display_x") &&
-          !detail_has_name("valueAwareProfitableStackInputNames", "best_score") &&
-          !detail_has_name("valueAwareSuggestedResidentInputNames", "best_score") &&
-          mark_details.contains("valueAwareStateOutputPlanStatus") &&
-          mark_details.at("valueAwareStateOutputPlanStatus") == "requires-persistent-state-store" &&
-          mark_details.contains("valueAwareSchedulerPlanStatus") &&
-          ((mark_details.at("valueAwareSchedulerPlanStatus") == "callee-abi-lower-bound-not-positive" &&
-            mark_details.contains("valueAwareCalleeAbiNetAfterLowerBoundCells") &&
-            std::stoi(mark_details.at("valueAwareCalleeAbiNetAfterLowerBoundCells")) <= 0) ||
-           (mark_details.at("valueAwareSchedulerPlanStatus") ==
-                "no-profitable-stack-input-materialization" &&
-            mark_details.contains("valueAwareProfitableStackInputCount") &&
-            mark_details.at("valueAwareProfitableStackInputCount") == "0" &&
-            mark_details.contains("valueAwareEstimatedNetSavingsAfterMaterialization") &&
-            std::stoi(mark_details.at("valueAwareEstimatedNetSavingsAfterMaterialization")) <= 0) ||
-           (mark_details.at("valueAwareSchedulerPlanStatus") == "blocked-by-stack-mutating-callee" &&
-            mark_details.contains("valueAwareEstimatedNetSavingsAfterMaterialization") &&
-            std::stoi(mark_details.at("valueAwareEstimatedNetSavingsAfterMaterialization")) <= 0));
-      const bool old_nonpositive_model =
-          (control_crossing || nested_input) &&
-          mark_details.contains("valueAwareEstimatedNetSavingsAfterMaterialization") &&
-          std::stoi(mark_details.at("valueAwareEstimatedNetSavingsAfterMaterialization")) <= 0;
-      // Prefix placement can end this helper before its shared consumer.
-      // Its persistent argument then becomes output state of the short helper,
-      // not a removable local input. Require the explicit persistent-store
-      // classification and zero/nonpositive net estimate, not the old boundary.
-      const bool persistent_continuation_output =
-          detail_has_name("valueAwareStateOutputNames", "best_score") &&
-          !detail_has_name("valueAwareProfitableStackInputNames", "best_score") &&
-          !detail_has_name("valueAwareSuggestedResidentInputNames", "best_score") &&
-          mark_details.contains("valueAwareStateOutputPlanStatus") &&
-          mark_details.at("valueAwareStateOutputPlanStatus") == "requires-persistent-state-store" &&
-          mark_details.contains("valueAwareSchedulerPlanStatus") &&
-          mark_details.at("valueAwareSchedulerPlanStatus") == "requires-persistent-state-store" &&
-          mark_details.contains("valueAwareEstimatedNetSavingsExcludes") &&
-          mark_details.at("valueAwareEstimatedNetSavingsExcludes") == "persistent-state-output-stores" &&
-          mark_details.contains("valueAwareStateOutputCells") &&
-          std::stoi(mark_details.at("valueAwareStateOutputCells")) > 0 &&
-          mark_details.contains("valueAwareEstimatedNetSavingsAfterMaterialization") &&
-          std::stoi(mark_details.at("valueAwareEstimatedNetSavingsAfterMaterialization")) <= 0;
-      require((old_nonpositive_model || nested_input_with_output || persistent_continuation_output) &&
-                  !detail_has_name("valueAwareMixedStateTempCarrierNames", "best_score"),
-              "tic-tac-toe best_score must remain persistent across nested calls "
-              "instead of being reported as a removable local stack carrier");
-      const SizeOpportunityReport* mark_lines_traffic =
-          find_size_opportunity_detail(result, "helper-register-traffic", "helperLabel",
-                                       "mark_lines_and_check");
-      require(mark_lines_traffic != nullptr && mark_lines_traffic->savings <= 0 &&
-                  mark_lines_traffic->details.contains("sizeImpactStatus") &&
-                  mark_lines_traffic->details.at("sizeImpactStatus") ==
-                      "estimated-nonpositive-net",
-              "tic-tac-toe persistent best_score traffic must remain a nonpositive-saving "
-              "blocker instead of a positive optimizer opportunity");
-    }
+
     if (name == "nekromant") {
       const SizeHelperSummaryReport* draw = find_size_helper(result, "draw stack entry");
       require(draw != nullptr &&

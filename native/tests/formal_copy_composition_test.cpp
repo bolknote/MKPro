@@ -957,7 +957,7 @@ void completed_search_cache() {
 }
 void measure_game() {
   std::ifstream input(std::string(MKPRO_FORMAL_COPY_REPO_ROOT) +
-      "/examples/pending-optimizer/tic-tac-toe-4x4.mkpro");
+      "/examples/tic-tac-toe-4x4.mkpro");
   require(input.good(), "unchanged actual game source is available");
   const std::string source{std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>()};
   CompileOptions options; options.analysis = true; options.budget = 999999;

@@ -2,7 +2,11 @@
 #include "mkpro/core/emit/lowering/proc_raw_setup.hpp"
 #include "mkpro/core/opcodes.hpp"
 #include "mkpro/core/unit_selector_layout.hpp"
+#include "mkpro/core/detail/straight_line_values.hpp"
 #include "mkpro/core/detail/guarded_copy_order.hpp"
+#include "mkpro/core/detail/indexed_value_flow.hpp"
+#include "mkpro/core/flow_sensitive_call_domains.hpp"
+#include "mkpro/core/constant_folder.hpp"
 #include "mkpro/core/parser.hpp"
 #include "mkpro/core/emit/machine_emitter.hpp"
 #include "mkpro/emulator/mk61.hpp"
@@ -810,7 +814,7 @@ void mixed_counter_wrap() {
 }
 
 void guarded_copy_scheduling() {
-  const auto schedule = [](const std::string& assignments) {
+  const auto schedule = [](const std::string& assignments, std::size_t alternative = 0) {
     auto tree = parse_program(R"(program Transfer {
   state {
     a: packed = 2
@@ -829,7 +833,8 @@ void guarded_copy_scheduling() {
   halt(b)
 })");
     require(tree.v2.has_value(), "transfer example must parse");
-    mkpro::core::detail::canonicalize_guarded_copies(*tree.v2);
+    const auto choices = mkpro::core::detail::canonicalize_guarded_copies(*tree.v2, alternative);
+    if (alternative) require(choices >= alternative, "requested copy schedule must exist");
     return tree.v2->body.front();
   };
   const auto parallel = schedule("    first = a\n    second = b\n    third = c");
@@ -837,6 +842,10 @@ void guarded_copy_scheduling() {
               parallel.then_body.size() == 3 && parallel.then_body[0].target == "second" &&
               parallel.then_body[1].target == "third" && parallel.then_body[2].target == "first",
           "order independent copies by readback, not source names or tuple size");
+  const auto alternate = schedule("    first = a\n    second = b\n    third = c", 1);
+  require(alternate.then_body.front().target == "third" &&
+              alternate.then_body.back().target == "first",
+          "replay changes just the selected independent pair");
   const auto dependent = schedule("    first = a\n    second = first");
   require(dependent.then_body[0].target == "first" && dependent.then_body[1].expr == "first",
           "a read of an earlier destination cannot commute");
@@ -903,11 +912,91 @@ void retained_terminal_observation() {
       "  if sample < 0 {\n    halt(9)\n  }\n  if sample == greatest {");
   require(other_stop && other_stop->projected_source.find("halt(9)") != std::string::npos,
           "an independent terminal must remain intact");
+  const auto expression = discover("grid_norm(retained)",
+      "(frac(frac(int(retained) / 4) - 1) + 1) * 4");
+  require(expression && expression->width == 4 && expression->field == "retained",
+          "derive the one-based residue from the actual rounded arithmetic");
+  const auto helper = discover("  preview(grid_norm(retained))",
+      "  fn residue(v) {\n    return grid_wrap(int(v), 4)\n  }\n  preview(residue(retained))");
+  require(helper && helper->field == "retained", "a pure unary wrapper has the same observation");
+  const auto split = discover("  halt(0)", "  finish()\n  fn finish() {\n    halt(0)\n  }");
+  require(split && split->projected_source.find("finish()") != std::string::npos,
+          "the terminal consumer may be a separate procedure");
+  auto with_temp = source;
+  with_temp.insert(with_temp.find("    greatest:"), "    saved: packed\n");
+  with_temp.replace(with_temp.find("  preview"), std::string("  preview(grid_norm(retained))").size(),
+                    "  saved = grid_wrap(retained, 4)\n  preview(saved)");
+  const auto via_temp = defer_retained_payload_preview(with_temp);
+  require(via_temp && via_temp->field == "retained" &&
+              via_temp->projected_source.find("saved =") == std::string::npos,
+          "erase the entire private producer chain, not just its consumer");
+  reject("grid_norm(retained)", "(frac(frac(int(retained) / 4) + 1) - 1) * 4");
+  reject("  halt(0)", "  sample = column\n  halt(0)");
+  reject("  halt(0)", "  finish()\n  fn finish() {\n    sample = 9\n    halt(0)\n  }");
   reject("grid_norm(retained)", "retained");
   reject("retained: packed = 0", "retained: packed = 9");
   reject("retained = column", "retained = column + 1");
   reject("preview(", "retained = row\n  preview(");
   reject("halt(0)", "halt(1)");
+}
+
+void indexed_flow_and_explicit_scores() {
+  using Flow = mkpro::core::detail::IndexedValueFlow;
+  const auto next = [](int p) { return p + 1; };
+  const auto debit = [&](std::vector<int> ops) {
+    return Flow::debit(0, 10, static_cast<int>(ops.size()),
+                       [&](int pc) { return ops.at(static_cast<std::size_t>(pc)); }, next);
+  };
+  require(debit({0x15, 0x54, 0x6a, 0x14, 0x12, 0x11}).has_value(),
+          "prove the debit across a different schedule and exchanged product operands");
+  require(!debit({0x15, 0x6a, 0x12, 0x14, 0x11}) &&
+          !debit({0x15, 0x6b, 0x12, 0x11}) && !debit({0x15, 0x6a, 0x12, 0x40, 0x11}),
+          "reject reversed subtraction, a foreign multiplier and an observable store");
+  const auto growth = [&](std::vector<int> ops) {
+    const auto n = static_cast<int>(ops.size());
+    return Flow::union_store(0, n - 1, 8, 1, n,
+        [&](int pc) { return ops.at(static_cast<std::size_t>(pc)); }, next);
+  };
+  require(growth({0x38, 0x48, 0x41, 0x11, 0x57}) == 1 &&
+          growth({0x38, 0x41, 0x54, 0x48, 0x14, 0x11, 0x57}) == 3,
+          "prove the same union through either store and comparison order");
+  require(!growth({0x38, 0x48, 0x14, 0x41, 0x11, 0x57}) &&
+          !growth({0x38, 0x41, 0x48, 0x10, 0x57}),
+          "both writes must get the union and the guard must consume its difference");
+
+  const auto domain = [](const std::string& argument) {
+    const auto tree = parse_program("program Span {\n  state {\n    result: packed\n  }\n"
+        "  save(" + argument + ")\n  halt(result)\n"
+        "  fn save(n) {\n    result = n\n  }\n}");
+    const auto facts = prove_flow_sensitive_call_domains(*tree.v2, {"save"});
+    const auto it = facts.find("save");
+    return it == facts.end() ? FlowSensitiveCallDomainProof{} : it->second;
+  };
+  for (int w : {2, 5, 8}) {
+    const auto call = domain("grid_wrap(7, " + std::to_string(w) + ")");
+    require(call.valid && call.decimal_derivation_exact && call.domain.minimum == 1 &&
+                call.domain.maximum == w, "use the proved width, not the default width");
+  }
+  require(!domain("grid_norm(7, 3)").valid && !domain("grid_norm(9999999, 4)").valid,
+          "neither recurring nor rounded quotients certify exact decimal execution");
+
+  const auto score = [](const std::string& expr) {
+    return parse_program("program Distance {\n  state {\n    line: packed = 2\n"
+                         "    out: packed\n  }\n  out = " + expr + "\n  halt(out)\n}");
+  };
+  bool rejected = false;
+  try {
+    (void)score("packed_score(line, 2)");
+  } catch (const ParseError& e) {
+    rejected = std::string(e.what()).find("explicit center") != std::string::npos;
+  }
+  require(rejected, "the language must never supply a game-specific default center");
+  auto tree = score("packed_score(line, 1, 0.25) + packed_score(line, 2, 0.75)");
+  const auto folded = mkpro::core::fold_program_constants(
+      *tree.v2, {}, mkpro::core::ConstantFoldMode::Full, true);
+  require(folded.centered_packed_scores == 1 && folded.packed_score_center &&
+              tree.v2->body.front().expr->find("0.75") != std::string::npos,
+          "a different explicit center must not silently reuse the first center");
 }
 
 void return_display_paths() {
@@ -1111,10 +1200,109 @@ void signed_terminal_continuation() {
   require(!fold_signed_terminal_continuation(changed, control, {}), "a zero sign is not a unit");
 }
 
+void straight_line_value_proofs() {
+  namespace values = mkpro::core::detail::stack_values;
+  const auto fetch = [](const std::vector<int>& block) {
+    return [&block](int p) {
+      return p >= 0 && static_cast<std::size_t>(p) < block.size()
+          ? block[static_cast<std::size_t>(p)] : -1;
+    };
+  };
+  // Two implementations of the positive representative of a signed
+  // remainder, including the zero -> width case. Neither reads a register.
+  for (const int w : {2, 4}) {
+    const std::vector<int> a{0x34, w, 0x13, 0x35, 1, 0x11, 0x35, 1, 0x10, w, 0x12, 0x52};
+    std::vector<int> b{0x34, w, 0x13, 0x35, 1, 0x14, 0x11, 0x35, 1, 0x14, 0x11, w, 0x12, 0x52};
+    require(values::signed_residue(0, w, fetch(a)) == 11 &&
+            values::signed_residue(0, w, fetch(b)) == 13,
+            "equivalent residue blocks must not depend on length or subtraction order");
+    b[7] = 0x34;
+    require(values::signed_residue(0, w, fetch(b)) < 0, "integer extraction is not fraction");
+    b[7] = 0x35;
+    b.insert(b.end() - 1, 0x0e);
+    require(values::signed_residue(0, w, fetch(b)) < 0, "preserve lanes below the remainder");
+    const std::vector<int> wrong{0x34, w, 0x13, 0x35, 1, 0x10, 0x35, w, 0x12, 0x52};
+    require(values::signed_residue(0, w, fetch(wrong)) < 0, "zero is not its positive alias");
+  }
+
+  const auto read = [](int r) -> std::optional<values::Value> {
+    if (r != 7)
+      return {};
+    return values::Value{values::Kind::Bounded, 0, values::scale};
+  };
+  const std::vector<int> square{0x13, 0x35, 0x67, 0x11, 0x22, 0x10, 0x52};
+  std::vector<int> product{0x13, 0x35, 0x67, 0x14, 0x11, 0x0e, 0x12, 0x10, 0x52};
+  require(values::bounded_carry(0, fetch(square), read) == 6 &&
+          values::bounded_carry(0, fetch(product), read) == 8,
+          "prove the envelope of either square from producer identity");
+  product[5] = 0x67;
+  require(values::bounded_carry(0, fetch(product), read) < 0,
+          "multiplication of distinct values need not be nonnegative");
+  product[5] = 0x0e;
+  product[2] = 0x68;
+  require(values::bounded_carry(0, fetch(product), read) < 0, "no bound on a mutable read");
+  product[2] = 0x37;
+  require(values::bounded_carry(0, fetch(product), read) < 0, "no random inputs in pure leaves");
+}
+
+void joint_selector_relocation() {
+  LayoutSearchArtifact root;
+  const auto op = [&](int c) -> MachineItem& {
+    root.items.push_back(MachineItem::op(c, opcode_by_code(c).name));
+    return root.items.back();
+  };
+  op(0xa7).indirect_flow_targets = std::vector<IrTarget>{std::string("first")};
+  op(0xa8).indirect_flow_targets = std::vector<IrTarget>{std::string("second")};
+  op(0x50).stop_disposition = StopDisposition::Terminal;
+  root.items.push_back(MachineItem::label("first"));
+  op(0x61);
+  op(0x52);
+  root.items.push_back(MachineItem::label("second"));
+  op(0x62);
+  op(0x10);
+  op(0x52);
+  root.preloads = {{.register_name = "7", .value = "3"}, {.register_name = "8", .value = "5"}};
+  const PostLayoutControlFlowOptions control{.empty_return_target = 1};
+  const auto graph = build_post_layout_control_flow(root.items, control);
+  require(graph.proved, "two-call source graph must be complete");
+  const std::map<int, int> targets{{7, 4}, {8, 6}};
+  const auto moved = relocate_stable_flow_words(root, graph, targets);
+  require(moved && moved->at(0).value == "4" && moved->at(1).value == "6" &&
+          root.preloads[0].value == "3" && root.preloads[1].value == "5",
+          "rebind both callers without changing the source image");
+  const auto run = [](std::vector<int> bytes, const std::vector<PreloadReport>& words) {
+    emulator::MK61 calc({.angle_mode = "deg"});
+    calc.load_program(bytes);
+    calc.set_register("1", "3").set_register("2", "6");
+    for (const auto& w : words)
+      calc.set_register(w.register_name, w.value);
+    calc.press_sequence({"В/О", "С/П"});
+    require(calc.run_until_stable(500, 4).stopped, "relocated calls must return to the stop");
+    return calc.read_register("X");
+  };
+  std::vector<int> bytes{0xa7, 0xa8, 0x50, 0x61, 0x52, 0x62, 0x10, 0x52};
+  const auto original = run(bytes, root.preloads);
+  bytes.insert(bytes.begin() + 3, 0x54);
+  require(original.find('9') != std::string::npos && run(bytes, *moved) == original,
+          "relocated subroutines must return the same sum on ROM");
+  root.preloads[1].value = "6";
+  require(!relocate_stable_flow_words(root, graph, targets) && root.preloads[0].value == "3",
+          "a stale second address must fail the entire transaction");
+  root.preloads[1].value = "5";
+  root.items[4] = MachineItem::op(0x68, opcode_by_code(0x68).name);
+  const auto observed = build_post_layout_control_flow(root.items, control);
+  require(observed.proved, "observed address must have a complete source graph");
+  require(!relocate_stable_flow_words(root, observed, targets),
+          "the address is also an observable operand of the sum");
+}
+
 void exercise() {
+  straight_line_value_proofs();
+  joint_selector_relocation();
   mixed_counter_wrap();
   retained_terminal_observation();
   guarded_copy_scheduling();
+  indexed_flow_and_explicit_scores();
   return_display_paths();
   exact_integral_setup_literals();
   signed_terminal_continuation();

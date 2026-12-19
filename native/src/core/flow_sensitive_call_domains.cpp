@@ -579,7 +579,7 @@ private:
 
     if (expression.callee == "grid_norm" || expression.callee == "grid_wrap") {
       const std::optional<int> width = emit::grid_norm_call_width(expression.args);
-      if (!width.has_value() || *width != 4)
+      if (!width || !within_exact_eight_digit_integer_range({1, *width, true}))
         return std::nullopt;
       const auto operand = expression_domain(expression.args.front(), state);
       if (!operand.has_value() || !operand->decimal_derivation_exact ||
@@ -588,12 +588,13 @@ private:
               helper_semantic_one_based_modulo(helper_semantic_input(), *width), operand->domain)) {
         return std::nullopt;
       }
-      // Even the compact width-four body is not an unconditional sanitizer:
-      // division rounding can turn a large integer remainder into a
-      // fractional result (for example 9999999 -> 2.8). Admit it only when
-      // the finite input derivation and every decimal intermediate are proved
-      // exact. Other widths use a different rounded quotient/multiply body and
-      // remain fail-closed here.
+      // The exact quotient certificate also covers the longer implementation:
+      // with integral n, trunc(n/w)*w lies between 0 and n, and subtracting
+      // it leaves an integer of magnitude < w. Both it and the correction
+      // fit the same eight-digit bounds. Do not infer this from w alone:
+      // e.g. a rounded quotient can make the compact remainder fractional.
+      if (!within_exact_eight_digit_integer_range(operand->domain))
+        return std::nullopt;
       const ExactIntegralDomain domain{1, *width, true};
       return abstract_value(domain, within_exact_eight_digit_integer_range(domain), true);
     }

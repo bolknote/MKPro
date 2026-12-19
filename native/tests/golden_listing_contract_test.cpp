@@ -1,3 +1,4 @@
+#include "example_input_contract.hpp"
 #include "mkpro/compiler.hpp"
 #include "mkpro/core/format.hpp"
 
@@ -278,7 +279,8 @@ void golden_listing_contract_matches_typescript_contract() {
     const std::filesystem::path oracle_example_root = oracle_root / name;
 
     const std::string source = read_text(source_path);
-    const CompileResult result = compile_source(source, base_options);
+    const auto options = example_options(source_path, base_options);
+    const CompileResult result = compile_source(source, options);
 
     require(result.implemented, "golden listing should compile example: " + name);
     require(result.diagnostics.empty(), "golden listing example should not report diagnostics: " + name);
@@ -289,7 +291,7 @@ void golden_listing_contract_matches_typescript_contract() {
         ? format_analysis_program_tokens(result.setup_program->steps) : "";
     const std::optional<std::string> actual_variants =
         source.size() <= kVariantFingerprintSourceByteLimit
-            ? std::optional<std::string>(variant_fingerprint(source, base_options))
+            ? std::optional<std::string>(variant_fingerprint(source, options))
             : std::nullopt;
 
     if (bless) {

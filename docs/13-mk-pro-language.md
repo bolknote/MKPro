@@ -835,13 +835,11 @@ position and then inserts the new one.
 For source-shaped four-line registers whose units digit is reserved and line
 digits begin at `10^1`, `packed_digit(value, index)` reads through
 `frac(value / pow10(index))`, `packed_add(value, index, delta)` adds
-`delta * pow10(index)`, and `packed_score(value, index)` applies the
-source-style squared deviation used by compact packed-line games.
-Use ordinary arithmetic when the center is a parameter of the game, for
-example `sqr(packed_digit(line, index) - CENTER)`. The compiler can lower
-these formulas through the same stack helpers without changing the center
-or the calculator's order of operations. The two-argument `packed_score`
-keeps its historical center for existing sources.
+`delta * pow10(index)`. Write `packed_score(value, index, center)` for
+`sqr(packed_digit(value, index) - center)`. The center is mandatory; migrate
+older two-argument calls by supplying the intended center explicitly. The
+compiler may share a helper only for a common exact literal center. Different
+centers and computed operands retain their own arithmetic and rounding order.
 
 Small coordinate-set helpers are ordinary expression macros. `near_any(value,
 radius, a, b, ...) >= 0` means at least one candidate is within `radius`;

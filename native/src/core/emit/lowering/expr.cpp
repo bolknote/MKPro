@@ -1028,7 +1028,7 @@ Expression digit_set_expression(Expression value, Expression index, Expression d
 
 std::optional<Expression> packed_grid_expression_macro_impl(const std::string& name,
     const std::vector<Expression>& args,
-    std::string_view packed_score_center = kLegacyPackedScoreCenter) {
+    std::string_view packed_score_center = {}) {
   if (is_grid_norm_name(name)) {
     const std::optional<int> width = grid_norm_call_width_impl(args);
     if (!width.has_value())
@@ -1082,6 +1082,10 @@ std::optional<Expression> packed_grid_expression_macro_impl(const std::string& n
   if (name == "packed_digit")
     return packed_digit_expression(args.at(0), args.at(1));
   if (name == "packed_score") {
+    // The pair is an internal operation produced by centered_packed_score.
+    // In particular a context-free estimator cannot invent its literal.
+    if (args.size() != 2 || packed_score_center.empty())
+      return std::nullopt;
     return call_expression(
         "sqr", {subtract_expression(
                    frac_expression(divide_expression(args.at(0), pow10_expression(args.at(1)))),

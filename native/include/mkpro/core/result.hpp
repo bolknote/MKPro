@@ -524,6 +524,9 @@ struct CompileOptions {
   bool hoist_procs = false;
   bool order_procs_by_call_count = false;
   std::string proc_layout_strategy;
+  // A fixed guarded-copy schedule is a replay root, not a second search.
+  // Empty selects automatic search, zero selects the canonical readback order.
+  std::optional<std::size_t> guarded_copy_order;
   bool disable_candidate_search = false;
   bool fast_candidate_search = true;
   int fast_candidate_threshold_ms = 500;

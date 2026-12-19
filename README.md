@@ -161,6 +161,9 @@ All top-level `examples/*.mkpro` programs are runnable MK-Pro programs. They cov
 - `examples/rambo-iii.mkpro`: Lord_BSS Rambo-III three-front defense port that
   now fits the original 105-cell MK-61 budget without raw code.
 - `examples/sea-battle.mkpro`: board/cell-set game port that fits the original.
+- [4x4 tic-tac-toe](examples/tic-tac-toe-4x4.mkpro): both openings share a
+  105-cell stock MK-61 listing. Use `--ordinary-decimal-input`; see the
+  [setup and keyboard instructions](examples/README.md#4x4-tic-tac-toe).
 - `examples/treasure-hunter-2.mkpro`: Anvarov Treasure Hunter 2 port with nine
   generated floors, ladders, holes, and exit behavior.
 - `examples/tiny-game.mkpro`: tiny menu-style loop.

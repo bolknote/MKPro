@@ -15,130 +15,14 @@ with a raw listing: the goal is to make the high-level source fit.
 
 | File | Current | Target | Gap | Status |
 | --- | ---: | ---: | ---: | --- |
-| `tic-tac-toe-4x4.mkpro` | 109 | 105 | +4 | pending optimizer; both openings in one listing, 87-cell setup, ordinary decimal keyboard input |
 | `nekromant.mkpro` | 138 | 105 | +33 | pending optimizer; +3 after correctness fixes |
 | `podvodnaya-lodka-lazarev.mkpro` | 246 | 105 | +141 | pending optimizer; continuous symbolic display |
 
 The `Current` number is the local `--analysis` size. Strict `mk-pro compile`
 mode may reject over-window programs earlier than the analysis path.
 
-The 4x4 size baseline uses the game's documented keyboard input: ordinary
-decimal numbers, without narrowing the sign, magnitude or integrality of
-those numbers. Run it from the repository root with:
-
-```sh
-mk-pro compile examples/pending-optimizer/tic-tac-toe-4x4.mkpro \
-  --analysis --budget 112 --ordinary-decimal-input --out json
-```
-
-The budget selects the measured search configuration; it does not add
-hardware cells. Both openings now share a 117-cell main listing on the stock
-profile, without Rf. The separate 91-cell setup reads X (0: human first, 4: calculator
-first). The size regression runs both installations on ROM against the original
-opening states. The main listing is still 12 cells over the stock MK-61 window.
-The expanded-profile search also returns 117, five cells over its 112-cell
-window. The separate unrestricted-keyboard regression measures 122 stock cells.
-
-Both 4x4 openings use the same setup and main listings. Before running the
-generated setup, enter `0` in display register X to play first, or `4` to
-let the calculator play first. The setup installs the empty board or the
-position after the original's deterministic opening at (4, 4), respectively.
-Load the main listing and start with `В/О С/П`. It shows the opening and
-accepts the next human move with `X ПП Y С/П` in either case.
-
-## Regression checks and optimization goals
-
-Exact size baselines record achieved results, not desired future reductions.
-The ordinary-decimal 4x4 listing now reaches 115 cells with both openings.
-The separate contextual-search goal keeps its own input contract and threshold
-outside the default regression suite. The final target remains 105 cells.
-To register and run the separate goal explicitly:
-
-```sh
-cmake -S . -B build/native -DMKPRO_ENABLE_OPTIMIZATION_GOALS=ON
-cmake --build build/native --target mkpro_contextual_copy_transport_tests
-ctest --test-dir build/native -L optimization-goal --output-on-failure
-```
-
-Set `MKPRO_ENABLE_OPTIMIZATION_GOALS=OFF` for the ordinary full regression suite.
-Compiler/ROM correctness tests and all exact size baselines remain enabled.
-
-The earlier 4x4 reduction from 137 to 136 uses the general entry-aware
-conditional-branch proof: a fresh literal after a proved call/store boundary
-can erase a hidden X2 difference, including across component boundaries.
-The natural-target solver can therefore consider more one-cell indirect
-branches without changing the source or weakening the final CFG/stack proofs.
-See [the proof contract](../../docs/entry-aware-selector-branches.md).
-
-The earlier reduction from 136 to 135 lets natural-target layout fold a tail
-jump carrying only descriptive call-provenance annotations into fallthrough.
-Address-binding and proof-sensitive annotations still block that rewrite;
-the final CFG, selector, return-stack, data-stack and X2 proofs remain mandatory.
-The accompanying continuation proof follows compiler-typed manual input across
-resumes instead of treating every prompt as an unconditional full-stack barrier.
-It does not assume that the user necessarily enters a new number or that deeper
-stack slots are dead. Unrelated synthetic compiler/ROM tests cover both accepted
-and rejected cases. At that stage the remaining gap was 30 cells.
-See [typed continuations and tail provenance](../../docs/typed-interaction-continuations.md).
-
-The earlier reduction from 135 to 134 uses joint whole-family selector
-allocation. Complete indirect-flow families can exchange carriers or become
-direct flows before another group reuses the freed register. Their encoded
-word origins remain separate from provisional target positions; allocation,
-region splits and projected continuation sharing can then close in one layout.
-Every borrowed cell counts against the immutable search root's growth budget.
-The source was unchanged; at that stage the remaining gap was 29 cells.
-See [joint representation search](../../docs/joint-representation-search.md).
-
-The current reduction from 134 to 133 fills unused joint-allocation slots with
-fair products of independently proved representations. Common-processor
-factoring and selector-seed projection can now meet a neutral branch inversion
-before whole-family allocation and projected tail sharing close together.
-The old search prefix, work/growth budgets and final selector/stack/return
-proofs are unchanged. No source edit or game recognizer is involved; the
-stock MK-61 gap is now 28 cells.
-
-The reduction from 133 to 132 composes available-definition web liveness with
-selector-consistent callback paths and typed input-store transport. Copy
-coalescing runs after representation and whole-family allocation, before the
-same final selector/region/tail closure. No input phase is erased, and the
-unchanged source still has a 27-cell gap to the stock MK-61 limit.
-See [available definition webs](../../docs/joint-representation-search.md#available-definition-webs-inside-deferred-layout).
-
-The reduction from 132 to 130 removes stack producers whose values, stack lifts
-and hidden X2 differences die across all exact call/return continuations.
-The erasure transaction also regenerates setup code when a proved selector
-preload changes, instead of rejecting a valid rebind or retaining stale setup
-addresses. The high-level source and unrestricted two-phase input are unchanged.
-See [dead stack producers](../../docs/joint-representation-search.md#dead-stack-producers-and-setup-rebinding).
-
-The high-level Lazarev submarine port uses `preview(frame(...))` for its live
-indicator and `random(min, max, seed)` for explicit generator input. Its separate
-setup program takes 46 cells. The 246-cell main program is not loadable on a
-standard MK-61 yet; the original 105-cell listing and Russian game instructions
-remain in `games/simulation/podvodnaya-lodka-lazarev-recon.*`.
-
-The earlier 125-cell 4x4 and 133-cell Nekromant results are invalidated by
-correctness fixes: logical over-window operands must not be decoded from
-analysis placeholder bytes, and every reachable empty-return continuation
-must retain its physical address. Relayout refreshes derived selector facts
-and ordinary symbolic address caches; continuation proofs track physical X1
-and X2, including nested calls and manual resumes. An unused empty-return
-policy no longer pins an unrelated command identity.
-
-An earlier 129-cell 4x4 included full finalization of helper ABI candidates,
-stable-selector release through proved empty-stack loop returns, and a final
-dead-store erasure with representable companion-selector placement.
-The earlier 135-cell Nekromant additionally benefited from scalar-delta lowering without
-an artificial unit multiplication. Historical measurements below do not
-supersede the current table and do not establish that either program fits yet.
-
-The earlier 141/138-cell snapshots retain indirect-selector writeback and its
-effects on aliases, stack/X2, and subsequent control flow. Deleting a memory
-operation now requires the selector writeback to be dead as well as the
-loaded/stored value. The exact baselines record these correctness costs; they
-do not mean either pending source fits. All 31 ordinary examples remain within
-the standard 105-cell limit, enforced separately from regenerated snapshots.
+The historical measurements include examples that have since graduated to
+[the runnable examples](../README.md). Only the table above is current.
 
 ## Historical Optimization Notes
 

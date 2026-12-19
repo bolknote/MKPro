@@ -4,13 +4,14 @@
 
 The reference is `games/logic/tic-tac-toe-4x4-modern.txt`, with its user interface
 documented in `games/logic/tic-tac-toe-4x4-modern.md`. The high-level port is
-`examples/pending-optimizer/tic-tac-toe-4x4.mkpro`.
+`examples/tic-tac-toe-4x4.mkpro`.
 
-The last measured automatic compilation occupies **137 cells**. The reference
-occupies **105 cells**. The joint-search changes preceding this analysis did
-not reduce the port. Synthetic region-sharing results are not results for the
-game. This document specifies missing transformations; it does not claim they
-are implemented or that their combined savings have already been measured.
+The original and the compiled main listing now both occupy **105 cells**
+on the stock MK-61 with ordinary decimal keyboard input. The separate
+installer takes at most 101 cells and selects either opening. See the
+[build and play instructions](../examples/README.md#4x4-tic-tac-toe).
+The earlier 137-cell comparison and proposals below are design history,
+not benchmarks of the current compiler.
 
 The reference is an integration fixture, never a production recognizer. No
 transformation may depend on its title, procedure names, source lines, register

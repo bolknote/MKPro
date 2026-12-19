@@ -20,7 +20,7 @@ void require_marking(bool condition, const std::string& message) {
 
 std::string source_mark_one() {
   const auto path = std::filesystem::path(__FILE__).parent_path() /
-                    "../../examples/pending-optimizer/tic-tac-toe-4x4.mkpro";
+                    "../../examples/tic-tac-toe-4x4.mkpro";
   std::ifstream input(path);
   require_marking(input.good(), "cannot open the high-level source");
   const std::string source((std::istreambuf_iterator<char>(input)),

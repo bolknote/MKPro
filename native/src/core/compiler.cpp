@@ -1717,11 +1717,11 @@ int count_expression_calls_in_program(const V2Program& program, const std::strin
 }
 
 bool can_bind_centered_packed_scores(const V2Program& program, const std::string& source) {
-  if (lower_ascii(source).find("sqr") == std::string::npos ||
+  const auto text = lower_ascii(source);
+  if ((text.find("sqr") == std::string::npos && text.find("packed_score") == std::string::npos) ||
       count_expression_calls_in_program(program, "packed_score") != 0)
     return false;
-  // Initializers may be lists rather than expressions; reject rebinding if
-  // they mention the historical builtin anywhere in their parsed text.
+  // Rebinding must not capture a user-defined function in an initializer.
   return std::none_of(program.state.begin(), program.state.end(), [](const auto& field) {
     return field.initial && lower_ascii(*field.initial).find("packed_score") != std::string::npos;
   });
@@ -14851,7 +14851,7 @@ void collect_logical_packed_field_extract_scale_literals_from_statements(
 template <typename ValueSet>
 void collect_preload_number_literals(const Expression& expression, ValueSet& values,
                                      std::map<std::string, int>& occurrences,
-                                     std::string_view packed_score_center = kLegacyPackedScoreCenter) {
+                                     std::string_view packed_score_center = {}) {
   if (expression.kind == "number") {
     const std::string value = expression.raw.empty() ? expression.text : expression.raw;
     if (guarded_estimate_number_cost(value) > 1)
@@ -53695,7 +53695,7 @@ CompileResult compile_source_once(std::string source, const CompileOptions& requ
   }
   (void)core::fold_top_level_constant_choices(*ast.v2);
   lower_small_case_matches(*ast.v2);
-  core::detail::canonicalize_guarded_copies(*ast.v2);
+  core::detail::canonicalize_guarded_copies(*ast.v2, options.guarded_copy_order.value_or(0));
   const bool factored_witnessed_processor = options.witnessed_bitmap_processors &&
       core::factor_witnessed_bitmap_processors(*ast.v2, options.ordinary_decimal_keyboard_input);
   const std::optional<ParametricSiblingSynthesis> parametric_siblings =
@@ -58203,6 +58203,8 @@ std::string reclaim_base_key(const CompileOptions& options) {
       << ";bounded_decimal_tuple_pack=" << options.bounded_decimal_tuple_pack
       << ";trig_fractional_pack=" << options.trig_fractional_pack
       << ";sign_pack_state=" << options.sign_pack_state
+      << ";guarded_copy_order=" << (options.guarded_copy_order
+              ? std::to_string(*options.guarded_copy_order) : "auto")
       << ";packed_score_accumulator_helpers=" << options.packed_score_accumulator_helpers
       << ";outline_single_use_packed_score_shared_tails="
       << options.outline_single_use_packed_score_shared_tails
@@ -71480,7 +71482,7 @@ discover_fractional_constant_selector_plans(const CompileResult& result,
                                             const CompileOptions& options,
                                             const V2Program* program = nullptr,
                                             bool include_dead_integer_plans = false,
-                                            std::string_view packed_score_center = kLegacyPackedScoreCenter) {
+                                            std::string_view packed_score_center = {}) {
   const std::map<int, DirectFlowTargetStats> target_stats =
       direct_flow_target_stats(result.steps, options);
   if (target_stats.empty())
@@ -76904,13 +76906,13 @@ CompileResult compile_source_for_optimizer_profile(
 
   std::optional<V2Program> selector_probe_program;
   bool may_share_witnessed_processor=false;
-  std::string selector_probe_score_center{kLegacyPackedScoreCenter};
+  std::string selector_probe_score_center;
   try {
     ProgramAst ast = parse_program(source);
     if (ast.v2.has_value()) {
       (void)core::fold_top_level_constant_choices(*ast.v2);
       lower_small_case_matches(*ast.v2);
-      core::detail::canonicalize_guarded_copies(*ast.v2);
+      core::detail::canonicalize_guarded_copies(*ast.v2, options.guarded_copy_order.value_or(0));
       {
         auto witness_probe=*ast.v2;
         may_share_witnessed_processor=core::factor_witnessed_bitmap_processors(
@@ -82917,6 +82919,53 @@ CompileResult explicit_lowering_root_for_testing(
 CompileResult compile_source(std::string source, const CompileOptions& requested_options) {
   const CompileOptions options = apply_source_feature_profile_hint(source, requested_options);
   if(auto cached=read_completed_compile_result_cache(source,options))return *cached;
+  if (!options.guarded_copy_order && !options.disable_candidate_search) {
+    std::size_t alternatives = 0;
+    try {
+      auto parsed = parse_program(source);
+      if (parsed.v2) {
+        (void)core::fold_top_level_constant_choices(*parsed.v2);
+        lower_small_case_matches(*parsed.v2);
+        alternatives = core::detail::canonicalize_guarded_copies(*parsed.v2);
+      }
+    } catch (const ParseError&) {
+      // The regular compilation below owns source diagnostics.
+    }
+    if (alternatives) {
+      auto fixed = options;
+      fixed.guarded_copy_order = 0;
+      auto winner = compile_source(source, fixed);
+      // Replay the winning lowering policy, not its physical assignment. Each
+      // alternative runs allocation, emission, and final placement from scratch.
+      // Keep the fully optimized incumbent, even if a local cost is smaller.
+      const auto root = winner.layout_search_continuation &&
+                                winner.layout_search_continuation->completed_options
+                            ? *winner.layout_search_continuation->completed_options : fixed;
+      const bool entered = lower_ascii(source).find("entered") != std::string::npos;
+      const auto capacity = program_step_limit_size_for_options(options);
+      const auto limit = std::min<std::size_t>(alternatives, 4);
+      for (std::size_t i = 1; i <= limit && winner.implemented; ++i) {
+        auto trial = root;
+        trial.guarded_copy_order = i;
+        trial.analysis = options.analysis;
+        trial.budget = options.budget;
+        auto candidate = compile_source_once(source, trial, entered, true, true);
+        if (!candidate.implemented || !candidate.diagnostics.empty() ||
+            candidate.feature_profile != winner.feature_profile ||
+            candidate.steps.size() >= winner.steps.size() ||
+            (candidate.setup_program && candidate.setup_program->steps.size() > capacity) ||
+            !candidate_beats_best(candidate, winner, options) ||
+            optimizer_static_gate_rejection_reason(trial, candidate))
+          continue;
+        candidate.optimizations.push_back({"guarded-copy-order",
+            "Selected a smaller independently allocated and placed parallel transfer."});
+        remember_completed_optimizer_context(candidate, trial);
+        winner = std::move(candidate);
+      }
+      write_completed_compile_result_cache(source, options, winner);
+      return winner;
+    }
+  }
   // Independent proof waves recur throughout compilation. Retain their
   // lazily started helpers across waves and through recursive source replays.
   // Cache ownership is still captured separately for each submitted batch.
@@ -83201,33 +83250,39 @@ CompileResult compile_source(std::string source, const CompileOptions& requested
     // Close the boundary only after all other layout choices have been
     // priced. The transformation is independent of how this root arose.
     if (result.implemented && !options.disable_candidate_search) {
-      if (auto tail = core::fold_rounded_phase_tail(result, completed_options)) {
-        const auto& proof = tail->optimizations.back();
-        SelectedAbsoluteDarkLayout compact{.items = std::move(tail->items),
-            .preloads = std::move(tail->preloads),
+      std::optional<CompileResult> chosen;
+      for (auto& tail : core::rounded_phase_tail_candidates(result, completed_options)) {
+        const auto& proof = tail.optimizations.back();
+        SelectedAbsoluteDarkLayout compact{.items = std::move(tail.items),
+            .preloads = std::move(tail.preloads),
             .optimizations = {{proof.name, proof.detail}}};
         auto packed = materialize_proved_layout_result(source, result, completed_options, compact);
+        if (!packed || !packed->implemented)
+          continue;
+        core::emit::lowering::compact_delivered_setup(*packed, options);
+        packed->runtime_cost = runtime_cost_for_result(*packed);
         // Do not grow an already fitting pair of programs to move costs
         // from the main listing to the installer. Permit the trade when
         // it actually brings a previously oversized program into RAM.
         const auto capacity = static_cast<std::size_t>(
             feature_profile_program_step_limit(options.feature_profile));
-        if (packed && packed->implemented && packed->setup_program &&
+        if (packed->setup_program &&
             packed->setup_program->steps.size() <= capacity &&
             ((result.steps.size() > capacity && packed->steps.size() <= capacity) ||
              (result.setup_program &&
               packed->setup_program->steps.size() <= result.setup_program->steps.size())) &&
             candidate_beats_best(*packed, result, options) &&
-            !optimizer_static_gate_rejection_reason(completed_options, *packed)) {
-          result.layout_search_continuation.reset();
-          packed->layout_search_continuation.reset();
-          remember_completed_optimizer_context(
-              *packed, completed_options, std::make_shared<const CompileResult>(std::move(result)));
-          result = std::move(*packed);
-          core::emit::lowering::compact_delivered_setup(result, options);
-          result.runtime_cost = runtime_cost_for_result(result);
-          refresh_rejection_dependent_reports(result, options);
-        }
+            (!chosen || candidate_beats_best(*packed, *chosen, options)) &&
+            !optimizer_static_gate_rejection_reason(completed_options, *packed))
+          chosen = std::move(*packed);
+      }
+      if (chosen) {
+        result.layout_search_continuation.reset();
+        chosen->layout_search_continuation.reset();
+        remember_completed_optimizer_context(
+            *chosen, completed_options, std::make_shared<const CompileResult>(std::move(result)));
+        result = std::move(*chosen);
+        refresh_rejection_dependent_reports(result, options);
       }
     }
     // Do not publish a planning-only overrun as an executable program.

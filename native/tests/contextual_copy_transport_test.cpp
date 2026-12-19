@@ -2642,7 +2642,7 @@ void data_and_rom(){
       {.maximum_work=1}).empty(),"exhaustion never exports a partial transport certificate");
 }
 void pending(){
-  std::ifstream input(std::string(MKPRO_CONTEXT_REPO_ROOT)+"/examples/pending-optimizer/tic-tac-toe-4x4.mkpro");
+  std::ifstream input(std::string(MKPRO_CONTEXT_REPO_ROOT)+"/examples/tic-tac-toe-4x4.mkpro");
   require(bool(input),"unchanged high-level port exists");
   const std::string source((std::istreambuf_iterator<char>(input)),{});
   CompileOptions options;options.analysis=true;options.budget=999999;

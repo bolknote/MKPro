@@ -798,7 +798,7 @@ void require_transported_listing(const mkpro::CompileResult& stock,
 }
 
 void retained_source_variant(const std::string& variant) {
-  std::ifstream input(std::string(MKPRO_CALLBACK_REPO_ROOT) + "/examples/pending-optimizer/tic-tac-toe-4x4.mkpro");
+  std::ifstream input(std::string(MKPRO_CALLBACK_REPO_ROOT) + "/examples/tic-tac-toe-4x4.mkpro");
   require(input.good(), "the stock source must be available");
   std::string source{std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>()};
   const auto replace = [&](const std::string& part, const std::string& replacement) {
@@ -809,6 +809,21 @@ void retained_source_variant(const std::string& variant) {
   };
   if (variant == "permutation") {
     replace("slot = x\n            best_y = y", "best_y = y\n            slot = x");
+  } else if (variant == "helper") {
+    replace("preview(grid_norm(best_y))", "preview(report_row(best_y))");
+    replace("  fn occupied_cell() {",
+            "  fn report_row(arg) {\n    return grid_wrap(int(arg), 4)\n  }\n\n  fn occupied_cell() {");
+  } else if (variant == "temporary") {
+    replace("    best_y: packed = 0", "    best_y: packed = 0\n    final_row: packed");
+    replace("preview(grid_norm(best_y))", "final_row = grid_wrap(best_y, 4)\n    preview(final_row)");
+  } else if (variant == "blocks") {
+    const auto a = source.find("  fn draw() {");
+    const auto b = source.find("  fn occupied_cell() {");
+    const auto end = source.find("  loop {");
+    require(a < b && b < end && end != std::string::npos, "expected two complete independent rules");
+    source.replace(a, end - a, source.substr(b, end - b) + source.substr(a, b - a));
+    replace("slot = x\n            best_y = y", "best_y = y\n            slot = x");
+    replace("if score == best_score {", "unless score != best_score {");
   } else {
     require(variant == "inverted", "unknown retained observation test");
     replace("if score == best_score {", "unless score != best_score {");
@@ -841,7 +856,7 @@ void retained_source_variant(const std::string& variant) {
 }
 
 void achieved_game_size() {
-  const std::string path=std::string(MKPRO_CALLBACK_REPO_ROOT)+"/examples/pending-optimizer/tic-tac-toe-4x4.mkpro";
+  const std::string path=std::string(MKPRO_CALLBACK_REPO_ROOT)+"/examples/tic-tac-toe-4x4.mkpro";
   std::ifstream stream(path);require(stream.good(),"actual unchanged game source must be available");
   const std::string source{std::istreambuf_iterator<char>(stream),std::istreambuf_iterator<char>()};
   CompileOptions options;options.analysis=true;options.budget=999999;options.ordinary_decimal_keyboard_input=true;

@@ -2312,9 +2312,95 @@ int ParseError::line() const noexcept {
   return line_;
 }
 
+namespace {
+
+// Expand the public three-argument operation at the source boundary. Only
+// the constant folder can introduce a two-operand, center-bound helper.
+// Walk parsed expression slots, never strings, comments or raw code.
+void expand_score_calls(V2Program& program) {
+  for (const auto& rule : program.rules)
+    if (rule.name == "packed_score")
+      return;
+  const auto identifier = [](char c) {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+           (c >= '0' && c <= '9') || c == '_';
+  };
+  const auto expand = [&](std::string& text, int line) {
+    // Innermost calls first. Use the same argument grammar as procedure calls.
+    for (auto pos = text.size(); pos > 0;) {
+      const auto end = pos;
+      if (!identifier(text[--pos]))
+        continue;
+      while (pos && identifier(text[pos - 1]))
+        --pos;
+      if (end - pos != sizeof("packed_score") - 1)
+        continue;
+      auto name = text.substr(pos, end - pos);
+      for (auto& ch : name)
+        if (ch >= 'A' && ch <= 'Z')
+          ch = static_cast<char>(ch - 'A' + 'a');
+      if (name != "packed_score")
+        continue;
+      const auto open = text.find_first_not_of(" \t\r\n", end);
+      if (open == std::string::npos || text[open] != '(')
+        continue;
+      std::size_t close = open + 1;
+      int depth = 1;
+      for (; close < text.size() && depth; ++close) {
+        if (text[close] == '(') ++depth;
+        if (text[close] == ')') --depth;
+      }
+      if (depth)
+        throw ParseError("Unclosed packed_score call", line);
+      const auto args = split_args(text.substr(open + 1, close - open - 2));
+      if (args.size() != 3 || args[2].empty())
+        throw ParseError("packed_score(value, index, center) requires an explicit center", line);
+      for (const auto& rule : program.rules)
+        if (rule.name == "sqr" || rule.name == "packed_digit")
+          throw ParseError("packed_score requires unshadowed sqr and packed_digit builtins", line);
+      text.replace(pos, close - pos, "sqr(packed_digit(" + args[0] + ", " + args[1] +
+                   ") - (" + args[2] + "))");
+    }
+  };
+  const auto visit = [&](auto& self, V2Statement& s) -> void {
+    if (s.expr) expand(*s.expr, s.line);
+    if (s.target && !s.items) expand(*s.target, s.line);
+    if (s.predicate) {
+      expand(s.predicate->left, s.line);
+      expand(s.predicate->right, s.line);
+      expand(s.predicate->item, s.line);
+    }
+    for (auto& arg : s.args) expand(arg, s.line);
+    for (auto& input : s.inputs) expand(input.expr, s.line);
+    if (s.items)
+      for (auto& item : *s.items)
+        if (item.expr) {
+          const auto old = item.name;
+          expand(item.name, item.line);
+          if (item.name != old)
+            item.expr = parse_expression(item.name, item.line);
+        }
+    for (auto* children : {&s.body, &s.then_body, &s.else_body})
+      for (auto& child : *children) self(self, child);
+    for (auto& [pattern, action, line] : s.cases)
+      if (action) self(self, *action);
+    if (s.otherwise) self(self, *s.otherwise);
+  };
+  for (auto& constant : program.consts) expand(constant.expr, constant.line);
+  for (auto& field : program.state)
+    if (field.initial) expand(*field.initial, field.line);
+  for (auto& statement : program.body) visit(visit, statement);
+  for (auto& rule : program.rules)
+    for (auto& statement : rule.body) visit(visit, statement);
+}
+
+} // namespace
+
 ProgramAst parse_program(const std::string& source, ParseOptions options) {
-  (void)options;
-  return Parser(source, options).parse_program();
+  auto parsed = Parser(source, options).parse_program();
+  if (parsed.v2)
+    expand_score_calls(*parsed.v2);
+  return parsed;
 }
 
 std::string normalize_v2_expression_text(const std::string& text) {

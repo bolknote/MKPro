@@ -680,7 +680,7 @@ void require_4x4_openings_on_rom(const CompileResult& compiled) {
 
 void tic_tac_toe_4x4_source_manual_ui_contract_is_explicit() {
   const std::filesystem::path source =
-      fixture_root() / "examples" / "pending-optimizer" / "tic-tac-toe-4x4.mkpro";
+      fixture_root() / "examples" / "tic-tac-toe-4x4.mkpro";
   const std::string text = read_text(source);
   require(text.find("y = entered()") != std::string::npos &&
               text.find("second interactive") != std::string::npos,
@@ -876,7 +876,7 @@ void tic_tac_toe_4x4_source_manual_ui_contract_is_explicit() {
 
 void tic_tac_toe_4x4_source_uses_reference_angle_mode() {
   const std::filesystem::path source =
-      fixture_root() / "examples" / "pending-optimizer" / "tic-tac-toe-4x4.mkpro";
+      fixture_root() / "examples" / "tic-tac-toe-4x4.mkpro";
   const std::string text = read_text(source);
   require(text.find("expected_mode_only(\"deg\")") != std::string::npos,
           "the executable 105-cell reference requires switch position Г (DEG), not ГРД");
@@ -993,7 +993,7 @@ emulator::MK61 compile_response_contract(const std::string& source,
 void tic_tac_toe_4x4_source_responses_match_original_listing() {
   const auto root = fixture_root();
   const auto reference = parse_reference_listing(root / "games/logic/tic-tac-toe-4x4-modern.txt");
-  const auto source = read_text(root / "examples/pending-optimizer/tic-tac-toe-4x4.mkpro");
+  const auto source = read_text(root / "examples/tic-tac-toe-4x4.mkpro");
 
   const std::array<std::array<std::string, 4>, 2> positions = {{
       {"43543.4", "43444.4", "45532.4", "44227.4"},
@@ -1073,7 +1073,7 @@ void tic_tac_toe_4x4_source_responses_match_original_listing() {
 void tic_tac_toe_4x4_source_scores_match_original_listing() {
   const auto root = fixture_root();
   const auto reference = parse_reference_listing(root / "games/logic/tic-tac-toe-4x4-modern.txt");
-  const auto source = read_text(root / "examples/pending-optimizer/tic-tac-toe-4x4.mkpro");
+  const auto source = read_text(root / "examples/tic-tac-toe-4x4.mkpro");
   {
     constexpr std::string_view mixed_centers = R"(
 program MixedCenters {
@@ -1173,7 +1173,7 @@ program MixedCenters {
 void tic_tac_toe_4x4_source_moves_match_original_listing() {
   const auto root = fixture_root();
   const auto reference = parse_reference_listing(root / "games/logic/tic-tac-toe-4x4-modern.txt");
-  const auto source = read_text(root / "examples/pending-optimizer/tic-tac-toe-4x4.mkpro");
+  const auto source = read_text(root / "examples/tic-tac-toe-4x4.mkpro");
   const auto loop = source.find("  loop {");
   const auto input_end = source.find("    // Use the same calculator primitive", loop);
   require(loop != std::string::npos && input_end != std::string::npos,

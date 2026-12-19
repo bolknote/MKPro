@@ -1,3 +1,4 @@
+#include "example_input_contract.hpp"
 #include "mkpro/compiler.hpp"
 #include "mkpro/core/format.hpp"
 #include "mkpro/core/opcodes.hpp"
@@ -181,13 +182,16 @@ void emulator_regression_opcode_and_stop_flow_matches_typescript_contract() {
 void emulator_regression_example_loads(const std::string& example_file) {
   // Traceability: tests/emulator/regression.test.ts
   const std::filesystem::path file = resolve_fixture_argument(example_file, "examples");
-  const CompileResult result = compile_source(read_text(file));
-  require(result.implemented, "example should compile for emulator loading: " + file.string());
+  const CompileResult result = compile_source(read_text(file), example_options(file));
+  require(result.implemented, "example should compile for emulator loading: " + file.string() +
+              " (" + std::to_string(result.steps.size()) + " cells)" +
+              (result.diagnostics.empty() ? "" : ": " + result.diagnostics.front().message));
   const std::vector<int> codes = step_opcodes(result.steps);
   emulator::MK61 calc;
   const emulator::ProgramLoadResult loaded = calc.load_program(codes);
   require(loaded.diagnostics.empty(),
-          "example should load into emulator without diagnostics: " + file.string());
+          "example should load into emulator without diagnostics: " + file.string() +
+              (loaded.diagnostics.empty() ? "" : ": " + loaded.diagnostics.front()));
   require(calc.read_program_codes(static_cast<int>(codes.size())) == codes,
           "example program memory should round-trip after load: " + file.string());
 

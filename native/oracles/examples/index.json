@@ -489,19 +489,19 @@
       }
     },
     {
-      "id": "pending-optimizer/tic-tac-toe-4x4",
-      "sourcePath": "examples/pending-optimizer/tic-tac-toe-4x4.mkpro",
-      "sourceSha256": "19feaeeeaec1a25e74b1dd03a8788f7afc1f926529faef773444bcf2e709ed9a",
-      "steps": 125,
+      "id": "tic-tac-toe-4x4",
+      "sourcePath": "examples/tic-tac-toe-4x4.mkpro",
+      "sourceSha256": "20535043decf6b20fdc3b8c48598e79d89ecb1f73e71927acb2e8fa50c4efd5b",
+      "steps": 105,
       "artifacts": {
-        "bytes": "pending-optimizer/tic-tac-toe-4x4/bytes.txt",
-        "hex": "pending-optimizer/tic-tac-toe-4x4/hex.txt",
-        "listing": "pending-optimizer/tic-tac-toe-4x4/listing.txt",
-        "keys": "pending-optimizer/tic-tac-toe-4x4/keys.txt",
-        "setup": "pending-optimizer/tic-tac-toe-4x4/setup.txt",
-        "explain": "pending-optimizer/tic-tac-toe-4x4/explain.txt",
-        "report": "pending-optimizer/tic-tac-toe-4x4/report.json",
-        "variants": "pending-optimizer/tic-tac-toe-4x4/variants.txt"
+        "bytes": "tic-tac-toe-4x4/bytes.txt",
+        "hex": "tic-tac-toe-4x4/hex.txt",
+        "listing": "tic-tac-toe-4x4/listing.txt",
+        "keys": "tic-tac-toe-4x4/keys.txt",
+        "setup": "tic-tac-toe-4x4/setup.txt",
+        "explain": "tic-tac-toe-4x4/explain.txt",
+        "report": "tic-tac-toe-4x4/report.json",
+        "variants": "tic-tac-toe-4x4/variants.txt"
       }
     },
     {

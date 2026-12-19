@@ -524,7 +524,7 @@ program StackResidentIndexedInlinePackedScoreUpdateConsumer {
 
   loop {
     tmp = x + y
-    cells[slot] += packed_score(line, tmp)
+    cells[slot] += packed_score(line, tmp, 0.41200076)
     halt(cells[slot])
   }
 }
@@ -563,7 +563,7 @@ program StackResidentProcInlinePackedScoreUpdateConsumer {
 
   fn hot() {
     tmp = x + y
-    cells[slot] += packed_score(line, tmp)
+    cells[slot] += packed_score(line, tmp, 0.41200076)
   }
 
   loop {
@@ -697,9 +697,9 @@ program StackResidentIndexedPackedScoreUpdateConsumer {
 
   loop {
     tmp = index
-    cells[slot] += packed_score(line, tmp)
-    cells[slot] += packed_score(line, index)
-    cells[slot] += packed_score(line, index + 1)
+    cells[slot] += packed_score(line, tmp, 0.41200076)
+    cells[slot] += packed_score(line, index, 0.41200076)
+    cells[slot] += packed_score(line, index + 1, 0.41200076)
     halt(cells[slot])
   }
 }
@@ -1407,7 +1407,7 @@ program StackFunctionPackedScoreEntry {
   }
 
   fn score(value_line, value_index) {
-    return packed_score(value_line, value_index)
+    return packed_score(value_line, value_index, 0.41200076)
   }
 
   loop {
@@ -1468,7 +1468,7 @@ program StackFunctionPackedScoreSumEntry {
   }
 
   fn score(value_line, value_index) {
-    return packed_score(value_line, value_index) + packed_score(anchor_line, anchor_index) + packed_score(other_line, other_index)
+    return packed_score(value_line, value_index, 0.41200076) + packed_score(anchor_line, anchor_index, 0.41200076) + packed_score(other_line, other_index, 0.41200076)
   }
 
   loop {
@@ -1535,7 +1535,7 @@ program StackFunctionPackedScorePairSumEntry {
   }
 
   fn score(value_line_a, value_index_a, value_line_b, value_index_b) {
-    return packed_score(value_line_a, value_index_a) + packed_score(value_line_b, value_index_b) + packed_score(anchor_line, anchor_index)
+    return packed_score(value_line_a, value_index_a, 0.41200076) + packed_score(value_line_b, value_index_b, 0.41200076) + packed_score(anchor_line, anchor_index, 0.41200076)
   }
 
   loop {
@@ -2528,9 +2528,9 @@ program StackPackedScoreHelperIndexArg {
     tmp = index
     if guard {
     }
-    out += packed_score(line, tmp)
-    out += packed_score(line, index)
-    out += packed_score(line, index + 1)
+    out += packed_score(line, tmp, 0.41200076)
+    out += packed_score(line, index, 0.41200076)
+    out += packed_score(line, index + 1, 0.41200076)
   }
 
   loop {
@@ -2542,11 +2542,11 @@ program StackPackedScoreHelperIndexArg {
                                                 options);
     require_clean_compile(result, "stack-resident packed_score helper index argument");
     require(has_optimization(result, "stack-carried-assignment-delayed"),
-            "packed_score(line, tmp) should be recognized as a delayed current-X consumer");
+            "packed_score(line, tmp, 0.41200076) should be recognized as a delayed current-X consumer");
     require(has_optimization(result, "packed-score-helper-stack-argument-call"),
-            "packed_score(line, tmp) should call the shared helper with tmp restored directly");
+            "packed_score(line, tmp, 0.41200076) should call the shared helper with tmp restored directly");
     require(has_optimization(result, "packed-score-current-x-update"),
-            "packed_score(line, tmp) update should add the accumulator after current-X scoring");
+            "packed_score(line, tmp, 0.41200076) update should add the accumulator after current-X scoring");
     require(has_optimization(result, "packed-score-stack-helper"),
             "stack-resident packed_score should still use the shared packed_score helper body");
     require(count_steps_with_comment_prefix_and_opcode(result, "packed_score helper", 0x53) == 3,
@@ -2572,7 +2572,7 @@ program StackPackedScoreInlineCurrentXIndexArg {
     tmp = index
     if guard {
     }
-    out += packed_score(line, tmp)
+    out += packed_score(line, tmp, 0.41200076)
   }
 
   loop {
@@ -2583,12 +2583,12 @@ program StackPackedScoreInlineCurrentXIndexArg {
 )mkpro");
     require_clean_compile(result, "stack-resident inline packed_score current-X index argument");
     require(has_optimization(result, "stack-carried-assignment-delayed"),
-            "inline packed_score(line, tmp) should be recognized as a delayed current-X "
+            "inline packed_score(line, tmp, 0.41200076) should be recognized as a delayed current-X "
             "consumer without requiring the shared helper");
     require(has_optimization(result, "packed-score-inline-stack-argument-lowering"),
-            "inline packed_score(line, tmp) should consume tmp directly from X");
+            "inline packed_score(line, tmp, 0.41200076) should consume tmp directly from X");
     require(has_optimization(result, "packed-score-current-x-update"),
-            "inline packed_score(line, tmp) update should add the accumulator after current-X "
+            "inline packed_score(line, tmp, 0.41200076) update should add the accumulator after current-X "
             "scoring");
     require(!has_optimization(result, "packed-score-stack-helper"),
             "single inline current-X packed_score should not force the shared helper body");
@@ -2620,11 +2620,11 @@ program StackPackedScoreCurrentXSumAccumulator {
     tmp = index
     if guard {
     }
-    warm += packed_score(line, tmp)
+    warm += packed_score(line, tmp, 0.41200076)
     tmp = index
     if guard {
     }
-    out = packed_score(line, tmp) + packed_score(line, index) + packed_score(line, other)
+    out = packed_score(line, tmp, 0.41200076) + packed_score(line, index, 0.41200076) + packed_score(line, other, 0.41200076)
   }
 
   loop {
@@ -2670,7 +2670,7 @@ program StackPackedScoreInlineCurrentXLineArg {
     tmp_line = line
     if guard {
     }
-    out += packed_score(tmp_line, index)
+    out += packed_score(tmp_line, index, 0.41200076)
   }
 
   loop {
@@ -2681,13 +2681,13 @@ program StackPackedScoreInlineCurrentXLineArg {
 )mkpro");
     require_clean_compile(result, "stack-resident inline packed_score current-X line argument");
     require(has_optimization(result, "stack-carried-assignment-delayed"),
-            "inline packed_score(tmp_line, index) should keep the line value in X until the "
+            "inline packed_score(tmp_line, index, 0.41200076) should keep the line value in X until the "
             "score update");
     require(has_optimization(result, "packed-score-inline-stack-argument-lowering"),
-            "inline packed_score(tmp_line, index) should consume the line argument directly "
+            "inline packed_score(tmp_line, index, 0.41200076) should consume the line argument directly "
             "from X");
     require(has_optimization(result, "packed-score-current-x-update"),
-            "inline packed_score(tmp_line, index) update should add the accumulator after "
+            "inline packed_score(tmp_line, index, 0.41200076) update should add the accumulator after "
             "current-X scoring");
     require(!has_optimization(result, "packed-score-stack-helper"),
             "single inline current-X packed_score line argument should not force the shared "

@@ -15,7 +15,11 @@ namespace mkpro::core::detail {
 // helper discovery and the emitter the same representative. The next
 // scalar-copy reads are *priority hints*, never a liveness proof: do not
 // propagate values, delete a store, or move anything across the guard.
-inline void canonicalize_guarded_copies(V2Program& program) {
+inline std::size_t canonicalize_guarded_copies(V2Program& program,
+                                                std::size_t alternative = 0) {
+  // A bounded neighbourhood, not a Cartesian product of unrelated arms.
+  // Enumerate adjacent transpositions, including those with tied priorities.
+  std::size_t alternatives = 0;
   using Block = std::vector<V2Statement>;
   using Uses = std::map<std::string, std::size_t>;
   std::set<std::string> scalars;
@@ -50,6 +54,9 @@ inline void canonicalize_guarded_copies(V2Program& program) {
       std::stable_sort(arm.begin(), arm.end(), [&](const auto& a, const auto& b) {
         return priority(a) > priority(b);
       });
+    for (std::size_t i = 1; i < arm.size(); ++i)
+      if (++alternatives == alternative)
+        std::swap(arm[i - 1], arm[i]);
     return true;
   };
 
@@ -80,6 +87,7 @@ inline void canonicalize_guarded_copies(V2Program& program) {
   visit(visit, program.body, {}, 0);
   for (auto& rule : program.rules)
     visit(visit, rule.body, {}, 0);
+  return alternatives;
 }
 
 } // namespace mkpro::core::detail

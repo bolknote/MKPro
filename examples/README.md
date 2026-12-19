@@ -1,53 +1,66 @@
+# MK-Pro examples
 
-> mk-pro@0.1.0 examples:size
-> node ./scripts/example-size-report.mjs
+All 32 top-level examples fit the 105-cell stock MK-61 window using their
+documented input contracts. The two [pending examples](pending-optimizer/README.md)
+are still too large. The main listing and the installer are loaded separately;
+they do not occupy memory at the same time.
 
-# Example Size Report
+## 4x4 tic-tac-toe
 
-Generated with `npm run examples:size`.
+From the repository root:
 
-## Snapshot
+```sh
+mk-pro compile examples/tic-tac-toe-4x4.mkpro --feature mk61 --ordinary-decimal-input --budget 105 --out all
+```
 
-- Top-level examples: 31/31 fit in the 105-cell MK-61 window; 31/31 pass the headless load check.
-- Referenced top-level examples: 24/24 are no larger than the original MK-61 listing.
-- Tightest runnable examples: `labyrinth777.mkpro` (105), `wumpus.mkpro` (105), `zagaday-tsifru.mkpro` (105).
-- Pending optimizer: 1 program still exceeds the MK-61 window; nearest is `pending-optimizer/tic-tac-toe-4x4.mkpro` (125).
+The keyboard contract allows ordinary decimal numbers, including signed
+and fractional coordinates. It does not restrict coordinates to 1 through 4.
+It excludes fabricated BCD words and supernumbers. Without this option the
+compiler must also support those inputs and the main listing does not fit.
 
-## Measurements
+1. Load the separate setup (at most 101 cells). Put `0` in X to play first
+   or `4` to let the calculator open at (4, 4), then run setup.
+2. Keep the registers, load the 105-cell main program and press `В/О С/П`.
+3. Enter each move as `X ПП Y С/П`. The two openings use the same program.
 
-`MK-Pro` is the current compiled program size in MK-61 cells. `MK-61 ref` is the span of the referenced original listing under `games/` when the source declares `reference ...`. `Delta` is `MK-Pro - MK-61 ref`. The emulator column is a mechanical headless MK-61 load check; it is not a full game-script equivalence proof.
+## Size baselines
 
-| Example | MK-Pro | MK-61 ref | Delta | Size status | Emulator |
-| --- | ---: | ---: | ---: | --- | --- |
-| `99-bottles.mkpro` | 52 | 53 | -1 | ok: <= reference | main+setup load ok |
-| `alaram.mkpro` | 66 | 999999 | -999933 | ok: <= reference | main+setup load ok |
-| `basic.mkpro` | 7 | - | - | ok: no reference | load ok |
-| `cave-highlevel-baseline.mkpro` | 103 | 105 | -2 | ok: <= reference | main+setup load ok |
-| `cave-sketch.mkpro` | 38 | 105 | -67 | ok: <= reference | main+setup load ok |
-| `cave-treasure.mkpro` | 103 | 105 | -2 | ok: <= reference | main+setup load ok |
-| `clock.mkpro` | 30 | 63 | -33 | ok: <= reference | main+setup load ok |
-| `dangerous-loading.mkpro` | 75 | 103 | -28 | ok: <= reference | load ok |
-| `dungeon.mkpro` | 75 | 999999 | -999924 | ok: <= reference | load ok |
-| `e-94-digits.mkpro` | 64 | 64 | 0 | ok: <= reference | load ok |
-| `fox-hunt-100.mkpro` | 102 | 105 | -3 | ok: <= reference | main+setup load ok |
-| `fox-hunt-mk61.mkpro` | 65 | 92 | -27 | ok: <= reference | main+setup load ok |
-| `functions-demo.mkpro` | 13 | - | - | ok: no reference | load ok |
-| `game-100-pig.mkpro` | 97 | 103 | -6 | ok: <= reference | main+setup load ok |
-| `giants-country.mkpro` | 102 | 999999 | -999897 | ok: <= reference | main+setup load ok |
-| `human.mkpro` | 23 | - | - | ok: no reference | load ok |
-| `jack-pot.mkpro` | 94 | 999999 | -999905 | ok: <= reference | main+setup load ok |
-| `labyrinth777.mkpro` | 105 | 105 | 0 | ok: <= reference | main+setup load ok |
-| `lunar.mkpro` | 44 | 999999 | -999955 | ok: <= reference | load ok |
-| `minesweeper-9x7.mkpro` | 76 | 999999 | -999923 | ok: <= reference | main+setup load ok |
-| `minesweeper-9x9.mkpro` | 76 | 97 | -21 | ok: <= reference | main+setup load ok |
-| `raja-yoga.mkpro` | 77 | 98 | -21 | ok: <= reference | main+setup load ok |
-| `rambo-iii.mkpro` | 103 | 999999 | -999896 | ok: <= reference | load ok |
-| `river-battle.mkpro` | 90 | - | - | ok: no reference | main+setup load ok |
-| `sea-battle.mkpro` | 65 | 102 | -37 | ok: <= reference | main+setup load ok |
-| `teleport.mkpro` | 96 | 105 | -9 | ok: <= reference | main+setup load ok |
-| `tic-tac-toe.mkpro` | 99 | - | - | ok: no reference | load ok |
-| `tiny-game.mkpro` | 23 | - | - | ok: no reference | load ok |
-| `treasure-hunter-2.mkpro` | 98 | 105 | -7 | ok: <= reference | main+setup load ok |
-| `wumpus.mkpro` | 105 | - | - | ok: no reference | main+setup load ok |
-| `zagaday-tsifru.mkpro` | 105 | 105 | 0 | ok: <= reference | main+setup load ok |
-| `pending-optimizer/tic-tac-toe-4x4.mkpro` | 125 | 105 | +20 | pending optimizer | not loaded: main >105 |
+Sizes are the main-program regression expectations in
+[example_sizes_test.cpp](../native/tests/example_sizes_test.cpp).
+The reference column is the original listing span when known. Delta is
+compiled size minus reference size. A dash means no measured reference.
+
+| Example | MK-Pro | MK-61 ref | Delta |
+| --- | ---: | ---: | ---: |
+| [99-bottles.mkpro](99-bottles.mkpro) | 52 | 53 | -1 |
+| [alaram.mkpro](alaram.mkpro) | 66 | - | - |
+| [basic.mkpro](basic.mkpro) | 7 | - | - |
+| [cave-highlevel-baseline.mkpro](cave-highlevel-baseline.mkpro) | 103 | 105 | -2 |
+| [cave-sketch.mkpro](cave-sketch.mkpro) | 38 | 105 | -67 |
+| [cave-treasure.mkpro](cave-treasure.mkpro) | 105 | 105 | 0 |
+| [clock.mkpro](clock.mkpro) | 33 | 63 | -30 |
+| [dangerous-loading.mkpro](dangerous-loading.mkpro) | 87 | 103 | -16 |
+| [dungeon.mkpro](dungeon.mkpro) | 75 | - | - |
+| [e-94-digits.mkpro](e-94-digits.mkpro) | 64 | 64 | 0 |
+| [fox-hunt-100.mkpro](fox-hunt-100.mkpro) | 103 | 105 | -2 |
+| [fox-hunt-mk61.mkpro](fox-hunt-mk61.mkpro) | 65 | 92 | -27 |
+| [functions-demo.mkpro](functions-demo.mkpro) | 13 | - | - |
+| [game-100-pig.mkpro](game-100-pig.mkpro) | 103 | 103 | 0 |
+| [giants-country.mkpro](giants-country.mkpro) | 103 | - | - |
+| [human.mkpro](human.mkpro) | 27 | - | - |
+| [jack-pot.mkpro](jack-pot.mkpro) | 94 | - | - |
+| [labyrinth777.mkpro](labyrinth777.mkpro) | 105 | 105 | 0 |
+| [lunar.mkpro](lunar.mkpro) | 44 | - | - |
+| [minesweeper-9x7.mkpro](minesweeper-9x7.mkpro) | 76 | - | - |
+| [minesweeper-9x9.mkpro](minesweeper-9x9.mkpro) | 76 | 97 | -21 |
+| [raja-yoga.mkpro](raja-yoga.mkpro) | 85 | 98 | -13 |
+| [rambo-iii.mkpro](rambo-iii.mkpro) | 103 | - | - |
+| [river-battle.mkpro](river-battle.mkpro) | 90 | - | - |
+| [sea-battle.mkpro](sea-battle.mkpro) | 67 | 102 | -35 |
+| [teleport.mkpro](teleport.mkpro) | 96 | 105 | -9 |
+| [tic-tac-toe.mkpro](tic-tac-toe.mkpro) | 105 | - | - |
+| [tic-tac-toe-4x4.mkpro](tic-tac-toe-4x4.mkpro) | 105 | 105 | 0 |
+| [tiny-game.mkpro](tiny-game.mkpro) | 23 | - | - |
+| [treasure-hunter-2.mkpro](treasure-hunter-2.mkpro) | 103 | 105 | -2 |
+| [wumpus.mkpro](wumpus.mkpro) | 105 | - | - |
+| [zagaday-tsifru.mkpro](zagaday-tsifru.mkpro) | 105 | 105 | 0 |

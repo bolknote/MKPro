@@ -126,7 +126,7 @@ void test() {
     require(!accepts(src), "unsound proof for: " + b);
   }
   std::ifstream file(std::string(MKPRO_WITNESS_REPO_ROOT) +
-                     "/examples/pending-optimizer/tic-tac-toe-4x4.mkpro");
+                     "/examples/tic-tac-toe-4x4.mkpro");
   const std::string actual{std::istreambuf_iterator<char>(file), {}};
   require(!actual.empty(), "missing game source");
   require(accepts(actual, true),

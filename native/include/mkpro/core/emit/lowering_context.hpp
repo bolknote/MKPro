@@ -14,9 +14,6 @@
 
 namespace mkpro {
 
-// Compatibility for programs using the historical two-argument builtin.
-inline constexpr std::string_view kLegacyPackedScoreCenter = "0.41200076";
-
 struct SpatialSumHelperRequest {
   std::string key;
   std::string label;
@@ -284,7 +281,8 @@ struct LoweringContext {
   std::optional<std::string> packed_bcd_loop_back_selector;
   int bit_mask_helper_calls = 0;
   int bit_mask_condition_helper_calls = 0;
-  std::string packed_score_center{kLegacyPackedScoreCenter};
+  // Set only when the constant folder binds an explicit center to a shared helper.
+  std::string packed_score_center;
   std::optional<std::string> packed_score_helper;
   std::optional<std::string> packed_score_accumulator_helper;
   std::optional<std::string> packed_score_subtractor_accumulator_helper;

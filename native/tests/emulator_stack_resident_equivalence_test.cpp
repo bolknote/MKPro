@@ -448,7 +448,7 @@ program StackFunctionPackedScorePairSumEq {
   }
 
   fn score(value_line_a, value_index_a, value_line_b, value_index_b) {
-    return packed_score(value_line_a, value_index_a) + packed_score(value_line_b, value_index_b) + packed_score(anchor_line, anchor_index)
+    return packed_score(value_line_a, value_index_a, 0.41200076) + packed_score(value_line_b, value_index_b, 0.41200076) + packed_score(anchor_line, anchor_index, 0.41200076)
   }
 
   loop {
@@ -841,7 +841,7 @@ program MaterializedFunctionStackEntryEq {
       "examples/tic-tac-toe.mkpro",
       "examples/cave-treasure.mkpro",
       "examples/giants-country.mkpro",
-      "examples/pending-optimizer/tic-tac-toe-4x4.mkpro",
+      "examples/tic-tac-toe-4x4.mkpro",
   };
   for (const char* file : pending_programs) {
     CompileOptions options;

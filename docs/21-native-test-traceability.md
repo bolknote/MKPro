@@ -21,9 +21,9 @@ ported from) and as the canonical list of native test coverage.
 
 - Ported from 59 former TypeScript `.test.ts` files (30 compiler/root, 29
   emulator); those TypeScript sources have since been removed.
-- Current compiler/example parity status: all `examples/*.mkpro` and
-  `examples/pending-optimizer/tic-tac-toe-4x4.mkpro` are covered by native
-  size, byte-oracle, and golden-listing checks.
+- Both `examples/*.mkpro` and `examples/pending-optimizer/*.mkpro` are covered by native
+  size, byte-oracle, and golden-listing checks. The 4x4 example uses the explicit
+  ordinary-decimal keyboard contract for all three and the ROM load check.
 - Native `CompileResult` and `mkpro-native --out json` now expose the first
   public-report parity slice: reference metadata, IR flags, optimizer
   capabilities, candidate/rejected-candidate summaries, machine feature uses,

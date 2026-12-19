@@ -87,11 +87,11 @@ program SelectorReleaseRegression {
     line = cell_mask(x, y)
   }
   fn candidate_score() {
-    score = packed_score(lines[7], x) + packed_score(lines[6], y)
+    score = packed_score(lines[7], x, 0.41200076) + packed_score(lines[6], y, 0.41200076)
     normalize(x + y)
-    score += packed_score(lines[5], line)
+    score += packed_score(lines[5], line, 0.41200076)
     normalize(x - y)
-    score += packed_score(lines[4], line)
+    score += packed_score(lines[4], line, 0.41200076)
   }
   fn normalize(raw_line) {
     line = grid_norm(raw_line)

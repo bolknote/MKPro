@@ -1304,7 +1304,7 @@ namespace {
 void rf_optimizer_size_monotonic_contract(bool analysis) {
   const std::filesystem::path root = std::filesystem::current_path();
   const std::string source =
-      read_file(root / "examples" / "pending-optimizer" / "tic-tac-toe-4x4.mkpro");
+      read_file(root / "examples" / "tic-tac-toe-4x4.mkpro");
   const auto compile_full = &mkpro::compile_source;
 
   CompileOptions without_rf_options;
@@ -3419,7 +3419,7 @@ program PackedLineMacros {
 
   loop {
     line = packed_add(line, slot, 1)
-    score = packed_score(line, slot) + packed_digit(line, slot)
+    score = packed_score(line, slot, 0.41200076) + packed_digit(line, slot)
     halt(score)
   }
 }
@@ -3432,7 +3432,7 @@ program PackedLineMacros {
   require(packed_line_macros.listing.find("frac()") != std::string::npos,
           "packed_score/packed_digit expansion should use frac()");
 
-  const CompileResult packed_score_helper = compile_source(R"mkpro(
+  const std::string packed_score_source = R"mkpro(
 program PackedScoreHelper {
   state {
     line: packed = 44444.4
@@ -3441,13 +3441,19 @@ program PackedScoreHelper {
   }
 
   loop {
-    score = packed_score(line, slot)
-    score = score + packed_score(line, slot)
-    score = score + packed_score(line, slot)
+    score = packed_score(line, slot, 0.41200076)
+    score = score + packed_score(line, slot, 0.41200076)
+    score = score + packed_score(line, slot, 0.41200076)
     halt(score)
   }
 }
-)mkpro");
+)mkpro";
+  // Exercise the sequence lowering independently of the price of an
+  // invariant-recall hoist. The latter can win the equal-size speed tie.
+  CompileOptions sequence_options;
+  sequence_options.packed_score_accumulator_helpers = true;
+  sequence_options.disable_candidate_search = true;
+  const auto packed_score_helper = compile_source(packed_score_source, sequence_options);
   require(packed_score_helper.implemented,
           "native compiler should lower repeated packed_score calls");
   require(packed_score_helper.diagnostics.empty(),
@@ -3456,6 +3462,30 @@ program PackedScoreHelper {
           "three packed_score calls should use the stack accumulator helper");
   require(has_optimization(packed_score_helper, "packed-score-sequence-stack-accumulator"),
           "three statement-level packed_score calls should report sequence accumulator lowering");
+  const auto selected_score = compile_source(packed_score_source);
+  require(selected_score.implemented && selected_score.diagnostics.empty() &&
+              selected_score.steps.size() <= packed_score_helper.steps.size(),
+          "automatic selection must not grow the accumulator implementation");
+  if (selected_score.steps.size() == packed_score_helper.steps.size()) {
+    require(selected_score.runtime_cost.available && packed_score_helper.runtime_cost.available &&
+                selected_score.runtime_cost.score < packed_score_helper.runtime_cost.score &&
+                has_optimization(selected_score, "runtime-cost-tie-break"),
+            "equal-size selection must choose the cheaper of the two proved implementations");
+  }
+  const auto run_score = [](const CompileResult& program) {
+    emulator::MK61 calc({.angle_mode = "deg"});
+    require(calc.load_program(step_opcodes(program)).diagnostics.empty(),
+            "packed-score implementation must load on the stock ROM");
+    for (const auto& word : program.preloads)
+      calc.set_register(word.register_name, word.value);
+    calc.press_sequence({"В/О", "С/П"});
+    require(calc.run_until_stable(1500, 4).stopped, "packed-score implementation must stop");
+    return calc.read_register("X");
+  };
+  const auto accumulated = run_score(packed_score_helper);
+  require(accumulated.starts_with("3,1569246") && accumulated.ends_with("-3") &&
+              run_score(selected_score) == accumulated,
+          "both implementations must return the same eight-digit result on ROM");
 
   CompileOptions generic_packed_score_tail_options;
   generic_packed_score_tail_options.analysis = true;
@@ -3474,11 +3504,11 @@ program GenericPackedScoreSharedReturnedIndexTail {
   }
 
   fn score_move() {
-    score = sum(packed_score(a, x), packed_score(b, y))
+    score = sum(packed_score(a, x, 0.41200076), packed_score(b, y, 0.41200076))
     normalize(x + y)
-    score += packed_score(c, line)
+    score += packed_score(c, line, 0.41200076)
     normalize(x - y)
-    score += packed_score(d, line)
+    score += packed_score(d, line, 0.41200076)
   }
 
   fn normalize(raw_line) {
@@ -3541,11 +3571,11 @@ program GenericSingleUsePackedScoreSharedTail {
   }
 
   fn score_move() {
-    score = sum(packed_score(a, x), packed_score(b, y))
+    score = sum(packed_score(a, x, 0.41200076), packed_score(b, y, 0.41200076))
     normalize(x + y)
-    score += packed_score(c, line)
+    score += packed_score(c, line, 0.41200076)
     normalize(x - y)
-    score += packed_score(d, line)
+    score += packed_score(d, line, 0.41200076)
   }
 
   fn normalize(raw_line) {
@@ -3596,11 +3626,11 @@ program KnownZeroPackedScoreSharedReturnedIndexTail {
   }
 
   fn score_move() {
-    score = sum(packed_score(a, x), packed_score(b, y))
+    score = sum(packed_score(a, x, 0.41200076), packed_score(b, y, 0.41200076))
     normalize(x + y)
-    score += packed_score(c, line)
+    score += packed_score(c, line, 0.41200076)
     normalize(x - y)
-    score += packed_score(d, line)
+    score += packed_score(d, line, 0.41200076)
   }
 
   fn normalize(raw_line) {
@@ -11085,11 +11115,11 @@ program PackedScoreXParamAccumulator {
   }
 
   loop {
-    score = packed_score(a, y) + packed_score(b, x)
+    score = packed_score(a, y, 0.41200076) + packed_score(b, x, 0.41200076)
     normalize(x + y)
-    score += packed_score(c, line)
+    score += packed_score(c, line, 0.41200076)
     normalize(x - y)
-    score += packed_score(d, line)
+    score += packed_score(d, line, 0.41200076)
     halt(score)
   }
 
@@ -11125,11 +11155,11 @@ program PackedScoreAffineXParamAccumulator {
   }
 
   loop {
-    score = packed_score(a, y) + packed_score(b, x)
+    score = packed_score(a, y, 0.41200076) + packed_score(b, x, 0.41200076)
     normalize(x + y - 1)
-    score += packed_score(c, line)
+    score += packed_score(c, line, 0.41200076)
     normalize(x - y + 3)
-    score += packed_score(d, line)
+    score += packed_score(d, line, 0.41200076)
     halt(score)
   }
 
@@ -11168,11 +11198,11 @@ program PackedScoreXParamInitialAddendAccumulator {
   }
 
   loop {
-    score = packed_score(a, y) + packed_score(b, x)
+    score = packed_score(a, y, 0.41200076) + packed_score(b, x, 0.41200076)
     normalize(x + y)
-    score += sum(bonus_c, packed_score(c, line))
+    score += sum(bonus_c, packed_score(c, line, 0.41200076))
     normalize(x - y)
-    score = score + bonus_d + packed_score(d, line)
+    score = score + bonus_d + packed_score(d, line, 0.41200076)
     halt(score)
   }
 

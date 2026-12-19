@@ -2,6 +2,7 @@
 
 #include "mkpro/core/reduction_payload_schedule.hpp"
 
+#include <map>
 #include <set>
 
 namespace mkpro::core {
@@ -38,6 +39,17 @@ std::optional<LayoutSearchArtifact>
 fold_retained_payload_return(const CompileResult& delivered,
                              const CompileOptions& options,
                              const RetainedPayloadPreview& request);
+
+// Reprice all ordinary preloaded flow words as one transaction. Each
+// (register, destination) obligation is checked against the original CFG.
+std::optional<std::vector<PreloadReport>> relocate_stable_flow_words(
+    const LayoutSearchArtifact& root, const AuthoritativePostLayoutControlFlow& graph,
+    const std::map<int, int>& destinations);
+
+// Keep ties until both main and setup have been materialized.
+std::vector<LayoutSearchArtifact>
+rounded_phase_tail_candidates(const CompileResult& delivered, const CompileOptions& options);
+
 
 // Exchange a stable selector and a phase projection to close a shared
 // continuation at the physical program boundary. Requires a final reproof.
