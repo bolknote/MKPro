@@ -15,13 +15,15 @@ namespace mkpro::core { class ClosedNumericLayoutCertificate; }
 namespace mkpro::core::passes {
 
 // Each component is a maximal physical fallthrough chain. Multiple labelled
-// entries within a component are retained. No new jump, call or return is added.
+// entries are retained. By default components only move as a whole; an
+// explicitly priced bridge can split one chain after an execution proof.
 struct SymbolicRegionLayout {
   std::vector<IrOp> ops;
   std::size_t work = 0;
   bool changed = false;
   int projected_cells = 0;
   std::map<std::string, int> projected_targets;
+  bool inserted_bridge = false;
 };
 
 // Sizing obligations of a separately certified, pending rewrite. These widths
@@ -51,6 +53,9 @@ struct SymbolicRegionProjection {
   // contract. An unproved raw instruction remains an unconditional barrier.
   std::shared_ptr<const ClosedNumericLayoutCertificate> numeric_layout_certificate = {};
   const std::vector<PreloadReport>* numeric_layout_preloads = nullptr;
+  // Opt in only for physical, unprojected images. If padding prevents a
+  // strict improvement, price one direct bridge against this exclusive limit.
+  int bridge_result_limit = 0;
 };
 
 // Cheap necessary geometry only. Drop other equations and allow padding

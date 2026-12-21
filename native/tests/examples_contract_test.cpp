@@ -1,4 +1,5 @@
 #include "mkpro/compiler.hpp"
+#include "mkpro/emulator/mk61.hpp"
 
 #include "test_support.hpp"
 
@@ -142,6 +143,85 @@ void compiler_examples_match_typescript_contract() {
     const std::string expected_hex = trim_newlines(
         read_text(root / "native" / "oracles" / "examples" / "basic" / "hex.txt"));
     require(result.hex == expected_hex, "basic.mkpro hex should match the committed native oracle");
+  }
+
+  {
+    for (const std::string name :
+         {"tiny-game", "lunar", "99-bottles", "clock", "cave-sketch", "dungeon"}) {
+      const auto source = read_text(root / "examples" / (name + ".mkpro"));
+      const auto renamed = std::regex_replace(
+          source, std::regex(R"((\bprogram\s+)\w+(\s*\{))"), "$1UnrelatedProgram$2",
+          std::regex_constants::format_first_only);
+      require(renamed != source, "expected a program declaration in " + name);
+      const auto original = compile_source(source);
+      const auto alternate = compile_source(renamed);
+      require(original.implemented && alternate.implemented && !original.hex.empty() &&
+                  original.diagnostics.empty() && alternate.diagnostics.empty() &&
+                  alternate.hex == original.hex && alternate.registers == original.registers,
+              "program name must not select code or register bindings for " + name);
+      require(std::equal(original.preloads.begin(), original.preloads.end(),
+                         alternate.preloads.begin(), alternate.preloads.end(),
+                         [](const auto& a, const auto& b) {
+                           return a.register_name == b.register_name && a.value == b.value;
+                         }),
+              "program name must not select preloaded words for " + name);
+      if (name == "dungeon") {
+        const auto bytes = [](const auto& steps) {
+          std::vector<int> codes;
+          for (const auto& step : steps)
+            codes.push_back(step.opcode);
+          return codes;
+        };
+        const auto run = [&](const CompileResult& program, const std::string& up) {
+          require(program.implemented && program.diagnostics.empty() &&
+                      program.setup_program.has_value() && program.steps.size() <= 105,
+                  "corridor rules must compile on a stock calculator");
+          emulator::MK61 calc({.extended = true, .angle_mode = "grad"});
+          require(calc.command_limit() == 105, "stock ROM required");
+          require(calc.load_program(bytes(program.setup_program->steps)).diagnostics.empty(),
+                  "corridor setup load");
+          calc.press_sequence({"В/О", "С/П"});
+          require(calc.run_until_stable(3000, 6).stopped, "corridor setup");
+          require(calc.load_program(bytes(program.steps)).diagnostics.empty(), "corridor load");
+          calc.press("В/О");
+          const auto screen = [&](const std::string& expected) {
+            calc.press("С/П");
+            require(calc.run_until_stable(12000, 6).stopped, "corridor program did not stop");
+            require(calc.display_text() == expected,
+                    "expected " + expected + ", got " + calc.display_text());
+          };
+          const auto turn = [&](const std::string& position) {
+            screen(position);
+            screen("42134124,");
+          };
+          turn("82,");
+          calc.input_number(up);
+          turn("83,");
+          calc.input_number("4");
+          turn("73,");
+          for (int errors = 1; errors <= 2; ++errors) {
+            calc.input_number("5");
+            turn("73,");
+          }
+          calc.input_number("5");
+          screen("ЕГГ0Г");
+        };
+        run(original, "8");
+        auto changed = source;
+        changed.replace(changed.find("8 => climb()"), 1, "9");
+        const auto remapped = compile_source(changed);
+        require(remapped.hex != original.hex, "changed dispatch key must change the listing");
+        run(remapped, "9");
+      }
+      if (name == "tiny-game") {
+        auto changed = source;
+        changed.replace(changed.find("halt(6)"), 7, "halt(7)");
+        const auto modified = compile_source(changed);
+        require(modified.implemented && modified.diagnostics.empty() &&
+                    modified.hex != original.hex,
+                "dispatch must lower the body of the invoked rule, not its name");
+      }
+    }
   }
 
   {

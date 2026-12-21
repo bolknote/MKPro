@@ -1994,8 +1994,47 @@ void checkpoint_model_transport_contracts() {
     emit(boundary.items, {0x50});
     boundary.items.back().stop_disposition = StopDisposition::Terminal;
   }
-  require(!transport_layout_search_artifact(boundary, stock, expanded),
-          "logical-to-physical return/counter conversion needs a separate proof");
+  require(transport_layout_search_artifact(boundary, stock, expanded).has_value(),
+          "unreachable padding alone does not change any live counter");
+
+  // The call at 103 occupies two cells. A logical resume PC of 105 is
+  // representable on the larger machine, unlike a *physical* stock A5.
+  LayoutSearchArtifact crossing;
+  emit(crossing.items, {0x51});
+  crossing.items.push_back(MachineItem::address(std::string{"late_call"}));
+  crossing.items.push_back(MachineItem::label("callee"));
+  emit(crossing.items, {0x52});
+  while (cells(crossing) < 103) emit(crossing.items, {0x54});
+  crossing.items.push_back(MachineItem::label("late_call"));
+  emit(crossing.items, {0x53});
+  crossing.items.push_back(MachineItem::address(std::string{"callee"}));
+  emit(crossing.items, {0x50});
+  crossing.items.back().stop_disposition = StopDisposition::Terminal;
+  const auto proves_resume = [](const auto& flow, std::optional<int> formal) {
+    return flow.proved && std::any_of(flow.execution_states.begin(), flow.execution_states.end(),
+        [&](const auto& state) {
+          return state.address == 2 && state.return_stack.size() == 1 &&
+                 state.return_stack.back() == 105 && state.formal_return_stack.size() == 1 &&
+                 state.formal_return_stack.back() == formal;
+        }) && std::any_of(flow.execution_states.begin(), flow.execution_states.end(),
+        [](const auto& state) { return state.address == 105 && state.return_stack.empty(); });
+  };
+  require(proves_resume(build_post_layout_control_flow(crossing.items), std::nullopt),
+          "the source proof must actually return to a logical continuation beyond stock RAM");
+  const auto lifted_call = transport_layout_search_artifact(crossing, stock, expanded, &reason);
+  PostLayoutControlFlowOptions expanded_flow;
+  expanded_flow.address_space_model = address_space_model_for_feature_profile(expanded);
+  require(lifted_call &&
+              proves_resume(build_post_layout_control_flow(lifted_call->items, expanded_flow), 0xa5),
+          "materialize the logical return frame without changing its destination: " + reason);
+
+  // Keep the rejection at exactly the same boundary. This time the live
+  // PC is a supplied short-side word, not a missing logical counter.
+  alias.items.resize(boundary.items.size());
+  alias.preloads.front().value = "A5";
+  require(cells(alias) == 106 && !transport_layout_search_artifact(alias, stock, expanded, &reason) &&
+              !reason.empty(),
+          "an explicit stock A5 must not become an expanded physical PC at the boundary");
   std::cout << "checkpoint model transport: 104 -> 102 cells; unsafe models rejected\n";
 }
 

@@ -1,4 +1,5 @@
 #include "mkpro/compiler.hpp"
+#include "mkpro/emulator/mk61.hpp"
 
 #include "test_support.hpp"
 
@@ -41,6 +42,38 @@ CompileOptions pinned_options() {
   CompileOptions options;
   options.disable_aggressive_post_layout = true;
   return options;
+}
+
+void check_rectangular_membership(const CompileResult& rectangular) {
+  std::vector<int> program;
+  for (const auto& step : rectangular.steps)
+    program.push_back(step.opcode);
+  for (int row = 1; row <= 4; ++row) {
+    for (int column = 1; column <= 7; ++column) {
+      const auto bit = [](int x, int y) {
+        return "8." + std::string(static_cast<std::size_t>(x - 1), '0') +
+               std::to_string(1 << (y - 1));
+      };
+      const auto coordinate = std::to_string(10 * row + column);
+      for (int present = 0; present < 4; ++present) {
+        emulator::MK61 calc({.extended = true, .angle_mode = "grad"});
+        require(calc.load_program(program).diagnostics.empty(), "cannot load membership program");
+        for (const auto& preload : rectangular.preloads)
+          calc.set_register(preload.register_name, preload.value);
+        calc.set_register(rectangular.registers.at("first"),
+                          bit((present & 1) ? column : column % 7 + 1, row));
+        calc.set_register(rectangular.registers.at("second"),
+                          bit(column, (present & 2) ? row : row % 4 + 1));
+        calc.press_sequence({"В/О", "С/П"});
+        require(calc.run_until_stable(3000, 6).stopped, "missing coordinate prompt");
+        calc.input_number(coordinate).press("С/П");
+        require(calc.run_until_stable(3000, 6).stopped, "missing membership result");
+        const auto expected = std::to_string((present & 1) + (present >> 1));
+        require(calc.display_text() == expected + ",",
+                "wrong membership at " + coordinate + " for sets " + std::to_string(present));
+      }
+    }
+  }
 }
 
 } // namespace
@@ -91,7 +124,7 @@ program AdjacentSetUpdates {
   require(count_comment(step_comments, "reuse cell bit mask") == 1,
           "only the second cells set update should recall the reused mask");
 
-  const CompileResult shared = compile_source(R"mkpro(
+  std::string membership = R"mkpro(
 program SharedBitMaskHelper {
   grid: board(1..7, 1..4)
   state {
@@ -111,8 +144,22 @@ program SharedBitMaskHelper {
     halt(score)
   }
 }
-)mkpro",
-                                              pinned_options());
+)mkpro";
+  const auto rectangular = compile_source(membership, pinned_options());
+  require(rectangular.implemented && rectangular.steps.size() <= 43U,
+          "packed coordinate membership should share its mask, got " +
+              std::to_string(rectangular.steps.size()) + " cells");
+  require(has_optimization(rectangular, "expression-helper") &&
+              std::count_if(rectangular.optimizations.begin(), rectangular.optimizations.end(),
+                            [](const auto& opt) { return opt.name == "expression-helper-call"; }) == 2,
+          "both sets should share the complete coordinate mask");
+  check_rectangular_membership(rectangular);
+
+  // The quotient/remainder helper accepts linear indices, not packed YX.
+  // Exercise that ABI over the same number of cells without converting YX.
+  const std::string bounds = "1..7, 1..4";
+  membership.replace(membership.find(bounds), bounds.size(), "0..27, 0..0");
+  const CompileResult shared = compile_source(membership, pinned_options());
 
   require(shared.implemented, "shared bit_mask helper program should compile");
   for (const Diagnostic& diagnostic : shared.diagnostics) {

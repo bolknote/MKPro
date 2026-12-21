@@ -1672,7 +1672,8 @@ std::optional<LayoutSearchArtifact> close_representation_constraints_uncached(
     const OrderReductionLiteralDomain* literal_domain,
     std::optional<int> exclusive_result_limit, int* proved_layout_width = nullptr,
     std::optional<SharedHelperDualModePreparation>* prepared_tail = nullptr,
-    const JointSelectorConstraints* prepared_bindings = nullptr) {
+    const JointSelectorConstraints* prepared_bindings = nullptr,
+    bool allow_padding_bridge = false) {
   if (literal_domain && (!pending_literal ||
       literal_domain->family_id != pending_literal->family_id ||
       literal_domain->original_seed != pending_literal->literal_value ||
@@ -1785,6 +1786,8 @@ std::optional<LayoutSearchArtifact> close_representation_constraints_uncached(
     projection->maximum_padding_cells = maximum_padding;
     projection->preserve_formal_execution_frames = true;
     projection->relocate_canonical_formal_frames = complete_preloads;
+    if (allow_padding_bridge && !pending_literal && !project_shared_tail && complete_preloads)
+      projection->bridge_result_limit = exclusive_result_limit.value_or(0);
   }
   if (complete_formal) {
     if (!projection) projection.emplace();
@@ -1888,6 +1891,10 @@ std::optional<LayoutSearchArtifact> close_representation_constraints_uncached(
     const LiteralLayout* bound_literal = pending_literal;
     LayoutSearchArtifact output = node.artifact;
     output.items = lower_ir_to_machine(layout.ops);
+    if (layout.inserted_bridge)
+      output.optimizations.push_back({"joint-anchored-gap-bridge",
+          "Split a movable fallthrough component instead of padding its alignment gap. "
+          "Proved the direct transfer, numeric entry, X2 and all return continuations."});
     std::optional<passes::DeferredSelectorDataLiteralLayout> selected_literal;
     if (literal_domain) {
       const auto address = layout.projected_targets.find(bound_literal->target_label);
@@ -5834,12 +5841,20 @@ std::vector<ProvedSearchTransition<LayoutSearchArtifact>> rent_literal_homes(
       const auto close_paid = [&](const ConstrainedRepresentation& candidate) {
         PreparedJointProofInput proof(BorrowedJointProofInput{
             candidate.artifact.items, candidate.artifact.preloads}, control);
-      for (const bool folded : {false, true}) {
-        if (folded && !has_shared_helper_continuation_shape(candidate.artifact.items)) continue;
-        auto closed = close_representation_constraints(candidate, context, control, true, folded,
-            nullptr, proof, true, nullptr, exclusive_limit);
+        // The extra geometry is local to this paid alternative. It must not
+        // reuse a cached refusal (or publish a bridge into a plain proof key).
+        const bool can_bridge = cells(candidate.artifact) + 2 < exclusive_limit;
+        auto closed = can_bridge
+            ? close_representation_constraints_uncached(candidate, context, control, true, false,
+                  nullptr, proof, true, nullptr, exclusive_limit, nullptr, nullptr, nullptr, true)
+            : close_representation_constraints(candidate, context, control, true, false,
+                  nullptr, proof, true, nullptr, exclusive_limit);
         if (closed) retain(std::move(*closed));
-      }
+        if (has_shared_helper_continuation_shape(candidate.artifact.items)) {
+          if (auto folded = close_representation_constraints(candidate, context, control, true, true,
+                  nullptr, proof, true, nullptr, exclusive_limit))
+            retain(std::move(*folded));
+        }
       };
       close_paid(alternative);
       if (uses < 2) continue;

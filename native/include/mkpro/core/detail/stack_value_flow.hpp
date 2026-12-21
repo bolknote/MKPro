@@ -55,6 +55,14 @@ public:
     return op == 0x54 || op == 0x14 || op == 0x0e;
   }
 
+  // Summary of an independently proved signed-residue call. The return
+  // creates a fresh X, preserves Y/Z and replicates the old Z into T.
+  // Never infer that summary from a bare return in step().
+  void residue_return() {
+    lanes_[0] = make(0x52, top(), top());
+    lanes_[3] = lanes_[2];
+  }
+
   bool step(int pc, int op) {
     const auto [a, b, c, d] = lanes_;
     if (op == 0x54) return true;
@@ -73,8 +81,8 @@ public:
       lanes_ = {make(op, b, a), c, d, d};
     } else if (op == 0x15 || op == 0x34 || op == 0x35) {
       lanes_[0] = make(op, a, a);
-    } else if (op == 0x36 || op == 0x38) {
-      // Kmax and bitwise union leave the old Y below their result.
+    } else if (op == 0x36 || op == 0x37 || op == 0x38) {
+      // Kmax, bitwise intersection and union leave Y below the result.
       // Keep operand order: in particular, do not assume mathematical max.
       lanes_[0] = make(op, b, a);
     } else {

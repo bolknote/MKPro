@@ -1,5 +1,7 @@
 #include "mkpro/compiler.hpp"
 #include "mkpro/core/compiler_behavior_digest.hpp"
+#include "mkpro/core/formal_address.hpp"
+#include "mkpro/core/resolved_address.hpp"
 #include "mkpro/core/opcodes.hpp"
 #include "mkpro/emulator/mk61.hpp"
 
@@ -1375,9 +1377,27 @@ void rf_optimizer_size_monotonic_contract(bool analysis) {
     if (candidate->selected)
       require(candidate->steps == static_cast<int>(with_rf.steps.size()),
               "the selected root must describe the delivered artifact");
-  if (standard_root->selected)
-    require(step_opcodes(with_rf) == step_opcodes(without_rf),
-            "selected RF-free optimizer root should preserve its proved final byte sequence");
+  if (standard_root->selected) {
+    // Overflow operands have a typed logical target and no byte (-1). A larger
+    // model must materialize exactly those that became physically encodable.
+    auto expected = step_opcodes(without_rf);
+    const auto model = address_space_model_for_feature_profile(with_rf.feature_profile);
+    require(expected.size() == with_rf.steps.size(), "root transport changed the cell count");
+    for (std::size_t pc = 0; pc < expected.size(); ++pc) {
+      const auto& original = without_rf.steps[pc];
+      const auto& transferred = with_rf.steps[pc];
+      require(original.address_target == transferred.address_target,
+              "root transport changed an operand target at " + std::to_string(pc));
+      if (original.opcode != -1) continue;
+      const auto logical = resolved_logical_target(original);
+      require(logical && resolved_logical_target(transferred, model) == logical,
+              "unresolved operand lost its logical address at " + std::to_string(pc));
+      if (*logical <= official_program_last_address(model))
+        expected[pc] = official_address_to_opcode(*logical, model);
+    }
+    require(step_opcodes(with_rf) == expected,
+            "root transport must preserve every byte except newly encodable operands");
+  }
   if (standard_root->selected)
     require(has_optimization(with_rf, "optimizer-root-memory-model-transport"),
             "a selected stock root needs an independent completed model-transfer proof");

@@ -214,7 +214,7 @@ void example_sizes_match_typescript_baselines() {
   // - tests/compiler/example-sizes.test.ts
   // - tests/compiler/example-baselines.ts
   const std::map<std::string, std::size_t> EXAMPLE_BASELINE{
-      {"99-bottles", 52},
+      {"99-bottles", 9},
       {"alaram", 66},
       {"basic", 7},
       {"cave-highlevel-baseline", 103},
@@ -224,7 +224,7 @@ void example_sizes_match_typescript_baselines() {
       {"dangerous-loading", 87},
       {"dungeon", 75},
       {"e-94-digits", 64},
-      {"functions-demo", 13},
+      {"functions-demo", 12},
       {"fox-hunt-100", 103},
       {"fox-hunt-mk61", 65},
       {"game-100-pig", 103},
@@ -580,6 +580,16 @@ void example_sizes_match_typescript_baselines() {
                   stack_entry->details.at("estimateKind") == "measured-selected-candidate-delta",
               "functions-demo value-aware attribution should report the selected stack-entry "
               "function ABI as a measured size win");
+      const auto* layout =
+          find_size_selected_optimization(result, "aggressive-post-layout-incumbent");
+      require(layout != nullptr && layout->current_steps == 12 &&
+                  layout->baseline_steps == stack_entry->current_steps && layout->savings == 1 &&
+                  layout->details.at("estimateKind") == "measured-selected-candidate-delta" &&
+                  result.steps.size() == 12U,
+              "final layout must carry its own measured delta from the selected stack entry");
+      require(find_size_selected_optimization(result, "aggressive-post-layout-indirect-flow") ==
+                  nullptr,
+              "an independent layout displaced by the stack entry is not one of its ancestors");
     }
     if (name == "game-100-pig") {
       const CompileResult result = compile_example(path, /*analysis_budgeted=*/true);

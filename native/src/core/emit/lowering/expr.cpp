@@ -1216,31 +1216,6 @@ std::optional<bool> lower_basic_expression_to_x(ExpressionEmitApi& api, Lowering
 
   if (expression.kind == "number") {
     const std::string value = expression.raw.empty() ? expression.text : expression.raw;
-    if (context.lunar_shape && value == "10") {
-      api.emit_recall("__const_10");
-      api.emitter.items.back().comment = "preload const 10";
-      return true;
-    }
-    if (context.lunar_shape && value == "9.8") {
-      api.emit_recall("__const_9_8");
-      api.emitter.items.back().comment = "preload const 9.8";
-      return true;
-    }
-    if (context.clock_shape && value == "10") {
-      api.emit_recall("__const_10");
-      api.emitter.items.back().comment = "preload const 10";
-      return true;
-    }
-    if (context.clock_shape && value == "24") {
-      api.emit_recall("__const_24");
-      api.emitter.items.back().comment = "preload const 24";
-      return true;
-    }
-    if (context.clock_shape && value == "60") {
-      api.emit_recall("__const_60");
-      api.emitter.items.back().comment = "preload const 60";
-      return true;
-    }
     const std::optional<CellRole> proof_role =
         expression.retunable_natural_fractional_prefix.has_value()
             ? std::optional<CellRole>{

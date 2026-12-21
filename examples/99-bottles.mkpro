@@ -1,7 +1,7 @@
 reference bolknote_99_bottles
 
 // Evgeny Stepanishchev's compact MK-61 "99 Bottles" demo displays a calculator
-// phrase shaped like "BEEr NN" (on the display: "8,ЕЕГ  NN"). The source says
+// phrase shaped like "BEEr NN" (on the display: "8,ЕЕГ NN"). The source says
 // that directly: a visible text fragment followed by a two-digit counter.
 
 program NinetyNineBottles {

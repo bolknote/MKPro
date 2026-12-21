@@ -1,9 +1,11 @@
 #include "mkpro/compiler.hpp"
+#include "mkpro/emulator/mk61.hpp"
 
 #include "test_support.hpp"
 
 #include <algorithm>
 #include <string>
+#include <vector>
 
 namespace mkpro::tests {
 
@@ -269,26 +271,72 @@ program GenericBeerTextDisplay {
           "generic text display should not allocate the old ones scratch variable");
   require(text_display.registers.find("__text_digit_offset") == text_display.registers.end(),
           "generic text display should not allocate the old digit-offset scratch variable");
-  require(std::any_of(text_display.steps.begin(), text_display.steps.end(),
-                      [](const ResolvedStep& step) {
-                        return step.opcode == 0x60 && step.comment == "text display verse";
-                      }),
-          "generic text display should start from the chosen source register");
-  require(std::any_of(text_display.steps.begin(), text_display.steps.end(),
-                      [](const ResolvedStep& step) {
-                        return step.opcode == 0x41 && step.comment == "text tens scratch";
-                      }),
-          "generic text display should use the TS fixed tens scratch register");
-  require(std::any_of(text_display.steps.begin(), text_display.steps.end(),
-                      [](const ResolvedStep& step) {
-                        return step.opcode == 0xd8 && step.comment == "text display prefix";
-                      }),
-          "generic text display should use the TS fixed prefix register");
+  require(text_display.steps.size() <= 10,
+          "one prefix, shift and merge must fit without a digit subroutine");
   require(std::any_of(text_display.steps.begin(), text_display.steps.end(),
                       [](const ResolvedStep& step) {
                         return step.opcode == 0x50 && step.comment == "show text";
                       }),
           "generic text display should emit the visible text stop");
+
+  const auto bytes = [](const auto& steps) {
+    std::vector<int> codes;
+    for (const auto& step : steps)
+      codes.push_back(step.opcode);
+    return codes;
+  };
+  const auto display_sequence = [&](const CompileResult& program, int number,
+                                    const std::vector<std::string>& expected) {
+    require(program.implemented && program.diagnostics.empty() && program.setup_program.has_value(),
+            "text display must include a working setup");
+    emulator::MK61 calc({.extended = true, .angle_mode = "grad"});
+    require(calc.command_limit() == 105, "text display must run on stock MK-61");
+    require(calc.load_program(bytes(program.setup_program->steps)).diagnostics.empty(),
+            "text display setup load");
+    calc.press("В/О").input_number(std::to_string(number)).press("С/П");
+    require(calc.run_until_stable(3000, 6).stopped, "text display setup stop");
+    require(calc.load_program(bytes(program.steps)).diagnostics.empty(), "text display load");
+    calc.press("В/О");
+    for (const auto& screen : expected) {
+      calc.press("С/П");
+      require(calc.run_until_stable(3000, 6).stopped, "text display stop");
+      require(calc.display_text() == screen,
+              "expected " + screen + ", got " + calc.display_text());
+    }
+  };
+  for (int value = 0; value < 100; ++value) {
+    const std::string expected = std::string("8,ЕЕГ ") + (value < 10 ? "0" : "") +
+                                 std::to_string(value);
+    display_sequence(text_display, value, {expected});
+  }
+
+  const auto two_fields = compile_pinned(R"mkpro(
+program AlternateLabels {
+  state {
+    count: counter 0..99 = stack.X
+    amount: counter 0..999 = 120
+  }
+  loop {
+    show("8E ", amount:03)
+    show("8Er ", count:02)
+  }
+}
+)mkpro");
+  display_sequence(two_fields, 7, {"8,Е 120", "8,ЕГ 07", "8,Е 120", "8,ЕГ 07"});
+
+  const auto repeated = compile_pinned(R"mkpro(
+program TwoStops {
+  state {
+    digit: counter 0..9 = stack.X
+  }
+  loop {
+    show(digit)
+    show(digit)
+    show(3)
+  }
+}
+)mkpro");
+  display_sequence(repeated, 7, {"7,", "7,", "3,"});
 
   const CompileResult dynamic_line = compile_pinned(R"mkpro(
 program DynamicLineReportShow {

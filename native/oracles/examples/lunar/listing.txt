@@ -77,7 +77,7 @@
    35 |  64  | П→X 4                   | recall speed
    36 |  31  | К |x|                   | abs()
    37 |  11  | −                       | condition compare
-   38 |  98  | К x≥0 8                 | false branch for <=; preloaded R8=F3 indirect-target=41 shifted-forward indirect flow
+   38 |  98  | К x≥0 8                 | false branch for <=; preloaded R8=41 indirect-target=41 shifted-forward indirect flow
    39 |  6D  | П→X d                   | preload const 777
    40 |  50  | С/П                     | halt
    41 |  6C  | П→X c                   | preload const 666

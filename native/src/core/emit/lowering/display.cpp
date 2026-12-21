@@ -1401,6 +1401,90 @@ bool lower_variable_leading_display_mask_statement(DisplayEmitApi& api, Lowering
   return true;
 }
 
+bool lower_text_display_statement(DisplayEmitApi& api, LoweringContext& context,
+                                  const std::vector<DisplayItem>& items, int source_line) {
+  if (items.size() < 2U)
+    return false;
+  const DisplayItem& source = items.back();
+  if (source.kind != "source" || source.expr.has_value())
+    return false;
+
+  std::string prefix;
+  for (std::size_t i = 0; i + 1U < items.size(); ++i) {
+    if (items[i].kind != "literal")
+      return false;
+    prefix += items[i].text;
+  }
+  if (prefix.empty() || prefix.find_first_of(".,") != std::string::npos)
+    return false;
+
+  // Preserve the usual display alphabet (including hexadecimal B) whenever
+  // possible. For otherwise unrepresentable words accept seven-segment aliases.
+  auto cells = display_literal_cells(prefix);
+  if (!cells.has_value()) {
+    std::replace(prefix.begin(), prefix.end(), 'B', '8');
+    std::replace(prefix.begin(), prefix.end(), 'r', 'D');
+    cells = display_literal_cells(prefix);
+  }
+  // K OR forces the leading digit to 8. Other leaders need the normal splice.
+  if (!cells || cells->empty() || cells->front() != 8 ||
+      std::none_of(cells->begin(), cells->end(), [](int cell) { return cell > 9; }))
+    return false;
+
+  const auto bounds = decimal_display_field_bounds(context, source.name);
+  const auto field = measure_decimal_display_field(context, source);
+  if (!bounds || !field || bounds->first < 0 || bounds->second < bounds->first ||
+      field->width < 1 || field->width > 7 ||
+      std::to_string(bounds->second).size() > static_cast<std::size_t>(field->width))
+    return false;
+
+  // Leave a blank nibble after the field: the ROM suppresses trailing
+  // *zeroes*, but not a zero preceding a blank. With the bound above the
+  // shifted integer cannot carry into the prefix or alter those blanks.
+  constexpr std::size_t digits = 8;
+  const auto used = cells->size() + static_cast<std::size_t>(field->width);
+  if (used >= digits)
+    return false;
+  cells->resize(used, 0);
+  cells->resize(digits, 15);
+  const std::string scale = "1" + std::string(digits - used, '0');
+
+  // Split every glyph into two ordinary decimal operands. Both are normalized
+  // to eight digits, so bitwise OR aligns the nibbles without a video preload.
+  std::string bias = "8";
+  std::string mask = "8";
+  for (std::size_t i = 1; i < digits; ++i) {
+    bias.push_back(static_cast<char>('0' + (cells->at(i) & 8)));
+    mask.push_back(static_cast<char>('0' + (cells->at(i) & 7)));
+  }
+
+  if (!api.lower_display_item_to_x(source, "text display field"))
+    return false;
+  // Prefer loading the expensive words. On a full register file emit the
+  // decimal operands inline rather than overwriting a live register.
+  const auto bias_home = api.ensure_preloaded_number(bias);
+  const auto mask_home = api.ensure_preloaded_number(mask);
+  const auto scale_home = api.ensure_preloaded_number(scale);
+  const auto operand = [&](const std::string& value, const std::optional<std::string>& home) {
+    if (home)
+      api.emit_recall(*home);
+    else
+      api.emit_number_or_preload(value, "text display operand", source_line);
+  };
+  operand(scale, scale_home);
+  api.emitter.emit_op(0x12, "*", "text display field shift", source_line);
+  operand(bias, bias_home);
+  api.emitter.emit_op(0x10, "+", "text display high bits", source_line);
+  operand(mask, mask_home);
+  api.emitter.emit_op(0x38, "К ∨", "text display glyph merge", source_line);
+  api.emitter.emit_stop(api.stop_disposition, "С/П", "show text", source_line);
+  context.optimizations.push_back(OptimizationReport{
+      .name = "screen-text-lowering",
+      .detail = "Merged a literal prefix with " + source.name + " using aligned decimal masks.",
+  });
+  return true;
+}
+
 bool lower_fixed_display_mask_statement(DisplayEmitApi& api, LoweringContext& context,
                                         const std::vector<DisplayItem>& items,
                                         const std::string& display_name, int source_line) {

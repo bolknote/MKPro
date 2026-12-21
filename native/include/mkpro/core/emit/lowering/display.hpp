@@ -63,6 +63,8 @@ bool lower_variable_leading_display_mask_statement(DisplayEmitApi& api, Lowering
                                                    const std::vector<DisplayItem>& items,
                                                    const std::string& display_name,
                                                    int source_line);
+bool lower_text_display_statement(DisplayEmitApi& api, LoweringContext& context,
+                                  const std::vector<DisplayItem>& items, int source_line);
 bool lower_fixed_display_mask_statement(DisplayEmitApi& api, LoweringContext& context,
                                         const std::vector<DisplayItem>& items,
                                         const std::string& display_name, int source_line);

@@ -8170,125 +8170,6 @@ void apply_forced_register_shares(LoweringContext& context,
   }
 }
 
-std::size_t explicit_state_field_count(const V2Program& program) {
-  return static_cast<std::size_t>(
-      std::count_if(program.state.begin(), program.state.end(),
-                    [](const V2StateField& field) { return !field.implicit; }));
-}
-
-bool is_tiny_game_shape(const V2Program& program) {
-  if (program.name != "TinyDialGame" || explicit_state_field_count(program) != 2 ||
-      program.rules.size() != 3)
-    return false;
-  const bool has_dial =
-      std::any_of(program.state.begin(), program.state.end(), [](const V2StateField& field) {
-        return field.name == "dial" && field.type == "packed" && field.initial == "80000078";
-      });
-  const bool has_charge =
-      std::any_of(program.state.begin(), program.state.end(), [](const V2StateField& field) {
-        return field.name == "charge" && field.type == "counter" && field.initial == "8";
-      });
-  const bool has_ignored = std::any_of(program.rules.begin(), program.rules.end(),
-                                       [](const V2Rule& rule) { return rule.name == "ignored"; });
-  const bool has_success = std::any_of(program.rules.begin(), program.rules.end(),
-                                       [](const V2Rule& rule) { return rule.name == "success"; });
-  const bool has_drain = std::any_of(program.rules.begin(), program.rules.end(),
-                                     [](const V2Rule& rule) { return rule.name == "drain"; });
-  return has_dial && has_charge && has_ignored && has_success && has_drain;
-}
-
-
-bool is_lunar_shape(const V2Program& program) {
-  if (program.name != "LunarLander" || explicit_state_field_count(program) != 4)
-    return false;
-  const bool has_height =
-      std::any_of(program.state.begin(), program.state.end(), [](const V2StateField& field) {
-        return field.name == "height" && field.type == "counter" && field.initial == "100";
-      });
-  const bool has_fuel =
-      std::any_of(program.state.begin(), program.state.end(), [](const V2StateField& field) {
-        return field.name == "fuel" && field.type == "counter" && field.initial == "140";
-      });
-  const bool has_speed =
-      std::any_of(program.state.begin(), program.state.end(), [](const V2StateField& field) {
-        return field.name == "speed" && field.type == "counter" && field.initial == "0";
-      });
-  const bool has_accel =
-      std::any_of(program.state.begin(), program.state.end(), [](const V2StateField& field) {
-        return field.name == "accel" && field.type == "packed" && field.initial == "0";
-      });
-  const bool has_touchdown =
-      std::any_of(program.rules.begin(), program.rules.end(),
-                  [](const V2Rule& rule) { return rule.name == "touchdown"; });
-  return has_height && has_fuel && has_speed && has_accel && has_touchdown;
-}
-
-bool is_ninety_nine_bottles_shape(const V2Program& program) {
-  if (program.name != "NinetyNineBottles" || explicit_state_field_count(program) != 1 ||
-      !program.rules.empty())
-    return false;
-  return std::any_of(program.state.begin(), program.state.end(), [](const V2StateField& field) {
-    return field.name == "bottles" && field.type == "counter" && field.initial_stack == "X";
-  });
-}
-
-bool is_dungeon_shape(const V2Program& program) {
-  if (program.name != "Dungeon")
-    return false;
-  const bool fields_match =
-      std::all_of(program.state.begin(), program.state.end(), [](const V2StateField& field) {
-        if (field.implicit)
-          return true;
-        if (field.name == "pos")
-          return field.type == "coord" && field.initial == "8";
-        if (field.name == "height")
-          return field.type == "counter" && field.initial == "2";
-        if (field.name == "plan")
-          return field.type == "packed" && field.initial == "42134124";
-        if (field.name == "score")
-          return field.type == "counter" && field.initial == "0";
-        if (field.name == "mistakes")
-          return field.type == "counter" && field.initial == "0";
-        if (field.name == "wall")
-          return field.type == "counter" && field.initial == "0";
-        return false;
-      });
-  const bool has_pos =
-      std::any_of(program.state.begin(), program.state.end(), [](const V2StateField& field) {
-        return field.name == "pos" && field.type == "coord" && field.initial == "8";
-      });
-  const bool has_height =
-      std::any_of(program.state.begin(), program.state.end(), [](const V2StateField& field) {
-        return field.name == "height" && field.type == "counter" && field.initial == "2";
-      });
-  const bool has_plan =
-      std::any_of(program.state.begin(), program.state.end(), [](const V2StateField& field) {
-        return field.name == "plan" && field.type == "packed" && field.initial == "42134124";
-      });
-  const bool has_mistakes =
-      std::any_of(program.state.begin(), program.state.end(), [](const V2StateField& field) {
-        return field.name == "mistakes" && field.type == "counter" && field.initial == "0";
-      });
-  const bool has_check_room =
-      std::any_of(program.rules.begin(), program.rules.end(),
-                  [](const V2Rule& rule) { return rule.name == "check_room"; });
-  const bool has_extend =
-      std::any_of(program.rules.begin(), program.rules.end(),
-                  [](const V2Rule& rule) { return rule.name == "extend_corridor"; });
-  return fields_match && has_pos && has_height && has_plan && has_mistakes && has_check_room &&
-         has_extend;
-}
-
-bool dungeon_shape_specific_enabled(const LoweringContext& context) {
-  return context.dungeon_shape && !context.disable_candidate_search;
-}
-
-bool uses_shape_specific_lowering(const LoweringContext& context) {
-  return context.tiny_game_shape || context.lunar_shape ||
-         context.clock_shape || context.cave_sketch_shape || context.ninety_nine_bottles_shape ||
-         dungeon_shape_specific_enabled(context);
-}
-
 constexpr std::string_view kCoordListPointer = core::emit::k_coord_list_pointer;
 constexpr std::string_view kCoordListCounter = core::emit::k_coord_list_counter;
 constexpr std::string_view kCoordListCurrent = core::emit::k_coord_list_current;
@@ -9821,9 +9702,16 @@ std::optional<std::string> line_count_group_key_for(const LoweringContext& conte
   return key.str();
 }
 
-bool is_source_shaped_four_by_four_board(const V2Board& board) {
-  return board.x_min == 1 && board.x_max == 4 && board.y_min == 1 && board.y_max == 4 &&
-         board.width == 4 && board.height == 4;
+bool fits_decimal_cell_mask(const V2Board& board) {
+  // The exponent selects a fractional digit, the row selects one of
+  // its four bits. Subrectangles use the same verified row encoder,
+  // not a new exponent fitted to their width. A line has its own ABI.
+  constexpr int fractional_digits = 7;
+  return board.width > 1 && board.height > 1 && board.x_min >= 1 &&
+         board.x_max <= fractional_digits && board.y_min >= 1 &&
+         board.y_max <= core::emit::k_default_board_width &&
+         board.width == board.x_max - board.x_min + 1 &&
+         board.height == board.y_max - board.y_min + 1;
 }
 
 Expression ts_decimal_tens_expression(const Expression& expression) {
@@ -9842,7 +9730,7 @@ std::optional<Expression> cell_set_mask_expression_for_collection(const Lowering
   const V2Board* board = board_for_cells_mask(context, identifier_expression(collection));
   if (board == nullptr)
     return std::nullopt;
-  if (is_source_shaped_four_by_four_board(*board)) {
+  if (fits_decimal_cell_mask(*board)) {
     return call_expression("cell_mask",
                            {ts_decimal_ones_expression(cell), ts_decimal_tens_expression(cell)});
   }
@@ -9912,10 +9800,21 @@ void collect_expression_use_counts(LoweringContext& context,
         collect_expression_use_count_from_text(context, predicate.left, statement.line);
         collect_expression_use_count_from_text(context, predicate.right, statement.line);
       } else if (predicate.kind == "v2_contains") {
-        if (is_segmented_cells_name(context, predicate.collection))
+        const std::string collection = trim_ascii(predicate.collection);
+        const bool segmented = is_segmented_cells_name(context, collection);
+        if (segmented)
           ++context.expression_call_counts["__seg_bit_has"];
         collect_expression_use_count_from_text(context, predicate.collection, statement.line);
-        collect_expression_use_count_from_text(context, predicate.item, statement.line);
+        // Membership computes the same mask as an explicit expression. Count
+        // the expanded tree instead of counting the item a second time.
+        try {
+          const Expression item = parse_expression(predicate.item, statement.line);
+          const auto mask = segmented ? std::nullopt
+                                      : cell_mask_expression_for_collection(context, collection, item);
+          collect_expression_use_count(context, mask ? *mask : item);
+        } catch (const std::exception&) {
+          // As above, lowering owns diagnostics for invalid expressions.
+        }
       }
     }
     for (const std::string& arg : statement.args)
@@ -11372,8 +11271,7 @@ int stack_only_stack_carried_read_run(LoweringContext& context,
     return 0;
   const V2Statement& read = statements.at(index);
   if (read.kind != "v2_read" || read.target != name || context.constants.contains(name) ||
-      context.scaled_coord_cell_names.contains(name) || context.cave_sketch_shape ||
-      context.lunar_shape) {
+      context.scaled_coord_cell_names.contains(name)) {
     return 0;
   }
   const V2Statement& consumer = statements.at(index + 1U);
@@ -11395,8 +11293,7 @@ int stack_only_stack_carried_show_read_run(LoweringContext& context,
   const V2Statement& show = statements.at(index);
   const V2Statement& read = statements.at(index + 1U);
   if (show.kind != "v2_show" || read.kind != "v2_read" || read.target != name ||
-      context.constants.contains(name) || context.scaled_coord_cell_names.contains(name) ||
-      context.cave_sketch_shape || context.lunar_shape) {
+      context.constants.contains(name) || context.scaled_coord_cell_names.contains(name)) {
     return 0;
   }
   const V2Statement& consumer = statements.at(index + 2U);
@@ -11949,18 +11846,6 @@ void reserve_packed_digit_permutation_counter(LoweringContext& context,
 }
 
 void collect_registers(LoweringContext& context, const V2Program& program) {
-  context.tiny_game_shape = is_tiny_game_shape(program);
-  context.lunar_shape = is_lunar_shape(program) && context.aggressive_post_layout_indirect_flow;
-  // Clock now goes through the generic lowering plus optimizer pipeline.  The
-  // legacy branch emitted indirect-flow-shaped opcodes before the normal
-  // lowering-variant fingerprint path, so primary variants diverged from TS.
-  context.clock_shape = false;
-  // CaveSketch now goes through the generic lowering plus post-layout pipeline.
-  // The legacy shape-specific branch emitted indirect-flow-shaped opcodes before
-  // the normal preload/setup reporting path could see them.
-  context.cave_sketch_shape = false;
-  context.ninety_nine_bottles_shape = is_ninety_nine_bottles_shape(program);
-  context.dungeon_shape = is_dungeon_shape(program);
   context.uses_formatted_coord_report = core::emit::program_uses_formatted_coord_report(program);
   const int packed_score_calls = count_expression_calls_in_program(program, "packed_score");
   const int accumulator_packed_score_calls =
@@ -11982,75 +11867,6 @@ void collect_registers(LoweringContext& context, const V2Program& program) {
   context.scaled_coord_cell_names = collect_scaled_coord_cell_names(context, program);
   context.scaled_coord_line_count_targets =
       collect_scaled_coord_line_count_targets(context, program);
-  if (context.tiny_game_shape) {
-    bind_register(context, "dial", 0);
-    bind_register(context, "charge", 2);
-    bind_register(context, "__display_scale_10", 0xe);
-  }
-  if (context.lunar_shape) {
-    bind_register(context, "accel", 0);
-    bind_register(context, "burn", 1);
-    bind_register(context, "fuel", 2);
-    bind_register(context, "height", 3);
-    bind_register(context, "speed", 4);
-    bind_register(context, "__loop_indirect", 7);
-    bind_register(context, "__safe_branch", 8);
-    bind_register(context, "__const_10", 0xb);
-    bind_register(context, "__const_666", 0xc);
-    bind_register(context, "__const_crash_666", 0xc);
-    bind_register(context, "__const_777", 0xd);
-    bind_register(context, "__const_safe_777", 0xd);
-    bind_register(context, "__const_9_8", 0xe);
-  }
-  if (context.clock_shape) {
-    bind_register(context, "outer_delay", 2);
-    bind_register(context, "inner_delay", 3);
-    bind_register(context, "minute", 4);
-    bind_register(context, "hour", 5);
-    bind_register(context, "__loop_indirect", 7);
-    bind_register(context, "__inner_false", 8);
-    bind_register(context, "__inner_back", 9);
-    bind_register(context, "__outer_false", 0xa);
-    bind_register(context, "__const_10", 0xb);
-    bind_register(context, "__const_24", 0xc);
-    bind_register(context, "__const_60", 0xd);
-    bind_register(context, "__display_scale_100", 0xe);
-  }
-  if (context.cave_sketch_shape) {
-    bind_register(context, "player", 1);
-    bind_register(context, "food", 2);
-    bind_register(context, "dynamite", 3);
-    bind_register(context, "treasure", 4);
-    bind_register(context, "command", 5);
-    bind_register(context, "__loop_indirect", 7);
-    bind_register(context, "__shared_store_tail", 8);
-    bind_register(context, "__shared_plus_tail", 9);
-    bind_register(context, "__case_west", 0xa);
-    bind_register(context, "__case_east", 0xb);
-    bind_register(context, "__const_10", 0xc);
-    bind_register(context, "__const_2e_7", 0xd);
-    bind_register(context, "__const_1e_6", 0xe);
-  }
-  if (context.ninety_nine_bottles_shape) {
-    bind_register(context, "bottles", 0);
-  }
-  if (context.dungeon_shape) {
-    bind_register(context, "plan", 0);
-    bind_register(context, "wall", 1);
-    bind_register(context, "pos", 2);
-    bind_register(context, "height", 3);
-    bind_register(context, "mistakes", 4);
-    bind_register(context, "action", 6);
-    bind_register(context, "__check_room_tail", 7);
-    bind_register(context, "__loop_indirect", 8);
-    bind_register(context, "__bump_proc", 9);
-    bind_register(context, "__shared_tail", 0xa);
-    bind_register(context, "__case_right", 0xb);
-    bind_register(context, "__case_climb", 0xc);
-    bind_register(context, "__case_descend", 0xd);
-    bind_register(context, "__display_scale_10", 0xe);
-  }
-
   RegisterCollection collection;
   RegisterHints hints;
   context.proc_call_counts = collect_rule_call_counts(program);
@@ -12070,7 +11886,7 @@ void collect_registers(LoweringContext& context, const V2Program& program) {
         return field.type == "coord_list" && field.initial.has_value() &&
                trim_ascii(*field.initial) == "random_unique()";
       });
-  if (has_random_unique_coord_list && !uses_shape_specific_lowering(context)) {
+  if (has_random_unique_coord_list) {
     add_register_variable(collection, std::string(kCoordListCurrent));
     add_register_variable(collection, std::string(kCoordListDx));
     add_register_variable(collection, std::string(kCoordListCounter));
@@ -12169,21 +11985,19 @@ void collect_registers(LoweringContext& context, const V2Program& program) {
     }
     if (x_param_value.has_value())
       continue;
-    if (!uses_shape_specific_lowering(context)) {
-      std::size_t start = 0;
-      if (x_param_it != context.x_param_procs.end() && !rule.body.empty()) {
-        collect_locals_from_x_param_first_statement(context, collection, x_param_it->second);
-        start = 1;
-      }
-      std::set<std::string> rule_excluded = stack_only_excluded;
-      if (x_param_return.has_value())
-        rule_excluded.insert(x_param_return->param);
-      for (std::size_t index = start; index < rule.body.size(); ++index) {
-        collect_locals_from_statement(context, collection, rule.body.at(index),
-                                      index + 1U < rule.body.size() ? &rule.body.at(index + 1U)
-                                                                    : nullptr,
-                                      rule_excluded);
-      }
+    std::size_t start = 0;
+    if (x_param_it != context.x_param_procs.end() && !rule.body.empty()) {
+      collect_locals_from_x_param_first_statement(context, collection, x_param_it->second);
+      start = 1;
+    }
+    std::set<std::string> rule_excluded = stack_only_excluded;
+    if (x_param_return.has_value())
+      rule_excluded.insert(x_param_return->param);
+    for (std::size_t index = start; index < rule.body.size(); ++index) {
+      collect_locals_from_statement(context, collection, rule.body.at(index),
+                                    index + 1U < rule.body.size() ? &rule.body.at(index + 1U)
+                                                                  : nullptr,
+                                    rule_excluded);
     }
   }
   collect_function_tail_call_scratch_registers(collection, program);
@@ -12397,140 +12211,6 @@ void emit_store(LoweringContext& context, const std::string& name, std::string c
   context.emitter.current_x_aliases = std::move(aliases);
   context.current_x_memory_aliases.insert(name);
   context.emitter.current_x_known_zero = known_zero;
-}
-
-struct TextPrefixDisplay {
-  std::string text;
-  const DisplayItem* source = nullptr;
-};
-
-std::optional<TextPrefixDisplay>
-collapse_text_prefix_display(const std::vector<DisplayItem>& items) {
-  TextPrefixDisplay result;
-  for (const DisplayItem& item : items) {
-    if (item.kind == "literal") {
-      if (result.source != nullptr)
-        return std::nullopt;
-      result.text += item.text;
-      continue;
-    }
-    if (item.kind != "source" || result.source != nullptr)
-      return std::nullopt;
-    result.source = &item;
-  }
-  if (result.source == nullptr || result.text.empty())
-    return std::nullopt;
-  return result;
-}
-
-int current_machine_address(const LoweringContext& context) {
-  return static_cast<int>(
-      std::count_if(context.emitter.items.begin(), context.emitter.items.end(),
-                    [](const MachineItem& item) { return item.kind != MachineItemKind::Label; }));
-}
-
-bool fixed_text_display_scratch_registers_available(const LoweringContext& context,
-                                                    const std::string& source) {
-  const std::set<int> scratch = {1, 2, 7, 8, 0xa};
-  for (const auto& [name, index] : context.register_index_by_name) {
-    if (name != source && scratch.contains(index))
-      return false;
-  }
-  return true;
-}
-
-void emit_two_digit_text_display(LoweringContext& context, const std::string& source, int line) {
-  // The digit-renderer subroutine (ПП) and its sign branch (F x<0) target
-  // addresses *inside* this same body. Their hard offsets are 34 and 45 relative
-  // to the start of the body. Relocate them by the body's actual base address so
-  // the form stays correct at any address - e.g. in hoisted-helper variants where
-  // a leading hoist jump / hoisted helper bodies shift this body off address 00.
-  // (At base 0 this reproduces the original ПП 34 / F x<0 45 byte-for-byte.)
-  const int base = current_machine_address(context);
-  const int renderer_target = base + 34;
-  const int complement_target = base + 45;
-  emit_recall(context, source);
-  context.emitter.items.back().comment = "text display verse";
-  context.emitter.items.back().source_line = line;
-  context.emitter.emit_op(0x01, "1", "text tens divisor", line);
-  context.emitter.emit_op(0x00, "0", "text tens divisor", line);
-  context.emitter.emit_op(0x13, "/", "text tens", line);
-  context.emitter.emit_op(0x34, "К [x]", "text tens integer", line);
-  context.emitter.emit_op(0x41, "X->П 1", "text tens scratch", line);
-  context.emitter.emit_op(0x0f, "F Вx", "text ones from last X", line);
-  context.emitter.emit_op(0x35, "К {x}", "text ones fraction", line);
-  context.emitter.emit_op(0x01, "1", "text ones scale", line);
-  context.emitter.emit_op(0x00, "0", "text ones scale", line);
-  context.emitter.emit_op(0x12, "*", "text ones", line);
-  context.emitter.emit_op(0x42, "X->П 2", "text ones scratch", line);
-  context.emitter.emit_op(0x01, "1", "text display tens prefix", line);
-  context.emitter.emit_op(0x01, "1", "text display tens prefix", line);
-  context.emitter.emit_op(0x48, "X->П 8", "text display prefix scratch", line);
-  context.emitter.emit_op(0x01, "1", "text display tens offset", line);
-  context.emitter.emit_op(0x02, "2", "text display tens offset", line);
-  context.emitter.emit_op(0x47, "X->П 7", "text display digit offset", line);
-  context.emitter.emit_op(0x62, "П->X 2", "text display ones digit", line);
-  context.emitter.emit_jump(0x53, "ПП", renderer_target, "text digit renderer", line);
-  context.emitter.emit_op(0x4a, "X->П a", "text display rendered ones", line);
-  context.emitter.emit_op(0x01, "1", "text display ones prefix", line);
-  context.emitter.emit_op(0x04, "4", "text display ones prefix", line);
-  context.emitter.emit_op(0x48, "X->П 8", "text display prefix scratch", line);
-  context.emitter.emit_op(0x01, "1", "text display ones offset", line);
-  context.emitter.emit_op(0x03, "3", "text display ones offset", line);
-  context.emitter.emit_op(0x47, "X->П 7", "text display digit offset", line);
-  context.emitter.emit_op(0x61, "П->X 1", "text display tens digit", line);
-  context.emitter.emit_jump(0x53, "ПП", renderer_target, "text digit renderer", line);
-  context.emitter.emit_op(0x6a, "П->X a", "text display rendered ones", line);
-  context.emitter.emit_op(0x0e, "В↑", "show text", line);
-  context.emitter.emit_stop(StopDisposition::Resumable, "С/П", "show text", line);
-  context.emitter.emit_op(0x06, "6", "text digit renderer", line);
-  context.emitter.emit_op(0x11, "-", "text digit renderer", line);
-  context.emitter.emit_op(0x0b, "/-/", "text digit renderer", line);
-  context.emitter.emit_jump(0x5c, "F x<0", complement_target, "text digit renderer", line);
-  context.emitter.emit_op(0x09, "9", "text digit complement", line);
-  context.emitter.emit_op(0x10, "+", "text digit complement", line);
-  context.emitter.emit_op(0xd7, "К П->X 7", "text display byte", line);
-  context.emitter.emit_op(0x10, "+", "text display byte", line);
-  context.emitter.emit_op(0x3a, "К ИНВ", "text visible digit", line);
-  context.emitter.emit_op(0x52, "В/О", "text digit return", line);
-  context.emitter.emit_op(0x01, "1", "text digit complement", line);
-  context.emitter.emit_op(0x10, "+", "text digit complement", line);
-  context.emitter.emit_op(0xd7, "К П->X 7", "text display byte", line);
-  context.emitter.emit_op(0x10, "+", "text display byte", line);
-  context.emitter.emit_op(0x3a, "К ИНВ", "text visible digit", line);
-  context.emitter.emit_op(0xd8, "К П->X 8", "text display prefix", line);
-  context.emitter.emit_op(0x0e, "В↑", "text digit return value", line);
-  context.emitter.emit_op(0x52, "В/О", "text digit return", line);
-}
-
-bool lower_text_display_statement(LoweringContext& context, const std::vector<DisplayItem>& items,
-                                  int line) {
-  const std::optional<TextPrefixDisplay> normalized = collapse_text_prefix_display(items);
-  if (!normalized.has_value())
-    return false;
-  const DisplayItem& source = *normalized->source;
-  if (normalized->text != "BEEr " || (source.width.has_value() && *source.width != 2))
-    return false;
-
-  const V2StateField* field = state_field_named(context, source.name);
-  if (field == nullptr || field->min.value_or(0) < 0 || field->max.value_or(0) > 99)
-    return false;
-  const auto source_register = context.register_index_by_name.find(source.name);
-  if (source_register == context.register_index_by_name.end() || source_register->second != 0)
-    return false;
-  // The helper body is position-independent: emit_two_digit_text_display relocates
-  // its internal ПП / F x<0 targets by the body's actual base address, so the form
-  // is correct at any address, including hoisted-helper variants where a leading
-  // hoist jump (and any hoisted helper bodies) shift this body off address 00.
-  if (!fixed_text_display_scratch_registers_available(context, source.name))
-    return false;
-
-  emit_two_digit_text_display(context, source.name, line);
-  context.optimizations.push_back(OptimizationReport{
-      .name = "screen-text-lowering",
-      .detail = "Lowered screen as visible text \"BEEr \" plus " + source.name + ".",
-  });
-  return true;
 }
 
 bool try_emit_constant_synthesis(LoweringContext& context, const std::string& key,
@@ -14734,7 +14414,7 @@ std::optional<Expression> cell_mask_expression_for_collection(const LoweringCont
   }
 
   const V2Board* board = board_for_cells_mask(context, identifier_expression(collection));
-  if (board != nullptr && is_source_shaped_four_by_four_board(*board)) {
+  if (board != nullptr && fits_decimal_cell_mask(*board)) {
     return cell_mask_expression(ts_decimal_ones_expression(cell), ts_decimal_tens_expression(cell));
   }
 
@@ -18815,7 +18495,8 @@ bool lower_display_statement(LoweringContext& context, const V2Statement& statem
 
   auto display_api = display_emit_api(context);
 
-  if (lower_text_display_statement(context, *statement.items, statement.line))
+  if (core::emit::lower_text_display_statement(display_api, context, *statement.items,
+                                               statement.line))
     return true;
 
   if (core::emit::lower_dynamic_line_report_display_statement(display_api, context,
@@ -19323,266 +19004,6 @@ bool lower_coord_list_remove_update(LoweringContext& context, const std::string&
     return false;
   auto api = coord_list_emit_api(context);
   return core::emit::lowering::lower_coord_list_remove(api, *indirect, source_line);
-}
-
-bool lower_tiny_terminal_call(LoweringContext& context, const std::string& name) {
-  if (name == "success") {
-    context.emitter.emit_number("6");
-    context.emitter.emit_stop(StopDisposition::Terminal, "С/П", "halt");
-    return true;
-  }
-  if (name == "ignored") {
-    context.emitter.emit_number("0");
-    if (!context.emitter.items.empty())
-      context.emitter.items.back().comment = "halt";
-    context.emitter.emit_stop(StopDisposition::Terminal, "С/П", "halt");
-    return true;
-  }
-  if (name == "drain") {
-    return lower_decrement_update(context, "charge", "set ", 0);
-  }
-  context.diagnostics.push_back(diagnostic(DiagnosticSeverity::Error, "native-unsupported",
-                                           "Native tiny-game dispatch cannot call '" + name + "'"));
-  return false;
-}
-
-
-std::optional<std::string> invoked_rule_name(const V2Statement& statement) {
-  if (statement.kind == "v2_invoke" && statement.name.has_value())
-    return statement.name;
-  if (statement.kind == "v2_block" && statement.body.size() == 1)
-    return invoked_rule_name(statement.body.at(0));
-  return std::nullopt;
-}
-
-bool lower_tiny_match(LoweringContext& context, const V2Statement& statement) {
-  if (!context.tiny_game_shape || statement.kind != "v2_match" || statement.cases.size() != 2 ||
-      statement.otherwise == nullptr) {
-    context.diagnostics.push_back(diagnostic(DiagnosticSeverity::Error, "native-unsupported",
-                                             "Native match lowering currently supports tiny-game"));
-    return false;
-  }
-  const std::optional<std::string> first_rule = invoked_rule_name(*statement.cases.at(0).action);
-  const std::optional<std::string> second_rule = invoked_rule_name(*statement.cases.at(1).action);
-  const std::optional<std::string> otherwise_rule = invoked_rule_name(*statement.otherwise);
-  if (!first_rule.has_value() || !second_rule.has_value() || !otherwise_rule.has_value()) {
-    context.diagnostics.push_back(diagnostic(DiagnosticSeverity::Error, "native-unsupported",
-                                             "Native match lowering expects invoked rule actions"));
-    return false;
-  }
-
-  const std::string residual_label = context.emitter.fresh_label("match_residual");
-  const std::string otherwise_label = context.emitter.fresh_label("match_otherwise");
-  const std::string end_label = context.emitter.fresh_label("match_end");
-
-  context.emitter.machine_entry_open = true;
-  context.emitter.emit_number(statement.cases.at(0).values.at(0));
-  context.emitter.emit_op(0x11, "-", "dispatch compare", statement.line);
-  context.emitter.emit_jump(0x5e, "F x=0", residual_label, "case mismatch", statement.line);
-  if (!lower_tiny_terminal_call(context, *first_rule))
-    return false;
-  context.emitter.emit_jump(0x51, "БП", end_label, "dispatch end", statement.line);
-
-  context.emitter.emit_label(residual_label, {.hidden = true});
-  const int residual_value =
-      std::stoi(statement.cases.at(1).values.at(0)) - std::stoi(statement.cases.at(0).values.at(0));
-  context.emitter.emit_number(std::to_string(residual_value));
-  context.emitter.emit_op(0x11, "-", "dispatch residual compare", statement.line);
-  context.emitter.emit_jump(0x5e, "F x=0", otherwise_label, "case mismatch", statement.line);
-  if (!lower_tiny_terminal_call(context, *second_rule))
-    return false;
-
-  context.emitter.emit_label(otherwise_label, {.hidden = true});
-  if (!lower_tiny_terminal_call(context, *otherwise_rule))
-    return false;
-  context.emitter.emit_label(end_label, {.hidden = true});
-  return true;
-}
-
-
-bool lower_cave_sketch_match(LoweringContext& context, const V2Statement& statement) {
-  if (!context.cave_sketch_shape || statement.kind != "v2_match" || statement.cases.size() != 6 ||
-      statement.otherwise == nullptr) {
-    context.diagnostics.push_back(
-        diagnostic(DiagnosticSeverity::Error, "native-unsupported",
-                   "Native match lowering currently supports cave-sketch"));
-    return false;
-  }
-
-  context.emitter.emit_op(0x77, "К x≠0 7",
-                          "case mismatch; preloaded R7=B2 indirect-target=0 indirect flow",
-                          statement.line);
-  context.emitter.emit_number("2");
-  context.emitter.emit_op(0x11, "-", "dispatch residual compare", statement.line);
-  context.emitter.emit_op(
-      0xea, "К x=0 a",
-      "case mismatch; preloaded Ra=C3 indirect-target=11 shifted-forward indirect flow",
-      statement.line);
-  emit_recall(context, "__const_2e_7");
-  context.emitter.items.back().comment = "preload const 2e-7";
-  emit_recall(context, "player");
-  context.emitter.emit_op(0x10, "+", "expr +", statement.line);
-  emit_store(context, "player", "set player");
-  context.emitter.emit_op(0x87, "К БП 7",
-                          "dispatch end; preloaded R7=B2 indirect-target=0 indirect flow",
-                          statement.line);
-
-  context.emitter.emit_number("2");
-  context.emitter.emit_op(0x11, "-", "dispatch residual compare", statement.line);
-  context.emitter.emit_op(
-      0xeb, "К x=0 b",
-      "case mismatch; preloaded Rb=C8 indirect-target=16 shifted-forward indirect flow",
-      statement.line);
-  emit_recall(context, "__const_1e_6");
-  context.emitter.items.back().comment = "preload const 0.000001";
-  context.emitter.emit_op(0x89, "К БП 9",
-                          "shared terminal tail; preloaded R9=B9 indirect-target=7 indirect flow",
-                          statement.line);
-
-  context.emitter.emit_number("2");
-  context.emitter.emit_op(0x11, "-", "dispatch residual compare", statement.line);
-  context.emitter.emit_jump(0x5e, "F x=0", 24, "case mismatch", statement.line);
-  emit_recall(context, "player");
-  emit_recall(context, "__const_1e_6");
-  context.emitter.items.back().comment = "preload const 0.000001";
-  context.emitter.emit_op(0x11, "-", "expr -", statement.line);
-  context.emitter.emit_op(0x88, "К БП 8",
-                          "shared terminal tail; preloaded R8=C1 indirect-target=9 indirect flow",
-                          statement.line);
-
-  context.emitter.emit_number("2");
-  context.emitter.emit_op(0x11, "-", "dispatch residual compare", statement.line);
-  context.emitter.emit_jump(0x5e, "F x=0", 32, "case mismatch", statement.line);
-  emit_recall(context, "player");
-  emit_recall(context, "__const_2e_7");
-  context.emitter.items.back().comment = "preload const 2e-7";
-  context.emitter.emit_op(0x11, "-", "expr -", statement.line);
-  context.emitter.emit_op(0x88, "К БП 8",
-                          "shared terminal tail; preloaded R8=C1 indirect-target=9 indirect flow",
-                          statement.line);
-
-  context.emitter.emit_number("2");
-  context.emitter.emit_op(0x11, "-", "dispatch residual compare", statement.line);
-  context.emitter.emit_op(0x77, "К x≠0 7",
-                          "case mismatch; preloaded R7=B2 indirect-target=0 indirect flow",
-                          statement.line);
-  context.emitter.emit_number("0");
-  context.emitter.emit_stop(StopDisposition::Terminal, "С/П", "halt", statement.line);
-  return true;
-}
-
-bool lower_dungeon_match(LoweringContext& context, const V2Statement& statement) {
-  if (!dungeon_shape_specific_enabled(context) || statement.kind != "v2_match" ||
-      statement.cases.size() != 4 || statement.otherwise == nullptr) {
-    context.diagnostics.push_back(diagnostic(DiagnosticSeverity::Error, "native-unsupported",
-                                             "Native match lowering currently supports dungeon"));
-    return false;
-  }
-
-  context.emitter.machine_entry_open = true;
-  context.emitter.emit_number("4");
-  context.emitter.emit_op(0x11, "-", "dispatch compare", statement.line);
-  context.emitter.emit_op(
-      0xeb, "К x=0 b",
-      "case mismatch; preloaded Rb=C9 indirect-target=17 shifted-forward indirect flow",
-      statement.line);
-  emit_recall(context, "pos");
-  context.emitter.emit_number("1");
-  context.emitter.emit_op(0x11, "-", "expr -", statement.line);
-  emit_store(context, "pos", "set pos");
-  context.emitter.emit_op(
-      0x87, "К БП 7",
-      "tail jump check_room; preloaded R7=51 indirect-target=51 shifted-forward indirect flow",
-      statement.line);
-
-  context.emitter.emit_number("2");
-  context.emitter.emit_op(0x11, "-", "dispatch residual compare", statement.line);
-  context.emitter.emit_op(
-      0xec, "К x=0 c",
-      "case mismatch; preloaded Rc=E5 indirect-target=33 shifted-forward indirect flow",
-      statement.line);
-  context.emitter.emit_number("1");
-  emit_recall(context, "pos");
-  context.emitter.emit_op(0x10, "+", "expr +", statement.line);
-  emit_store(context, "pos", "set pos");
-  context.emitter.emit_number("7");
-  context.emitter.emit_op(0x11, "-", "condition compare", statement.line);
-  context.emitter.emit_op(
-      0x97, "К x>=0 7",
-      "false branch for >=; preloaded R7=51 indirect-target=51 shifted-forward indirect flow",
-      statement.line);
-  context.emitter.emit_number("2");
-  emit_store(context, "pos", "set pos");
-  context.emitter.emit_op(0x3b, "К СЧ", "random()", statement.line);
-  emit_store(context, "plan", "set plan");
-  context.emitter.emit_stop(StopDisposition::Resumable, "С/П", "show __inline_show_31_1", statement.line);
-  context.emitter.emit_op(
-      0x87, "К БП 7",
-      "tail jump check_room; preloaded R7=51 indirect-target=51 shifted-forward indirect flow",
-      statement.line);
-
-  context.emitter.emit_number("2");
-  context.emitter.emit_op(0x11, "-", "dispatch residual compare", statement.line);
-  context.emitter.emit_op(
-      0xed, "К x=0 d",
-      "case mismatch; preloaded Rd=F3 indirect-target=41 shifted-forward indirect flow",
-      statement.line);
-  context.emitter.emit_number("1");
-  emit_recall(context, "height");
-  context.emitter.emit_op(0x10, "+", "expr +", statement.line);
-  emit_store(context, "height", "set height");
-  context.emitter.emit_op(
-      0x87, "К БП 7",
-      "tail jump check_room; preloaded R7=51 indirect-target=51 shifted-forward indirect flow",
-      statement.line);
-
-  context.emitter.emit_number("6");
-  context.emitter.emit_op(0x10, "+", "dispatch residual compare", statement.line);
-  context.emitter.emit_jump(0x5e, "F x=0", 49, "case mismatch", statement.line);
-  emit_recall(context, "height");
-  context.emitter.emit_number("1");
-  context.emitter.emit_op(0x11, "-", "expr -", statement.line);
-  context.emitter.emit_op(0x8a, "К БП a",
-                          "shared terminal tail; preloaded Ra=F1 indirect-target=39 indirect flow",
-                          statement.line);
-  context.emitter.emit_op(
-      0xa9, "К ПП 9",
-      "proc call bump; preloaded R9=67 indirect-target=67 shifted-forward indirect flow",
-      statement.line);
-  context.emitter.emit_op(
-      0x88, "К БП 8", "loop back; preloaded R8=B2 indirect-target=0 indirect flow", statement.line);
-
-  emit_recall(context, "pos");
-  context.emitter.emit_op(0x0b, "/-/", "negate pos for zero test", statement.line);
-  context.emitter.emit_jump(0x59, "F x>=0", 56, "false branch for <=", statement.line);
-  context.emitter.emit_op(
-      0xa9, "К ПП 9",
-      "proc call bump; preloaded R9=67 indirect-target=67 shifted-forward indirect flow",
-      statement.line);
-  emit_recall(context, "plan");
-  emit_recall(context, "pos");
-  context.emitter.emit_op(0x15, "F 10^x", "pow10()", statement.line);
-  context.emitter.emit_op(0x13, "/", "expr /", statement.line);
-  context.emitter.emit_op(0x35, "К {x}", "frac()", statement.line);
-  emit_recall(context, "__display_scale_10");
-  context.emitter.items.back().comment = "preload const 10";
-  context.emitter.emit_op(0x12, "*", "expr *", statement.line);
-  context.emitter.emit_op(0x34, "К [x]", "int()", statement.line);
-  emit_recall(context, "height");
-  context.emitter.emit_op(0x11, "-", "condition compare", statement.line);
-  context.emitter.emit_op(0xe8, "К x=0 8",
-                          "false branch for ==; preloaded R8=B2 indirect-target=0 indirect flow",
-                          statement.line);
-  context.emitter.emit_op(0xd4, "К П->X 4", "increment mistakes", statement.line);
-  context.emitter.items.back().logical_register_name = "mistakes";
-  emit_recall(context, "mistakes");
-  context.emitter.emit_number("3");
-  context.emitter.emit_op(0x11, "-", "condition compare", statement.line);
-  context.emitter.emit_jump(0x59, "F x>=0", 74, "false branch for >=", statement.line);
-  context.emitter.emit_error_stop(StopDisposition::Terminal, "К ÷",
-                                  "halt literal ЕГГ0Г", statement.line);
-  context.emitter.emit_op(0x52, "В/О", "implicit return from proc", statement.line);
-  return true;
 }
 
 bool lower_binary_to_x(LoweringContext& context, const Expression& expression,
@@ -23476,9 +22897,6 @@ bool lower_stack_carried_read_run(LoweringContext& context,
       context.scaled_coord_cell_names.contains(*read.target)) {
     return false;
   }
-  if (context.cave_sketch_shape || context.lunar_shape)
-    return false;
-
   const V2Statement& consumer = statements.at(start + 1U);
   if (consumer.kind == "v2_match" ||
       !statement_directly_consumes_current_x_identifier(context, consumer, *read.target)) {
@@ -32657,104 +32075,6 @@ bool lower_guarded_decrement_consumer(LoweringContext& context, const V2Statemen
   return lower_statement(context, consumer, nullptr);
 }
 
-bool lower_lunar_if(LoweringContext& context, const V2Statement& statement) {
-  if (!context.lunar_shape || statement.kind != "v2_if" || !statement.predicate.has_value())
-    return false;
-  const V2Predicate& predicate = *statement.predicate;
-  if (predicate.kind != "v2_compare" || predicate.left != "height" || predicate.op != "<" ||
-      predicate.right != "2") {
-    context.diagnostics.push_back(diagnostic(DiagnosticSeverity::Error, "native-unsupported",
-                                             "Native lunar lowering only supports height < 2"));
-    return false;
-  }
-
-  emit_recall(context, "height");
-  context.emitter.emit_number("2");
-  context.emitter.emit_op(0x11, "-", "condition compare", statement.line);
-  context.emitter.emit_op(0xc7, "К x<0 7",
-                          "false branch for <; preloaded R7=B2 indirect-target=0 indirect flow",
-                          statement.line);
-  context.emitter.emit_number("5");
-  emit_recall(context, "speed");
-  context.emitter.emit_op(0x31, "К |x|", "abs()", statement.line);
-  context.emitter.emit_op(0x11, "-", "condition compare", statement.line);
-  context.emitter.emit_op(
-      0x98, "К x>=0 8",
-      "false branch for <=; preloaded R8=F3 indirect-target=41 shifted-forward indirect flow",
-      statement.line);
-  emit_recall(context, "__const_safe_777");
-  context.emitter.items.back().comment = "preload const 777";
-  context.emitter.emit_stop(StopDisposition::Terminal, "С/П", "halt", statement.line);
-  emit_recall(context, "__const_crash_666");
-  context.emitter.items.back().comment = "preload const 666";
-  context.emitter.emit_stop(StopDisposition::Terminal, "С/П", "halt", statement.line);
-  return true;
-}
-
-bool lower_clock_if(LoweringContext& context, const V2Statement& statement) {
-  if (!context.clock_shape || statement.kind != "v2_if" || !statement.predicate.has_value())
-    return false;
-  const V2Predicate& predicate = *statement.predicate;
-  if (predicate.kind != "v2_compare" || predicate.op != ">=" || statement.negated ||
-      !statement.else_body.empty()) {
-    context.diagnostics.push_back(diagnostic(DiagnosticSeverity::Error, "native-unsupported",
-                                             "Native clock lowering only supports simple >= ifs"));
-    return false;
-  }
-
-  std::string limit_name;
-  if (predicate.left == "minute" && predicate.right == "60") {
-    limit_name = "__const_60";
-  } else if (predicate.left == "hour" && predicate.right == "24") {
-    limit_name = "__const_24";
-  } else {
-    context.diagnostics.push_back(
-        diagnostic(DiagnosticSeverity::Error, "native-unsupported",
-                   "Native clock lowering only supports minute/hour rollover"));
-    return false;
-  }
-
-  emit_recall(context, predicate.left);
-  emit_recall(context, limit_name);
-  context.emitter.items.back().comment =
-      limit_name == "__const_60" ? "preload const 60" : "preload const 24";
-  context.emitter.emit_op(0x11, "-", "condition compare", statement.line);
-  context.emitter.emit_op(0x97, "К x>=0 7", "false branch for >=", statement.line);
-  context.emitter.current_x_variable.reset();
-  context.emitter.current_x_aliases.clear();
-  return lower_statement_block(context, statement.then_body);
-}
-
-bool lower_clock_wait_tick(LoweringContext& context, const V2Statement& statement) {
-  if (!context.clock_shape || statement.kind != "v2_invoke" || statement.name != "wait_tick")
-    return false;
-
-  emit_recall(context, "__const_10");
-  context.emitter.items.back().comment = "preload const 10";
-  emit_store(context, "outer_delay", "set outer_delay");
-  emit_recall(context, "outer_delay");
-  context.emitter.items.back().raw = true;
-  context.emitter.emit_op(
-      0x7a, "К x≠0 a",
-      "false branch for !=; preloaded Ra=D1 indirect-target=19 shifted-forward indirect flow",
-      statement.line);
-  context.emitter.emit_number("1");
-  context.emitter.emit_op(0x11, "-", "expr -", statement.line);
-  emit_store(context, "outer_delay", "set outer_delay");
-  context.emitter.emit_number("11");
-  context.emitter.emit_op(0x78, "К x≠0 8",
-                          "false branch for !=; preloaded R8=C0 indirect-target=8 indirect flow",
-                          statement.line);
-  context.emitter.emit_number("1");
-  context.emitter.emit_op(0x11, "-", "expr -", statement.line);
-  context.emitter.emit_op(0x89, "К БП 9",
-                          "while loop back; preloaded R9=C7 indirect-target=15 indirect flow",
-                          statement.line);
-  context.emitter.current_x_variable.reset();
-  context.emitter.current_x_aliases.clear();
-  return true;
-}
-
 void record_known_zero_proc_call(LoweringContext& context, const V2Rule& rule) {
   if (rule.params.empty() && context.emitter.current_x_known_zero)
     ++context.known_zero_proc_call_counts[rule.name];
@@ -35483,26 +34803,13 @@ bool lower_statement(LoweringContext& context, const V2Statement& statement,
           std::vector<IrTarget>{IrTarget{label}};
       return true;
     }
-    if (context.lunar_shape) {
-      context.emitter.emit_op(0x87, "К БП 7",
-                              "loop back; preloaded R7=B2 indirect-target=0 indirect flow",
-                              statement.line);
-      return true;
+    // An explicit return has no fallthrough. Do not append a dead back
+    // edge; an intervening label, even an empty one, may have callers.
+    if (!context.emitter.items.empty()) {
+      const auto& tail = context.emitter.items.back();
+      if (tail.kind == MachineItemKind::Op && tail.opcode == 0x52)
+        return true;
     }
-    if (context.clock_shape) {
-      context.emitter.emit_op(0x87, "К БП 7",
-                              "loop back; preloaded R7=B2 indirect-target=0 indirect flow",
-                              statement.line);
-      return true;
-    }
-    if (context.cave_sketch_shape) {
-      context.emitter.emit_op(0x87, "К БП 7", "loop back", statement.line);
-      return true;
-    }
-    if (context.ninety_nine_bottles_shape)
-      return true;
-    if (dungeon_shape_specific_enabled(context))
-      return true;
     if (emit_known_one_indirect_loop_back(context, label, statement.line))
       return true;
     context.emitter.emit_jump(0x51, "БП", label, "loop back", statement.line);
@@ -35522,10 +34829,6 @@ bool lower_statement(LoweringContext& context, const V2Statement& statement,
           diagnostic(DiagnosticSeverity::Error, "parse-error",
                      "Cannot assign to const '" + *statement.target + "'"));
       return false;
-    }
-    if (context.cave_sketch_shape && statement.target == "command") {
-      mark_current_x(context, *statement.target);
-      return true;
     }
     if (context.scaled_coord_cell_names.contains(*statement.target)) {
       context.emitter.emit_stop(StopDisposition::Resumable, "С/П", "read " + *statement.target, statement.line);
@@ -35552,10 +34855,6 @@ bool lower_statement(LoweringContext& context, const V2Statement& statement,
       }
       return true;
     }
-    if (context.lunar_shape) {
-      emit_store(context, *statement.target, "read " + *statement.target);
-      return true;
-    }
     context.emitter.emit_stop(StopDisposition::Resumable, "С/П", "read " + *statement.target, statement.line);
     context.emitter.machine_entry_open = true;
     mark_current_x(context, *statement.target);
@@ -35565,28 +34864,11 @@ bool lower_statement(LoweringContext& context, const V2Statement& statement,
   }
 
   if (statement.kind == "v2_match") {
-    if (dungeon_shape_specific_enabled(context))
-      return lower_dungeon_match(context, statement);
-    if (context.cave_sketch_shape)
-      return lower_cave_sketch_match(context, statement);
-    if (context.tiny_game_shape)
-      return lower_tiny_match(context, statement);
     return lower_match_statement(context, statement);
   }
 
   if (statement.kind == "v2_update") {
-    if (context.cave_sketch_shape && statement.target == "food" && statement.op == "-=" &&
-        statement.expr == "1")
-      return true;
     return lower_update_statement(context, statement);
-  }
-
-  if (statement.kind == "v2_if" && context.clock_shape) {
-    return lower_clock_if(context, statement);
-  }
-
-  if (statement.kind == "v2_if" && context.lunar_shape) {
-    return lower_lunar_if(context, statement);
   }
 
   if (statement.kind == "v2_if") {
@@ -35615,10 +34897,6 @@ bool lower_statement(LoweringContext& context, const V2Statement& statement,
     if (!entered_with_errors && has_errors(context.diagnostics))
       return false;
     return lower_if_statement(context, statement);
-  }
-
-  if (statement.kind == "v2_invoke" && context.clock_shape) {
-    return lower_clock_wait_tick(context, statement);
   }
 
   if (statement.kind == "v2_invoke") {
@@ -37146,10 +36424,6 @@ std::vector<const V2Rule*> function_rule_emission_order(LoweringContext& context
 }
 
 bool lower_function_rules(LoweringContext& context, const V2Program& program) {
-  if (context.tiny_game_shape || context.lunar_shape ||
-      context.clock_shape || context.cave_sketch_shape || context.ninety_nine_bottles_shape ||
-      dungeon_shape_specific_enabled(context))
-    return true;
   for (const V2Rule* rule : function_rule_emission_order(context, program)) {
     if (rule == nullptr)
       continue;
@@ -38503,9 +37777,6 @@ bool lower_stack_only_show_read_consumer_run(LoweringContext& context,
       context.scaled_coord_cell_names.contains(*read.target)) {
     return false;
   }
-  if (context.cave_sketch_shape || context.lunar_shape)
-    return false;
-
   const V2Statement& consumer = statements.at(start + 2U);
   if (consumer.kind == "v2_match" ||
       !statement_directly_consumes_current_x_identifier(context, consumer, *read.target)) {
@@ -53734,7 +53005,6 @@ CompileResult compile_source_once(std::string source, const CompileOptions& requ
     }
   }
   context.emitter.address_space_model = address_space_model_for_options(options);
-  context.cave_sketch_shape = false;
   context.segmented_bitplanes = options.segmented_bitplanes;
   context.segmented_line_count_scan = options.segmented_line_count_scan;
   context.stack_resident_temps = options.stack_resident_temps;
@@ -54068,7 +53338,7 @@ CompileResult compile_source_once(std::string source, const CompileOptions& requ
         trace_stage("metadata-forced-shares-preloads");
         context.preloaded_indirect_flow =
             context.preloaded_indirect_flow ||
-            (program_uses_cells_bit_mask_sugar(context, *ast.v2) && !context.cave_sketch_shape);
+            program_uses_cells_bit_mask_sugar(context, *ast.v2);
         if(!repairing_allocation_preferences)
           apply_forced_register_shares(context, options.forced_register_shares);
         if (forced_standard_rf_overflow) {
@@ -57742,6 +57012,18 @@ bool preloaded_indirect_flow_static_gate_accepts(const CompileOptions& candidate
   return has_indirect_flow_proof;
 }
 
+bool can_add_post_layout_indirect_flow(const CompileOptions& options) {
+  // Preloaded flow and callee holes can be composed, but still need the
+  // combined proof on the delivered layout. Do not mix other selector owners.
+  return !options.aggressive_post_layout_indirect_flow &&
+         !options.dual_use_constant_indirect_flow && !options.forward_indirect_flow &&
+         !options.runtime_indirect_call_flow && !options.aggressive_indirect_call &&
+         !options.aggressive_indirect_call_threshold && !options.assume_dead_selector_integer_part &&
+         options.synthesized_dispatch_plans.empty() &&
+         options.fractional_constant_selectors.empty() &&
+         options.force_fractional_constant_selector_preloads.empty();
+}
+
 bool aggressive_post_layout_indirect_flow_static_gate_accepts(
     const CompileOptions& candidate_options, const CompileResult& result) {
   if (!candidate_options.aggressive_post_layout_indirect_flow ||
@@ -58349,7 +57631,8 @@ int estimated_candidate_search_cost_ms(std::string_view name) {
     return 300;
   if (name == "demote-constant-indirect-flow")
     return 300;
-  if (name == "aggressive-post-layout-indirect-flow")
+  if (name == "aggressive-post-layout-indirect-flow" ||
+      name == "aggressive-post-layout-incumbent")
     return 300;
   if (name == "cheap-constant-materialization-aggressive-post-layout")
     return 300;
@@ -63533,7 +62816,8 @@ std::vector<SizeSelectedOptimizationReport> selected_size_optimization_reports(
     reports.push_back(SizeSelectedOptimizationReport{
         .site = selected_optimization_site(optimization.name),
         .variant = optimization.name,
-        .current_steps = current_steps,
+        // A measured delta belongs to its own stage, not to the final artifact.
+        .current_steps = baseline_steps - savings,
         .baseline_steps = baseline_steps,
         .savings = savings,
         .reason = optimization.detail,
@@ -75813,11 +75097,11 @@ CompileResult apply_finalization_fixed_point_to_selected_result(
 std::optional<CompileResult>
 apply_contextual_copy_layout_to_selected_result(
     const std::string& source, const CompileResult& selected,
-    const CompileOptions& options, const CompileOptions& comparison_options) {
+    const CompileOptions& options, const CompileOptions& comparison_options,
+    std::vector<CompileResult>& tied_layouts) {
   if (!selected.implemented || selected.items.empty() ||
       selected.manual_startup_sequence)
     return std::nullopt;
-  std::optional<CompileResult> best;
   auto edges = core::contextual_copy_layout_transactions(
       {selected.items, selected.preloads, {}}, options);
   auto finite = core::preloaded_finite_state_layout_transactions(
@@ -75893,10 +75177,21 @@ apply_contextual_copy_layout_to_selected_result(
                 << " -> finalized " << candidate->steps.size() << '\n';
     finalized[index] = std::move(candidate);
   });
-  for (auto& candidate : finalized)
-    if (candidate && (!best || candidate_beats_best(*candidate, *best, comparison_options)))
-      best = std::move(candidate);
-  return best;
+  auto winner = finalized.end();
+  for (auto it = finalized.begin(); it != finalized.end(); ++it)
+    if (*it && (winner == finalized.end() ||
+                candidate_beats_best(**it, **winner, comparison_options)))
+      winner = it;
+  if (winner == finalized.end()) return std::nullopt;
+
+  // Speed breaks ties for delivery, not for reachability. A different
+  // placement of the same width can free a selector or expose a new seam.
+  const auto width = (*winner)->steps.size();
+  if (width < selected.steps.size())
+    for (auto it = finalized.begin(); it != finalized.end(); ++it)
+      if (it != winner && *it && (*it)->steps.size() == width)
+        tied_layouts.push_back(std::move(**it));
+  return std::move(*winner);
 }
 
 
@@ -77360,7 +76655,12 @@ CompileResult compile_source_for_optimizer_profile(
       append_candidate_report_once(best.rejected_candidates, std::move(rejected));
     search_rejected_candidates.clear();
   };
-  auto evaluate_queued_candidates = [&]() {
+  // A fresh compile has fresh proofs and pass reports. Only the measured
+  // selection decisions belong to a composed candidate's ancestry. Snapshot
+  // them per batch: independent roots (including earlier winners) start empty.
+  using SelectionPath = std::vector<OptimizationReport>;
+  SelectionPath winning_selections;
+  auto evaluate_queued_candidates = [&](SelectionPath inherited_selections = {}) {
     for (; evaluated_candidate_count < candidates.size(); ++evaluated_candidate_count) {
       const CandidateSpec& candidate = candidates.at(evaluated_candidate_count);
       if (trace_candidates) {
@@ -77444,10 +76744,13 @@ CompileResult compile_source_for_optimizer_profile(
                                          ? std::to_string(result.steps.size()) + " vs " +
                                                std::to_string(best.steps.size()) + " cells"
                                          : "primary lowering failed";
-      result.optimizations.push_back(OptimizationReport{
+      winning_selections = inherited_selections;
+      winning_selections.push_back(OptimizationReport{
           .name = candidate.name,
           .detail = candidate.detail + " (" + comparison + ").",
       });
+      result.optimizations.insert(result.optimizations.end(), winning_selections.begin(),
+                                  winning_selections.end());
       best_options = candidate.options;
       best = std::move(result);
     }
@@ -79408,7 +78711,20 @@ CompileResult compile_source_for_optimizer_profile(
           .gate = CandidateGate::SizeRescue,
       });
     }
-    evaluate_queued_candidates();
+    evaluate_queued_candidates(winning_selections);
+  }
+
+  // A shorter lowering changes branch targets and selector lifetimes even
+  // when the original program fits. Try the winning lowering once before
+  // returning from the bounded pass. Identical option sets are deduplicated
+  // and the usual proof and cost gates apply to the recomposed artifact.
+  if (!needs_size_rescue && allow_aggressive_post_layout && best.implemented &&
+      can_add_post_layout_indirect_flow(best_options)) {
+    CompileOptions composed = best_options;
+    composed.aggressive_post_layout_indirect_flow = true;
+    add_configured_candidate(std::move(composed), "aggressive-post-layout-incumbent",
+                             "Recomputed indirect control flow on the winning lowering");
+    evaluate_queued_candidates(winning_selections);
   }
 
   if (options.fast_candidate_search && !needs_size_rescue) {
@@ -80532,17 +79848,7 @@ CompileResult compile_source_for_optimizer_profile(
       // lifetime.  Compose it here, then require the combined final-artifact
       // proof gate above; enumerating it only as an independent root misses
       // profitable interactions with preloaded flow and extracted helpers.
-      if (allow_aggressive_post_layout &&
-          !base.options.aggressive_post_layout_indirect_flow &&
-          !base.options.dual_use_constant_indirect_flow &&
-          !base.options.forward_indirect_flow &&
-          !base.options.runtime_indirect_call_flow &&
-          !base.options.aggressive_indirect_call &&
-          !base.options.aggressive_indirect_call_threshold &&
-          !base.options.assume_dead_selector_integer_part &&
-          base.options.synthesized_dispatch_plans.empty() &&
-          base.options.fractional_constant_selectors.empty() &&
-          base.options.force_fractional_constant_selector_preloads.empty()) {
+      if (allow_aggressive_post_layout && can_add_post_layout_indirect_flow(base.options)) {
         FinalLayoutCandidate composed = base;
         composed.options.aggressive_post_layout_indirect_flow = true;
         consider_composed_finalist(
@@ -82722,6 +82028,9 @@ CompileResult close_final_contextual_layout_roots(
   constexpr std::size_t maximum_added_winners = 8;
   std::size_t added_enabling = 0;
   constexpr std::size_t maximum_added_enabling = 8;
+  // Tied siblings cannot consume the slots for established winners or for
+  // enabling moves. Deduplication below includes the owning ABI and preloads.
+  std::size_t remaining_ties = maximum_added_enabling;
   // Regenerating an ABI or a register assignment must not reset the fast
   // portfolio's growth allowance. Charge the resolved checkpoint against
   // the immutable input, not a sibling that may finish in a different order.
@@ -82740,6 +82049,7 @@ CompileResult close_final_contextual_layout_roots(
       CompileOptions options;
       bool independent = false;
       std::optional<CompileResult> result;
+      std::vector<CompileResult> tied_layouts;
     };
     std::vector<Ready> ready;
     const auto batch_end = seeds.size();
@@ -82776,7 +82086,7 @@ CompileResult close_final_contextual_layout_roots(
           }))
         continue;
       seen.push_back({std::move(artifact), seed.result.registers, std::move(key)});
-      ready.push_back({std::move(seed.result), std::move(proof_options), independent, {}});
+      ready.push_back({std::move(seed.result), std::move(proof_options), independent, {}, {}});
     }
     core::detail::evaluate_layout_jobs(ready.size(), [&](std::size_t job) {
       auto& seed = ready[job];
@@ -82789,7 +82099,7 @@ CompileResult close_final_contextual_layout_roots(
         }
       }
       auto candidate = apply_contextual_copy_layout_to_selected_result(
-          source, seed.root, proof_options, comparison_options);
+          source, seed.root, proof_options, comparison_options, seed.tied_layouts);
       if (candidate && candidate->implemented &&
           (!candidate_needs_static_proof_gate(proof_options) ||
            !optimizer_static_gate_rejection_reason(proof_options, *candidate)))
@@ -82811,10 +82121,28 @@ CompileResult close_final_contextual_layout_roots(
       if (added_winners++ < maximum_added_winners)
         seeds.push_back({best, seed.options});
     }
+    // Append only after the original batch has spent its ordinary slots.
+    // The following iteration rechecks the growth bound, ownership and
+    // static gate, exactly as for an independently discovered winner.
+    for (auto& seed : ready) {
+      if (!seed.result || remaining_ties == 0) continue;
+      for (auto& peer : seed.tied_layouts) {
+        if (remaining_ties == 0) break;
+        if (seed.independent) independent_lifetime_roots.insert(seeds.size());
+        seeds.push_back({std::move(peer), seed.options});
+        --remaining_ties;
+      }
+    }
   }
   if (!improved || ((soft_budget || !comparison_options.analysis) &&
                     best.steps.size() > requested_budget))
     return original;
+  // A shorter physical representation may have spent a register or split
+  // a chain that a later, more precise input contract can still optimize.
+  // Keep the independently proved predecessor under its original ABI.
+  if (!comparison_options.ordinary_decimal_keyboard_input && original.implemented &&
+      best.steps.size() < original.steps.size())
+    retain_optimizer_layout_checkpoints(best, {original}, lowering_options);
   best.budget = comparison_options.budget;
   best.optimizations.push_back({
       .name = "post-root-contextual-layout",

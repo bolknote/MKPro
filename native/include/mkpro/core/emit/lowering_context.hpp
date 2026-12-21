@@ -348,12 +348,6 @@ struct LoweringContext {
   std::optional<std::string> current_rule_name;
   std::optional<std::string> current_loop_label;
   bool uses_formatted_coord_report = false;
-  bool tiny_game_shape = false;
-  bool lunar_shape = false;
-  bool clock_shape = false;
-  bool cave_sketch_shape = false;
-  bool ninety_nine_bottles_shape = false;
-  bool dungeon_shape = false;
   bool segmented_bitplanes = false;
   bool segmented_line_count_scan = false;
   bool use_packed_score_helper = false;

@@ -6,6 +6,7 @@
 #include "mkpro/core/detail/guarded_copy_order.hpp"
 #include "mkpro/core/detail/guarded_selection.hpp"
 #include "mkpro/core/detail/indexed_value_flow.hpp"
+#include "mkpro/core/detail/phase_value_flow.hpp"
 #include "mkpro/core/detail/stack_value_flow.hpp"
 #include "mkpro/core/flow_sensitive_call_domains.hpp"
 #include "mkpro/core/constant_folder.hpp"
@@ -1058,6 +1059,38 @@ void indexed_flow_and_explicit_scores() {
 
   using Flow = mkpro::core::detail::IndexedValueFlow;
   const auto next = [](int p) { return p + 1; };
+  const auto credit = [&](std::vector<int> ops) {
+    return Flow::shifted_credit(0, 8, static_cast<int>(ops.size()),
+                                [&](int pc) { return ops.at(static_cast<std::size_t>(pc)); }, next);
+  };
+  const auto plain = credit({1, 0x11, 0x15, 0x68, 0x12, 0x10, 0xb3});
+  const auto moved = credit({1, 0x11, 0x68, 0x14, 0x15, 0x54, 0x12, 0x14, 0x10, 0xb1});
+  require(plain && plain->factor_lane == 0 && plain->delta_lane == 0 &&
+              plain->factor == 3 && plain->multiply == 4 && plain->add == 5 && plain->write == 6 &&
+              moved && moved->factor_lane == 1 && moved->delta_lane == 1 &&
+              moved->factor == 2 && moved->multiply == 6 && moved->add == 8 && moved->write == 9,
+          "trace both operands of the bank credit through the scheduled operations");
+  require(!credit({1, 0x14, 0x11, 0x15, 0x68, 0x12, 0x10, 0xb3}) &&
+              !credit({2, 0x11, 0x15, 0x68, 0x12, 0x10, 0xb3}) &&
+              !credit({1, 0x11, 0x15, 0x69, 0x12, 0x10, 0xb3}) &&
+              !credit({1, 0x11, 0x15, 0x68, 0x40, 0x12, 0x10, 0xb3}) &&
+              !credit({1, 0x11, 0x15, 0x68, 0x12, 0x10, 0x0e, 0xb3}) &&
+              !credit({1, 0x11, 0x15, 0x68, 0x12, 0x10}),
+          "reject reversed or different shifts, foreign data, escaping effects and missing writes");
+  const auto floor = [&](std::vector<int> ops, int donor) {
+    return Flow::floor_product(0, donor, static_cast<int>(ops.size()),
+                               [&](int pc) { return ops.at(static_cast<std::size_t>(pc)); }, next);
+  };
+  const auto reverse = floor({0x61, 0x54, 0x6a, 0x14, 0x12, 0x15, 0x54, 0x34}, 2);
+  require(reverse && reverse->factor == 0 && reverse->floor == 7 &&
+              floor({0x6a, 0x61, 0x12, 0x15, 0x34}, 0),
+          "prove the rounded product in either read order");
+  require(!floor({0x6a, 0x6a, 0x12, 0x15, 0x34}, 0) &&
+              !floor({0x6a, 0x61, 0x12, 0x15, 0x35}, 0) &&
+              !floor({0x6a, 0x0e, 0x61, 0x12, 0x15, 0x34}, 0) &&
+              !floor({0x6a, 0x40, 0x61, 0x12, 0x15, 0x34}, 0) &&
+              !floor({0x6a, 0x61, 0x12, 0x15, 0x34}, 2),
+          "the observed factor must be independent and the raw donor may not escape");
   const auto debit = [&](std::vector<int> ops) {
     return Flow::debit(0, 10, static_cast<int>(ops.size()),
                        [&](int pc) { return ops.at(static_cast<std::size_t>(pc)); }, next);
@@ -1315,6 +1348,132 @@ void signed_terminal_continuation() {
   require(!fold_signed_terminal_continuation(changed, control, {}), "a zero sign is not a unit");
 }
 
+void translated_fold_proofs() {
+  namespace values = mkpro::core::detail::stack_values;
+  const auto price = [](const std::vector<int>& ops) -> std::optional<int> {
+    values::TranslatedIncrement proof;
+    const auto read = [](int r) -> std::optional<values::Value> {
+      if (r == 8) return values::exact(values::TranslatedIncrement::precision / 4);
+      if (r == 9) return values::exact(values::TranslatedIncrement::precision / 2);
+      return {};
+    };
+    int pc = 0;
+    for (const int op : ops)
+      if (!proof.step(pc++, op, false, read)) return {};
+    return proof.upper();
+  };
+  const std::vector<int> square{0x15, 0x13, 0x35, 0x68, 0x11, 0x22, 0x10};
+  const std::vector<int> product{0x15, 0x13, 0x35, 0x68, 0x14, 0x11,
+                                 0x0e, 0x12, 0x14, 0x10};
+  const auto bound = price(square);
+  require(bound && *bound >= 562500 && *bound < 562530 && price(product) == bound,
+          "price either square from producer identity, including machine rounding");
+  const auto weighted = price({0x15, 0x13, 0x35, 0x68, 0x11, 0x22, 0x69, 0x12, 0x10});
+  require(weighted && *weighted >= 281250 && *weighted < 281280,
+          "the scale comes from the actual extra multiplication");
+  const auto fraction = price({0x15, 0x13, 0x35, 0x10});
+  require(fraction && *fraction >= 1000000 && *fraction < 1000010,
+          "a nonnegative contribution needs neither a center nor a square");
+  require(!price({0x15, 0x13, 0x35, 0x68, 0x11, 0x10}) &&
+              !price({0x15, 0x13, 0x35, 0x67, 0x12, 0x10}) &&
+              !price({0x15, 0x13, 0x35, 0x48, 0x10}) &&
+              !price({0x15, 0x13, 0x35, 0x0e, 0x10}) &&
+              !price({0x15, 0x13, 0x35, 0x10, 0x0e}),
+          "reject signed contributions, unknown reads, writes and lost or duplicated carries");
+
+  emulator::MK61 calc;
+  for (const auto& leaf : {square, product}) {
+    std::vector<int> program{0x64, 0x65, 0x66};
+    program.insert(program.end(), leaf.begin(), leaf.end());
+    program.push_back(0x50);
+    require(calc.load_program(program).diagnostics.empty(), "load translated expression");
+    calc.set_register("4", "2").set_register("5", "7").set_register("6", "1");
+    calc.set_register("8", "0.25").set_register("b", "2.2025");
+    calc.press_sequence({"В/О", "С/П"});
+    require(calc.run_until_stable(500, 4).stopped &&
+                calc.read_register("X") == calc.read_register("b"),
+            "ROM: both evaluation orders preserve the contribution and the carry");
+  }
+}
+
+void projected_argument_proofs() {
+  const auto accepts = [](const std::vector<int>& ops) {
+    mkpro::core::detail::ProjectedArguments bindings;
+    int pc = 0;
+    for (const auto op : ops) {
+      if (op == 0x53 ? !bindings.project() : !bindings.step(pc, op)) return false;
+      ++pc;
+    }
+    return bindings.binds(2, 9, 8);
+  };
+  const std::vector<int> ordinary{0x53, 0x49, 0x62, 0x53, 0x48};
+  const std::vector<int> reversed{0x62, 0x53, 0x48, 0x14, 0x53, 0x49};
+  const std::vector<int> deferred{0x53, 0x62, 0x53, 0x48, 0x14, 0x49};
+  require(accepts(ordinary) && accepts(reversed) && accepts(deferred),
+          "bind normalized values by input, not by the order of calls or stores");
+  require(!accepts({0x53, 0x48, 0x62, 0x53, 0x49}) &&
+              !accepts({0x53, 0x49, 0x63, 0x53, 0x48}) &&
+              !accepts({0x53, 0x49, 0x62, 0x53, 0x48, 0x0e}) &&
+              !accepts({0x53, 0x49, 0x62, 0x53, 0x4a, 0x48}),
+          "reject wrong homes, input substitution, changed stack and escaping values");
+
+  emulator::MK61 calc;
+  for (const auto& plan : {ordinary, reversed, deferred}) {
+    std::vector<int> program{0x61};
+    for (const int op : plan) {
+      program.push_back(op);
+      if (op == 0x53) program.push_back(0x20);
+    }
+    program.push_back(0x50);
+    program.resize(20, 0x54);
+    program.insert(program.end(), {0x34, 5, 0x13, 0x35, 1, 0x11, 0x35, 1, 0x10, 5, 0x12, 0x52});
+    require(calc.load_program(program).diagnostics.empty(), "load scheduled residue calls");
+    calc.set_register("1", "11").set_register("2", "7");
+    calc.set_register("8", "0").set_register("9", "0");
+    calc.set_register("a", "1").set_register("b", "2");
+    calc.press_sequence({"В/О", "С/П"});
+    require(calc.run_until_stable(500, 4).stopped &&
+                calc.read_register("9") == calc.read_register("a") &&
+                calc.read_register("8") == calc.read_register("b"),
+            "ROM: reordered residue calls deliver both original operands to the right homes");
+  }
+}
+
+void masked_update_proofs() {
+  const auto prove = [](const std::vector<int>& ops) {
+    const auto end = static_cast<int>(ops.size());
+    return mkpro::core::detail::MaskedUpdate::prove(0, end, end,
+        [&](int p) { return p < 0 || p >= end ? -1 : ops[static_cast<std::size_t>(p)]; },
+        [](int p) { return p + 1; });
+  };
+  const std::vector<int> ordinary{0xb1, 0x67, 0x37, 0x35};
+  const std::vector<int> spaced{0xb1, 0x54, 0x67, 0x14, 0x14, 0x37, 0x54, 0x35};
+  const std::vector<int> different_y{0xb1, 0x67, 0x14, 0x37, 0x35};
+  const auto shifted = prove(spaced);
+  require(prove(ordinary) && shifted && shifted->mask_read == 2 && shifted->fraction == 7,
+          "prove the mask and the retained update independently of offsets");
+  require(!prove(different_y) && !prove({0xb1, 0x67, 0x38, 0x35}) &&
+              !prove({0xb1, 0x67, 0x49, 0x37, 0x35}) &&
+              !prove({0xb1, 0x67, 0x37, 0x34}),
+          "the retained Y, mask operation, memory effects and fraction must all agree");
+
+  const auto run = [](const std::vector<int>& body) {
+    emulator::MK61 calc;
+    std::vector<int> program{0x66};
+    program.insert(program.end(), body.begin(), body.end());
+    program.push_back(0x50);
+    require(calc.load_program(program).diagnostics.empty(), "load masked update");
+    calc.set_register("1", "10").set_register("6", "8.125").set_register("7", "8.375");
+    calc.press_sequence({"В/О", "С/П"});
+    require(calc.run_until_stable(500, 4).stopped &&
+                calc.read_register("9") == calc.read_register("6"), "ROM: indexed store");
+    return std::pair{calc.read_register("X"), calc.read_register("Y")};
+  };
+  const auto expected = run(ordinary), wrong = run(different_y);
+  require(run(spaced) == expected && wrong.first == expected.first && wrong.second != expected.second,
+          "ROM: matching fractions do not imply matching division operands");
+}
+
 void straight_line_value_proofs() {
   namespace values = mkpro::core::detail::stack_values;
   const auto fetch = [](const std::vector<int>& block) {
@@ -1412,6 +1571,9 @@ void joint_selector_relocation() {
 }
 
 void exercise() {
+  translated_fold_proofs();
+  projected_argument_proofs();
+  masked_update_proofs();
   straight_line_value_proofs();
   joint_selector_relocation();
   mixed_counter_wrap();

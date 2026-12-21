@@ -430,7 +430,8 @@ std::vector<std::size_t> machine_indexes(const std::vector<IrOp>& ops) {
 bool relocated(const std::vector<IrOp>& before, const std::vector<IrOp>& after,
                const std::vector<std::size_t>& mapping, const PassContext& context,
                const PostLayoutControlFlowOptions* control_options = nullptr,
-               bool defer_indirect_entries = false) {
+               bool defer_indirect_entries = false,
+               std::optional<std::size_t> bridge = std::nullopt) {
   const auto input = lower_ir_to_machine(before);
   const auto output = lower_ir_to_machine(after);
   const auto old_machine = machine_indexes(before);
@@ -458,6 +459,8 @@ bool relocated(const std::vector<IrOp>& before, const std::vector<IrOp>& after,
   }
 
   PostLayoutExecutionRelocationOptions transport;
+  if (bridge)
+    transport.inserted_transparent_jump_items.push_back(new_machine.at(*bridge));
   if (defer_indirect_entries) {
     using Endpoint=std::pair<std::size_t,std::size_t>;
     std::map<Endpoint,std::set<std::optional<int>>> entries;
@@ -676,6 +679,96 @@ bool symbolic_region_constraints_may_fit(
   return false;
 }
 
+// Try one direct bridge only after the normal placement has lost its saving
+// to alignment. Splitting a movable chain keeps the prefix's entry constraints;
+// a constrained suffix is not free space. Charge every DFS to the same budget.
+static std::optional<SymbolicRegionLayout> bridge_anchored_gap(
+    const std::vector<IrOp>& ops, const std::vector<Component>& parts,
+    const std::vector<std::optional<int>>& starts, const std::vector<std::pair<int, int>>& bounds,
+    const SymbolicRegionProjection& projection, const PassContext& context,
+    const PostLayoutControlFlowOptions* control, std::size_t& work, std::size_t maximum_work) {
+  if (parts.size() >= 24U || projection.numeric_layout_certificate) return std::nullopt;
+  std::set<std::string> labels;
+  for (std::size_t i = 0; i < ops.size(); ++i) {
+    if (projection.cell_widths[i] != cells_per_op(ops[i]) || ops[i].target_meta.formal_opcode)
+      return std::nullopt;
+    if (ops[i].kind == IrKind::Label) labels.insert(ops[i].name);
+  }
+  std::string continuation = "__region_continuation";
+  while (labels.contains(continuation)) continuation += '_';
+  auto split = parts;
+  split.emplace_back();
+  auto anchored = starts;
+  anchored.push_back(std::nullopt);
+  auto ranges = bounds;
+  ranges.emplace_back(0, 1000000);
+  for (std::size_t part = 0; part < parts.size(); ++part) {
+    if (starts[part]) continue;
+    const auto& chain = parts[part];
+    std::size_t last_constrained = chain.begin;
+    for (std::size_t i = chain.begin; i < chain.end; ++i)
+      if (ops[i].kind == IrKind::Label && projection.target_bounds.contains(ops[i].name))
+        last_constrained = i;
+    int prefix = 0;
+    for (std::size_t cut = chain.begin + 1U; cut < chain.end; ++cut) {
+      const auto& previous = ops[cut - 1U];
+      prefix += cells_per_op(previous);
+      // Do not separate a label from its instruction, split number entry,
+      // or insert a transfer in the return continuation of a call.
+      if (cut <= last_constrained || prefix >= chain.cells ||
+          cells_per_op(previous) != 1 || previous.opcode < 0x10 ||
+          previous.meta.indirect_flow_targets || previous.meta.manual_interaction)
+        continue;
+      if (work >= maximum_work) return std::nullopt;
+      ++work;
+      split[part] = Component{chain.begin, cut, prefix + 2};
+      split.back() = Component{cut, chain.end, chain.cells - prefix};
+      if (!anchored_gaps_can_fit(split, anchored, ranges, 0)) continue;
+      const auto packing = pack_gapless_regions(split, anchored, ranges, maximum_work - work);
+      work += packing.work;
+      if (!packing.placed) continue;
+
+      SymbolicRegionLayout image;
+      image.work = work;
+      image.changed = true;
+      image.inserted_bridge = true;
+      std::vector<std::size_t> mapping(ops.size());
+      std::optional<std::size_t> bridge;
+      for (const auto block : packing.order) {
+        if (block == parts.size()) {
+          IrOp label;
+          label.kind = IrKind::Label;
+          label.name = continuation;
+          image.projected_targets.emplace(continuation, image.projected_cells);
+          image.ops.push_back(std::move(label));
+        }
+        for (auto i = split[block].begin; i < split[block].end; ++i) {
+          mapping[i] = image.ops.size();
+          if (ops[i].kind == IrKind::Label)
+            image.projected_targets.emplace(ops[i].name, image.projected_cells);
+          image.ops.push_back(ops[i]);
+          image.projected_cells += cells_per_op(ops[i]);
+        }
+        if (block == part) {
+          IrOp jump;
+          jump.kind = IrKind::Jump;
+          jump.opcode = 0x51;
+          jump.meta.mnemonic = opcode_by_code(jump.opcode).name;
+          jump.target = continuation;
+          bridge = image.ops.size();
+          image.ops.push_back(std::move(jump));
+          image.projected_cells += 2;
+        }
+      }
+      if (bridge && relocated(ops, image.ops, mapping, context, control,
+                              projection.defer_indirect_entries, bridge))
+        return image;
+    }
+    split[part] = chain;
+  }
+  return std::nullopt;
+}
+
 std::optional<SymbolicRegionLayout> layout_symbolic_regions(
     const std::vector<IrOp>& ops, const std::map<std::string, int>& required_targets,
     const PassContext& context, std::size_t maximum_work,
@@ -856,6 +949,16 @@ std::optional<SymbolicRegionLayout> layout_symbolic_regions(
     order = std::move(padded->order);
     padding_before = std::move(padded->padding_before);
     work += padded->work;
+  }
+  if (projection && projection->bridge_result_limit > 0) {
+    const int padding = std::accumulate(padding_before.begin(), padding_before.end(), 0);
+    const int unpadded = std::accumulate(widths.begin(), widths.end(), 0);
+    if (unpadded + padding >= projection->bridge_result_limit &&
+        unpadded + 2 < projection->bridge_result_limit) {
+      if (auto bridged = bridge_anchored_gap(ops, parts, starts, bounds, *projection,
+                                              context, control_options, work, maximum_work))
+        return bridged;
+    }
   }
   SymbolicRegionLayout result;
   result.work = work;

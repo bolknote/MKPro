@@ -27,13 +27,20 @@ constexpr int limit = 1000000;
 
 inline Value exact(int n) { return {Kind::Bounded, n, n}; }
 
-template<int Unit>
+// Finite residues require exact arithmetic. A translated fold instead
+// needs an outward bound for each rounded contribution. Its caller proves
+// a positive numerator and the positive divisor produced by 10^X.
+template<int Unit, bool PositiveFold = false>
 struct DecimalEvaluation {
+  static constexpr int magnitude = PositiveFold ? 10 * Unit : limit;
+  static_assert(Unit > 0 && Unit <= 1000000);
   int width;
   int residue;
   bool observed = false;
 
   std::optional<Value> unary(int op, Value x) {
+    if (PositiveFold && op == 0x15 && x.kind == Kind::Input)
+      return Value{Kind::Divisor};
     if (op == 0x34 && (x.kind == Kind::Input || x.kind == Kind::Integer))
       return Value{Kind::Integer};
     if (op == 0x35 && x.kind == Kind::Ratio) {
@@ -42,7 +49,7 @@ struct DecimalEvaluation {
     }
     if (op == 0x35 && x.kind == Kind::Quotient) {
       observed = true;
-      return Value{Kind::Bounded, -Unit, Unit};
+      return Value{Kind::Bounded, PositiveFold ? 0 : -Unit, Unit};
     }
     if (x.kind != Kind::Bounded)
       return {};
@@ -66,7 +73,7 @@ struct DecimalEvaluation {
     const Wide lo = same && x.lower <= 0 && x.upper >= 0 ? 0 : *low;
     if (width && (lo != *high || lo % Unit))
       return {};
-    if (lo < -Wide(limit) * Unit || *high > Wide(limit) * Unit)
+    if (lo < -Wide(magnitude) * Unit || *high > Wide(magnitude) * Unit)
       return {};
     return Value{Kind::Bounded, static_cast<int>((lo - (lo < 0 ? Unit - 1 : 0)) / Unit),
                  static_cast<int>((*high + (*high > 0 ? Unit - 1 : 0)) / Unit)};
@@ -82,7 +89,7 @@ struct DecimalEvaluation {
       std::swap(y, x);
     if (op == 0x10 && y.kind == Kind::Carry && x.kind == Kind::Bounded &&
         x.lower >= 0 && x.upper <= 4 * Unit)
-      return Value{Kind::Sum};
+      return Value{Kind::Sum, x.lower, x.upper};
     if (y.kind != Kind::Bounded || x.kind != Kind::Bounded)
       return {};
     if (op == 0x10)
@@ -91,56 +98,85 @@ struct DecimalEvaluation {
       return Value{Kind::Bounded, y.lower - x.upper, y.upper - x.lower};
     if (op == 0x12)
       return product(y, x, y.origin >= 0 && y.origin == x.origin);
-    if (op == 0x13 && x.lower == x.upper && x.lower != 0 && y.lower == y.upper &&
-        (y.lower * Unit) % x.lower == 0)
+    if (op == 0x13 && !PositiveFold && x.lower == x.upper && x.lower != 0 &&
+        y.lower == y.upper && (y.lower * Unit) % x.lower == 0)
       return exact(y.lower * Unit / x.lower);
     return {};
+  }
+
+  // Execute one pure step, preserving the identity of duplicate stack
+  // entries. The caller supplies the lift fact and the value of this read
+  // in this invocation (not a guessed constant for the entire register).
+  template<class Read>
+  bool step(int pc, int op, Stack& stack, bool digit_lifts, const Read& read) {
+    if (op < 0) return false;
+    const auto [x, y, z, t] = stack;
+    if (op == 0x54 && PositiveFold) return true;
+    if (op == 0x0e) {
+      stack = {x, x, y, z};
+    } else if (op == 0x14) {
+      stack = {y, x, z, t};
+    } else if (op >= 0x60 && op <= 0x6e) {
+      const auto value = read(op & 15);
+      if (!value || value->kind != Kind::Bounded) return false;
+      stack = {*value, x, y, z};
+      stack[0].origin = pc;
+    } else if (op <= 9 && digit_lifts) {
+      stack = {exact(op * Unit), x, y, z};
+      stack[0].origin = pc;
+    } else {
+      const bool pair = op >= 0x10 && op <= 0x13;
+      auto value = pair ? binary(op, y, x) : unary(op, x);
+      if (!value) return false;
+      if constexpr (PositiveFold) {
+        // Within the supported band four millionths cover arithmetic
+        // rounding, including alignment when adding to the translated
+        // accumulator (<100). Keep a proved zero boundary for squares.
+        if (pair || op == 0x22) {
+          if (value->lower != 0) value->lower -= 4;
+          if (value->upper != 0) value->upper += 4;
+        }
+      }
+      stack = pair ? Stack{*value, z, t, t} : Stack{*value, y, z, t};
+      stack[0].origin = pc;
+    }
+    return stack[0].lower >= -magnitude && stack[0].upper <= magnitude &&
+           stack[0].lower <= stack[0].upper;
   }
 
   // Fetch returns -1 for a missing cell, operand or interaction. Register
   // reads need an independent immutable-value certificate from the caller.
   template<class Fetch, class Read>
   int evaluate(int begin, Stack& stack, const Fetch& fetch, const Read& read) {
-    if (begin < 0)
-      return -1;
+    if (begin < 0) return -1;
     bool digit_lifts = false;
     for (int pc = begin; ; ++pc) {
       const int op = fetch(pc);
-      if (op < 0)
-        return -1;
-      if (op == 0x52)
-        return observed ? pc : -1;
-      const auto [x, y, z, t] = stack;
-      if (op == 0x0e) {
-        stack = {x, x, y, z};
-      } else if (op == 0x14) {
-        stack = {y, x, z, t};
-      } else if (op >= 0x60 && op <= 0x6e) {
-        const auto value = read(op & 15);
-        if (!value || value->kind != Kind::Bounded)
-          return -1;
-        stack = {*value, x, y, z};
-        stack[0].origin = pc;
-      } else if (op <= 9 && digit_lifts) {
-        // Only a new, lifted single digit. Do not silently interpret
-        // concatenated mantissas or a digit after ENTER as a push.
-        stack = {exact(op * Unit), x, y, z};
-        stack[0].origin = pc;
-      } else {
-        const bool pair = op >= 0x10 && op <= 0x13;
-        const auto value = pair ? binary(op, y, x) : unary(op, x);
-        if (!value)
-          return -1;
-        stack = pair ? Stack{*value, z, t, t} : Stack{*value, y, z, t};
-        stack[0].origin = pc;
-      }
-      if (stack[0].lower < -limit || stack[0].upper > limit ||
-          stack[0].lower > stack[0].upper)
-        return -1;
-      // These arithmetic instructions unambiguously close number entry.
+      if (op == 0x52) return observed ? pc : -1;
+      if (!step(pc, op, stack, digit_lifts, read)) return -1;
       digit_lifts = op == 0x34 || op == 0x35 || op == 0x22 ||
                     (op >= 0x10 && op <= 0x13);
     }
+  }
+};
+
+// The abstract carry may participate only in a single nonnegative
+// addition. Its value need not be known, and no copy may escape in Y/Z/T.
+struct TranslatedIncrement {
+  static constexpr int precision = 1000000;
+  DecimalEvaluation<precision, true> arithmetic{0, 0};
+  Stack stack{{{Kind::Input}, {Kind::Numerator}, {Kind::Carry}, {Kind::T}}};
+
+  template<class Read>
+  bool step(int pc, int op, bool digit_lifts, const Read& read) {
+    return arithmetic.step(pc, op, stack, digit_lifts, read);
+  }
+
+  std::optional<int> upper() const {
+    if (!arithmetic.observed || stack[0].kind != Kind::Sum ||
+        stack[1].kind != Kind::T || stack[2].kind != Kind::T || stack[3].kind != Kind::T)
+      return {};
+    return stack[0].upper;
   }
 };
 

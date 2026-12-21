@@ -1,5 +1,9 @@
 #include "mkpro/compiler.hpp"
+#include "mkpro/core/emit/machine_emitter.hpp"
 #include "mkpro/core/hardware_allocation_opportunities.hpp"
+#include "mkpro/core/opcodes.hpp"
+#include "mkpro/core/passes/helpers.hpp"
+#include "mkpro/core/passes/semantic_region_folding.hpp"
 #include "mkpro/emulator/mk61.hpp"
 
 #include "test_support.hpp"
@@ -131,6 +135,62 @@ void compiler_and_rom_tests() {
           "a chosen hardware register is not proof that raw keyboard zero is canonical");
 }
 
+void region_bridge_tests() {
+  using namespace mkpro::core;
+  CompileOptions options;
+  const passes::PassContext context{options};
+  const auto listing = [](bool digits) {
+    std::vector<MachineItem> items{MachineItem::op(0x51, "BP"),
+        MachineItem::address(std::string("work")), MachineItem::label("work")};
+    const std::vector<int> body = digits ? std::vector<int>{1, 2, 3, 4, 5, 6, 7}
+                                         : std::vector<int>{0x61, 0x62, 0x10, 0x63, 0x10, 0x64, 0x10};
+    for (const int opcode : body) items.push_back(MachineItem::op(opcode, opcode_by_code(opcode).name));
+    items.push_back(MachineItem::op(0x51, "BP"));
+    items.push_back(MachineItem::address(std::string("observe")));
+    items.push_back(MachineItem::label("observe"));
+    items.push_back(MachineItem::op(0x50, "stop"));
+    items.back().stop_disposition = StopDisposition::Resumable;
+    items.push_back(MachineItem::op(0x51, "BP"));
+    items.push_back(MachineItem::address(std::string("observe")));
+    return items;
+  };
+  const auto layout = [&](bool digits, int limit) {
+    const auto ops = raise_machine_to_ir(listing(digits), options.feature_profile);
+    passes::SymbolicRegionProjection projection;
+    for (const auto& op : ops) projection.cell_widths.push_back(passes::cells_per_op(op));
+    projection.maximum_padding_cells = 6;
+    projection.bridge_result_limit = limit;
+    return passes::layout_symbolic_regions(ops, {{"observe", 7}}, context, 4096,
+                                           nullptr, false, &projection);
+  };
+  const auto padded = layout(false, 0);
+  const auto bridged = layout(false, 19);
+  const auto number = layout(true, 19);
+  require(padded && padded->projected_cells == 19, "fixture should require a five-cell gap");
+  require(bridged && bridged->projected_cells == 16 && bridged->projected_targets.at("observe") == 7,
+          "an exact split should replace five padding cells with a two-cell transfer");
+  require(number && number->projected_cells == 19,
+          "no bridge may break a live sequence of digits");
+  const auto run = [&](const auto& image) {
+    const auto resolved = resolve_machine_items(lower_ir_to_machine(image.ops), options);
+    require(resolved.diagnostics.empty(), "bridged program must resolve");
+    std::vector<int> program;
+    for (const auto& step : resolved.steps) program.push_back(step.opcode);
+    emulator::MK61 calc({.extended = true, .angle_mode = "grad"});
+    require(calc.load_program(program).diagnostics.empty(), "load split program");
+    for (int i = 1; i <= 4; ++i) calc.set_register(std::to_string(i), std::to_string(i));
+    calc.press_sequence({"В/О", "С/П"});
+    require(calc.run_until_stable(3000, 6).stopped, "split program did not stop");
+    const auto first = calc.display_text();
+    calc.press("С/П");
+    require(calc.run_until_stable(3000, 6).stopped && calc.display_text() == first,
+            "resume should return to the same observation");
+    return first;
+  };
+  require(run(*padded) == "10," && run(*bridged) == "10,",
+          "ROM must observe the same sum after the split");
+}
+
 void pending_test(const char* path) {
   std::ifstream input(path);
   require(static_cast<bool>(input), "pending regression source must be readable");
@@ -152,6 +212,7 @@ int main(int argc, char** argv) {
     else {
       opportunity_tests();
       compiler_and_rom_tests();
+      region_bridge_tests();
     }
     std::cout << "hardware allocation cooptimization contracts passed\n";
     return 0;

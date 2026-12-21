@@ -29,7 +29,7 @@
    25 |  01  | 1                       |
    26 |  47  | X→П 7                   | setup R7
    27 |  06  | 6                       |
-   28 |  07  | 7                       |
+   28 |  09  | 9                       |
    29 |  49  | X→П 9                   | setup R9
    30 |  03  | 3                       |
    31 |  09  | 9                       |
@@ -48,18 +48,18 @@
 # Main Listing
  Step | Code | Command                 | Comment
 ------+------+-------------------------+----------------
-   00 |  62  | П→X 2                   | display __inline_show_32_0 source
+   00 |  62  | П→X 2                   | display __inline_show_33_0 source
    01 |  6E  | П→X e                   | preload const 10
    02 |  12  | ×                       | packed display field shift
-   03 |  63  | П→X 3                   | display __inline_show_32_0 source
+   03 |  63  | П→X 3                   | display __inline_show_33_0 source
    04 |  10  | +                       | packed display field append
-   05 |  50  | С/П                     | show __inline_show_32_0
-   06 |  60  | П→X 0                   | display __inline_show_33_1 source
-   07 |  50  | С/П                     | show __inline_show_33_1
+   05 |  50  | С/П                     | show __inline_show_33_0
+   06 |  60  | П→X 0                   | display __inline_show_34_1 source
+   07 |  50  | С/П                     | show __inline_show_34_1
    08 |  0E  | В↑                      | separate adjacent number entry
    09 |  04  | 4                       |
    10 |  11  | −                       | dispatch compare
-   11 |  EB  | К x=0 b                 | case mismatch; preloaded Rb=C9 indirect-target=17 shifted-forward indirect flow
+   11 |  EB  | К x=0 b                 | case mismatch; preloaded Rb=17 indirect-target=17 shifted-forward indirect flow
    12 |  62  | П→X 2                   | recall pos
    13 |  01  | 1                       |
    14 |  11  | −                       | expr -
@@ -67,7 +67,7 @@
    16 |  87  | К БП 7                  | tail jump check_room; preloaded R7=51 indirect-target=51 shifted-forward indirect flow
    17 |  02  | 2                       |
    18 |  11  | −                       | dispatch residual compare
-   19 |  EC  | К x=0 c                 | case mismatch; preloaded Rc=E5 indirect-target=33 shifted-forward indirect flow
+   19 |  EC  | К x=0 c                 | case mismatch; preloaded Rc=33 indirect-target=33 shifted-forward indirect flow
    20 |  01  | 1                       |
    21 |  62  | П→X 2                   | recall pos
    22 |  10  | +                       | expr +
@@ -79,11 +79,11 @@
    28 |  42  | X→П 2                   | set pos
    29 |  3B  | К СЧ                    | random()
    30 |  40  | X→П 0                   | set plan
-   31 |  50  | С/П                     | show __inline_show_31_1
+   31 |  50  | С/П                     | show __inline_show_34_1
    32 |  87  | К БП 7                  | tail jump check_room; preloaded R7=51 indirect-target=51 shifted-forward indirect flow
    33 |  02  | 2                       |
    34 |  11  | −                       | dispatch residual compare
-   35 |  ED  | К x=0 d                 | case mismatch; preloaded Rd=F3 indirect-target=41 shifted-forward indirect flow
+   35 |  ED  | К x=0 d                 | case mismatch; preloaded Rd=41 indirect-target=41 shifted-forward indirect flow
    36 |  01  | 1                       |
    37 |  63  | П→X 3                   | recall height
    38 |  10  | +                       | expr +
@@ -96,14 +96,14 @@
    45 |  63  | П→X 3                   | recall height
    46 |  01  | 1                       |
    47 |  11  | −                       | expr -
-   48 |  8A  | К БП a                  | shared terminal tail; preloaded Ra=F1 indirect-target=39 indirect flow
-   49 |  A9  | К ПП 9                  | proc call bump; preloaded R9=67 indirect-target=67 shifted-forward indirect flow
-   50 |  88  | К БП 8                  | loop back; preloaded R8=B2 indirect-target=0 indirect flow
+   48 |  8A  | К БП a                  | shared terminal tail; preloaded Ra=39 indirect-target=39 indirect flow
+   49 |  A9  | К ПП 9                  | proc call bump; preloaded R9=69 indirect-target=69 shifted-forward indirect flow
+   50 |  88  | К БП 8                  | loop back; preloaded R8=00 indirect-target=0 indirect flow
    51 |  62  | П→X 2                   | recall pos
    52 |  0B  | /-/                     | negate pos for zero test
    53 |  59  | F x≥0                   | false branch for <=
    54 |  56  | 56                      | false branch for <=
-   55 |  A9  | К ПП 9                  | proc call bump; preloaded R9=67 indirect-target=67 shifted-forward indirect flow
+   55 |  A9  | К ПП 9                  | proc call bump; preloaded R9=69 indirect-target=69 shifted-forward indirect flow
    56 |  60  | П→X 0                   | recall plan
    57 |  62  | П→X 2                   | recall pos
    58 |  15  | F 10ˣ                   | pow10()
@@ -114,12 +114,12 @@
    63 |  34  | К [x]                   | int()
    64 |  63  | П→X 3                   | recall height
    65 |  11  | −                       | condition compare
-   66 |  E8  | К x=0 8                 | false branch for ==; preloaded R8=B2 indirect-target=0 indirect flow
-   67 |  D4  | К П→X 4                 | increment mistakes
-   68 |  64  | П→X 4                   | recall mistakes
-   69 |  03  | 3                       |
-   70 |  11  | −                       | condition compare
-   71 |  59  | F x≥0                   | false branch for >=
-   72 |  74  | 74                      | false branch for >=
-   73 |  29  | К ÷                     | halt literal ЕГГ0Г
+   66 |  E8  | К x=0 8                 | false branch for ==; preloaded R8=00 indirect-target=0 indirect flow
+   67 |  A9  | К ПП 9                  | proc call bump; preloaded R9=69 indirect-target=69 shifted-forward indirect flow
+   68 |  88  | К БП 8                  | tail continuation; preloaded R8=00 indirect-target=0 indirect flow
+   69 |  D4  | К П→X 4                 | increment mistakes
+   70 |  03  | 3                       |
+   71 |  64  | П→X 4                   | recall mistakes
+   72 |  11  | −                       | domain guard difference
+   73 |  17  | F lg                    | domain-error guard trap
    74 |  52  | В/О                     | implicit return from proc
