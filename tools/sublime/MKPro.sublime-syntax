@@ -185,7 +185,7 @@ contexts:
       scope: constant.numeric.mkpro
 
   operators:
-    - match: '=>|==|!=|<=|>=|\+\+|--|\+=|-=|[-+*/=<>]'
+    - match: '=>|==|!=|<=|>=|&&|\|\||\+\+|--|\+=|-=|[-+*/=<>!]'
       scope: keyword.operator.mkpro
     - match: '\.\.'
       scope: keyword.operator.range.mkpro

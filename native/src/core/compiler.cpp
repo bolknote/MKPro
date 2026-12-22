@@ -256,7 +256,7 @@ bool statement_guarantees_return(const V2Statement& statement) {
     return true;
   if (statement.kind == "v2_block")
     return statements_guarantee_return(statement.body);
-  if (statement.kind == "v2_if" && !statement.else_body.empty()) {
+  if (statement.is_if() && !statement.else_body.empty()) {
     return statements_guarantee_return(statement.then_body) &&
            statements_guarantee_return(statement.else_body);
   }
@@ -693,8 +693,8 @@ bool statement_reads_identifier(const V2Statement& statement, const std::string&
     if (statement.expr.has_value() &&
         expression_text_contains_identifier(*statement.expr, name, statement.line))
       return true;
-  } else if (statement.kind == "v2_if" || statement.kind == "v2_while") {
-    if (statement.predicate.has_value() && predicate_reads_identifier(*statement.predicate, name))
+  } else if (statement.predicate.has_value()) {
+    if (predicate_reads_identifier(*statement.predicate, name))
       return true;
   } else if (statement.kind == "v2_match") {
     if (statement.expr.has_value() &&
@@ -3269,8 +3269,8 @@ bool statement_reads_loop_prompt(const V2Statement& statement, const std::string
     if (statement.expr.has_value() &&
         expression_text_contains_identifier(*statement.expr, name, statement.line))
       return true;
-  } else if (statement.kind == "v2_if" || statement.kind == "v2_while") {
-    if (statement.predicate.has_value() && predicate_reads_identifier(*statement.predicate, name))
+  } else if (statement.predicate.has_value()) {
+    if (predicate_reads_identifier(*statement.predicate, name))
       return true;
   } else if (statement.kind == "v2_match") {
     if (statement.expr.has_value() &&
@@ -22266,18 +22266,17 @@ bool stack_carried_assignment_future_safe(LoweringContext& context,
                                           bool assignment_must_escape_block,
                                           bool update_persists_in_register = false) {
   const V2Statement& consumer = statements.at(consumer_index);
-  if ((consumer.kind == "v2_if" || consumer.kind == "v2_match") &&
+  if ((consumer.kind == "v2_if" || consumer.kind == "v2_match" || consumer.kind == "v2_return") &&
       !update_persists_in_register && !context.stack_only_state_fields.contains(target) &&
       context.program != nullptr) {
+    // A caller can read the field or call the function again, e.g. on the
+    // next while test. An update reads its previous value on each call.
+    const auto first_local_read = consumer.kind == "v2_return" ? consumer_index : start;
     int local_reads = 0;
-    for (std::size_t index = start; index <= consumer_index; ++index)
+    for (std::size_t index = first_local_read; index <= consumer_index; ++index)
       local_reads += count_identifier_reads_in_statement(statements.at(index), target);
-    if (count_identifier_reads_in_program(*context.program, target) > local_reads) {
-      // A branch can leave the current lexical block along more than one path.
-      // The local tail alone cannot prove a register-backed update dead when
-      // another source-level read exists outside the producer/consumer run.
+    if (count_identifier_reads_in_program(*context.program, target) > local_reads)
       return false;
-    }
   }
 
   if (assignment_must_escape_block && !context.stack_only_state_fields.contains(target) &&
@@ -29228,7 +29227,7 @@ bool direct_terminal_statement_stops(LoweringContext& context, const V2Statement
   }
   if (statement.kind == "v2_block")
     return direct_terminal_statements_stop(context, statement.body, seen_rules);
-  if (statement.kind == "v2_if" && !statement.else_body.empty()) {
+  if (statement.is_if() && !statement.else_body.empty()) {
     std::set<std::string> then_seen = seen_rules;
     std::set<std::string> else_seen = seen_rules;
     return direct_terminal_statements_stop(context, statement.then_body, then_seen) &&
@@ -31290,26 +31289,90 @@ bool lower_segmented_cells_contains_clear_if(LoweringContext& context,
   return true;
 }
 
-bool lower_while_statement(LoweringContext& context, const V2Statement& statement) {
-  if (statement.kind != "v2_while" || !statement.predicate.has_value())
+void emit_logical_join(LoweringContext& context, const std::string& label) {
+  context.emitter.emit_label(label, {.hidden = true});
+  clear_current_x_facts(context);
+  context.scaled_coord_variables.clear();
+}
+
+// Emit a conditional jump with the other outcome falling through. Each operand
+// is emitted once. When the short-circuit outcome is the fallthrough, earlier
+// operands jump over the remainder to a local join.
+bool lower_logical_branch(LoweringContext& context, const V2Statement& condition, bool jump_on_true,
+                          const std::string& target) {
+  jump_on_true = jump_on_true != condition.negated;
+  if (condition.predicate) {
+    return lower_statement_block(context, condition.body) &&
+           lower_condition_false_branch(context, *condition.predicate, jump_on_true, target,
+                                        condition.line);
+  }
+
+  const bool short_circuit_on_true = condition.op == "||";
+  const bool needs_join = short_circuit_on_true != jump_on_true;
+  const std::string early = needs_join ? context.emitter.fresh_label("logical_join") : target;
+  for (std::size_t i = 0; i + 1 < condition.body.size(); ++i) {
+    if (!lower_logical_branch(context, condition.body[i], short_circuit_on_true, early))
+      return false;
+  }
+  if (!lower_logical_branch(context, condition.body.back(), jump_on_true, target))
+    return false;
+  if (needs_join)
+    emit_logical_join(context, early);
+  return true;
+}
+
+bool lower_logical_if(LoweringContext& context, const V2Statement& statement) {
+  const auto& condition = statement.body.front();
+  // A shared terminal action is already a branch target. Send every matching
+  // edge there directly instead of branching to another unconditional jump.
+  for (const bool on_true : {true, false}) {
+    const auto& taken = on_true ? statement.then_body : statement.else_body;
+    if (const auto target = direct_terminal_call_target(context, taken)) {
+      if (!lower_logical_branch(context, condition, on_true, function_label(*target)))
+        return false;
+      context.optimizations.push_back(OptimizationReport{
+          .name = "terminal-if-direct-branch",
+          .detail = "Branched directly to terminal " + *target + " at line " +
+                    std::to_string(statement.line) + ".",
+      });
+      return lower_statement_block(context, on_true ? statement.else_body : statement.then_body);
+    }
+  }
+
+  const bool has_else = !statement.else_body.empty();
+  const std::string otherwise = context.emitter.fresh_label(has_else ? "if_else" : "if_end");
+  if (!lower_logical_branch(context, condition, false, otherwise) ||
+      !lower_statement_block(context, statement.then_body))
     return false;
 
+  const bool skip_else = has_else && !direct_terminal_statements_stop(context, statement.then_body);
+  const std::string end = skip_else ? context.emitter.fresh_label("if_end") : otherwise;
+  if (skip_else)
+    context.emitter.emit_jump(0x51, "БП", end, "if end", statement.line);
+  emit_logical_join(context, otherwise);
+  if (has_else && !lower_statement_block(context, statement.else_body))
+    return false;
+  if (skip_else)
+    emit_logical_join(context, end);
+  return true;
+}
+
+bool lower_while_statement(LoweringContext& context, const V2Statement& statement) {
   const std::string start_label = context.emitter.fresh_label("while");
   const std::string end_label = context.emitter.fresh_label("while_end");
-  context.emitter.emit_label(start_label, {.hidden = true});
-  context.emitter.current_x_variable.reset();
-  context.emitter.current_x_aliases.clear();
-  context.emitter.current_x_known_zero = false;
-  context.emitter.current_x_expression.reset();
-  context.emitter.current_x_formatted_coord_report_body.reset();
-  context.scaled_coord_variables.clear();
-  if (!lower_condition_false_branch(context, *statement.predicate, false, end_label,
-                                    statement.line))
+  emit_logical_join(context, start_label);
+  if (statement.has_logical_condition()) {
+    if (!lower_logical_branch(context, statement.body.front(), false, end_label) ||
+        !lower_statement_block(context, statement.then_body))
+      return false;
+  } else if (!statement.predicate ||
+             !lower_condition_false_branch(context, *statement.predicate, false, end_label,
+                                           statement.line) ||
+             !lower_statement_block(context, statement.body)) {
     return false;
-  if (!lower_statement_block(context, statement.body))
-    return false;
+  }
   context.emitter.emit_jump(0x51, "БП", start_label, "while loop back", statement.line);
-  context.emitter.emit_label(end_label, {.hidden = true});
+  emit_logical_join(context, end_label);
   return true;
 }
 
@@ -34756,7 +34819,10 @@ bool lower_statement(LoweringContext& context, const V2Statement& statement,
     return lower_statement_block(context, statement.body);
   }
 
-  if (statement.kind == "v2_while") {
+  if (statement.kind == "v2_logical_if")
+    return lower_logical_if(context, statement);
+
+  if (statement.kind == "v2_while" || statement.kind == "v2_logical_while") {
     return lower_while_statement(context, statement);
   }
 
@@ -38500,7 +38566,7 @@ bool statement_always_stops_impl(LoweringContext& context, const V2Statement& st
     seen_rules.erase(*statement.name);
     return stops;
   }
-  if (statement.kind == "v2_if" && !statement.else_body.empty())
+  if (statement.is_if() && !statement.else_body.empty())
     return statements_always_stop_impl(context, statement.then_body, seen_rules) &&
            statements_always_stop_impl(context, statement.else_body, seen_rules);
   return false;
@@ -47861,7 +47927,8 @@ std::vector<V2Statement> lift_function_calls_in_statement(const V2Statement& sta
   } else if (rebuilt.kind == "v2_update") {
     lift_function_calls_in_expression_text(rebuilt.target, prelude, false, rebuilt.line, state);
     lift_function_calls_in_expression_text(rebuilt.expr, prelude, false, rebuilt.line, state);
-  } else if (rebuilt.kind == "v2_if" || rebuilt.kind == "v2_while") {
+  } else if (rebuilt.kind == "v2_if" || rebuilt.kind == "v2_while" ||
+             rebuilt.kind == "v2_condition") {
     if (rebuilt.predicate.has_value()) {
       const bool preserve_left =
           should_preserve_trig_near_condition_side(*rebuilt.predicate, true, rebuilt.line, state);
@@ -47879,6 +47946,12 @@ std::vector<V2Statement> lift_function_calls_in_statement(const V2Statement& sta
                                              rebuilt.line, state);
       lift_function_calls_in_expression_text(rebuilt.predicate->item, prelude, false, rebuilt.line,
                                              state);
+      if (rebuilt.kind == "v2_condition") {
+        // The prelude belongs to this test, including on each while iteration.
+        // Hoisting it before the enclosing branch would evaluate skipped calls.
+        rebuilt.body = std::move(prelude);
+        return {std::move(rebuilt)};
+      }
     }
   } else if (rebuilt.kind == "v2_match") {
     lift_function_calls_in_expression_text(rebuilt.expr, prelude, false, rebuilt.line, state);

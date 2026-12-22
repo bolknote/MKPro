@@ -39,6 +39,11 @@ struct FlowResult {
   AbstractState returned;
 };
 
+struct ConditionStates {
+  AbstractState when_true;
+  AbstractState when_false;
+};
+
 struct SiteFact {
   bool seen = false;
   bool valid = true;
@@ -732,18 +737,57 @@ private:
     return result;
   }
 
+  ConditionStates analyze_condition(const V2Statement& condition, const AbstractState& input) {
+    if (!input.reachable)
+      return {};
+    if (condition.has_logical_condition())
+      return analyze_condition(condition.body.front(), input);
+    ConditionStates result;
+    if (condition.predicate) {
+      // As with calls inside scalar expressions, a lifted value call may
+      // modify the state. Do not issue a domain proof across such a call.
+      if (condition.kind == "v2_condition" && !condition.body.empty())
+        sound_ = false;
+      observe_expression_calls(condition, input);
+      result.when_true = refine(input, *condition.predicate, true, condition.line);
+      result.when_false = refine(input, *condition.predicate, false, condition.line);
+    } else if (condition.op == "&&" || condition.op == "||") {
+      // Only the continuing path reaches the next operand. All short-circuit
+      // paths contribute to the opposite outcome.
+      const bool conjunction = condition.op == "&&";
+      auto& next = conjunction ? result.when_true : result.when_false;
+      auto& done = conjunction ? result.when_false : result.when_true;
+      next = input;
+      for (const auto& operand : condition.body) {
+        const auto states = analyze_condition(operand, next);
+        done = join(done, conjunction ? states.when_false : states.when_true);
+        next = conjunction ? states.when_true : states.when_false;
+      }
+    } else {
+      sound_ = false;
+      return {input, input};
+    }
+    if (condition.negated)
+      std::swap(result.when_true, result.when_false);
+    return result;
+  }
+
   FlowResult analyze_loop(const V2Statement& statement, const AbstractState& input,
                           std::vector<std::string>& call_stack) {
     AbstractState header = input;
     AbstractState returned;
+    AbstractState exit;
+    const auto& body_statements =
+        statement.has_logical_condition() ? statement.then_body : statement.body;
     bool converged = false;
     for (int iteration = 0; iteration < kMaximumLoopIterations; ++iteration) {
-      observe_expression_calls(statement, header);
       AbstractState body_input = header;
-      if (statement.kind == "v2_while" && statement.predicate.has_value()) {
-        body_input = refine(header, *statement.predicate, true, statement.line);
+      if (statement.kind != "v2_loop") {
+        auto states = analyze_condition(statement, header);
+        body_input = std::move(states.when_true);
+        exit = std::move(states.when_false);
       }
-      const FlowResult body = analyze_block(statement.body, body_input, call_stack);
+      const FlowResult body = analyze_block(body_statements, body_input, call_stack);
       returned = join(returned, body.returned);
       const AbstractState next = join(input, body.fallthrough);
       if (same_state(header, next)) {
@@ -762,11 +806,6 @@ private:
                  ? FlowResult{.returned = returned}
                  : FlowResult{.fallthrough = unknown_state(input), .returned = returned};
     }
-    if (statement.kind == "v2_loop")
-      return FlowResult{.fallthrough = {}, .returned = returned};
-    AbstractState exit = header;
-    if (statement.predicate.has_value())
-      exit = refine(header, *statement.predicate, false, statement.line);
     return FlowResult{.fallthrough = exit, .returned = returned};
   }
 
@@ -829,8 +868,19 @@ private:
                                std::vector<std::string>& call_stack) {
     if (!input.reachable)
       return FlowResult{.fallthrough = input};
-    if (statement.kind != "v2_while" && statement.kind != "v2_loop")
-      observe_expression_calls(statement, input);
+    if (statement.is_if()) {
+      const auto states = analyze_condition(statement, input);
+      const FlowResult then_result =
+          analyze_block(statement.then_body, states.when_true, call_stack);
+      const FlowResult else_result =
+          analyze_block(statement.else_body, states.when_false, call_stack);
+      return FlowResult{.fallthrough = join(then_result.fallthrough, else_result.fallthrough),
+                        .returned = join(then_result.returned, else_result.returned)};
+    }
+    if (statement.kind == "v2_while" || statement.kind == "v2_logical_while" ||
+        statement.kind == "v2_loop")
+      return analyze_loop(statement, input, call_stack);
+    observe_expression_calls(statement, input);
     if (statement.kind == "v2_assign" || statement.kind == "v2_update" ||
         statement.kind == "v2_read") {
       AbstractState output = input;
@@ -876,19 +926,6 @@ private:
     }
     if (statement.kind == "v2_invoke")
       return analyze_call(statement, input, call_stack);
-    if (statement.kind == "v2_if" && statement.predicate.has_value()) {
-      const bool then_truth = !statement.negated;
-      const FlowResult then_result = analyze_block(
-          statement.then_body, refine(input, *statement.predicate, then_truth, statement.line),
-          call_stack);
-      const FlowResult else_result = analyze_block(
-          statement.else_body, refine(input, *statement.predicate, !then_truth, statement.line),
-          call_stack);
-      return FlowResult{.fallthrough = join(then_result.fallthrough, else_result.fallthrough),
-                        .returned = join(then_result.returned, else_result.returned)};
-    }
-    if (statement.kind == "v2_while" || statement.kind == "v2_loop")
-      return analyze_loop(statement, input, call_stack);
     if (statement.kind == "v2_block")
       return analyze_block(statement.body, input, call_stack);
     if (statement.kind == "v2_match") {

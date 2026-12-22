@@ -265,7 +265,8 @@ bool ends_with_expression_continuation(const std::string& text) {
       last == '-' || last == '*' || last == '/') {
     return true;
   }
-  return ends_with(value, " in") || ends_with(value, "\tin");
+  return ends_with(value, " in") || ends_with(value, "\tin") || ends_with(value, "&&") ||
+         ends_with(value, "||");
 }
 
 std::vector<SourceLine> normalize_source(const std::string& source) {
@@ -962,7 +963,7 @@ std::optional<std::size_t> find_assignment_equal(const std::string& text) {
   return std::nullopt;
 }
 
-V2Predicate parse_predicate(const std::string& text) {
+V2Predicate parse_scalar_predicate(const std::string& text) {
   const std::string trimmed = trim(text);
   static const std::regex contains_regex(R"(^(.+?)\s+in\s+([A-Za-z_][A-Za-z0-9_]*)$)");
   std::smatch contains;
@@ -991,6 +992,93 @@ V2Predicate parse_predicate(const std::string& text) {
       .op = "!=",
       .right = "0",
   };
+}
+
+// Split only at the current nesting level. Parentheses enclosing an entire
+// operand group predicates, whereas (x + 1) * 2 < y is a single comparison.
+V2Statement parse_condition(const std::string& text, int line) {
+  if (text.empty())
+    throw ParseError("Expected a condition", line);
+  std::vector<std::size_t> conjunctions;
+  std::vector<std::size_t> disjunctions;
+  std::size_t first_close = std::string::npos;
+  std::string delimiters;
+  bool quoted = false;
+  for (std::size_t i = 0; i < text.size(); ++i) {
+    const char ch = text[i];
+    if (quoted && ch == '\\') {
+      ++i;
+    } else if (ch == '"') {
+      quoted = !quoted;
+    } else if (!quoted) {
+      if (ch == '(' || ch == '[') {
+        delimiters.push_back(ch == '(' ? ')' : ']');
+      } else if (ch == ')' || ch == ']') {
+        if (delimiters.empty() || delimiters.back() != ch)
+          throw ParseError("Unexpected closing delimiter in condition", line);
+        delimiters.pop_back();
+        if (delimiters.empty() && first_close == std::string::npos)
+          first_close = i;
+      } else if (delimiters.empty() && (ch == '&' || ch == '|')) {
+        if (i + 1 == text.size() || text[i + 1] != ch)
+          throw ParseError("Use '&&' or '||' between conditions", line);
+        (ch == '&' ? conjunctions : disjunctions).push_back(i);
+        ++i;
+      }
+    }
+  }
+  if (!delimiters.empty() || quoted)
+    throw ParseError("Unclosed delimiter in condition", line);
+
+  V2Statement node{.kind = "v2_condition", .line = line};
+  const auto& splits = disjunctions.empty() ? conjunctions : disjunctions;
+  if (!splits.empty()) {
+    node.op = disjunctions.empty() ? "&&" : "||";
+    std::size_t start = 0;
+    for (const auto split : splits) {
+      node.body.push_back(parse_condition(trim(text.substr(start, split - start)), line));
+      start = split + 2;
+    }
+    node.body.push_back(parse_condition(trim(text.substr(start)), line));
+    return node;
+  }
+  std::size_t start = 0;
+  while (start < text.size() && text[start] == '!' && text.compare(start, 2, "!=") != 0) {
+    node.negated = !node.negated;
+    start = text.find_first_not_of(" \t", start + 1);
+    if (start == std::string::npos)
+      throw ParseError("Expected a condition after '!'", line);
+  }
+  if (text[start] == '(' && first_close == text.size() - 1) {
+    auto group = parse_condition(trim(text.substr(start + 1, text.size() - start - 2)), line);
+    group.negated = group.negated != node.negated;
+    return group;
+  }
+
+  node.predicate = parse_scalar_predicate(text.substr(start));
+  const auto& predicate = *node.predicate;
+  if (predicate.kind == "v2_contains") {
+    (void)parse_expression(predicate.item, line);
+  } else {
+    (void)parse_expression(predicate.left, line);
+    (void)parse_expression(predicate.right, line);
+  }
+  return node;
+}
+
+V2Statement conditional_statement(const std::string& text, int line, bool loop, bool negated) {
+  auto condition = parse_condition(trim(text), line);
+  condition.negated = condition.negated != negated;
+  // Retain the scalar AST, including the existing unless representation.
+  if (condition.predicate && !(loop && condition.negated)) {
+    return V2Statement{.kind = loop ? "v2_while" : "v2_if",
+                       .predicate = std::move(condition.predicate),
+                       .negated = condition.negated,
+                       .line = line};
+  }
+  V2Statement result{.kind = loop ? "v2_logical_while" : "v2_logical_if", .line = line};
+  result.body.push_back(std::move(condition));
+  return result;
 }
 
 std::string lower_v2_state_field_type(const std::string& type) {
@@ -1874,12 +1962,12 @@ private:
     }
     if (starts_with(line.text, "while ") && ends_with(line.text, "{")) {
       ++index_;
-      V2Statement statement;
-      statement.kind = "v2_while";
-      statement.predicate = parse_predicate(trim(line.text.substr(
-          std::string("while ").size(), line.text.size() - std::string("while ").size() - 1)));
-      statement.body = parse_statement_block();
-      statement.line = line.line;
+      constexpr auto prefix_size = std::string_view("while ").size();
+      auto statement =
+          conditional_statement(line.text.substr(prefix_size, line.text.size() - prefix_size - 1),
+                                line.line, true, false);
+      auto& body = statement.has_logical_condition() ? statement.then_body : statement.body;
+      body = parse_statement_block();
       return statement;
     }
     if (line.text == "loop {") {
@@ -1996,12 +2084,8 @@ private:
     if (!std::regex_match(line.text, match, if_regex)) {
       throw ParseError("If must look like 'if predicate {'", line.line);
     }
-    V2Statement statement;
-    statement.kind = "v2_if";
-    statement.predicate = parse_predicate(trim(match[1].str()));
+    auto statement = conditional_statement(match[1].str(), line.line, false, negated);
     statement.then_body = parse_statement_block();
-    statement.negated = negated;
-    statement.line = line.line;
     auto else_body = parse_else_body();
     if (else_body.has_value()) {
       statement.has_else_body = true;

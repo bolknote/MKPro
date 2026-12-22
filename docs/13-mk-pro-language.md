@@ -428,6 +428,46 @@ Names beginning with `__mkpro_` are reserved for compiler-internal helper
 expressions. User programs should express game rules directly; generated helper
 names may appear in reports, but they are not part of the source language.
 
+## Logical Conditions
+
+`if`, `else if`, `unless`, and `while` accept comparisons (`==`, `!=`, `<`,
+`<=`, `>`, `>=`), membership tests (`item in list`), and numeric expressions.
+Zero is false and any other number is true. For example, `if loaded` means
+`if loaded != 0`.
+
+The operators appear in descending order of precedence.
+
+| Operator | Meaning | Evaluation |
+| --- | --- | --- |
+| `!a` | NOT | Negates one test or a parenthesized group |
+| `a && b` | AND | Evaluates `b` only if `a` is true |
+| `a \|\| b` | OR | Evaluates `b` only if `a` is false |
+
+Conditions short-circuit from left to right. Once the outcome is known, the
+remaining tests are skipped, including function calls and `random()`. In
+this example, the division is skipped when `count == 0`.
+
+```mkpro
+if count != 0 && total / count > 10 {
+  halt(1)
+}
+```
+
+Parentheses change the grouping. Here a loaded boat skips both dock checks.
+
+```mkpro
+if !loaded && (boat == 1 || boat == 8) {
+  show(boat)
+}
+```
+
+`!x in obstacles` means `!(x in obstacles)`. The comparison `!=` still means
+“not equal”. Writing `unless a || b` is equivalent to `if !(a || b)`.
+Before each iteration, `while` starts the test again at the leftmost operand.
+You can break a long condition after `&&` or `||`, or inside parentheses.
+Logical operators are available only in conditions. The result of a test
+cannot be assigned to a variable.
+
 ## Terminal Functions
 
 Terminal outcomes are ordinary functions. Put the final display/halt sequence in
@@ -1061,13 +1101,9 @@ physical line.
   `if predicate { ... } else { ... }`, and
   `if predicate { ... } else if predicate { ... } else { ... }`.
   `else` may be written either on its own line after `}` or as `} else {`.
-  Predicates support `==`, `!=`, `<`, `<=`, `>`, `>=`, and membership `item in list`.
-  `unless predicate { ... }` is the inverse of `if predicate { ... }`: the
-  block runs when the predicate is false.
-  A bare predicate is shorthand for comparison with zero: `if lives { ... }`
-  means `if lives != 0 { ... }`, `unless lives { ... }` means
-  `unless lives != 0 { ... }`, and `while lives { ... }` means
-  `while lives != 0 { ... }`.
+  The `unless` branch runs when the entire condition is false. See
+  [Logical Conditions](#logical-conditions) for `!`, `&&`, `||`, precedence,
+  and short-circuit evaluation.
 - `while predicate { ... }`
 - `loop { ... }`
 - `fn_name(arg1, arg2)`

@@ -72,9 +72,8 @@ program PodvodnayaLodka {
 
   fn detect(chance) {
     // Прыжок через шестую позицию столь же опасен, как попадание на неё.
-    if ship >= 6 { halt("ЕГГОГ") }
-    if ship == 5 {
-      if frac(draw) < chance { halt("ЕГГОГ") }
+    if ship >= 6 || (ship == 5 && frac(draw) < chance) {
+      halt("ЕГГОГ")
     }
   }
 }

@@ -168,6 +168,9 @@ void sentinel_decimal_pack_matches_strategy_contract();
 void packed_display_helpers_match_typescript_contract();
 void packed_score_helpers_match_typescript_contract();
 void parser_matches_initial_v2_source_contract();
+void parser_logical_conditions();
+void logical_condition_call_domains();
+void emulator_logical_conditions();
 void phase_selector_materializer_requires_proved_raw_phase_and_factor();
 void indirect_selector_seed_reuse_preserves_observations();
 void exact_decimal_remainder_correction_preserves_observations();
@@ -459,6 +462,9 @@ int main(int argc, char** argv) {
       MKPRO_TEST(packed_display_helpers_match_typescript_contract),
       MKPRO_TEST(packed_score_helpers_match_typescript_contract),
       MKPRO_TEST(parser_matches_initial_v2_source_contract),
+      MKPRO_TEST(parser_logical_conditions),
+      MKPRO_TEST(logical_condition_call_domains),
+      MKPRO_TEST(emulator_logical_conditions),
       MKPRO_TEST(phase_selector_materializer_requires_proved_raw_phase_and_factor),
       MKPRO_TEST(indirect_selector_seed_reuse_preserves_observations),
       MKPRO_TEST(exact_decimal_remainder_correction_preserves_observations),

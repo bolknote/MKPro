@@ -221,7 +221,7 @@ void example_sizes_match_typescript_baselines() {
       {"cave-sketch", 38},
       {"cave-treasure", 105},
       {"clock", 33}, // The incremented counter needs a value recall after D0..D6.
-      {"dangerous-loading", 87},
+      {"dangerous-loading", 84},
       {"dungeon", 75},
       {"e-94-digits", 64},
       {"functions-demo", 12},
@@ -254,7 +254,7 @@ void example_sizes_match_typescript_baselines() {
   };
   const std::map<std::string, PendingSizeBaseline> PENDING_BASELINE{
       {"nekromant", {.cells = 138}},
-      {"podvodnaya-lodka-lazarev", {.cells = 246}},
+      {"podvodnaya-lodka-lazarev", {.cells = 245}},
   };
 
   const std::filesystem::path root = std::filesystem::current_path();

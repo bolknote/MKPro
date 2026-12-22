@@ -308,7 +308,7 @@ bool statement_terminates_statically(const V2Program& program, const V2Statement
   }
   if (statement.kind == "v2_block")
     return statements_terminate_statically(program, statement.body, seen_rules);
-  if (statement.kind == "v2_if" && !statement.else_body.empty()) {
+  if (statement.is_if() && !statement.else_body.empty()) {
     std::set<std::string> then_seen = seen_rules;
     std::set<std::string> else_seen = seen_rules;
     return statements_terminate_statically(program, statement.then_body, then_seen) &&

@@ -496,7 +496,7 @@ void compiler_examples_match_typescript_contract() {
     const std::string source = read_text(root / "examples" / "dangerous-loading.mkpro");
     const CompileResult result = compile_source(source, baseline_options);
     require(result.implemented, "dangerous-loading.mkpro should compile");
-    require(result.steps.size() == 87,
+    require(result.steps.size() == 84,
             "dangerous-loading step count should match the frame-safe native baseline: " +
                 std::to_string(result.steps.size()));
     require(result.reference.has_value(), "dangerous-loading should report reference metadata");

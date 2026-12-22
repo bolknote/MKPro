@@ -37,7 +37,7 @@ std::optional<std::string> assignment_root_identifier(const std::string& target)
 
 void visit_v2_statement_children(const V2Statement& statement,
                                  const std::function<void(const std::vector<V2Statement>&)>& visit) {
-  if (statement.kind == "v2_if") {
+  if (statement.is_if() || statement.kind == "v2_logical_while") {
     visit(statement.then_body);
     visit(statement.else_body);
   } else if (statement.kind == "v2_while" || statement.kind == "v2_loop" ||

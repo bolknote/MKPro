@@ -75,11 +75,9 @@ program DangerousLoading {
       loaded = 1
     }
 
-    if boat == 8 {
-      if loaded == 1 {
-        cargo_left--
-        loaded = 0
-      }
+    if boat == 8 && loaded {
+      cargo_left--
+      loaded = 0
     }
 
     if cargo_left <= 0 {

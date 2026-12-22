@@ -190,6 +190,7 @@ add_executable(mkpro_tests
   tests/examples_contract_test.cpp
   tests/compiler_display_test.cpp
   tests/compiler_test.cpp
+  tests/logical_conditions_test.cpp
   tests/counted_loop_unroll_test.cpp
   tests/example_sizes_test.cpp
   tests/constant_folding_test.cpp
@@ -513,6 +514,9 @@ set(MKPRO_NATIVE_TEST_NAMES
   packed_display_helpers_match_typescript_contract
   packed_score_helpers_match_typescript_contract
   parser_matches_initial_v2_source_contract
+  parser_logical_conditions
+  logical_condition_call_domains
+  emulator_logical_conditions
   phase_selector_materializer_requires_proved_raw_phase_and_factor
   indirect_selector_seed_reuse_preserves_observations
   exact_decimal_remainder_correction_preserves_observations
