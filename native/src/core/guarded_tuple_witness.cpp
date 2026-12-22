@@ -413,14 +413,14 @@ struct Proof {
       const auto m = std::max(std::abs(a->lo), std::abs(a->hi));
       return Range{0, 1. + m * m * 1.000001};
     }
-    if (call(e, "max", 2))
+    if (call(e, "max0", 2) || call(e, "max", 2))
       return hull(value(e.args[0], s), value(e.args[1], s));
     return {};
   }
   void put(State& s, const std::string& name, const Expression& e, Number n) {
     const bool masked = s.saved.matches(e);
     Names eq;
-    if (call(e, "max", 2)) {
+    if (call(e, "max0", 2) || call(e, "max", 2)) {
       auto a = value(e.args[0], s), b = value(e.args[1], s);
       // Kmax ranks zero above nonzero operands. Never infer the ordinary
       // maximum if either interval could contain zero.
@@ -542,7 +542,7 @@ struct Proof {
     if (e.kind == "binary")
       return e.left && e.right && known_pure(*e.left) && known_pure(*e.right);
     static const Names pure{"frac",       "bit_and", "bit_or",   "cell_mask",
-                            "grid_norm",  "grid_wrap", "sqr", "max", "packed_digit",
+                            "grid_norm",  "grid_wrap", "sqr", "max", "max0", "packed_digit",
                             "packed_add", "bit_has", "cell_has", "bit_mask"};
     return e.kind == "call" && pure.contains(e.callee) &&
            std::ranges::all_of(e.args, [&](const auto& a) { return known_pure(a); });

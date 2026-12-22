@@ -5,6 +5,24 @@ documented input contracts. The two [pending examples](pending-optimizer/README.
 are still too large. The main listing and the installer are loaded separately;
 they do not occupy memory at the same time.
 
+## Arithmetic and comparisons
+
+- [Functions Demo](functions-demo.mkpro) squares a parameter with `n ^ 2`.
+  The equivalent spelling `n ** 2` uses the same calculator instruction.
+- [Jack Pot](jack-pot.mkpro) tests whether the sum of three digits is divisible
+  by five with `(digits[2] + digits[3] + digits[4]) % 5 == 0`.
+- [Nekromant](pending-optimizer/nekromant.mkpro) keeps the last three digits
+  with `left = left % 1000` after extracting the leading digit.
+- [Guess the digit](zagaday-tsifru.mkpro) assigns `missed = player != prediction`.
+  The next line uses the result immediately, scoring +1 for a miss and −7 for
+  a correct prediction.
+- [Labyrinth777](labyrinth777.mkpro) keeps the player inside the maze with
+  `min(max(room + delta, 1), 7)`. The compiler uses the original five-operation
+  correction because the move changes an integer coordinate by at most one.
+- [4x4 tic-tac-toe](tic-tac-toe-4x4.mkpro) uses `max0(score, best_score)` to
+  preserve the MK-61 rule that zero wins. Both `max0` and `min0` return zero
+  if either input is zero.
+
 ## Logical conditions
 
 - [Dangerous Loading](dangerous-loading.mkpro) checks `boat == 8 && loaded`
@@ -71,7 +89,7 @@ compiled size minus reference size. A dash means no measured reference.
 | [giants-country.mkpro](giants-country.mkpro) | 103 | - | - |
 | [human.mkpro](human.mkpro) | 27 | - | - |
 | [jack-pot.mkpro](jack-pot.mkpro) | 94 | - | - |
-| [labyrinth777.mkpro](labyrinth777.mkpro) | 105 | 105 | 0 |
+| [labyrinth777.mkpro](labyrinth777.mkpro) | 102 | 105 | -3 |
 | [lunar.mkpro](lunar.mkpro) | 43 | - | - |
 | [minesweeper-9x7.mkpro](minesweeper-9x7.mkpro) | 76 | - | - |
 | [minesweeper-9x9.mkpro](minesweeper-9x9.mkpro) | 76 | 97 | -21 |

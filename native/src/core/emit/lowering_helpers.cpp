@@ -700,25 +700,13 @@ Expression abs_expression(Expression expression) {
   return call_expression("abs", {std::move(expression)});
 }
 
-Expression max_expression(Expression left, Expression right) {
-  return call_expression("max", {std::move(left), std::move(right)});
+Expression max0_expression(Expression left, Expression right) {
+  return call_expression("max0", {std::move(left), std::move(right)});
 }
 
-Expression min_expression(const Expression& left, const Expression& right) {
+Expression min0_expression(const Expression& left, const Expression& right) {
   return unary_expression(
-      "-", max_expression(unary_expression("-", left), unary_expression("-", right)));
-}
-
-Expression safe_max_expression(const Expression& left, const Expression& right) {
-  Expression span = abs_expression(subtract_expression(left, right));
-  return divide_expression(add_expression(add_expression(left, right), std::move(span)),
-                           number_expression("2"));
-}
-
-Expression safe_min_expression(const Expression& left, const Expression& right) {
-  Expression span = abs_expression(subtract_expression(left, right));
-  return divide_expression(subtract_expression(add_expression(left, right), std::move(span)),
-                           number_expression("2"));
+      "-", max0_expression(unary_expression("-", left), unary_expression("-", right)));
 }
 
 Expression one_minus_expression(Expression expression) {
@@ -801,7 +789,7 @@ Expression grid_norm_expression(Expression expression, int width) {
                                         number_expression(board_width_literal(width)))),
       number_expression(board_width_literal(width)));
   // `K max` is not a mathematical maximum when either operand is zero on the
-  // MK-61, so max(rem, 0) cannot be used as a positivity test here.  For a
+  // MK-61, so max0(rem, 0) cannot be used as a positivity test here.  For a
   // signed remainder, abs(rem) + rem is positive exactly when rem is positive
   // and zero for both rem == 0 and rem < 0.
   Expression correction = multiply_expression(
@@ -873,6 +861,9 @@ Expression spatial_hit_expression(Expression mask, Expression index) {
 }
 
 std::optional<RemainderByConstantMatch> match_remainder_by_constant(const Expression& expression) {
+  if (expression.kind == "binary" && expression.op == "%" && expression.left && expression.right &&
+      numeric_literal_value(*expression.right).value_or(0.0) != 0.0)
+    return RemainderByConstantMatch{.value = *expression.left, .divisor = *expression.right};
   if (expression.kind != "binary" || expression.op != "-" || expression.left == nullptr ||
       expression.right == nullptr ||
       !expression_pure_for_remainder_substitution(*expression.left)) {

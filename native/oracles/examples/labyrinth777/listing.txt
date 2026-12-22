@@ -29,13 +29,13 @@
    25 |  05  | 5                       |
    26 |  4C  | X→П c                   | setup Rc
    27 |  08  | 8                       |
-   28 |  00  | 0                       |
+   28 |  07  | 7                       |
    29 |  49  | X→П 9                   | setup R9
-   30 |  08  | 8                       |
-   31 |  06  | 6                       |
+   30 |  09  | 9                       |
+   31 |  03  | 3                       |
    32 |  4D  | X→П d                   | setup Rd
-   33 |  09  | 9                       |
-   34 |  06  | 6                       |
+   33 |  07  | 7                       |
+   34 |  07  | 7                       |
    35 |  4E  | X→П e                   | setup Re
    36 |  3B  | К СЧ                    | random()
    37 |  48  | X→П 8                   | setup seed
@@ -65,108 +65,107 @@
    61 |  50  | С/П                     | setup complete
 
 # Main Listing
- Step | Code  | Command                 | Comment
-------+-------+-------------------------+----------------
-   00 | 66    | П→X 6                   | display __inline_show_36_0 floor
-   01 | 67    | П→X 7                   | display __inline_show_36_0 packed row
-   02 | 14    | ↔                       | display packed row floor merge
-   03 | 25    | F reverse               | display packed row preserve
-   04 | 0C    | ВП                      | display packed row restore
-   05 | 50    | С/П                     | show __inline_show_36_0
-   06 | 40    | X→П 0                   | read action
-   07 | 05    | 5                       |
-   08 | 11    | −                       | expr -
-   09 | 40    | X→П 0                   | set action
-   10 | AD    | К ПП d                  | proc call generate_row; preloaded Rd=86 indirect-target=86 shifted-forward indirect flow
-   11 | 01    | 1                       |
-   12 | 63    | П→X 3                   | recall energy
-   13 | 10    | +                       | expr +
-   14 | AE    | К ПП e                  | expr digit_at(row_view, room); preloaded Re=96 indirect-target=96 shifted-forward indirect flow
-   15 | 11    | −                       | expr -
-   16 | 43    | X→П 3                   | set energy
-   17 | 5C    | F x<0                   | false branch for <
-   18 | 20    | 20                      | false branch for <
-   19 | 50    | С/П                     | halt
-   20 | 60    | П→X 0                   | recall action
-   21 | 31    | К |x|                   | abs()
-   22 | 5E    | F x=0                   | case mismatch
-   23 | 46    | 46                      | case mismatch
-   24 | AE    | К ПП e                  | expr digit_at(row_view, room); preloaded Re=96 indirect-target=96 shifted-forward indirect flow
-   25 | 04    | 4                       |
-   26 | 11    | −                       | dispatch compare
-   27 | 5E    | F x=0                   | case mismatch
-   28 | 37    | 37                      | case mismatch
-   29 | 62    | П→X 2                   | recall floor
-   30 | 07    | 7                       |
-   31 | 11    | −                       | condition compare
-   32 | C9    | К x<0 9                 | false branch for <; preloaded R9=80 indirect-target=80 shifted-forward indirect flow
-   33 | 08    | 8                       |
-   34 | 10    | +                       | residual guarded update floor
-   35 | 42    | X→П 2                   | set floor
-   36 | 89    | К БП 9                  | dispatch end; preloaded R9=80 indirect-target=80 shifted-forward indirect flow
-   37 | 01    | 1                       |
-   38 | 11    | −                       | dispatch residual compare
-   39 | E9    | К x=0 9                 | case mismatch; preloaded R9=80 indirect-target=80 shifted-forward indirect flow
-   40 | 01    | 1                       |
-   41 | 62    | П→X 2                   | recall floor
-   42 | 11    | −                       | condition compare
-   43 | C9    | К x<0 9                 | false branch for >; preloaded R9=80 indirect-target=80 shifted-forward indirect flow
-   44 | D2    | К П→X 2                 | decrement floor
-   45 | 89    | К БП 9                  | tail jump inspect_room; preloaded R9=80 indirect-target=80 shifted-forward indirect flow
-   46 | 01    | 1                       |
-   47 | 11    | −                       | dispatch residual compare
-   48 | 5E    | F x=0                   | case mismatch
-   49 | 64    | 64                      | case mismatch
-   50 | 60    | П→X 0                   | recall action
-   51 | 32    | К ЗН                    | sign()
-   52 | 65    | П→X 5                   | recall room
-   53 | 10    | +                       | expr +
-   54 | 01    | 1                       |
-   55 | 36    | К max                   | max()
-   56 | 0B    | /-/                     | unary minus
-   57 | 0E    | В↑                      | separate adjacent number entry
-   58 | 07 0B | -7                      | negative number
-   60 | 36    | К max                   | max()
-   61 | 0B    | /-/                     | unary minus
-   62 | 45    | X→П 5                   | set room
-   63 | 89    | К БП 9                  | tail jump inspect_room; preloaded R9=80 indirect-target=80 shifted-forward indirect flow
-   64 | 02    | 2                       |
-   65 | 11    | −                       | dispatch residual compare
-   66 | E9    | К x=0 9                 | case mismatch; preloaded R9=80 indirect-target=80 shifted-forward indirect flow
-   67 | 60    | П→X 0                   | recall action
-   68 | 32    | К ЗН                    | sign()
-   69 | 66    | П→X 6                   | recall row
-   70 | 10    | +                       | expr +
-   71 | 01    | 1                       |
-   72 | 36    | К max                   | max()
-   73 | 0B    | /-/                     | unary minus
-   74 | 0E    | В↑                      | separate adjacent number entry
-   75 | 07 0B | -7                      | negative number
-   77 | 36    | К max                   | max()
-   78 | 0B    | /-/                     | unary minus
-   79 | 46    | X→П 6                   | set row
-   80 | AD    | К ПП d                  | proc call generate_row; preloaded Rd=86 indirect-target=86 shifted-forward indirect flow
-   81 | 64    | П→X 4                   | recall exit_view
-   82 | 11    | −                       | condition compare
-   83 | EA    | К x=0 a                 | false branch for ==; preloaded Ra=00 indirect-target=0 indirect flow
-   84 | 50    | С/П                     | halt
-   85 | 8A    | К БП a                  | tail continuation; preloaded Ra=00 indirect-target=0 indirect flow
-   86 | 68    | П→X 8                   | recall seed
-   87 | 62    | П→X 2                   | recall floor
-   88 | 1C    | F sin                   | sin()
-   89 | 13    | ÷                       | expr /
-   90 | 66    | П→X 6                   | recall row
-   91 | 12    | ×                       | expr *
-   92 | 6C    | П→X c                   | preload const 9.5555555
-   93 | 37    | К ∧                     | bit_and()
-   94 | 47    | X→П 7                   | set row_view
-   95 | 52    | В/О                     | implicit return from proc
-   96 | 67    | П→X 7                   | recall row_view
-   97 | 65    | П→X 5                   | recall room
-   98 | 15    | F 10ˣ                   | pow10()
-   99 | 13    | ÷                       | expr /
-   A0 | 35    | К {x}                   | frac()
-   A1 | 6B    | П→X b                   | preload const 10
-   A2 | 12    | ×                       | expr *
-   A3 | 34    | К [x]                   | int()
-   A4 | 52    | В/О                     | expression helper return
+ Step | Code | Command                 | Comment
+------+------+-------------------------+----------------
+   00 |  66  | П→X 6                   | display __inline_show_36_0 floor
+   01 |  67  | П→X 7                   | display __inline_show_36_0 packed row
+   02 |  14  | ↔                       | display packed row floor merge
+   03 |  25  | F reverse               | display packed row preserve
+   04 |  0C  | ВП                      | display packed row restore
+   05 |  50  | С/П                     | show __inline_show_36_0
+   06 |  40  | X→П 0                   | read action
+   07 |  05  | 5                       |
+   08 |  11  | −                       | expr -
+   09 |  40  | X→П 0                   | set action
+   10 |  AE  | К ПП e                  | proc call generate_row; reused preloaded Re=77 indirect-target=77 direct flow
+   11 |  01  | 1                       |
+   12 |  63  | П→X 3                   | recall energy
+   13 |  10  | +                       | expr +
+   14 |  AD  | К ПП d                  | expr digit_at(row_view, room); preloaded Rd=93 indirect-target=93 shifted-forward indirect flow
+   15 |  11  | −                       | expr -
+   16 |  43  | X→П 3                   | set energy
+   17 |  5C  | F x<0                   | false branch for <
+   18 |  20  | 20                      | false branch for <
+   19 |  50  | С/П                     | halt
+   20 |  60  | П→X 0                   | recall action
+   21 |  31  | К |x|                   | abs()
+   22 |  5E  | F x=0                   | case mismatch
+   23 |  46  | 46                      | case mismatch
+   24 |  AD  | К ПП d                  | expr digit_at(row_view, room); preloaded Rd=93 indirect-target=93 shifted-forward indirect flow
+   25 |  04  | 4                       |
+   26 |  11  | −                       | dispatch compare
+   27 |  5E  | F x=0                   | case mismatch
+   28 |  37  | 37                      | case mismatch
+   29 |  62  | П→X 2                   | recall floor
+   30 |  07  | 7                       |
+   31 |  11  | −                       | condition compare
+   32 |  C9  | К x<0 9                 | false branch for <; preloaded R9=87 indirect-target=87 shifted-forward indirect flow
+   33 |  08  | 8                       |
+   34 |  10  | +                       | residual guarded update floor
+   35 |  42  | X→П 2                   | set floor
+   36 |  89  | К БП 9                  | dispatch end; preloaded R9=87 indirect-target=87 shifted-forward indirect flow
+   37 |  01  | 1                       |
+   38 |  11  | −                       | dispatch residual compare
+   39 |  E9  | К x=0 9                 | case mismatch; preloaded R9=87 indirect-target=87 shifted-forward indirect flow
+   40 |  01  | 1                       |
+   41 |  62  | П→X 2                   | recall floor
+   42 |  11  | −                       | condition compare
+   43 |  C9  | К x<0 9                 | false branch for >; preloaded R9=87 indirect-target=87 shifted-forward indirect flow
+   44 |  D2  | К П→X 2                 | decrement floor
+   45 |  89  | К БП 9                  | tail jump inspect_room; preloaded R9=87 indirect-target=87 shifted-forward indirect flow
+   46 |  01  | 1                       |
+   47 |  11  | −                       | dispatch residual compare
+   48 |  5E  | F x=0                   | case mismatch
+   49 |  62  | 62                      | case mismatch
+   50 |  60  | П→X 0                   | recall action
+   51 |  32  | К ЗН                    | sign()
+   52 |  65  | П→X 5                   | recall room
+   53 |  10  | +                       | expr +
+   54 |  07  | 7                       |
+   55 |  36  | К max                   | one-step clamp
+   56 |  0F  | F Вx                    | restore upper bound
+   57 |  11  | −                       | clamp difference
+   58 |  32  | К ЗН                    | clamp correction
+   59 |  11  | −                       | apply clamp correction
+   60 |  45  | X→П 5                   | set room
+   61 |  89  | К БП 9                  | tail jump inspect_room; preloaded R9=87 indirect-target=87 shifted-forward indirect flow
+   62 |  02  | 2                       |
+   63 |  11  | −                       | dispatch residual compare
+   64 |  E9  | К x=0 9                 | case mismatch; preloaded R9=87 indirect-target=87 shifted-forward indirect flow
+   65 |  60  | П→X 0                   | recall action
+   66 |  32  | К ЗН                    | sign()
+   67 |  66  | П→X 6                   | recall row
+   68 |  10  | +                       | expr +
+   69 |  07  | 7                       |
+   70 |  36  | К max                   | one-step clamp
+   71 |  0F  | F Вx                    | restore upper bound
+   72 |  11  | −                       | clamp difference
+   73 |  32  | К ЗН                    | clamp correction
+   74 |  11  | −                       | apply clamp correction
+   75 |  46  | X→П 6                   | set row
+   76 |  89  | К БП 9                  | tail jump inspect_room; preloaded R9=87 indirect-target=87 shifted-forward indirect flow
+   77 |  68  | П→X 8                   | recall seed
+   78 |  62  | П→X 2                   | recall floor
+   79 |  1C  | F sin                   | sin()
+   80 |  13  | ÷                       | expr /
+   81 |  66  | П→X 6                   | recall row
+   82 |  12  | ×                       | expr *
+   83 |  6C  | П→X c                   | preload const 9.5555555
+   84 |  37  | К ∧                     | bit_and()
+   85 |  47  | X→П 7                   | set row_view
+   86 |  52  | В/О                     | implicit return from proc
+   87 |  AE  | К ПП e                  | proc call generate_row; preloaded Re=77 indirect-target=77 indirect flow
+   88 |  64  | П→X 4                   | recall exit_view
+   89 |  11  | −                       | condition compare
+   90 |  EA  | К x=0 a                 | false branch for ==; preloaded Ra=00 indirect-target=0 indirect flow
+   91 |  50  | С/П                     | halt
+   92 |  8A  | К БП a                  | tail continuation; preloaded Ra=00 indirect-target=0 indirect flow
+   93 |  67  | П→X 7                   | recall row_view
+   94 |  65  | П→X 5                   | recall room
+   95 |  15  | F 10ˣ                   | pow10()
+   96 |  13  | ÷                       | expr /
+   97 |  35  | К {x}                   | frac()
+   98 |  6B  | П→X b                   | preload const 10
+   99 |  12  | ×                       | expr *
+   A0 |  34  | К [x]                   | int()
+   A1 |  52  | В/О                     | expression helper return

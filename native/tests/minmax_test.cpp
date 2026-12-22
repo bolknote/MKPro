@@ -18,7 +18,7 @@ namespace {
 
 std::string program(const std::string& function_name) {
   return R"mkpro(
-program SafeMinMax {
+program MinMax {
   state {
     a: counter -99..99 = 0
     b: counter -99..99 = 0
@@ -84,50 +84,109 @@ void require_rom_integer(const CompileResult& compiled,
 
 } // namespace
 
-void safe_minmax_matches_typescript_contract() {
-  const CompileResult safe_max = compile_source(program("safe_max"));
-  require_no_errors(safe_max, "safe_max");
-  require(!has_opcode(safe_max, 0x36), "safe_max should not emit К max (0x36)");
-  require(has_optimization(safe_max, "quirk-free-minmax-lowering"),
-          "safe_max should report quirk-free-minmax-lowering");
-
-  const CompileResult safe_min = compile_source(program("safe_min"));
-  require_no_errors(safe_min, "safe_min");
-  require(!has_opcode(safe_min, 0x36), "safe_min should not emit К max (0x36)");
-
-  const CompileResult plain_max = compile_source(program("max"));
-  require_no_errors(plain_max, "plain max");
-  require(has_opcode(plain_max, 0x36), "plain max should still lower through К max (0x36)");
-
-  const CompileResult impure = compile_source(R"mkpro(
-program P {
-  state { out: packed = 0 }
-  loop {
-    out = safe_max(random(), 5)
-    halt(out)
+void mathematical_and_hardware_minmax() {
+  const CompileResult math_maximum = compile_source(program("max"));
+  const CompileResult math_minimum = compile_source(program("min"));
+  const CompileResult maximum0 = compile_source(program("max0"));
+  const CompileResult minimum0 = compile_source(program("min0"));
+  require(!has_opcode(math_maximum, 0x36) && !has_opcode(math_minimum, 0x36),
+          "mixed-sign ranges need mathematical min/max");
+  require(has_optimization(math_maximum, "quirk-free-minmax-lowering") &&
+              has_optimization(math_minimum, "quirk-free-minmax-lowering"),
+          "min/max should report the general selection strategy");
+  require(has_opcode(maximum0, 0x36) && has_opcode(minimum0, 0x36),
+          "max0 and min0 must retain К max");
+  for (const int a : {-7, 0, 5}) {
+    for (const int b : {-9, 0, 3}) {
+      const std::map<std::string, int> inputs{{"a", a}, {"b", b}};
+      require_rom_integer(math_maximum, inputs, std::max(a, b), "max");
+      require_rom_integer(math_minimum, inputs, std::min(a, b), "min");
+      require_rom_integer(maximum0, inputs, a && b ? std::max(a, b) : 0, "max0");
+      require_rom_integer(minimum0, inputs, a && b ? std::min(a, b) : 0, "min0");
+    }
   }
-}
-)mkpro");
-  require(!impure.implemented, "safe_max(random(), 5) should be rejected");
-  require(std::any_of(impure.diagnostics.begin(), impure.diagnostics.end(),
-                      [](const Diagnostic& diagnostic) {
-                        return diagnostic.severity == DiagnosticSeverity::Error &&
-                               diagnostic.message.find("duplicable operands") != std::string::npos;
-                      }),
-          "safe_max(random(), 5) should explain the duplicable operand requirement");
 
-  require_folded("safe_max(5, 0)", 5);
-  require_folded("safe_max(0, 5)", 5);
-  require_folded("safe_max(-5, 0)", 0);
-  require_folded("safe_min(5, 0)", 0);
-  require_folded("safe_min(-5, 0)", -5);
-  require_folded("safe_min(3, 7)", 3);
-  require_folded("max(5, 0)", 0);
+  require_folded("max(5, 0)", 5);
+  require_folded("max(0, 5)", 5);
+  require_folded("max(-5, 0)", 0);
+  require_folded("min(5, 0)", 0);
+  require_folded("min(-5, 0)", -5);
+  require_folded("min(3, 7)", 3);
+  require_folded("max0(5, 0)", 0);
+  require_folded("min0(0, -5)", 0);
+  for (const std::string name : {"safe_max", "safe_min"}) {
+    require(!folded_value(name + "(0, 5)"), name + " is not a constant builtin");
+    require(!compile_source(program(name)).implemented, name + " must not remain an alias");
+  }
 
-  // Compiler-created min/max must preserve comparison semantics, unlike an
-  // explicit max() call, whose hardware zero quirk is part of the language.
   CompileOptions options;
   options.disable_candidate_search = true;
+  const auto expression = [&](const std::string& text) {
+    return compile_source("program Compare {\n  state {\n    a: packed\n    b: packed\n  }\n"
+                          "  halt(" + text + ")\n}\n", options);
+  };
+  require_rom_integer(expression("max(a, b)"), {{"a", 1}, {"b", -1000000000}}, 1,
+                      "max preserves a small positive operand");
+  require_rom_integer(expression("min(a, b)"), {{"a", -1}, {"b", 1000000000}}, -1,
+                      "min preserves a small negative operand");
+  require_rom_integer(expression("max(a + 1, b)"), {{"a", 1}, {"b", -1000000000}}, 2,
+                      "max preserves a computed operand");
+  const auto sum = expression("2 + max0(a, b)");
+  require(sum.steps.size() <= 6U && sum.registers.size() == 2U,
+          "a delayed literal should need neither a temporary nor a swap");
+  require_rom_integer(sum, {{"a", 5}, {"b", 2}}, 7,
+                      "К max must not replace the pending addend with its Y operand");
+  require_rom_integer(expression("100 - min(a, b)"), {{"a", -5}, {"b", 0}}, 105,
+                      "min must preserve the pending minuend");
+  require_rom_integer(expression("8 / max(a, b)"), {{"a", 0}, {"b", 4}}, 2,
+                      "max must preserve the pending dividend");
+  require_rom_integer(expression("min(-5, int(random()))"), {}, -5,
+                      "a random draw on the right must preserve the left operand");
+  require_rom_integer(expression("max0(5, int(random()) + 1)"), {}, 5,
+                      "a random draw on the right of max0 must preserve the left operand");
+  const auto general_clamp = expression("min(max(a, 1), 7)");
+  for (const int a : {-9, 0, 1, 5, 7, 8, 24})
+    require_rom_integer(general_clamp, {{"a", a}}, std::clamp(a, 1, 7), "general clamp");
+  const auto compact_clamp = compile_source(R"mkpro(
+program Clamp {
+  state { position: counter 0..13 }
+  halt(min(max(position, 1), 12))
+}
+)mkpro", options);
+  require(has_optimization(compact_clamp, "one-step-integer-clamp"),
+          "the one-step clamp supports other upper bounds");
+  for (int position = 0; position <= 13; ++position)
+    require_rom_integer(compact_clamp, {{"position", position}}, std::clamp(position, 1, 12),
+                        "one-step clamp with a two-digit upper bound");
+
+  const auto initial = compile_source(R"mkpro(
+program Initial {
+  state {
+    a: packed = max(int(random()), 5)
+    b: packed = min(-5, int(random()))
+    c: packed = max0(int(random()), 5)
+    d: packed = min0(-5, int(random()))
+  }
+  halt(a + b + c + d)
+}
+)mkpro", options);
+  require_no_errors(initial, "min/max setup");
+  require(initial.setup_program.has_value(), "random initializers must run in setup");
+  std::vector<int> setup;
+  for (const auto& step : initial.setup_program->steps)
+    setup.push_back(step.opcode);
+  require(std::count(setup.begin(), setup.end(), 0x3b) == 4, "one draw per initializer");
+  emulator::MK61 calculator;
+  require(calculator.load_program(setup).diagnostics.empty(), "min/max setup should fit");
+  calculator.press_sequence({"В/О", "С/П"});
+  require(calculator.run_until_stable(1000, 6).stopped, "min/max setup should stop");
+  for (const auto& [name, expected] :
+       std::map<std::string, int>{{"a", 5}, {"b", -5}, {"c", 0}, {"d", 0}}) {
+    require(std::stod(calculator.read_register(initial.registers.at(name))) == expected,
+            "min/max setup value for " + name);
+  }
+
+  // Compiler-generated comparison selectors have mathematical semantics too.
   for (const bool bounded : {false, true}) {
     for (const bool minimum : {false, true}) {
       const std::string type = bounded ? "counter 1..9" : "packed";

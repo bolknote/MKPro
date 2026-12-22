@@ -55,8 +55,8 @@ program SmallSetConditions {
           "near_any condition should branch directly on a candidate hit");
   require(result.listing.find("eq_any any hit") != std::string::npos,
           "eq_any condition should branch directly on a candidate hit");
-  require(result.listing.find("max()") == std::string::npos,
-          "near_any condition should not materialize the full max() expression");
+  require(result.listing.find("max0()") == std::string::npos,
+          "near_any condition should not materialize the full max0() expression");
 }
 
 } // namespace mkpro::tests

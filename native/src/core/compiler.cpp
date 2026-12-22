@@ -155,8 +155,8 @@ using core::emit::is_unsigned_decimal_digits;
 using core::emit::leading_zero_hex_product_display_program;
 using core::emit::LeadingZeroHexProductPlan;
 using core::emit::match_remainder_by_constant;
-using core::emit::max_expression;
-using core::emit::min_expression;
+using core::emit::max0_expression;
+using core::emit::min0_expression;
 using core::emit::multiply_expression;
 using core::emit::normalize_display_literal_text;
 using core::emit::normalize_display_template_literal;
@@ -812,6 +812,15 @@ std::optional<StackUnaryTransformCall> stack_unary_transform_call(const Expressi
         .opcode = opcode->first,
         .mnemonic = opcode->second,
         .comment_name = lower_ascii(expression.callee),
+        .arg = &expression.args.front(),
+    };
+  }
+  if (lower_ascii(expression.callee) == "pow" && expression.args.size() == 2U &&
+      is_numeric_literal_value(expression.args.at(1), 2)) {
+    return StackUnaryTransformCall{
+        .opcode = 0x22,
+        .mnemonic = "F x^2",
+        .comment_name = "sqr",
         .arg = &expression.args.front(),
     };
   }
@@ -6808,7 +6817,7 @@ Expression max_expression_list(const std::vector<Expression>& expressions) {
     return number_expression("0");
   Expression best = expressions.front();
   for (std::size_t index = 1; index < expressions.size(); ++index)
-    best = max_expression(std::move(best), expressions.at(index));
+    best = max0_expression(std::move(best), expressions.at(index));
   return best;
 }
 
@@ -6880,7 +6889,7 @@ int guarded_estimate_call_cost(const Expression& expression) {
     if (expression.args.size() >= 2U && is_numeric_literal_value(expression.args.at(0), 10))
       return guarded_estimate_expression_cost(expression.args.at(1)) + 1;
   }
-  if (name == "min" || name == "max" || name == "safe_min" || name == "safe_max" ||
+  if (name == "min" || name == "max" || name == "min0" || name == "max0" ||
       name == "bit_and" || name == "bit_or" || name == "bit_xor" || name == "pow") {
     return (expression.args.empty() ? 0 : guarded_estimate_expression_cost(expression.args.at(0))) +
            (expression.args.size() < 2U ? 0
@@ -6987,7 +6996,7 @@ int guarded_estimate_call_cost_for_condition(
                                                             preloaded_numbers) +
              1;
   }
-  if (name == "min" || name == "max" || name == "safe_min" || name == "safe_max" ||
+  if (name == "min" || name == "max" || name == "min0" || name == "max0" ||
       name == "bit_and" || name == "bit_or" || name == "bit_xor" || name == "pow") {
     return (expression.args.empty() ? 0
                                     : guarded_estimate_expression_cost_for_condition(
@@ -10284,15 +10293,24 @@ std::optional<std::string> proc_return_x_variable_for_analysis(const V2Rule& rul
   return std::nullopt;
 }
 
-std::optional<Expression> max_assign_candidate(const V2Statement& statement) {
+bool hardware_minmax_equivalent(const LoweringContext& context, const Expression& left,
+                                const Expression& right, bool minimum);
+
+std::optional<Expression> max_assign_candidate(const V2Statement& statement,
+                                                const LoweringContext* context = nullptr) {
   if (statement.kind != "v2_assign" || !statement.target.has_value() || !statement.expr.has_value())
     return std::nullopt;
   const std::optional<std::string> target_name = scalar_statement_target_name(statement);
   if (!target_name.has_value())
     return std::nullopt;
   const Expression expression = parse_expression(*statement.expr, statement.line);
-  if (expression.kind != "call" || lower_ascii(expression.callee) != "max" ||
-      expression.args.size() != 2)
+  if (expression.kind != "call" || expression.args.size() != 2 ||
+      (context && context->rules.contains(expression.callee)))
+    return std::nullopt;
+  const auto name = lower_ascii(expression.callee);
+  if (name != "max0" &&
+      !(name == "max" && context &&
+        hardware_minmax_equivalent(*context, expression.args[0], expression.args[1], false)))
     return std::nullopt;
   const Expression target = identifier_expression(*target_name);
   if (expression_to_json(expression.args.at(0)) == expression_to_json(target))
@@ -15804,7 +15822,7 @@ Expression max_expressions(const std::vector<Expression>& expressions) {
     return number_expression("0");
   Expression best = expressions.front();
   for (std::size_t index = 1; index < expressions.size(); ++index)
-    best = call_expression("max", {std::move(best), expressions.at(index)});
+    best = call_expression("max0", {std::move(best), expressions.at(index)});
   return best;
 }
 
@@ -24842,8 +24860,15 @@ bool emit_negative_zero_threshold_raw(LoweringContext& context, const Expression
   return true;
 }
 
+std::optional<bool> lower_compact_minmax(LoweringContext& context, const Expression& expression,
+                                         bool minimum);
+
 bool lower_builtin_call_to_x(LoweringContext& context, const Expression& expression) {
   const std::string callee = lower_ascii(expression.callee);
+  if ((callee == "min" || callee == "max") && expression.args.size() == 2U) {
+    if (const auto compact = lower_compact_minmax(context, expression, callee == "min"))
+      return *compact;
+  }
   if (callee == "sum") {
     if (!lower_expression_to_x(context, sum_expressions(expression.args)))
       return false;
@@ -26177,6 +26202,13 @@ bool lower_direct_zero_false_branch(LoweringContext& context, const V2Predicate&
   return true;
 }
 
+Expression remainder_zero_test(const Expression& expression) {
+  if (const auto divisor = numeric_literal_value(*expression.right);
+      divisor && std::abs(*divisor) == 1)
+    return frac_expression(*expression.left);
+  return frac_expression(divide_expression(*expression.left, *expression.right));
+}
+
 bool lower_remainder_zero_false_branch(LoweringContext& context, const V2Predicate& predicate,
                                        const std::string& false_label, int source_line,
                                        std::optional<std::string> branch_comment) {
@@ -26186,20 +26218,20 @@ bool lower_remainder_zero_false_branch(LoweringContext& context, const V2Predica
   const Expression right = parse_expression(predicate.right, source_line);
   if (!is_zero_expression(context, right))
     return false;
-  const std::optional<core::emit::RemainderByConstantMatch> remainder =
-      match_remainder_by_constant(left);
-  if (!remainder.has_value())
-    return false;
-  const std::optional<double> divisor = numeric_literal_value(remainder->divisor);
-  if (!divisor.has_value() || *divisor == 0.0)
-    return false;
-
-  if (!lower_expression_to_x(context, remainder->value))
-    return false;
-  if (!lower_expression_to_x(context, remainder->divisor))
-    return false;
-  context.emitter.emit_op(0x13, "/", "remainder quotient", source_line);
-  context.emitter.emit_op(0x35, "К {x}", "remainder zero fractional part", source_line);
+  if (left.kind == "binary" && left.op == "%") {
+    if (is_zero_expression(context, *left.right) ||
+        !lower_expression_to_x(context, remainder_zero_test(left)))
+      return false;
+  } else {
+    const auto remainder = match_remainder_by_constant(left);
+    if (!remainder || numeric_literal_value(remainder->divisor).value_or(0.0) == 0.0)
+      return false;
+    if (!lower_expression_to_x(context, remainder->value) ||
+        !lower_expression_to_x(context, remainder->divisor))
+      return false;
+    context.emitter.emit_op(0x13, "/", "remainder quotient", source_line);
+    context.emitter.emit_op(0x35, "К {x}", "remainder zero fractional part", source_line);
+  }
 
   const std::optional<std::pair<int, std::string>> opcode = direct_zero_test_opcode(predicate.op);
   if (!opcode.has_value())
@@ -26425,7 +26457,8 @@ bool collect_trig_near_function_candidates(LoweringContext& context, const Expre
                                            std::vector<Expression>& candidates) {
   if (expression.kind != "call")
     return false;
-  if (lower_ascii(expression.callee) == "max" && expression.args.size() >= 2U) {
+  if ((lower_ascii(expression.callee) == "max" || lower_ascii(expression.callee) == "max0") &&
+      expression.args.size() == 2U) {
     for (const Expression& arg : expression.args) {
       if (!collect_trig_near_function_candidates(context, arg, source_line, report_resolution,
                                                  value, threshold, candidates)) {
@@ -26503,7 +26536,7 @@ int condition_expression_cost(const LoweringContext& context, const Expression& 
             small_set_expression_macro(name, expression.args)) {
       return condition_expression_cost(context, *small_set_macro);
     }
-    if (name == "min" || name == "max" || name == "safe_min" || name == "safe_max" ||
+    if (name == "min" || name == "max" || name == "min0" || name == "max0" ||
         name == "bit_and" || name == "bit_or" || name == "bit_xor" || name == "pow") {
       return (expression.args.empty() ? 0
                                       : condition_expression_cost(context, expression.args.at(0))) +
@@ -29948,13 +29981,12 @@ ArithmeticIfCandidate arithmetic_if_abs_candidate(std::string target, Expression
   };
 }
 
-bool arithmetic_if_minmax_zero_safe(const LoweringContext& context,
-                                    const Expression& left, const Expression& right,
-                                    bool minimum) {
+bool hardware_minmax_equivalent(const LoweringContext& context, const Expression& left,
+                                const Expression& right, bool minimum) {
   // K max considers zero greater than every nonzero number. min-via-max
   // inherits the dual quirk. A source-level comparison has neither quirk.
   // Generated builtin calls must not bind to a user function of that name.
-  if (context.rules.contains("max"))
+  if (context.rules.contains("max0"))
     return false;
   const auto left_range = numeric_range_for_expression(context, left);
   const auto right_range = numeric_range_for_expression(context, right);
@@ -29972,15 +30004,90 @@ bool arithmetic_if_minmax_zero_safe(const LoweringContext& context,
          (excludes_zero(right_range) || zero_is_correct_extreme(left_range));
 }
 
+// Only use integer bounds whose arithmetic fits the MK-61's eight digits.
+// In particular, a fractional value between 0 and 1 is not a one-step move.
+std::optional<std::pair<double, double>> minmax_integer_bounds(const LoweringContext& context,
+                                                              const Expression& value) {
+  // An inlined single-use parameter can arrive in X without a state field.
+  // The adjacent sign instruction proves its range even for an unknown input.
+  if (value.kind == "identifier" && x_holds_identifier(context, value.name) &&
+      !context.emitter.items.empty()) {
+    const auto& last = context.emitter.items.back();
+    if (last.kind == MachineItemKind::Op && last.opcode == 0x32)
+      return std::pair{-1.0, 1.0};
+  }
+  if (value.kind == "call" && lower_ascii(value.callee) == "sign" &&
+      value.args.size() == 1U && !context.rules.contains(value.callee))
+    return std::pair{-1.0, 1.0};
+  if (value.kind == "binary" && value.left && value.right &&
+      (value.op == "+" || value.op == "-")) {
+    auto a = minmax_integer_bounds(context, *value.left);
+    auto b = minmax_integer_bounds(context, *value.right);
+    if (!a || !b)
+      return std::nullopt;
+    const double lo = a->first + (value.op == "+" ? b->first : -b->second);
+    const double hi = a->second + (value.op == "+" ? b->second : -b->first);
+    if (lo >= -99999999 && hi <= 99999999)
+      return std::pair{lo, hi};
+    return std::nullopt;
+  }
+  const auto range = numeric_range_for_expression(context, value);
+  if (!range || !range->min || !range->max || *range->min < -99999999 ||
+      *range->max > 99999999 || std::trunc(*range->min) != *range->min ||
+      std::trunc(*range->max) != *range->max || !is_known_integer_valued_expression(context, value))
+    return std::nullopt;
+  return std::pair{*range->min, *range->max};
+}
+
+std::optional<bool> lower_compact_minmax(LoweringContext& context, const Expression& expression,
+                                         bool minimum) {
+  const auto& left = expression.args[0];
+  const auto& right = expression.args[1];
+  if (minimum && left.kind == "call" && lower_ascii(left.callee) == "max" &&
+      left.args.size() == 2U && !context.rules.contains(left.callee) &&
+      numeric_literal_value(left.args[1]) == 1.0) {
+    const auto& candidate = left.args[0];
+    const auto upper = numeric_literal_value(right);
+    const auto bounds = minmax_integer_bounds(context, candidate);
+    if (upper && *upper >= 1 && *upper < 99999999 && std::trunc(*upper) == *upper &&
+        bounds && bounds->first >= 0 && bounds->second <= *upper + 1) {
+      // К max leaves v in Y and U in X1. For integer v in 0..U+1,
+      // v - sign(max0(v, U) - U) clamps both edges in five operations.
+      if (!lower_expression_to_x(context, candidate) || !lower_expression_to_x(context, right))
+        return false;
+      context.emitter.emit_op(0x36, "К max", "one-step clamp");
+      context.emitter.emit_op(0x0f, "F Вx", "restore upper bound");
+      context.emitter.emit_op(0x11, "-", "clamp difference");
+      context.emitter.emit_op(0x32, "К ЗН", "clamp correction");
+      context.emitter.emit_op(0x11, "-", "apply clamp correction");
+      clear_current_x_facts(context);
+      context.current_y_variable.reset();
+      context.optimizations.push_back(OptimizationReport{
+          .name = "one-step-integer-clamp",
+          .detail = "Clamped a bounded integer to 1..U using the zero case of К max.",
+      });
+      return true;
+    }
+  }
+  if (!hardware_minmax_equivalent(context, left, right, minimum))
+    return std::nullopt;
+  context.optimizations.push_back(OptimizationReport{
+      .name = "range-proven-minmax",
+      .detail = "Operand ranges make К max equivalent to " + expression.callee + "().",
+  });
+  return lower_expression_to_x(context, minimum ? min0_expression(left, right)
+                                                : max0_expression(left, right));
+}
+
 std::optional<ArithmeticIfCandidate>
 arithmetic_if_max_candidate(const LoweringContext& context,
                             std::string target, Expression left, Expression right,
                             std::string detail = "Replaced max branch with К max") {
-  if (!arithmetic_if_minmax_zero_safe(context, left, right, false))
+  if (!hardware_minmax_equivalent(context, left, right, false))
     return std::nullopt;
   return ArithmeticIfCandidate{
       .target = std::move(target),
-      .expression = max_expression(std::move(left), std::move(right)),
+      .expression = max0_expression(std::move(left), std::move(right)),
       .name = "arithmetic-if-max",
       .detail = std::move(detail),
   };
@@ -29990,11 +30097,11 @@ std::optional<ArithmeticIfCandidate>
 arithmetic_if_min_candidate(const LoweringContext& context,
                             std::string target, const Expression& left, const Expression& right,
                             std::string detail = "Replaced min branch with min-via-max()") {
-  if (!arithmetic_if_minmax_zero_safe(context, left, right, true))
+  if (!hardware_minmax_equivalent(context, left, right, true))
     return std::nullopt;
   return ArithmeticIfCandidate{
       .target = std::move(target),
-      .expression = min_expression(left, right),
+      .expression = min0_expression(left, right),
       .name = "arithmetic-if-min",
       .detail = std::move(detail),
   };
@@ -30060,6 +30167,9 @@ std::optional<Expression> arithmetic_if_comparison_mask(const V2Predicate& predi
     return std::nullopt;
   Expression left = parse_expression(predicate.left, line);
   Expression right = parse_expression(predicate.right, line);
+  if (left.kind == "binary" && left.op == "%" && is_numeric_literal_value(right, 0) &&
+      !is_numeric_literal_value(*left.right, 0))
+    left = remainder_zero_test(left);
   Expression not_equal =
       sign_expression(abs_expression(subtract_expression(std::move(left), std::move(right))));
   if (predicate.op == "==")
@@ -30542,12 +30652,12 @@ bool lower_arithmetic_if_double_clamp(LoweringContext& context, const V2Statemen
   if (!lower.has_value() || !upper.has_value() || lower->target != upper->target)
     return false;
   const Expression target = identifier_expression(lower->target);
-  if (!arithmetic_if_minmax_zero_safe(context, target, lower->bound, false))
+  if (!hardware_minmax_equivalent(context, target, lower->bound, false))
     return false;
-  const Expression lower_clamped = max_expression(target, lower->bound);
-  if (!arithmetic_if_minmax_zero_safe(context, lower_clamped, upper->bound, true))
+  const Expression lower_clamped = max0_expression(target, lower->bound);
+  if (!hardware_minmax_equivalent(context, lower_clamped, upper->bound, true))
     return false;
-  Expression expression = min_expression(lower_clamped, upper->bound);
+  Expression expression = min0_expression(lower_clamped, upper->bound);
   const int ordinary_cost = estimate_branch_order_statement_cost(context, first) +
                             estimate_branch_order_statement_cost(context, second);
   if (ordinary_cost >= branch_order_infinite_cost())
@@ -39156,142 +39266,6 @@ void unroll_counted_loops(V2Program& program, std::vector<OptimizationReport>& o
   });
 }
 
-std::optional<std::pair<int, int>> scalar_state_range(const V2Program& program,
-                                                      const std::string& name) {
-  const auto found =
-      std::find_if(program.state.begin(), program.state.end(), [&](const V2StateField& field) {
-        return field.name == name && !field.bank.has_value();
-      });
-  if (found == program.state.end() || !found->min.has_value() || !found->max.has_value())
-    return std::nullopt;
-  return std::pair<int, int>{*found->min, *found->max};
-}
-
-std::optional<std::pair<int, int>> range_for_max_min_lint_operand(const V2Program& program,
-                                                                  const Expression& expression) {
-  if (expression.kind != "identifier")
-    return std::nullopt;
-  return scalar_state_range(program, expression.name);
-}
-
-bool expression_is_numeric_literal_for_lint(const Expression& expression) {
-  return expression.kind == "number";
-}
-
-void warn_hardware_max_min_zero_expression(const V2Program& program, const Expression& expression,
-                                           int line, std::set<std::string>& seen,
-                                           std::vector<Diagnostic>& diagnostics) {
-  if (expression.index != nullptr)
-    warn_hardware_max_min_zero_expression(program, *expression.index, line, seen, diagnostics);
-  if (expression.expr != nullptr)
-    warn_hardware_max_min_zero_expression(program, *expression.expr, line, seen, diagnostics);
-  if (expression.left != nullptr)
-    warn_hardware_max_min_zero_expression(program, *expression.left, line, seen, diagnostics);
-  if (expression.right != nullptr)
-    warn_hardware_max_min_zero_expression(program, *expression.right, line, seen, diagnostics);
-  for (const Expression& arg : expression.args)
-    warn_hardware_max_min_zero_expression(program, arg, line, seen, diagnostics);
-
-  if (expression.kind != "call" || expression.args.size() != 2)
-    return;
-  const std::string callee = lower_ascii(expression.callee);
-  if (callee != "max" && callee != "min")
-    return;
-
-  for (const Expression& arg : expression.args) {
-    if (expression_is_numeric_literal_for_lint(arg))
-      continue;
-    const std::optional<std::pair<int, int>> range = range_for_max_min_lint_operand(program, arg);
-    if (!range.has_value() || range->first > 0 || range->second < 0)
-      continue;
-    const std::string operand = arg.kind == "identifier" ? "'" + arg.name + "'" : "an operand";
-    const std::string key = callee + ":" + std::to_string(line) + ":" + operand;
-    if (seen.contains(key))
-      continue;
-    seen.insert(key);
-    diagnostics.push_back(diagnostic(
-        DiagnosticSeverity::Warning, "hardware-max-zero",
-        callee + "() at line " + std::to_string(line) + ": " + operand +
-            " can be exactly 0, and К max treats 0 as the largest value (max(5, 0) == 0). "
-            "Use safe_" +
-            callee + "() if you need the mathematical " +
-            (callee == "max" ? "maximum" : "minimum") + "."));
-  }
-}
-
-void warn_hardware_max_min_zero_text(const V2Program& program, const std::string& text, int line,
-                                     std::set<std::string>& seen,
-                                     std::vector<Diagnostic>& diagnostics) {
-  try {
-    warn_hardware_max_min_zero_expression(program, parse_expression(text, line), line, seen,
-                                          diagnostics);
-  } catch (const std::exception&) {
-  }
-}
-
-void warn_hardware_max_min_zero_statements(const V2Program& program,
-                                           const std::vector<V2Statement>& statements,
-                                           std::set<std::string>& seen,
-                                           std::vector<Diagnostic>& diagnostics);
-
-void warn_hardware_max_min_zero_statement(const V2Program& program, const V2Statement& statement,
-                                          std::set<std::string>& seen,
-                                          std::vector<Diagnostic>& diagnostics) {
-  if (statement.target.has_value())
-    warn_hardware_max_min_zero_text(program, *statement.target, statement.line, seen, diagnostics);
-  if (statement.expr.has_value())
-    warn_hardware_max_min_zero_text(program, *statement.expr, statement.line, seen, diagnostics);
-  if (statement.predicate.has_value()) {
-    const V2Predicate& predicate = *statement.predicate;
-    if (!predicate.left.empty())
-      warn_hardware_max_min_zero_text(program, predicate.left, statement.line, seen, diagnostics);
-    if (!predicate.right.empty())
-      warn_hardware_max_min_zero_text(program, predicate.right, statement.line, seen, diagnostics);
-    if (!predicate.collection.empty())
-      warn_hardware_max_min_zero_text(program, predicate.collection, statement.line, seen,
-                                      diagnostics);
-    if (!predicate.item.empty())
-      warn_hardware_max_min_zero_text(program, predicate.item, statement.line, seen, diagnostics);
-  }
-  for (const std::string& arg : statement.args)
-    warn_hardware_max_min_zero_text(program, arg, statement.line, seen, diagnostics);
-  if (statement.items.has_value()) {
-    for (const DisplayItem& item : *statement.items) {
-      if (item.expr.has_value())
-        warn_hardware_max_min_zero_expression(program, *item.expr, item.line, seen, diagnostics);
-    }
-  }
-  for (const V2RawInput& input : statement.inputs)
-    warn_hardware_max_min_zero_text(program, input.expr, input.line, seen, diagnostics);
-  warn_hardware_max_min_zero_statements(program, statement.body, seen, diagnostics);
-  warn_hardware_max_min_zero_statements(program, statement.then_body, seen, diagnostics);
-  warn_hardware_max_min_zero_statements(program, statement.else_body, seen, diagnostics);
-  for (const V2MatchCase& match_case : statement.cases) {
-    for (const std::string& value : match_case.values)
-      warn_hardware_max_min_zero_text(program, value, match_case.line, seen, diagnostics);
-    if (match_case.action != nullptr)
-      warn_hardware_max_min_zero_statement(program, *match_case.action, seen, diagnostics);
-  }
-  if (statement.otherwise != nullptr)
-    warn_hardware_max_min_zero_statement(program, *statement.otherwise, seen, diagnostics);
-}
-
-void warn_hardware_max_min_zero_statements(const V2Program& program,
-                                           const std::vector<V2Statement>& statements,
-                                           std::set<std::string>& seen,
-                                           std::vector<Diagnostic>& diagnostics) {
-  for (const V2Statement& statement : statements)
-    warn_hardware_max_min_zero_statement(program, statement, seen, diagnostics);
-}
-
-void warn_hardware_max_min_zero_operands(const V2Program& program,
-                                         std::vector<Diagnostic>& diagnostics) {
-  std::set<std::string> seen;
-  warn_hardware_max_min_zero_statements(program, program.body, seen, diagnostics);
-  for (const V2Rule& rule : program.rules)
-    warn_hardware_max_min_zero_statements(program, rule.body, seen, diagnostics);
-}
-
 std::set<std::string> declared_allocation_names(const V2Program& program) {
   std::set<std::string> declared;
   for (const V2StateField& field : program.state) {
@@ -39817,7 +39791,7 @@ bool lower_max_assign_equality_branch(LoweringContext& context, const V2Statemen
   const std::optional<std::string> target = scalar_statement_target_name(assign);
   if (!target.has_value())
     return false;
-  const std::optional<Expression> candidate = max_assign_candidate(assign);
+  const std::optional<Expression> candidate = max_assign_candidate(assign, &context);
   if (!candidate.has_value())
     return false;
   if (!expression_is_deterministic_for_test_and_set(*candidate) ||
@@ -39853,7 +39827,7 @@ bool lower_max_assign_equality_branch(LoweringContext& context, const V2Statemen
   context.emitter.emit_label(false_label, {.hidden = true});
   context.optimizations.push_back(OptimizationReport{
       .name = "max-assign-equality-branch",
-      .detail = "Reused the candidate left on Y by max() for the following equality branch at "
+      .detail = "Reused the candidate left on Y by max0() for the following equality branch at "
                 "line " +
                 std::to_string(branch.line) + ".",
   });
@@ -45580,7 +45554,7 @@ std::vector<PreloadReport> build_preload_reports(const LoweringContext& context,
       return expression.args.size() <= 2U &&
              std::all_of(expression.args.begin(), expression.args.end(),
                          [&](const Expression& arg) { return self(self, arg); });
-    if (callee == "pow" || callee == "max" || callee == "bit_and" || callee == "bit_or" ||
+    if (callee == "pow" || callee == "max0" || callee == "bit_and" || callee == "bit_or" ||
         callee == "bit_xor") {
       return expression.args.size() == 2U &&
              std::all_of(expression.args.begin(), expression.args.end(),
@@ -47065,7 +47039,7 @@ void canonicalize_constant_if_chains(V2Program& program,
 }
 
 int expression_binary_precedence(const std::string& op) {
-  return op == "*" || op == "/" ? 2 : 1;
+  return op == "*" || op == "/" || op == "%" ? 2 : 1;
 }
 
 int expression_precedence(const Expression& expression) {
@@ -47111,8 +47085,11 @@ std::string expression_to_source(const Expression& expression) {
     return expression.op + wrap_expression_source(*expression.expr, 3);
   if (expression.kind == "binary" && expression.left != nullptr && expression.right != nullptr) {
     const int precedence = expression_binary_precedence(expression.op);
-    const int right_precedence =
-        precedence + (expression.op == "-" || expression.op == "/" ? 1 : 0);
+    const bool group_right = expression.op == "-" || expression.op == "/" ||
+                             expression.op == "%" ||
+                             (expression.op == "*" && expression.right &&
+                              expression.right->op == "%");
+    const int right_precedence = precedence + (group_right ? 1 : 0);
     return wrap_expression_source(*expression.left, precedence) + " " + expression.op + " " +
            wrap_expression_source(*expression.right, right_precedence);
   }
@@ -47201,7 +47178,8 @@ bool is_trig_near_condition_tree(const Expression& expression,
                                  const FunctionCallLiftState& state) {
   if (expression.kind != "call")
     return false;
-  if (lower_ascii(expression.callee) == "max" && expression.args.size() >= 2U) {
+  if ((lower_ascii(expression.callee) == "max" || lower_ascii(expression.callee) == "max0") &&
+      expression.args.size() == 2U) {
     return std::all_of(expression.args.begin(), expression.args.end(), [&](const Expression& arg) {
       return is_trig_near_condition_tree(arg, state);
     });
@@ -50980,23 +50958,12 @@ Expression comparison_selector_expression(const V2Predicate& predicate, int line
   if (predicate.op == "!=") {
     return sign_expression(abs_expression(subtract_expression(std::move(left), std::move(right))));
   }
-  if (predicate.op == ">") {
-    return max_expression(number_expression("0"),
-                          sign_expression(subtract_expression(std::move(left), std::move(right))));
-  }
-  if (predicate.op == "<") {
-    return max_expression(number_expression("0"),
-                          sign_expression(subtract_expression(std::move(right), std::move(left))));
-  }
-  if (predicate.op == ">=") {
-    return one_minus_expression(
-        max_expression(number_expression("0"),
-                       sign_expression(subtract_expression(std::move(right), std::move(left)))));
-  }
-  if (predicate.op == "<=") {
-    return one_minus_expression(
-        max_expression(number_expression("0"),
-                       sign_expression(subtract_expression(std::move(left), std::move(right)))));
+  if (predicate.op == ">" || predicate.op == "<" || predicate.op == ">=" || predicate.op == "<=") {
+    if (predicate.op == "<" || predicate.op == ">=")
+      std::swap(left, right);
+    Expression positive = call_expression(
+        "max", {number_expression("0"), sign_expression(subtract_expression(left, right))});
+    return predicate.op.size() == 1U ? positive : one_minus_expression(std::move(positive));
   }
   throw std::runtime_error("unsupported comparison operator '" + predicate.op +
                            "' for comparison guarded update selector");
@@ -52762,6 +52729,21 @@ inline_single_use_procedures(std::vector<MachineItem> items) {
 
       std::vector<MachineItem> body;
       body.reserve(end - start);
+      // ПП and В/О both end number entry. Removing them must not join a
+      // literal in the caller to one in the callee (e.g. f() >= 7 when
+      // f returns 7 would enter 77). В↑ keeps the two operands separate.
+      const auto numeric_entry = [](const MachineItem& item) {
+        return item.kind == MachineItemKind::Op && item.opcode >= 0 && item.opcode <= 0x0c;
+      };
+      const auto separator = [] {
+        auto lift = MachineItem::op(0x0e, "В↑");
+        lift.comment = "separate adjacent number entry";
+        lift.roles.push_back("preserve-dependent-current-x");
+        return lift;
+      };
+      if (predecessor && numeric_entry(*predecessor) && first_body_op &&
+          numeric_entry(*first_body_op) && first_body_op->opcode <= 0x0a)
+        body.push_back(separator());
       for (std::size_t index = start + 1U; index < end; ++index) {
         if (index == *terminal_return)
           continue;
@@ -52770,6 +52752,15 @@ inline_single_use_procedures(std::vector<MachineItem> items) {
         item.procedure_name.reset();
         body.push_back(std::move(item));
       }
+      const auto is_command = [](const MachineItem& item) {
+        return item.kind != MachineItemKind::Label;
+      };
+      const auto last = std::find_if(body.rbegin(), body.rend(), is_command);
+      const auto next = std::find_if(result.items.begin() + static_cast<std::ptrdiff_t>(*call_op + 2U),
+                                     result.items.end(), is_command);
+      if (last != body.rend() && numeric_entry(*last) && next != result.items.end() &&
+          numeric_entry(*next) && next->opcode <= 0x0a)
+        body.insert(last.base(), separator());
 
       std::vector<MachineItem> rewritten;
       rewritten.reserve(result.items.size() + body.size() - (end - start + 1U) - 2U);
@@ -53489,7 +53480,6 @@ CompileResult compile_source_once(std::string source, const CompileOptions& requ
                                          options.x_param_value_functions,
                                          options.stack_argument_function_entries);
       elide_loop_carried_prompt_state_fields(context, *ast.v2);
-      warn_hardware_max_min_zero_operands(*ast.v2, context.diagnostics);
       std::set<std::string> loop_prompt_names;
       for (const auto& [name, unused_initial] : context.loop_prompt_initials) {
         (void)unused_initial;

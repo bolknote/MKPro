@@ -26,7 +26,10 @@ class BuiltinStackEffects {
       std::string callee = expression.callee;
       std::transform(callee.begin(), callee.end(), callee.begin(),
                      [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
-      if ((callee == "random" && expression.args.size() == 3U) ||
+      // К max leaves its first operand in Y. Mathematical min/max can
+      // select that instruction too, depending on the operand ranges.
+      if (callee == "max0" || callee == "min0" || callee == "max" || callee == "min" ||
+          (callee == "random" && expression.args.size() == 3U) ||
           rule_clobbers(expression.callee))
         return true;
     }

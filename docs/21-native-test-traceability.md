@@ -88,14 +88,14 @@ The emulator regression layer also uses CTest-generated per-source tests for
 | `tests/compiler/indirect-addressing.test.ts` | `native/tests/indirect_addressing_test.cpp`, `native/tests/indirect_selector_integer_part_test.cpp` | File-level covered |
 | `tests/compiler/ir-round-trip.test.ts` | `native/tests/ir_round_trip_test.cpp` | File-level covered |
 | `tests/compiler/match-blocks.test.ts` | `native/tests/match_blocks_test.cpp` | File-level covered |
-| `tests/compiler/maxmin-zero-lint.test.ts` | `native/tests/maxmin_zero_lint_test.cpp` | File-level covered |
+| `tests/compiler/maxmin-zero-lint.test.ts` | `native/tests/automatic_minmax_test.cpp` | Range proofs replace the old warning for hardware comparisons. |
 | `tests/compiler/opcodes.test.ts` | `native/tests/opcodes_test.cpp` | File-level covered |
 | `tests/compiler/parser.test.ts` | `native/tests/parser_test.cpp` | File-level covered |
 | `tests/compiler/passes.test.ts` | `native/tests/passes_test.cpp`, `native/tests/x2_register_dataflow_test.cpp`, `native/tests/last_x_reuse_test.cpp`, `native/tests/store_recall_peephole_pass_test.cpp`, `native/tests/flow_x_reuse_pass_test.cpp`, `native/tests/branch_target_x_reuse_pass_test.cpp` plus other pass-specific native tests | File-level covered; per-pass assertion ports done for last-x-reuse/store-recall-peephole/flow-x-reuse/branch-target-x-reuse (with documented deferred divergence sets); remaining passes' per-assertion audit pending |
 | `tests/compiler/post-layout-indirect-flow.test.ts` | `native/tests/post_layout_indirect_flow_test.cpp` | File-level covered |
 | `tests/compiler/residual-elseif.test.ts` | `native/tests/residual_elseif_test.cpp` | File-level covered |
 | `tests/compiler/residual-temp.test.ts` | `native/tests/residual_temp_test.cpp` | File-level covered |
-| `tests/compiler/safe-minmax.test.ts` | `native/tests/safe_minmax_test.cpp` | File-level covered |
+| `tests/compiler/safe-minmax.test.ts` | `native/tests/minmax_test.cpp` | Mathematical `min`/`max` and hardware `min0`/`max0` covered on ROM. |
 | `tests/compiler/segmented-bitplane.test.ts` | `native/tests/segmented_bitplane_test.cpp` | File-level covered |
 | `tests/compiler/setup-format.test.ts` | `native/tests/setup_format_contract_test.cpp`, `native/tests/setup_program_test.cpp`, `native/tests/setup_only_counted_loop_test.cpp` | File-level covered |
 | `tests/compiler/show-optimization.test.ts` | `native/tests/show_optimization_contract_test.cpp`, `native/tests/show_sequence_helper_test.cpp`, `native/tests/show_read_guarded_transfer_test.cpp` | File-level covered |

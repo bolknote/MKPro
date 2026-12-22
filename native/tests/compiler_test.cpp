@@ -4148,8 +4148,8 @@ program BuiltinCalls {
   loop {
     result = int(abs(random()) * 10)
     mask = bit_xor(bit_or(1, 2), bit_and(7, 3))
-    result = max(result, frac(mask))
-    result = min(result, 7)
+    result = max0(result, frac(mask))
+    result = min0(result, 7)
     result = cos(100)
     halt(result)
   }
@@ -4168,14 +4168,14 @@ program BuiltinCalls {
           "constant bitwise built-in calls should fold before code generation");
   require(has_optimization(builtin_call, "expression-constant-folder"),
           "constant bitwise built-in calls should report expression-constant-folder");
-  require(builtin_call.listing.find("max()") != std::string::npos,
-          "built-in call listing should include max()");
+  require(builtin_call.listing.find("max0()") != std::string::npos,
+          "built-in call listing should include max0()");
   require(builtin_call.listing.find("negative number") != std::string::npos,
-          "built-in call listing should include min() via a negated max operand");
+          "built-in call listing should include min0() via a negated max operand");
   require(builtin_call.registers.find("__min_scratch") == builtin_call.registers.end(),
-          "current TS min() lowering should not allocate a reusable scratch register");
+          "current TS min0() lowering should not allocate a reusable scratch register");
   require(has_optimization(builtin_call, "min-via-max-lowering"),
-          "min() should report the TS strategy name");
+          "min0() should report the TS strategy name");
   require(builtin_call.listing.find("cos()") != std::string::npos,
           "built-in call listing should include cos()");
 
@@ -4188,7 +4188,7 @@ program CompactMathPrimitives {
   loop {
     x = read()
     y = read()
-    value = e() + 1 / x + pow(10, y) + min(x, y)
+    value = e() + 1 / x + pow(10, y) + min0(x, y)
     halt(value)
   }
 }
@@ -4202,7 +4202,7 @@ program CompactMathPrimitives {
   require(has_optimization(compact_math_primitives, "pow10-opcode-lowering"),
           "pow(10, y) should report the TS strategy name");
   require(has_optimization(compact_math_primitives, "min-via-max-lowering"),
-          "min() should report the TS strategy name in full compiler lowering");
+          "min0() should report the TS strategy name in full compiler lowering");
   require(std::none_of(compact_math_primitives.steps.begin(), compact_math_primitives.steps.end(),
                        [](const ResolvedStep& step) { return step.mnemonic == "F x^y"; }),
           "compact math primitive lowering should not materialize generic pow()");
@@ -4591,8 +4591,8 @@ program SmallSetCalls {
           "small-set macro compile should not report diagnostics");
   require(small_set_call.listing.find("abs()") != std::string::npos,
           "near_any should lower through absolute distance");
-  require(small_set_call.listing.find("max()") != std::string::npos,
-          "near_any should combine multiple candidates through max()");
+  require(small_set_call.listing.find("max0()") != std::string::npos,
+          "near_any should combine multiple candidates through max0()");
   require(small_set_call.listing.find("set match") != std::string::npos,
           "eq_any should produce an assignable expression result");
   require(has_optimization(small_set_call, "small-set-primitive-lowering"),
@@ -5404,7 +5404,7 @@ program MaxAssignEqualityBranch {
   }
   loop {
     score = read()
-    best = max(score, best)
+    best = max0(score, best)
     if score == best {
       chosen = cell
     }

@@ -264,7 +264,7 @@ bool ends_with_expression_continuation(const std::string& text) {
 
   const char last = value.back();
   if (last == ',' || last == '=' || last == '<' || last == '>' || last == '!' || last == '+' ||
-      last == '-' || last == '*' || last == '/') {
+      last == '-' || last == '*' || last == '/' || last == '%' || last == '^') {
     return true;
   }
   return ends_with(value, " in") || ends_with(value, "\tin") || ends_with(value, "&&") ||
@@ -607,13 +607,13 @@ std::vector<std::string> tokenize_expression(const std::string& source, int line
     }
     if (index + 1 < source.size()) {
       const std::string two = source.substr(index, 2);
-      if (two == "==" || two == "!=" || two == "<=" || two == ">=") {
+      if (two == "==" || two == "!=" || two == "<=" || two == ">=" || two == "**") {
         tokens.push_back(two);
         index += 2;
         continue;
       }
     }
-    if (std::string("()[].+-*/,").find(ch) != std::string::npos) {
+    if (std::string("()[].+-*/%^,").find(ch) != std::string::npos) {
       tokens.emplace_back(1, ch);
       ++index;
       continue;
@@ -653,7 +653,7 @@ private:
 
   Expression parse_multiplicative() {
     Expression left = parse_unary();
-    while (peek_optional() == "*" || peek_optional() == "/") {
+    while (peek_optional() == "*" || peek_optional() == "/" || peek_optional() == "%") {
       const std::string op = next();
       Expression result;
       result.kind = "binary";
@@ -674,7 +674,18 @@ private:
       result.expr = std::make_shared<Expression>(parse_unary());
       return result;
     }
-    return parse_primary();
+    Expression base = parse_primary();
+    if (peek_optional() != "^" && peek_optional() != "**")
+      return base;
+    // The exponent can itself be signed or another power. Keep the existing
+    // pow() representation so both spellings share folding and code generation.
+    (void)next();
+    Expression power;
+    power.kind = "call";
+    power.callee = "pow";
+    power.args.push_back(std::move(base));
+    power.args.push_back(parse_unary());
+    return power;
   }
 
   Expression parse_primary() {
@@ -963,6 +974,27 @@ std::optional<std::size_t> find_assignment_equal(const std::string& text) {
     return index;
   }
   return std::nullopt;
+}
+
+bool has_condition_operator(const std::string& text) {
+  bool quoted = false;
+  for (std::size_t i = 0; i < text.size(); ++i) {
+    const char ch = text[i];
+    if (quoted && ch == '\\') {
+      ++i;
+    } else if (ch == '"') {
+      quoted = !quoted;
+    } else if (!quoted) {
+      if (ch == '<' || ch == '>' || ch == '!' || text.compare(i, 2, "==") == 0 ||
+          text.compare(i, 2, "&&") == 0 || text.compare(i, 2, "||") == 0)
+        return true;
+      if (i > 0 && i + 2 < text.size() && text.compare(i, 2, "in") == 0 &&
+          std::isspace(static_cast<unsigned char>(text[i - 1])) &&
+          std::isspace(static_cast<unsigned char>(text[i + 2])))
+        return true;
+    }
+  }
+  return false;
 }
 
 V2Predicate parse_scalar_predicate(const std::string& text) {
@@ -2286,10 +2318,21 @@ private:
     if (auto equal = find_assignment_equal(text); equal.has_value()) {
       const std::string target = trim(text.substr(0, *equal));
       validate_assignment_target(target, line);
+      const std::string rhs = trim(text.substr(*equal + 1));
+      if (has_condition_operator(rhs)) {
+        // Reuse if lowering, including short circuiting and ordinary target validation.
+        auto result = conditional_statement(rhs, line, false, false);
+        result.then_body.push_back(
+            V2Statement{.kind = "v2_assign", .target = target, .expr = "1", .line = line});
+        result.else_body.push_back(
+            V2Statement{.kind = "v2_assign", .target = target, .expr = "0", .line = line});
+        result.has_else_body = true;
+        return result;
+      }
       return V2Statement{
           .kind = "v2_assign",
           .target = target,
-          .expr = trim(text.substr(*equal + 1)),
+          .expr = rhs,
           .line = line,
       };
     }

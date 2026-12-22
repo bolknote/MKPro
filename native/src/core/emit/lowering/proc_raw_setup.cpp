@@ -11,6 +11,8 @@
 #include "mkpro/core/format.hpp"
 #include "mkpro/core/state_banks.hpp"
 #include "mkpro/core/v2_const.hpp"
+#include "minmax.hpp"
+#include "remainder.hpp"
 
 #include <algorithm>
 #include <charconv>
@@ -726,7 +728,7 @@ std::optional<std::pair<int, std::string>> setup_binary_opcode(const std::string
 
 std::optional<std::pair<int, std::string>> setup_binary_call_opcode(const std::string& callee) {
   static const std::map<std::string, std::pair<int, std::string>> opcodes = {
-      {"pow", {0x24, "F x^y"}},  {"max", {0x36, "К max"}},   {"bit_and", {0x37, "К ∧"}},
+      {"pow", {0x24, "F x^y"}},  {"max0", {0x36, "К max"}},   {"bit_and", {0x37, "К ∧"}},
       {"bit_or", {0x38, "К ∨"}}, {"bit_xor", {0x39, "К ⊕"}},
   };
   const auto it = opcodes.find(lower_ascii(callee));
@@ -1575,37 +1577,62 @@ bool lower_setup_random_call_to_x(MachineEmitter& setup, const Expression& expre
   return false;
 }
 
-bool lower_setup_binary_operands(MachineEmitter& setup, const Expression& left,
-                                  const Expression& right,
-                                  const std::vector<PreloadReport>& preloads,
-                                  const std::set<int>& reserved) {
-  if (!BuiltinStackEffects().clobbers_pending_operands(right))
-    return lower_setup_expression_to_x(setup, left, preloads, reserved) &&
-           lower_setup_expression_to_x(setup, right, preloads, reserved);
-
+int setup_operand_scratch(const std::vector<PreloadReport>& preloads,
+                          const std::set<int>& reserved) {
   // Setup runs before main, but all preloads and the indexed-setup pointer R0
   // must survive. Never use Rf: it is absent on a standard MK-61.
   static const std::string registers = "0123456789abcde";
-  int scratch = -1;
   for (int index = 14; index > 0; --index) {
     const std::string name(1, registers.at(static_cast<std::size_t>(index)));
     if (!reserved.contains(index) &&
         std::none_of(preloads.begin(), preloads.end(), [&](const PreloadReport& preload) {
           return lower_ascii(preload.register_name) == name;
         })) {
-      scratch = index;
-      break;
+      return index;
     }
   }
+  return -1;
+}
+
+enum class SetupBinaryKind { Ordinary, Remainder, HardwareMax };
+
+bool lower_setup_binary_operands(MachineEmitter& setup, const Expression& left,
+                                  const Expression& right,
+                                  const std::vector<PreloadReport>& preloads,
+                                  const std::set<int>& reserved,
+                                  SetupBinaryKind kind = SetupBinaryKind::Ordinary) {
+  const bool remainder = kind == SetupBinaryKind::Remainder;
+  const auto divisor = remainder ? numeric_value_of_expression(right, {}) : std::nullopt;
+  if (divisor == 0.0)
+    return false;
+  if (!BuiltinStackEffects().clobbers_pending_operands(right) &&
+      (!remainder || right.kind == "number" || right.kind == "identifier")) {
+    if (!lower_setup_expression_to_x(setup, left, preloads, reserved))
+      return false;
+    const auto lower_right = [&] {
+      return lower_setup_expression_to_x(setup, right, preloads, reserved);
+    };
+    if (kind == SetupBinaryKind::HardwareMax)
+      return lower_minmax_right(setup, lower_right);
+    return remainder ? emit_remainder(setup, divisor, lower_right) : lower_right();
+  }
+
+  const int scratch = setup_operand_scratch(preloads, reserved);
   if (scratch < 0 || !lower_setup_expression_to_x(setup, left, preloads, reserved))
     return false;
-  const std::string name(1, registers.at(static_cast<std::size_t>(scratch)));
+  const std::string name(1, "0123456789abcde"[scratch]);
   setup.emit_op(0x40 + scratch, "X->П " + name, "preserve setup operand", std::nullopt, true);
   std::set<int> nested_reserved = reserved;
   nested_reserved.insert(scratch);
-  if (!lower_setup_expression_to_x(setup, right, preloads, nested_reserved))
+  const auto lower_right = [&] {
+    return lower_setup_expression_to_x(setup, right, preloads, nested_reserved);
+  };
+  const auto recall = [&] { emit_setup_recall(setup, name, "restore setup operand"); };
+  if (remainder)
+    return emit_remainder(setup, divisor, lower_right, recall);
+  if (!lower_right())
     return false;
-  emit_setup_recall(setup, name, "restore setup operand");
+  recall();
   setup.emit_op(0x14, "<->", "restore setup operand order", std::nullopt, true);
   return true;
 }
@@ -1635,6 +1662,9 @@ bool lower_setup_expression_to_x(MachineEmitter& setup, const Expression& expres
     return true;
   }
   if (expression.kind == "binary" && expression.left != nullptr && expression.right != nullptr) {
+    if (expression.op == "%")
+      return lower_setup_binary_operands(setup, *expression.left, *expression.right,
+                                          preloads, reserved, SetupBinaryKind::Remainder);
     const std::optional<std::pair<int, std::string>> opcode = setup_binary_opcode(expression.op);
     if (!opcode.has_value())
       return false;
@@ -1662,13 +1692,47 @@ bool lower_setup_expression_to_x(MachineEmitter& setup, const Expression& expres
       setup.emit_op(0x11, "-", "random int floor", std::nullopt, true);
       return true;
     }
+    if (callee == "min0" && expression.args.size() == 2U)
+      return lower_setup_expression_to_x(setup,
+                                         min0_expression(expression.args[0], expression.args[1]),
+                                         preloads, reserved);
+    if ((callee == "max" || callee == "min") && expression.args.size() == 2U) {
+      const auto& left = expression.args[0];
+      const auto& right = expression.args[1];
+      const bool left_zero = numeric_value_of_expression(left, {}) == 0.0;
+      const bool right_zero = numeric_value_of_expression(right, {}) == 0.0;
+      if (left_zero || right_zero) {
+        if (!lower_setup_expression_to_x(setup, left_zero ? right : left, preloads, reserved))
+          return false;
+        emit_minmax_zero(setup, callee == "min");
+        return true;
+      }
+      const auto start = setup.items.size();
+      if (!lower_setup_expression_to_x(setup, left, preloads, reserved))
+        return false;
+      auto nested = reserved;
+      const auto save_left = [&]() -> std::function<void()> {
+        const int scratch = setup_operand_scratch(preloads, reserved);
+        if (scratch < 0)
+          return {};
+        nested.insert(scratch);
+        const std::string name(1, "0123456789abcde"[scratch]);
+        setup.emit_op(0x40 + scratch, "X->П " + name, "preserve setup operand", std::nullopt, true);
+        return [&, name] { emit_setup_recall(setup, name, "restore min/max operand"); };
+      };
+      return emit_minmax_selection(setup, callee == "min", start, true,
+          BuiltinStackEffects().clobbers_pending_operands(right),
+          [&] { return lower_setup_expression_to_x(setup, right, preloads, nested); }, save_left);
+    }
     if (const std::optional<std::pair<int, std::string>> opcode =
             setup_binary_call_opcode(callee)) {
       if (expression.args.size() != 2U ||
           !lower_setup_binary_operands(setup,
                                        expression.args.at(callee == "pow" ? 1 : 0),
                                        expression.args.at(callee == "pow" ? 0 : 1),
-                                       preloads, reserved)) {
+                                       preloads, reserved, callee == "max0"
+                                                               ? SetupBinaryKind::HardwareMax
+                                                               : SetupBinaryKind::Ordinary)) {
         return false;
       }
       setup.emit_op(opcode->first, opcode->second, callee + "()", std::nullopt, true);

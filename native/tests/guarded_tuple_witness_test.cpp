@@ -222,7 +222,7 @@ void test() {
       squares: packed
     }
     loop {
-      halt(max(squares, 1 - frac(2 - sqr(3 - abs(4 + squares)))))
+      halt(max0(squares, 1 - frac(2 - sqr(3 - abs(4 + squares)))))
     }
   })",
                                       plain_options);

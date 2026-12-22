@@ -51,7 +51,7 @@
    47 |  00  | 0                       |
    48 |  00  | 0                       |
    49 |  01  | 1                       |
-   50 |  36  | К max                   | max()
+   50 |  36  | К max                   | max0()
    51 |  B0  | К X→П 0                 | setup indexed floors_1..floors_3
    52 |  60  | П→X 0                   | setup indexed pointer
    53 |  01  | 1                       |

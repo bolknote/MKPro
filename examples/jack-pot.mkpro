@@ -82,7 +82,7 @@ program JackPot {
   }
 
   fn settle() {
-    unless frac((digits[2] + digits[3] + digits[4]) / 5) {
+    if (digits[2] + digits[3] + digits[4]) % 5 == 0 {
       money += 1000
     }
 

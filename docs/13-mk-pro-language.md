@@ -228,8 +228,8 @@ program RamboIII {
 Rules:
 
 - The right-hand side must be a **compile-time numeric expression**: literals,
-  references to earlier `const` names in the same program, and `+ - * /` (with
-  unary `-`). Calls such as `random()`, reads, and state names are rejected.
+  references to earlier `const` names in the same program, `+ - * / % ^ **`
+  and unary `-`. Calls such as `random()`, reads, and state names are rejected.
 - `const` names cannot be assigned; they are expanded inline wherever they are
   used.
 - A `const` cannot reuse a `state` field name.
@@ -466,8 +466,26 @@ if !loaded && (boat == 1 || boat == 8) {
 “not equal”. Writing `unless a || b` is equivalent to `if !(a || b)`.
 Before each iteration, `while` starts the test again at the leftmost operand.
 You can break a long condition after `&&` or `||`, or inside parentheses.
-Logical operators are available only in conditions. The result of a test
-cannot be assigned to a variable.
+
+### Assigning the result of a test
+
+A condition can occupy the entire right-hand side of an assignment. The
+variable receives `1` for true or `0` for false. The same precedence and
+short-circuit rules apply as in `if`.
+
+```mkpro
+hit = shot in fleet
+safe = lives > 0 && !(pos in traps)
+even = n % 2 == 0
+missed = player != prediction
+score = missed * 8 + score - 7
+```
+
+To use the result in arithmetic, save it in a variable first. In
+[Guess the digit](../examples/zagaday-tsifru.mkpro), multiplying `missed`
+immediately after the test lets the compiler use its value while it is still
+in X. An ordinary assignment `x = n` copies the number. Write `x = n != 0`
+to get `0` or `1`.
 
 ## Loops and Loop Control
 
@@ -780,16 +798,35 @@ fn move_monster() {
 
 ## Formulas
 
-V2 formulas use the same expression parser as the compiler pipeline. Decimal
-constants are valid inside larger formulas, so numeric games can write:
+Parentheses override the following precedence rules, listed from highest to
+lowest.
+
+| Operators | Grouping | Example |
+|---|---|---|
+| Power `^` or `**` | Right to left | `2 ^ 3 ^ 2` gives `512` |
+| Unary minus | Prefix | `-2 ^ 2` gives `-4`, `(-2) ^ 2` gives `4` |
+| `*`, `/`, `%` | Left to right | `7 % 4 * 2` gives `6` |
+| `+`, `-` | Left to right | `8 - 3 + 1` gives `6` |
 
 ```mkpro
 accel = burn * 10 / fuel - 9.8
+distance2 = dx ^ 2 + dy ^ 2
+scale = 2 ** -3
+last_digit = score % 10
 ```
 
-The compiler validates that an expression can be lowered before it enters code
-generation. It no longer rejects formulas simply because a decimal literal
-appears next to variables or operators.
+`a ^ b`, `a ** b` and `pow(a, b)` are equivalent. The compiler uses dedicated
+MK-61 commands for `x ^ 2` and `10 ^ x`. A variable exponent uses the
+precision of `F x^y`. Even an integer result may have a small rounding error.
+
+`a % b` computes the remainder `a - int(a / b) * b`, where `int` truncates
+toward zero. The divisor must be nonzero. The remainder keeps the sign of
+the dividend, so `-7 % 3` gives `-1` and `7 % -3` gives `1`.
+`x % 1` is equivalent to `frac(x)`. In general, `frac(7 / 2)` gives `0.5`
+while `7 % 2` gives `1`. Testing `n % 2 == 0` only requires checking the
+fractional part of the quotient. The compiler skips the final multiplication.
+Use `%` for parity. The `К ∧` instruction in `bit_and` acts on the digits of
+the decimal mantissa, so `bit_and(n, 1)` is unsuitable for this test.
 
 Formula helpers expose useful calculator-shaped operations without requiring
 raw opcodes:
@@ -886,34 +923,31 @@ positive integer literal representable in at most eight decimal digits.
 chain, but optimizer passes can recognize it as an explicit accumulator shape.
 `1 / x` lowers through the MK-61 reciprocal opcode (`F 1/x`), matching
 `inv(x)`.
-`max(a, b)` is the two-argument comparator helper (`К max`). `min(a, b)` is
-available as the matching `min-via-max` helper.
 
-> **`К max` zero quirk.** `max`/`min` map directly onto the hardware `К max`
-> opcode, which treats `0` as the **greatest** value: whenever either operand is
-> exactly `0` the result is `0`. So `max(5, 0)` is `0`, not `5`, and the
-> negation-based `min(-5, 0)` is `0`, not `-5`. This is faithful to real MK-61
-> behaviour (it is what the original game listings rely on), and the
-> constant-folder mirrors it. Avoid `max`/`min` for clamps such as
-> `max(coord, 1)` or `max(value, 0.0000001)` whenever the variable operand can be
-> exactly `0`.
->
-> When you need a mathematically correct result, use `safe_max(a, b)` and
-> `safe_min(a, b)`. They avoid `К max` entirely by lowering through the
-> arithmetic identities `(a + b + |a - b|) / 2` and `(a + b - |a - b|) / 2`, so
-> `safe_max(5, 0)` is `5`. Because the identity references each operand twice,
-> both arguments must be **duplicable (pure) expressions** — identifiers,
-> literals, or arithmetic over them. Passing a call with side effects (such as
-> `random()` or `read()`) is rejected with a diagnostic; bind it to a variable
-> first. The safe helpers cost several extra cells over `К max`, so they are
-> opt-in rather than the default.
->
-> The compiler backs this up with a quiet lint: when a non-literal `max`/`min`
-> operand's declared range provably includes `0` (for example a
-> `counter 0..9`), a note suggesting `safe_max`/`safe_min` is added to
-> `report.warnings` (the explain channel, next to raw-block hazards). A literal
-> `0` operand stays silent — `max(x, 0) == 0`-style tests are the classic
-> intentional idiom.
+`max(a, b)` returns the greater number and `min(a, b)` the lesser. Both
+evaluate each argument once and compare zero in the usual way.
+
+`max0(a, b)` follows the MK-61 `К max` instruction. Its companion
+`min0(a, b)` computes `-max0(-a, -b)`. Both return zero if either argument
+is zero. Use these forms when porting a listing that relies on this behavior.
+
+| Arguments | `max` | `max0` | `min` | `min0` |
+| --- | ---: | ---: | ---: | ---: |
+| `5, 0` | 5 | 0 | 0 | 0 |
+| `-5, 0` | 0 | 0 | -5 | 0 |
+| `-5, 3` | 3 | 3 | -5 | -5 |
+
+To save cells, the compiler selects the shorter form whenever it can prove
+equivalence from the operand ranges. For two counters in `1..7`,
+`max(a, b)` takes just one `К max` instruction after loading the operands.
+For two counters in `0..7`, the shortcut is valid for `min` alone.
+
+In [labyrinth777](../examples/labyrinth777.mkpro) a move changes a coordinate
+in `1..7` by one cell. The expression `min(max(room + delta, 1), 7)` keeps
+the player in place at either edge. For an integer candidate in `0..8`, the
+compiler uses the compact correction from the
+[original MK-61 listing](../games/adventure/labyrinth777.txt#L81-L86).
+
 `pi()` is a zero-argument helper (`F pi`). `e()` emits `1; F e^x`, the shortest
 dedicated MK-61 path for Euler's number.
 
@@ -1140,6 +1174,7 @@ physical line.
 - `name = read()`
 - `halt()`, `halt(expr)`, or `halt("text")`
 - `name = expr`
+- `name = predicate` stores `1` or `0`
 - `name += expr`
 - `name -= expr`
 - `name *= expr`

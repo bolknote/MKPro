@@ -447,17 +447,17 @@ void expression_lowering_helpers_match_typescript_contract() {
     std::vector<Expression> args;
     args.push_back(identifier_expr("left"));
     args.push_back(identifier_expr("right"));
-    require(harness.lower(call_expr("min", std::move(args))), "min() should lower");
+    require(harness.lower(call_expr("min0", std::move(args))), "min0() should lower");
     require(harness.context.emitter.items.size() == 6,
-            "min() should lower through TS macro-expanded negated max sequence");
+            "min0() should lower through TS macro-expanded negated max sequence");
     require(harness.context.emitter.items.at(1).comment == "unary minus",
-            "min() should negate left argument through the generic unary path");
+            "min0() should negate left argument through the generic unary path");
     require(harness.context.emitter.items.at(3).comment == "unary minus",
-            "min() should negate right argument through the generic unary path");
-    require(harness.context.emitter.items.at(4).comment == "max()",
-            "min() should combine through max before final sign");
+            "min0() should negate right argument through the generic unary path");
+    require(harness.context.emitter.items.at(4).comment == "max0()",
+            "min0() should combine through max before final sign");
     require(harness.context.emitter.items.back().comment == "unary minus",
-            "min() should preserve the TS macro-expanded final unary comment");
+            "min0() should preserve the TS macro-expanded final unary comment");
   }
 
   {
@@ -488,11 +488,11 @@ void expression_lowering_helpers_match_typescript_contract() {
     for (const MachineItem& item : harness.context.emitter.items) {
       if (item.comment == "abs()")
         saw_abs = true;
-      if (item.comment == "max()")
+      if (item.comment == "max0()")
         saw_max = true;
     }
     require(saw_abs, "near_any() should lower distance through abs()");
-    require(!saw_max, "single-candidate near_any() should not need max()");
+    require(!saw_max, "single-candidate near_any() should not need max0()");
     require(!harness.context.optimizations.empty() &&
                 harness.context.optimizations.back().name == "small-set-primitive-lowering",
             "near_any() should report the TS strategy name");

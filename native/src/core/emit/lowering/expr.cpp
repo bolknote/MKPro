@@ -5,6 +5,8 @@
 #include "mkpro/core/rules.hpp"
 #include "mkpro/core/state_banks.hpp"
 #include "mkpro/core/v2_const.hpp"
+#include "minmax.hpp"
+#include "remainder.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -53,7 +55,7 @@ std::optional<unsigned> pure_numeric_stack_peak(const Expression& e) {
   const Expression* first = nullptr;
   const Expression* second = nullptr;
   if (e.kind == "binary" && e.left && e.right &&
-      (e.op == "+" || e.op == "-" || e.op == "*" || e.op == "/")) {
+      (e.op == "+" || e.op == "-" || e.op == "*" || e.op == "/" || e.op == "%")) {
     first = e.left.get();
     second = e.right.get();
   } else if (e.kind == "call") {
@@ -73,7 +75,36 @@ std::optional<unsigned> pure_numeric_stack_peak(const Expression& e) {
   const auto a = pure_numeric_stack_peak(*first), b = pure_numeric_stack_peak(*second);
   if (!a || !b)
     return std::nullopt;
-  return std::max(*a, std::min(4U, 1U + *b));
+  const unsigned pending = e.op == "%" ? 2U : 1U;
+  return std::max(*a, std::min(4U, pending + *b));
+}
+
+bool lower_remainder(ExpressionEmitApi& api, LoweringContext& context,
+                     const Expression& left, const Expression& right) {
+  const auto divisor = numeric_value_of_expression(right, context.constants);
+  if (divisor == 0.0) {
+    context.diagnostics.push_back(Diagnostic{.severity = DiagnosticSeverity::Error,
+                                             .code = "remainder-by-zero",
+                                             .message = "The divisor of % must be nonzero"});
+    return false;
+  }
+  if (!api.lower_expression_to_x(left))
+    return false;
+  // Keep the dividend in Z unless the divisor needs more than X and Y.
+  const auto lower_right = [&] { return api.lower_expression_to_x(right); };
+  if (!divisor && pure_numeric_stack_peak(right).value_or(4U) > 2U) {
+    const std::string temporary = api.emitter.fresh_label("operand_stack");
+    if (!api.ensure_hidden_register(temporary))
+      return false;
+    api.emit_store(temporary, "preserve dividend");
+    if (!emit_remainder(api.emitter, divisor, lower_right, [&] { api.emit_recall(temporary); }))
+      return false;
+  } else if (!emit_remainder(api.emitter, divisor, lower_right)) {
+    return false;
+  }
+  context.current_x_memory_aliases.clear();
+  context.current_y_variable.reset();
+  return true;
 }
 
 std::string trim_ascii(std::string value) {
@@ -147,7 +178,7 @@ bool expression_is_reorder_safe(const Expression& expression) {
       "e",          "eq_any",     "exp",        "frac",       "int",
       "inv",        "lg",         "ln",         "max",        "min",
       "near_any",   "packed_digit", "pi",       "pow",        "pow10",
-      "safe_max",   "safe_min",   "sign",       "sin",        "sqr",
+      "max0",       "min0",       "sign",       "sin",        "sqr",
       "sqrt",       "tg",
   };
   if (!pure_builtins.contains(lower_ascii(expression.callee)))
@@ -497,9 +528,16 @@ bool lower_binary_operand_above_x(ExpressionEmitApi& api, LoweringContext& conte
 std::optional<bool> lower_full_stack_binary(ExpressionEmitApi& api, LoweringContext& context,
                                             const Expression& first, const Expression& second,
                                             int opcode, const std::string& display) {
-  if (pure_numeric_stack_peak(second).value_or(0) < 4U ||
-      numeric_value_of_expression(second, context.constants).has_value())
+  const bool clobbers = BuiltinStackEffects(&context.rules, context.isolate_pending_user_call_operands)
+                             .clobbers_pending_operands(second);
+  if (!clobbers && (pure_numeric_stack_peak(second).value_or(0) < 4U ||
+                    numeric_value_of_expression(second, context.constants).has_value()))
     return std::nullopt;
+  // К max leaves its first operand in Y. A pure min/max can run first,
+  // just like an expression that uses all four stack levels. Keep draws
+  // and user calls in source order.
+  if (clobbers && !expression_is_reorder_safe(second))
+    return lower_isolated_binary(api, context, first, second, opcode, display);
   // Do not defer a stack-only parameter or a computation. The existing
   // isolated ABI saves it before the right operand can destroy it.
   const bool reloadable = first.kind == "number" ||
@@ -514,7 +552,8 @@ std::optional<bool> lower_full_stack_binary(ExpressionEmitApi& api, LoweringCont
     return lower_isolated_binary(api, context, first, second, opcode, display);
   if (!api.lower_expression_to_x(second) || !lower_binary_operand_above_x(api, context, first))
     return false;
-  api.emitter.emit_op(0x14, "<->", "restore operands after full-stack expression");
+  if (!clobbers || (opcode != 0x10 && opcode != 0x12))
+    api.emitter.emit_op(0x14, "<->", "restore operands after full-stack expression");
   api.emitter.emit_op(opcode, display, "expression " + display);
   api.emitter.current_x_variable.reset();
   api.emitter.current_x_aliases.clear();
@@ -524,7 +563,7 @@ std::optional<bool> lower_full_stack_binary(ExpressionEmitApi& api, LoweringCont
   context.current_y_variable.reset();
   context.optimizations.push_back(OptimizationReport{
       .name = "full-stack-late-operand",
-      .detail = "Rematerialized a scalar after a pure expression using all four stack levels."});
+      .detail = "Loaded a scalar after a pure expression that overwrites pending operands."});
   return true;
 }
 
@@ -832,7 +871,7 @@ bool compile_current_x_derivation(
 int expression_precedence(const Expression& expression);
 
 int binary_precedence(const std::string& op) {
-  return op == "*" || op == "/" ? 2 : 1;
+  return op == "*" || op == "/" || op == "%" ? 2 : 1;
 }
 
 std::string expression_to_intent_text(const Expression& expression);
@@ -875,8 +914,11 @@ std::string expression_to_intent_text(const Expression& expression) {
     return "-" + (expression.expr == nullptr ? "" : wrap_expression_text(*expression.expr, 3));
   if (expression.kind == "binary") {
     const int precedence = binary_precedence(expression.op);
-    const int right_precedence =
-        precedence + (expression.op == "-" || expression.op == "/" ? 1 : 0);
+    const bool group_right = expression.op == "-" || expression.op == "/" ||
+                             expression.op == "%" ||
+                             (expression.op == "*" && expression.right &&
+                              expression.right->op == "%");
+    const int right_precedence = precedence + (group_right ? 1 : 0);
     return (expression.left == nullptr ? "" : wrap_expression_text(*expression.left, precedence)) +
            " " + expression.op + " " +
            (expression.right == nullptr ? "" : wrap_expression_text(*expression.right,
@@ -1282,13 +1324,6 @@ bool lower_binary_expression_to_x(ExpressionEmitApi& api, LoweringContext& conte
   };
 
   if (const auto opcode = arithmetic_opcodes.find(expression.op);
-      opcode != arithmetic_opcodes.end() &&
-      BuiltinStackEffects(&context.rules, context.isolate_pending_user_call_operands)
-          .clobbers_pending_operands(*expression.right))
-    return lower_isolated_binary(api, context, *expression.left, *expression.right, opcode->second,
-                                 expression.op);
-
-  if (const auto opcode = arithmetic_opcodes.find(expression.op);
       opcode != arithmetic_opcodes.end()) {
     if (auto handled = lower_full_stack_binary(api, context, *expression.left, *expression.right,
                                                opcode->second, expression.op))
@@ -1464,6 +1499,9 @@ bool lower_binary_expression_to_x(ExpressionEmitApi& api, LoweringContext& conte
     });
     return true;
   }
+
+  if (expression.op == "%")
+    return lower_remainder(api, context, *expression.left, *expression.right);
 
   if (const std::optional<RemainderByConstantMatch> remainder =
           match_remainder_by_constant(expression)) {
@@ -1778,7 +1816,7 @@ std::optional<bool> lower_calculator_builtin_call_to_x(ExpressionEmitApi& api,
           call_expression("abs", {binary_expression(value, "-", expression.args.at(index))});
       Expression margin = binary_expression(radius, "-", std::move(distance));
       if (best_margin.has_value()) {
-        best_margin = call_expression("max", {*best_margin, std::move(margin)});
+        best_margin = call_expression("max0", {*best_margin, std::move(margin)});
       } else {
         best_margin = std::move(margin);
       }
@@ -1817,7 +1855,7 @@ std::optional<bool> lower_calculator_builtin_call_to_x(ExpressionEmitApi& api,
     return true;
   }
 
-  if (callee == "min") {
+  if (callee == "min0") {
     if (expression.args.size() != 2) {
       context.diagnostics.push_back(Diagnostic{
           .severity = DiagnosticSeverity::Error,
@@ -1826,7 +1864,7 @@ std::optional<bool> lower_calculator_builtin_call_to_x(ExpressionEmitApi& api,
       });
       return false;
     }
-    if (!api.lower_expression_to_x(min_expression(expression.args.at(0), expression.args.at(1))))
+    if (!api.lower_expression_to_x(min0_expression(expression.args.at(0), expression.args.at(1))))
       return false;
     context.optimizations.push_back(OptimizationReport{
         .name = "min-via-max-lowering",
@@ -1835,7 +1873,7 @@ std::optional<bool> lower_calculator_builtin_call_to_x(ExpressionEmitApi& api,
     return true;
   }
 
-  if (callee == "safe_max" || callee == "safe_min") {
+  if (callee == "max" || callee == "min") {
     if (expression.args.size() != 2) {
       context.diagnostics.push_back(Diagnostic{
           .severity = DiagnosticSeverity::Error,
@@ -1844,27 +1882,48 @@ std::optional<bool> lower_calculator_builtin_call_to_x(ExpressionEmitApi& api,
       });
       return false;
     }
-    const Expression& left = expression.args.at(0);
-    const Expression& right = expression.args.at(1);
-    if (!is_pure_expression(left) || !is_pure_expression(right)) {
-      context.diagnostics.push_back(Diagnostic{
-          .severity = DiagnosticSeverity::Error,
-          .code = "native-unsupported",
-          .message = expression.callee + "() requires duplicable operands; bind " +
-                     (is_pure_expression(left) ? "the second" : "the first") +
-                     " argument to a variable first.",
-      });
-      return false;
+    const auto& left = expression.args[0];
+    const auto& right = expression.args[1];
+    const bool left_zero = numeric_value_of_expression(left, context.constants) == 0.0;
+    const bool right_zero = numeric_value_of_expression(right, context.constants) == 0.0;
+    if (left_zero || right_zero) {
+      if (!api.lower_expression_to_x(left_zero ? right : left))
+        return false;
+      emit_minmax_zero(api.emitter, callee == "min");
+    } else {
+      const auto start = api.emitter.items.size();
+      if (!api.lower_expression_to_x(left))
+        return false;
+      const bool isolate =
+          BuiltinStackEffects(&context.rules, context.isolate_pending_user_call_operands)
+              .clobbers_pending_operands(right) ||
+          pure_numeric_stack_peak(right).value_or(0) >= 4U;
+      const auto save_left = [&]() -> std::function<void()> {
+        const auto temporary = api.emitter.fresh_label("minmax_operand");
+        if (!api.ensure_hidden_register(temporary))
+          return {};
+        api.emit_store(temporary, "preserve min/max operand");
+        return [&, temporary] {
+          api.emitter.current_x_variable.reset();
+          api.emitter.current_x_aliases.clear();
+          api.emit_recall(temporary);
+        };
+      };
+      if (!emit_minmax_selection(api.emitter, callee == "min", start,
+                                 expression_is_reorder_safe(right), isolate,
+                                 [&] { return lower_binary_operand_above_x(api, context, right); },
+                                 save_left))
+        return false;
     }
-    const Expression lowered =
-        callee == "safe_max" ? safe_max_expression(left, right) : safe_min_expression(left, right);
-    if (!api.lower_expression_to_x(lowered))
-      return false;
+    api.emitter.current_x_variable.reset();
+    api.emitter.current_x_aliases.clear();
+    api.emitter.current_x_expression.reset();
+    api.emitter.current_x_known_zero = false;
+    context.current_x_memory_aliases.clear();
+    context.current_y_variable.reset();
     context.optimizations.push_back(OptimizationReport{
         .name = "quirk-free-minmax-lowering",
-        .detail = "Lowered " + expression.callee +
-                  "() through quirk-free arithmetic (avoids the К max zero-is-greatest "
-                  "behaviour).",
+        .detail = "Selected the mathematical " + callee + " by sign with one evaluation per operand.",
     });
     return true;
   }
@@ -1933,7 +1992,7 @@ std::optional<bool> lower_calculator_builtin_call_to_x(ExpressionEmitApi& api,
   }
 
   const std::map<std::string, std::pair<int, std::string>> binary_opcodes = {
-      {"pow", {0x24, "F x^y"}},  {"max", {0x36, "К max"}},   {"bit_and", {0x37, "К ∧"}},
+      {"pow", {0x24, "F x^y"}},  {"max0", {0x36, "К max"}},   {"bit_and", {0x37, "К ∧"}},
       {"bit_or", {0x38, "К ∨"}}, {"bit_xor", {0x39, "К ⊕"}},
   };
   const auto binary_it = binary_opcodes.find(callee);
@@ -1948,10 +2007,6 @@ std::optional<bool> lower_calculator_builtin_call_to_x(ExpressionEmitApi& api,
     }
     const Expression& first = expression.args.at(callee == "pow" ? 1 : 0);
     const Expression& second = expression.args.at(callee == "pow" ? 0 : 1);
-    if (BuiltinStackEffects(&context.rules, context.isolate_pending_user_call_operands)
-            .clobbers_pending_operands(second))
-      return lower_isolated_binary(api, context, first, second, binary_it->second.first,
-                                   binary_it->second.second);
     if (auto handled = lower_full_stack_binary(api, context, first, second, binary_it->second.first,
                                                binary_it->second.second))
       return *handled;
@@ -1977,7 +2032,10 @@ std::optional<bool> lower_calculator_builtin_call_to_x(ExpressionEmitApi& api,
     }
     if (!api.lower_expression_to_x(expression.args.at(0)))
       return false;
-    if (!lower_binary_operand_above_x(api, context, expression.args.at(1)))
+    const auto lower_right = [&] {
+      return lower_binary_operand_above_x(api, context, expression.args.at(1));
+    };
+    if (!(callee == "max0" ? lower_minmax_right(api.emitter, lower_right) : lower_right()))
       return false;
     api.emitter.emit_op(binary_it->second.first, binary_it->second.second, callee + "()");
     api.emitter.current_x_variable.reset();

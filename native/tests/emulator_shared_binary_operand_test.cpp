@@ -52,7 +52,7 @@ void emulator_binary_call_shared_operand_matches_rom() {
     int opcode;
   };
   const std::array<Operation, 4> operations{{
-      {"bit_and", 0x37}, {"bit_or", 0x38}, {"bit_xor", 0x39}, {"max", 0x36},
+      {"bit_and", 0x37}, {"bit_or", 0x38}, {"bit_xor", 0x39}, {"max0", 0x36},
   }};
   struct Fixture {
     std::string prefix;

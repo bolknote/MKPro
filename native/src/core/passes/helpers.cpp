@@ -11522,6 +11522,19 @@ X2ValueDataflowState transfer_decimal_digit_x2_value_state(const X2ValueDataflow
   const X2ValueSet* yp = input.y.has_value() ? &*input.y : nullptr;
   const X2ShapeSet* ysp = input.yShape.has_value() ? &*input.yShape : nullptr;
   const X2ShapeSet* ydp = input.yDirectShape.has_value() ? &*input.yDirectShape : nullptr;
+  // Starting a number after a register recall lifts X into Y. An alias
+  // can also survive Enter, so keep only facts valid in both cases.
+  // Otherwise 1, R0, 2, / can be mistaken for 1/2.
+  if (input.entry.kind == X2EntryState::Kind::Closed &&
+      std::any_of(input.x.begin(), input.x.end(),
+                  [](const auto& value) { return value.starts_with(kRegValuePrefix); })) {
+    if (yp && *yp != input.x)
+      yp = nullptr;
+    if (ysp && *ysp != input.xShape)
+      ysp = nullptr;
+    if (input.yDirectShape != input.xDirectShape)
+      ydp = nullptr;
+  }
   if (input.structuralEntry.kind == X2StructuralEntryState::Kind::Exponent) {
     const X2StructuralEntryState entry = advance_structural_exponent_digit_entry(input.structuralEntry, digit);
     return x2_value_state_from_structural_exponent_entry(entry, input.memory, input.shapeMemory, yp, ysp, ydp);
