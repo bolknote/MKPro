@@ -850,25 +850,32 @@ display_value = digit_set(display_value, 2, 9)
 near = near_any(room, 1, pit1, pit2)
 hit = eq_any(room, bat1, bat2)
 
-roll = int(random(0, 10))
-shot = int(random(0, 100))
+digit = random(0..9)
+die = random(1..6)
+shift = random(-2..2)
+shot = random(0..99)
 ```
 
-`random()` lowers to the MK-61 pseudorandom command (`К СЧ`) and yields a unit
-fraction in `[0, 1)`. The command never produces `1`. `0` can appear only in
-the same rare hexadecimal-`Y` stack cases as the underlying calculator
-command. Use it in state initializers such as `cells(domain) = random()` and
-in formulas that scale the draw, for example `int(random() * 9) + 1`.
+`random(a..b)` draws **an integer from a through b, inclusive**. As in
+`counter 0..9`, both bounds are integer literals. Negative values and spaces
+around `..` are allowed. The lower bound must be at most the upper bound.
+Each bound has an absolute value of at most 99,999,999 and the range can
+contain up to 100,000,000 integers. Even `random(4..4)`, which always
+returns 4, advances the generator once.
 
-`random(max)` is range sugar for `random() * max`. `random(min, max)` is range
-sugar for `min + random() * (max - min)`. `random(domain)` draws a coordinate
-from a board domain. The numeric upper bound is exclusive; wrap the call
-in `int(...)` when a numeric range needs a whole number. `int(random(10))`
-yields `0..9`, `int(random(0, 10))` also yields `0..9`, and
-`int(random(0, 100))` yields `0..99`. Fractional bounds are allowed when a
-continuous draw is intended, for example `int(random(0.5, 2.5))`.
-The compiler floors integer random draws with `x - frac(x)`, so these forms
-avoid the MK-61 `К [x]` opcode immediately after `К СЧ`.
+The compiler calculates the width at compile time. `random(0..9)` emits the
+same code as `int(random(10))`. For `random(-2..2)` it evaluates
+`int(random(5)) - 2`. Both the main program and the installer truncate the
+scaled draw with `x - frac(x)`. An MK-61 hardware bug can trap the generator
+in a short cycle if `К [x]` truncates a `К СЧ` draw.
+
+`random()` runs the MK-61 pseudorandom command `К СЧ` and yields a fraction
+in `[0, 1)`. It never produces 1. Zero is possible in rare cases involving
+hexadecimal digits in Y. `random(max)` computes `random() * max` and
+`random(min, max)` computes `min + random() * (max - min)`. The comma form
+excludes the upper bound and accepts fractional bounds. For example,
+`random(0, 9)` returns a number below 9 and `int(random(0, 9))` gives an
+integer from 0 through 8. `random(domain)` draws a board coordinate.
 
 `entered()` consumes the current keyboard-entered X value without emitting a new
 `С/П`. Use it only immediately after an existing stop when a published MK-61 UI
@@ -1268,12 +1275,11 @@ Current scalar lowerings are still deliberately small and auditable:
   `int(pos)`.
 - `random()` is `[0, 1)` via `К СЧ`; `1` never appears, and `0` only in rare
   hexadecimal-`Y` stack cases.
-- `random(max)` is syntax sugar for `random() * max`, `random(min, max)`
-  is syntax sugar for `min + random() * (max - min)`, and `random(domain)`
-  draws a coordinate from a board domain. Numeric upper bounds are
-  exclusive. `int(random(max))` and integer-min `int(random(min, max))` floor
-  the scaled draw with `x - frac(x)` before adding the offset, avoiding
-  `К [x]` immediately after `К СЧ`.
+- `random(a..b)` draws an integer including both endpoints. The compiler
+  evaluates `int(random(b - a + 1)) + a` and uses `x - frac(x)` for the
+  integer part to keep the MK-61 generator advancing.
+- `random(max)` and `random(min, max)` scale a fraction and exclude the upper
+  bound. `random(domain)` draws a coordinate from a board domain.
 - `cells(domain) = random()` is moved to reported setup state by the optimizer.
 - cell-set membership is written as `item in collection`; the lowering keeps the
   compact comparison form internally when that is smaller.

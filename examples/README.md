@@ -5,6 +5,13 @@ documented input contracts. The two [pending examples](pending-optimizer/README.
 are still too large. The main listing and the installer are loaded separately;
 they do not occupy memory at the same time.
 
+## Random integers
+
+[Jack Pot](jack-pot.mkpro) draws a digit with `random(0..9)` and
+[Sea Battle](sea-battle.mkpro) selects a square with `random(0..99)`.
+Both endpoints count. [Labyrinth777](labyrinth777.mkpro) uses two independent
+calls to `random(1..7)` in its setup program, one for each coordinate.
+
 ## Arithmetic and comparisons
 
 - [Functions Demo](functions-demo.mkpro) squares a parameter with `n ^ 2`.

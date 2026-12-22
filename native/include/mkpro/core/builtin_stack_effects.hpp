@@ -21,25 +21,37 @@ class BuiltinStackEffects {
                                bool conservative_user_calls = false)
       : rules_(rules), conservative_user_calls_(conservative_user_calls) {}
 
-  bool clobbers_pending_operands(const Expression& expression) {
+  bool clobbers_pending_operands(const Expression& expression, unsigned held = 0) {
     if (expression.kind == "call") {
       std::string callee = expression.callee;
       std::transform(callee.begin(), callee.end(), callee.begin(),
                      [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
       // К max leaves its first operand in Y. Mathematical min/max can
       // select that instruction too, depending on the operand ranges.
+      // A scaled integer draw needs X and Y, including the В↑ in x - frac(x).
+      // With two more values held inside this operand the four-level stack
+      // cannot also retain the caller's pending value.
       if (callee == "max0" || callee == "min0" || callee == "max" || callee == "min" ||
-          (callee == "random" && expression.args.size() == 3U) ||
+          (callee == "random" && (expression.args.size() == 3U || held >= 2U)) ||
           rule_clobbers(expression.callee))
         return true;
+      if (callee == "pow" && expression.args.size() == 2U)
+        return clobbers_pending_operands(expression.args[1], held) ||
+               clobbers_pending_operands(expression.args[0], held + 1U);
     }
-    for (const ExpressionPtr* child :
-         {&expression.index, &expression.expr, &expression.left, &expression.right}) {
-      if (*child != nullptr && clobbers_pending_operands(**child))
+    for (const ExpressionPtr* child : {&expression.index, &expression.expr, &expression.left}) {
+      if (*child != nullptr && clobbers_pending_operands(**child, held))
         return true;
     }
-    return std::any_of(expression.args.begin(), expression.args.end(),
-                       [&](const Expression& arg) { return clobbers_pending_operands(arg); });
+    if (expression.right &&
+        clobbers_pending_operands(*expression.right, held + (expression.op == "%" ? 2U : 1U)))
+      return true;
+    for (const auto& arg : expression.args) {
+      if (clobbers_pending_operands(arg, held))
+        return true;
+      ++held;
+    }
+    return false;
   }
 
  private:

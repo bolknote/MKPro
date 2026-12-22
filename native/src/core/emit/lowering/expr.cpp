@@ -6,6 +6,7 @@
 #include "mkpro/core/state_banks.hpp"
 #include "mkpro/core/v2_const.hpp"
 #include "minmax.hpp"
+#include "random.hpp"
 #include "remainder.hpp"
 
 #include <algorithm>
@@ -1580,7 +1581,9 @@ bool lower_binary_expression_to_x(ExpressionEmitApi& api, LoweringContext& conte
       api.emitter.current_x_aliases = {expression.left->name};
       preserved_dependent_current_x = true;
     }
-    if (!api.lower_expression_to_x(*expression.right))
+    const auto lower_right = [&] { return api.lower_expression_to_x(*expression.right); };
+    if (!(preserved_dependent_current_x ? lower_right()
+                                       : lower_preserving_x_before_random(api.emitter, lower_right)))
       return false;
     api.emitter.emit_op(opcode_it->second, expression.op, "expr " + expression.op);
     api.emitter.current_x_variable.reset();
@@ -2020,22 +2023,10 @@ std::optional<bool> lower_calculator_builtin_call_to_x(ExpressionEmitApi& api,
     if (lower_commutative_call_with_current_x(api, context, expression, binary_it->second,
                                              unary_opcodes))
       return true;
-    if (callee == "pow") {
-      if (!api.lower_expression_to_x(expression.args.at(1)))
-        return false;
-      if (!lower_binary_operand_above_x(api, context, expression.args.at(0)))
-        return false;
-      api.emitter.emit_op(binary_it->second.first, binary_it->second.second, callee + "()");
-      api.emitter.current_x_variable.reset();
-      api.emitter.current_x_aliases.clear();
-      return true;
-    }
-    if (!api.lower_expression_to_x(expression.args.at(0)))
+    if (!api.lower_expression_to_x(first))
       return false;
-    const auto lower_right = [&] {
-      return lower_binary_operand_above_x(api, context, expression.args.at(1));
-    };
-    if (!(callee == "max0" ? lower_minmax_right(api.emitter, lower_right) : lower_right()))
+    const auto lower_right = [&] { return lower_binary_operand_above_x(api, context, second); };
+    if (!lower_preserving_x_before_random(api.emitter, lower_right))
       return false;
     api.emitter.emit_op(binary_it->second.first, binary_it->second.second, callee + "()");
     api.emitter.current_x_variable.reset();

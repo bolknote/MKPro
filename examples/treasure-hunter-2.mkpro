@@ -12,7 +12,7 @@ program TreasureHunter2 {
     // current floor as the indirect-memory selector. Updating a row records
     // dug holes and collected treasures without separate position memory.
     rows: group(1..9) {
-      row: packed = bit_and(8 + (int(random(9999999)) + 1) / pow10(7), 8.5555555)
+      row: packed = bit_and(random(1..9999999) / pow10(7) + 8, 8.5555555)
     }
 
     treasure: counter 0..99 = 0

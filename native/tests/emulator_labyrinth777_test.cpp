@@ -4,7 +4,6 @@
 #include "test_support.hpp"
 
 #include <algorithm>
-#include <cctype>
 #include <fstream>
 #include <iterator>
 #include <map>
@@ -22,12 +21,15 @@ std::vector<int> opcodes(const std::vector<ResolvedStep>& steps) {
   return result;
 }
 
-std::string number_literal(std::string value) {
-  value.erase(std::remove_if(value.begin(), value.end(), [](unsigned char ch) {
-                return std::isspace(ch) != 0;
-              }), value.end());
-  std::replace(value.begin(), value.end(), ',', '.');
-  return value;
+std::string number_literal(const std::string& value) {
+  // The ROM separates the mantissa and exponent with spaces, e.g. 7,0733   -2.
+  std::istringstream parts(value);
+  std::string mantissa, exponent;
+  parts >> mantissa;
+  std::replace(mantissa.begin(), mantissa.end(), ',', '.');
+  if (parts >> exponent)
+    mantissa += "E" + exponent;
+  return mantissa;
 }
 
 void start(emulator::MK61& calculator, const std::string& context) {
@@ -109,6 +111,22 @@ void check_original_movement() {
     require(calculator.read_register("X") == std::to_string(std::clamp(candidate, 1, 7)) + ",",
             "original labyrinth777 keeps one-step moves within 1..7");
   }
+}
+
+void check_generated_exit(const CompileResult& compiled) {
+  emulator::MK61 calculator({.angle_mode = "rad"});
+  const auto codes = opcodes(compiled.setup_program->steps);
+  require(codes.size() <= 62 && calculator.load_program(codes).diagnostics.empty(),
+          "the two coordinate draws must fit the original installer size");
+  start(calculator, "labyrinth777 setup");
+  const auto seed = number_literal(calculator.read_register(compiled.registers.at("seed")));
+  const auto exit = calculator.read_register(compiled.registers.at("exit_view"));
+  // Losing the quotient in X on the second К СЧ can create an unreachable exit.
+  for (int floor = 1; floor <= 7; ++floor)
+    for (int row = 1; row <= 7; ++row)
+      if (row_facts(seed, floor, row, 1).packed == exit)
+        return;
+  throw std::runtime_error("generated exit does not match any of the 49 labyrinth rows");
 }
 
 void check_scenario(const CompileResult& compiled, const Scenario& scenario,
@@ -225,6 +243,7 @@ void emulator_labyrinth777_preserves_gameplay_contract() {
                             return opt.name == "one-step-integer-clamp";
                           }) == 2,
             "both inlined sign parameters should admit the compact correction");
+    check_generated_exit(compiled);
     for (const Scenario& scenario : scenarios)
       check_scenario(compiled, scenario, fast ? "fast" : "normal");
   }

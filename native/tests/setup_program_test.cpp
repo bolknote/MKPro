@@ -148,6 +148,17 @@ void setup_program_matches_typescript_contract() {
   require(has_setup_optimization_detail(guarded_preload_report, "expected-mode-setup-check",
                                         "guard with probe 100"),
           "first expected mode setup guard should use its own probe instead of a future preload");
+  const auto guarded_codes = step_opcodes(guarded_preload_report.steps);
+  require(guarded_codes.size() >= 2 && guarded_codes[0] == 2 && guarded_codes[1] == 0x15,
+          "the radian guard should form 100 in two cells");
+  for (const std::string mode : {"rad", "deg", "grad"}) {
+    emulator::MK61 calc({.angle_mode = mode});
+    require(calc.load_program(guarded_codes).diagnostics.empty(), "load radian guard");
+    calc.press_sequence({"В/О", "С/П"});
+    require(calc.run_until_stable(300, 6).stopped &&
+                calc.read_register("1") == (mode == "rad" ? "100," : "0,"),
+            "only radians may reach the first preload in the guarded setup");
+  }
 
   const SetupProgramReport stack_guarded_preload_report =
       core::emit::lowering::compile_setup_program_with_preloads(

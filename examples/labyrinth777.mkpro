@@ -20,7 +20,7 @@ program Labyrinth777 {
     // regenerates the visible row from floor/row coordinates, while the hidden
     // personal jumper is stored as the generated view to be matched.
     seed: packed = random()
-    exit_view: packed = bit_and(seed / sin(int(random(7)) + 1) * (int(random(7)) + 1), 9.5555555)
+    exit_view: packed = bit_and(seed / sin(random(1..7)) * random(1..7), 9.5555555)
     row_view: packed = 0
   }
 

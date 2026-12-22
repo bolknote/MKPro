@@ -89,16 +89,16 @@
    36 |  66  | П→X 6                   | recall old_age
    37 |  10  | +                       | expr +
    38 |  46  | X→П 6                   | set old_age
-   39 |  63  | П→X 3                   | recall obstacles
-   40 |  3B  | К СЧ                    | random()
-   41 |  07  | 7                       |
-   42 |  12  | ×                       | expr *
-   43 |  0E  | В↑                      | random int keep scaled draw
-   44 |  35  | К {x}                   | random int fractional part
-   45 |  11  | −                       | random int floor
-   46 |  01  | 1                       |
-   47 |  10  | +                       | expr +
-   48 |  15  | F 10ˣ                   | pow10()
+   39 |  3B  | К СЧ                    | random()
+   40 |  07  | 7                       |
+   41 |  12  | ×                       | expr *
+   42 |  0E  | В↑                      | random int keep scaled draw
+   43 |  35  | К {x}                   | random int fractional part
+   44 |  11  | −                       | random int floor
+   45 |  01  | 1                       |
+   46 |  10  | +                       | expr +
+   47 |  15  | F 10ˣ                   | pow10()
+   48 |  63  | П→X 3                   | recall obstacles
    49 |  38  | К ∨                     | bit_or()
    50 |  43  | X→П 3                   | set obstacles
    51 |  60  | П→X 0                   | recall adept
