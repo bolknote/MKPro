@@ -4,6 +4,7 @@
 
 #include "mkpro/core/builtin_stack_effects.hpp"
 #include "mkpro/core/emit/lowering_helpers.hpp"
+#include "mkpro/core/expression_operators.hpp"
 #include "mkpro/core/formal_address.hpp"
 #include "mkpro/core/opcodes.hpp"
 #include "mkpro/core/parser.hpp"
@@ -1660,7 +1661,13 @@ bool lower_setup_expression_to_x(MachineEmitter& setup, const Expression& expres
     setup.emit_op(0x0b, "/-/", "unary minus", std::nullopt, true);
     return true;
   }
+  if (expression.kind == "unary" && expression.expr != nullptr)
+    return lower_setup_expression_to_x(setup, call_expression(expression.op, {*expression.expr}),
+                                       preloads, reserved);
   if (expression.kind == "binary" && expression.left != nullptr && expression.right != nullptr) {
+    if (is_comparison_operator(expression.op))
+      return lower_setup_expression_to_x(setup, comparison_value_expression(expression), preloads,
+                                         reserved);
     if (expression.op == "%")
       return lower_setup_binary_operands(setup, *expression.left, *expression.right,
                                           preloads, reserved, true);

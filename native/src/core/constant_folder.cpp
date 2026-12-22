@@ -1,5 +1,6 @@
 #include "mkpro/core/constant_folder.hpp"
 
+#include "mkpro/core/expression_operators.hpp"
 #include "mkpro/core/int128.hpp"
 #include "mkpro/core/parser.hpp"
 
@@ -57,10 +58,6 @@ std::string lower_ascii(std::string value) {
 
 std::string expression_to_source(const Expression& expression);
 
-int expression_binary_precedence(const std::string& op) {
-  return op == "*" || op == "/" || op == "%" ? 2 : 1;
-}
-
 int expression_precedence(const Expression& expression) {
   if (expression.kind == "number" || expression.kind == "string" ||
       expression.kind == "identifier" || expression.kind == "call" ||
@@ -70,7 +67,7 @@ int expression_precedence(const Expression& expression) {
   if (expression.kind == "unary")
     return 3;
   if (expression.kind == "binary")
-    return expression_binary_precedence(expression.op);
+    return binary_operator_precedence(expression.op);
   return 0;
 }
 
@@ -103,14 +100,9 @@ std::string expression_to_source(const Expression& expression) {
   if (expression.kind == "unary" && expression.expr != nullptr)
     return expression.op + wrap_expression_source(*expression.expr, 3);
   if (expression.kind == "binary" && expression.left != nullptr && expression.right != nullptr) {
-    const int precedence = expression_binary_precedence(expression.op);
-    const bool group_right = expression.op == "-" || expression.op == "/" ||
-                             expression.op == "%" ||
-                             (expression.op == "*" && expression.right &&
-                              expression.right->op == "%");
-    const int right_precedence = precedence + (group_right ? 1 : 0);
-    return wrap_expression_source(*expression.left, precedence) + " " + expression.op + " " +
-           wrap_expression_source(*expression.right, right_precedence);
+    const auto precedence = operand_precedence(expression.op, expression.right->op);
+    return wrap_expression_source(*expression.left, precedence.left) + " " + expression.op + " " +
+           wrap_expression_source(*expression.right, precedence.right);
   }
   if (expression.kind == "call") {
     std::string text = expression.callee + "(";
@@ -1308,6 +1300,8 @@ class ConstantFolder {
     std::optional<DecimalValue> rhs = decimal_from_expression(right);
     if (!lhs.has_value() || !rhs.has_value())
       return std::nullopt;
+    if (is_comparison_operator(op))
+      return number_expression(comparison_holds(op, compare_decimal(*lhs, *rhs)) ? "1" : "0");
     std::optional<DecimalValue> result;
     if (op == "+")
       result = add_decimal(*lhs, *rhs);
