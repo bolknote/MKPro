@@ -690,45 +690,45 @@ program TwentyDisjointRegisters {
 
   loop {
     v00 = read()
-    show(v00)
+    pause(v00)
     v01 = read()
-    show(v01)
+    pause(v01)
     v02 = read()
-    show(v02)
+    pause(v02)
     v03 = read()
-    show(v03)
+    pause(v03)
     v04 = read()
-    show(v04)
+    pause(v04)
     v05 = read()
-    show(v05)
+    pause(v05)
     v06 = read()
-    show(v06)
+    pause(v06)
     v07 = read()
-    show(v07)
+    pause(v07)
     v08 = read()
-    show(v08)
+    pause(v08)
     v09 = read()
-    show(v09)
+    pause(v09)
     v10 = read()
-    show(v10)
+    pause(v10)
     v11 = read()
-    show(v11)
+    pause(v11)
     v12 = read()
-    show(v12)
+    pause(v12)
     v13 = read()
-    show(v13)
+    pause(v13)
     v14 = read()
-    show(v14)
+    pause(v14)
     v15 = read()
-    show(v15)
+    pause(v15)
     v16 = read()
-    show(v16)
+    pause(v16)
     v17 = read()
-    show(v17)
+    pause(v17)
     v18 = read()
-    show(v18)
+    pause(v18)
     v19 = read()
-    show(v19)
+    pause(v19)
   }
 }
 )mkpro";
@@ -825,7 +825,7 @@ program ClassSensitiveLifetime {
       total += remaining
       remaining--
     }
-    show(total + offset0 + offset1 + offset2 + offset3)
+    pause(total + offset0 + offset1 + offset2 + offset3)
     total = read()
   }
 }
@@ -891,7 +891,7 @@ program ClassSensitiveLifetime {
       source += "    entry0 = read()\n";
     for (int index = 0; index < 20; ++index) {
       const int value = across_stops ? (index + 1) % 20 : index;
-      source += "    show(entry" + std::to_string(value) + ")\n";
+      source += "    pause(entry" + std::to_string(value) + ")\n";
     }
     return source + "  }\n}\n";
   };
@@ -905,7 +905,7 @@ program ClassSensitiveLifetime {
       source += "    first = read()\n";
     for (int index = 0; index < 20; ++index)
       source += write_first && index == (across_stops ? 19 : 0)
-                    ? "    show(first)\n" : "    show(seed)\n";
+                    ? "    pause(first)\n" : "    pause(seed)\n";
     return source + "  }\n}\n";
   };
   const auto compile_allocation_candidates = &mkpro::compile_source;
@@ -960,7 +960,7 @@ program OpaqueInputLifetime {
   }
   loop {
     discarded = read()
-    show(retained)
+    pause(retained)
     retained += 1
   }
 }
@@ -1013,10 +1013,10 @@ program OpaqueInputLifetime {
     text += "    discarded: packed\n  }\n  loop {\n    discarded = read()\n";
     for (int index = 0; index < 15; ++index) {
       const std::string suffix = (index < 10 ? "0" : "") + std::to_string(index);
-      text += "    show(persistent" + suffix + ")\n";
+      text += "    pause(persistent" + suffix + ")\n";
     }
     if (observe_discarded)
-      text += "    show(discarded)\n";
+      text += "    pause(discarded)\n";
     return text + "  }\n}\n";
   };
   const std::string pressure = pressure_source(false);
@@ -1056,8 +1056,8 @@ program EqualEntryValueLifetimes {
     second: packed = 0
   }
   loop {
-    show(first)
-    show(second)
+    pause(first)
+    pause(second)
   }
 }
 )mkpro";
@@ -1093,8 +1093,8 @@ program DivergingEqualEntryValueLifetimes {
   }
   loop {
     first = read()
-    show(first)
-    show(first + second)
+    pause(first)
+    pause(first + second)
   }
 }
 )mkpro";
@@ -1167,22 +1167,22 @@ program SixteenEntryLiveRegisters {
     v15: counter 0..99999 = 15
   }
   loop {
-    show(v00)
-    show(v01)
-    show(v02)
-    show(v03)
-    show(v04)
-    show(v05)
-    show(v06)
-    show(v07)
-    show(v08)
-    show(v09)
-    show(v10)
-    show(v11)
-    show(v12)
-    show(v13)
-    show(v14)
-    show(v15)
+    pause(v00)
+    pause(v01)
+    pause(v02)
+    pause(v03)
+    pause(v04)
+    pause(v05)
+    pause(v06)
+    pause(v07)
+    pause(v08)
+    pause(v09)
+    pause(v10)
+    pause(v11)
+    pause(v12)
+    pause(v13)
+    pause(v14)
+    pause(v15)
   }
 }
 )mkpro";
@@ -1217,9 +1217,9 @@ program SixteenEntryLiveRegisters {
 void compiler_alternating_arguments_survive_parameter_elision() {
   for (int kind = 0; kind < 4; ++kind) {
     for (const int coefficient : {3, 7}) {
-      std::string calls = "apply(-1)\nshow(sum)\n";
-      calls += kind == 1 ? "apply(-1)\nshow(sum)\n" : "apply(1)\nshow(sum)\n";
-      if (kind == 2) calls += "apply(-1)\nshow(sum)\n";
+      std::string calls = "apply(-1)\npause(sum)\n";
+      calls += kind == 1 ? "apply(-1)\npause(sum)\n" : "apply(1)\npause(sum)\n";
+      if (kind == 2) calls += "apply(-1)\npause(sum)\n";
       const std::string source =
           "program FiniteArgumentOrder {\nstate { value: packed = 0\nsum: packed = 0 }\n"
           "canonical(0)\nloop {\n" + calls + "}\n"
@@ -1721,12 +1721,12 @@ program OneShotInit {
     if entered == 0 {
       entered = 1
       value++
-      show(value)
+      pause(value)
     }
     else {
       key = read()
       value += key
-      show(value)
+      pause(value)
     }
   }
 }
@@ -1751,12 +1751,12 @@ program UnlessOneShotInit {
     unless entered {
       entered = 1
       value++
-      show(value)
+      pause(value)
     }
     else {
       key = read()
       value += key
-      show(value)
+      pause(value)
     }
   }
 }
@@ -1813,11 +1813,11 @@ program CommonBranchTail {
   loop {
     if selector == 0 {
       value = 1
-      show(value)
+      pause(value)
     }
     else {
       value = 2
-      show(value)
+      pause(value)
     }
   }
 }
@@ -1841,16 +1841,16 @@ program CommonDispatchTail {
   loop {
     if selector == 1 {
       value = 1
-      show(value)
+      pause(value)
     }
     else {
       if selector == 2 {
         value = 2
-        show(value)
+        pause(value)
       }
       else {
         value = 3
-        show(value)
+        pause(value)
       }
     }
   }
@@ -1893,7 +1893,7 @@ program SingleUseTailInline {
   }
 
   fn finish() {
-    show(value)
+    pause(value)
   }
 }
 )mkpro");
@@ -1945,7 +1945,7 @@ program CompactDispatch {
 
   loop {
     match selector {
-      otherwise => show(value)
+      otherwise => pause(value)
     }
   }
 }
@@ -2204,7 +2204,7 @@ program XParamRule {
 
   fn go(delta) {
     pos = pos + delta
-    show(pos)
+    pause(pos)
   }
 }
 )mkpro");
@@ -2604,7 +2604,7 @@ program LoopPromptX {
   }
 
   loop {
-    show(screen)
+    pause(screen)
     key = read()
     if key == 0 {
       screen = 0
@@ -2645,7 +2645,7 @@ program LoopPromptTailProc {
   }
 
   loop {
-    show(screen)
+    pause(screen)
     key = read()
     if key == 0 {
       screen = 0
@@ -2696,7 +2696,7 @@ program LoopPromptBranchGuard {
   }
 
   loop {
-    show(screen)
+    pause(screen)
     key = read()
     if key == 0 {
       screen = 0
@@ -2734,7 +2734,7 @@ program LoopPromptDispatch {
   }
 
   loop {
-    show(screen)
+    pause(screen)
     key = read()
     match key {
       1 => screen = pos
@@ -2767,7 +2767,7 @@ program LoopPromptGuardDispatch {
   }
 
   loop {
-    show(screen)
+    pause(screen)
     key = read()
     food--
     if food < 0 {
@@ -2810,7 +2810,7 @@ program LoopPromptIndexedGuardDispatch {
   }
 
   loop {
-    show(screen)
+    pause(screen)
     key = read()
     resources[1] -= 1
     if resources[1] < 0 {
@@ -2854,7 +2854,7 @@ program LoopPromptAssignedBeforeLoop {
 
   init()
   loop {
-    show(screen)
+    pause(screen)
     key = read()
     screen = key
   }
@@ -2880,7 +2880,7 @@ program LoopPromptStackMirror {
   }
 
   loop {
-    show(screen)
+    pause(screen)
     key = read()
     if key == 0 {
       screen = 0
@@ -3171,7 +3171,7 @@ program ExactStackDeadStore {
 
   loop {
     preview(y)
-    show(x)
+    pause(x)
     x = entered()
     y = entered()
     y = grid_norm(y)
@@ -3248,7 +3248,7 @@ program BoundedManualEntry {
   }
 
   loop {
-    show(prompt)
+    pause(prompt)
     first = entered(1, 4)
     second = entered(1, 4)
     halt(first + second)
@@ -4044,7 +4044,7 @@ program XParamStackStopRisk {
   }
 
   fn risk(stake) {
-    show(stake)
+    pause(stake)
     return int(stake * (1 + sin(read())))
   }
 
@@ -4081,7 +4081,7 @@ program XParamStackStopRiskMultiUse {
   }
 
   fn risk(stake) {
-    show(stake)
+    pause(stake)
     return int(stake * (1 + sin(read())))
   }
 
@@ -4246,7 +4246,7 @@ program DigitAtCall {
 
   loop {
     result = digit_at(packed, index)
-    show(result)
+    pause(result)
   }
 }
 )mkpro");
@@ -4273,7 +4273,7 @@ program PackedDigitPermutation {
   }
 
   loop {
-    show(bit_not(
+    pause(bit_not(
       (digit_at(value, 1) * 100 +
        10 * digit_at(value, 2) +
        digit_at(value, 3)) * 10000 + 7))
@@ -4312,7 +4312,7 @@ program NonPermutationDigits {
   }
 
   loop {
-    show(digit_at(value, 1) +
+    pause(digit_at(value, 1) +
          digit_at(value, 2) * 10 +
          digit_at(value, 3) * 100)
   }
@@ -4529,7 +4529,7 @@ program LeadingDigitRmw {
       value,
       int(lg(value)) + 1,
       abs(digit_at(value, 1 + int(lg(value))) - strength))
-    show(value)
+    pause(value)
   }
 }
 )mkpro");
@@ -4555,7 +4555,7 @@ program MismatchedDigitRmw {
 
   loop {
     value = digit_set(value, int(lg(value)) + 1, digit_at(value, 1))
-    show(value)
+    pause(value)
   }
 }
 )mkpro");
@@ -4580,8 +4580,8 @@ program SmallSetCalls {
   loop {
     margin = near_any(room, 1, target, hazard)
     match = eq_any(room, target, hazard)
-    show(margin)
-    show(match)
+    pause(margin)
+    pause(match)
   }
 }
 )mkpro");
@@ -4602,7 +4602,7 @@ program SmallSetCalls {
   near_any_helper_options.analysis = true;
   const CompileResult near_any_helper = compile_source(R"mkpro(
 program IndexedSmallSetHelper {
-  cave: board(1..20, 1..1)
+  board cave(1..20, 1..1)
 
   state {
     room: coord(cave) = 1
@@ -4782,7 +4782,7 @@ program RandomUnitInteger {
 
   const CompileResult random_domain = compile_source(R"mkpro(
 program RandomDomain {
-  field: board(1..20, 1..1)
+  board field(1..20, 1..1)
   state {
     room: coord(field) = 1
   }
@@ -5006,7 +5006,7 @@ program DseAcrossCall {
   loop {
     scratch = 1
     overwrite()
-    show(shown)
+    pause(shown)
   }
 }
 )mkpro";
@@ -5043,7 +5043,7 @@ program InterproceduralValuePropagation {
 
   loop {
     refresh()
-    show(preview_value)
+    pause(preview_value)
     copy = player + turn
     halt(copy)
   }
@@ -5381,7 +5381,7 @@ program ZeroFallbackStore {
   if target == 0 {
     target = 7
   }
-  show(random_state)
+  pause(random_state)
   halt(target)
 }
 )mkpro");
@@ -5834,7 +5834,7 @@ program BoundaryNormalize {
   loop {
     if fuel <= -1 {
       fuel--
-      show(0)
+      pause(0)
     }
     halt(fuel)
   }
@@ -6300,7 +6300,7 @@ program IntDynamicIndexedState {
     pos: coord(cave) = 1.0000008
   }
 
-  cave: board(packed_decimal_zero_run)
+  board cave(packed_decimal_zero_run)
 
   loop {
     slots[int(pos)] = 7
@@ -6401,7 +6401,7 @@ program IndexedSelectorPureCallReuse {
 
   const CompileResult coord_list_spatial = compile_source(R"mkpro(
 program CoordListSpatial {
-  field: board(0..9, 0..9)
+  board field(0..9, 0..9)
   state {
     cell: coord(field)
     foxes: coord_list(field, 1) = random_unique()
@@ -6411,7 +6411,7 @@ program CoordListSpatial {
   loop {
     cell = read()
     if cell in foxes {
-      show(9)
+      pause(9)
     }
     bearing = line_count(foxes, cell)
     halt(bearing)
@@ -6447,7 +6447,7 @@ program CoordListSpatial {
   spatial_options.analysis = true;
   const CompileResult cells_spatial = compile_source(R"mkpro(
 program CellsSpatial {
-  field: board(0..3, 0..0)
+  board field(0..3, 0..0)
   state {
     cell: coord(field)
     marks: cells(field) = 0
@@ -6510,7 +6510,7 @@ program CellsSpatial {
   shared_spatial_hit_options.shared_bit_mask_helper_calls = true;
   const CompileResult shared_spatial_hit = compile_source(R"mkpro(
 program SharedSpatialHitBitMask {
-  field: board(1..4, 1..4)
+  board field(1..4, 1..4)
   state {
     cell: coord(field)
     a: cells(field) = 0
@@ -7234,7 +7234,7 @@ program DisplayScalePreload {
   }
 
   loop {
-    show(a, b, c)
+    pause(a, b, c)
   }
 }
 )mkpro",
@@ -7250,7 +7250,7 @@ program DisplayScalePreload {
 
   const CompileResult cells_line_count_preloads = compile_source(R"mkpro(
 program CellsLineCountPreloads {
-  field: board(0..9, 0..9)
+  board field(0..9, 0..9)
   state {
     cell: coord(field)
     marks: cells(field) = 0
@@ -7476,7 +7476,7 @@ program IndexedStackX2Setup {
 
   const CompileResult cells_random_setup = compile_source(R"mkpro(
 program CellsRandomSetup {
-  field: board(0..9, 0..9)
+  board field(0..9, 0..9)
   state {
     cell: coord(field)
     marks: cells(field) = random()
@@ -7512,7 +7512,7 @@ program CellsRandomSetup {
 
   const CompileResult two_cells_random_setup = compile_source(R"mkpro(
 program TwoCellsRandomSetup {
-  field: board(0..9, 0..9)
+  board field(0..9, 0..9)
   state {
     cell: coord(field)
     a: cells(field) = random()
@@ -7547,7 +7547,7 @@ program TwoCellsRandomSetup {
 
   const CompileResult coord_random_setup = compile_source(R"mkpro(
 program CoordRandomSetup {
-  field: board(1..9, 0..6)
+  board field(1..9, 0..6)
   state {
     probe: coord(field) = random(field)
   }
@@ -7579,7 +7579,7 @@ program CoordRandomSetup {
 
   const CompileResult coord_list_random_setup = compile_source(R"mkpro(
 program CoordListRandomSetup {
-  field: board(0..9, 0..9)
+  board field(0..9, 0..9)
   state {
     cell: coord(field) = 11
     spots: coord_list(field, 3) = random()
@@ -7613,7 +7613,7 @@ program CoordListRandomSetup {
 
   const CompileResult coord_list_unique_setup = compile_source(R"mkpro(
 program CoordListUniqueSetup {
-  field: board(0..9, 0..9)
+  board field(0..9, 0..9)
   state {
     cell: coord(field) = 11
     foxes: coord_list(field, 3) = random_unique()
@@ -7679,7 +7679,7 @@ program CoordListUniqueSetup {
   segmented_options.segmented_bitplanes = true;
   const CompileResult segmented_cells = compile_source(R"mkpro(
 program SegmentedCells {
-  field: board(0..9, 0..9)
+  board field(0..9, 0..9)
   state {
     cell: coord(field)
     marks: cells(field) = 0
@@ -7723,7 +7723,7 @@ program SegmentedCells {
 
   const CompileResult cell_clear_reuse = compile_source(R"mkpro(
 program CellClearReuse {
-  field: board(0..3, 0..0)
+  board field(0..3, 0..0)
   state {
     cell: coord(field)
     marks: cells(field) = 0
@@ -7792,7 +7792,7 @@ program MaskMembershipClear {
 
   const CompileResult membership_single_set = compile_source(R"mkpro(
 program MembershipSingleSetCollection {
-  grid: board(1..4, 1..4)
+  board grid(1..4, 1..4)
 
   state {
     cell: coord(grid)
@@ -7833,7 +7833,7 @@ program MembershipSingleSetCollection {
 
   const CompileResult membership_mask_run = compile_source(R"mkpro(
 program MembershipMaskRun {
-  grid: board(1..4, 1..4)
+  board grid(1..4, 1..4)
 
   state {
     cell: coord(grid)
@@ -7971,7 +7971,7 @@ program TailDisplay {
     } else {
       bearing = 2
     }
-    show(bearing)
+    pause(bearing)
   }
 }
 )mkpro");
@@ -7981,7 +7981,7 @@ program TailDisplay {
   require(tail_display.listing.find("assign bearing") == std::string::npos,
           "display-only branch tail should leave bearing in X instead of storing it");
   require(tail_display.listing.find("recall bearing") == std::string::npos,
-          "following show(bearing) should use the branch-tail X value");
+          "following pause(bearing) should use the branch-tail X value");
 
   const CompileResult tail_display_later_read = compile_source(R"mkpro(
 program TailDisplayLaterRead {
@@ -7998,7 +7998,7 @@ program TailDisplayLaterRead {
     } else {
       bearing = 2
     }
-    show(bearing)
+    pause(bearing)
     saved = bearing
     halt(saved)
   }
@@ -8551,15 +8551,25 @@ program PreviewValue {
   require(has_optimization(preview_statement, "running-display-preview"),
           "preview should report running-display-preview");
 
+  const CompileResult old_display_call = compile_source(R"mkpro(
+program RemovedDisplayBuiltin {
+  loop {
+    show(1)
+  }
+}
+)mkpro");
+  require(has_error_diagnostic(old_display_call),
+          "show must require a user-defined function");
+
   const CompileResult numeric_show_statement = compile_source(R"mkpro(
 program NumericShow {
   loop {
-    show(0)
+    pause(0)
     halt(1)
   }
 }
 )mkpro");
-  require(numeric_show_statement.implemented, "native compiler should lower numeric show(...)");
+  require(numeric_show_statement.implemented, "native compiler should lower numeric pause(...)");
   require(numeric_show_statement.diagnostics.empty(),
           "numeric show compile should not report diagnostics");
   int numeric_show_stop_count = 0;
@@ -8577,7 +8587,7 @@ program NumericShow {
   const CompileResult duplicate_terminal_display = compile_source(R"mkpro(
 program DuplicateTerminalDisplay {
   loop {
-    show(0)
+    pause(0)
     halt(0)
   }
 }
@@ -8600,7 +8610,7 @@ program DuplicateTerminalDisplay {
   const CompileResult literal_terminal_display = compile_source(R"mkpro(
 program LiteralTerminalDisplay {
   loop {
-    show("ЕГГ0Г")
+    pause("ЕГГ0Г")
     halt()
   }
 }
@@ -8660,7 +8670,7 @@ program InitialValueTerminalDisplay {
   }
 
   loop {
-    show(score)
+    pause(score)
     halt(1)
   }
 }
@@ -8687,13 +8697,13 @@ program ShowReadFusion {
   }
 
   loop {
-    show(choice)
+    pause(choice)
     choice = read()
     halt(choice)
   }
 }
 )mkpro");
-  require(show_read_fusion.implemented, "native compiler should fuse show(...) followed by read");
+  require(show_read_fusion.implemented, "native compiler should fuse pause(...) followed by read");
   require(show_read_fusion.diagnostics.empty(),
           "show-read fusion compile should not report diagnostics");
   require(
@@ -8717,7 +8727,7 @@ program TerminalLoopScreen {
   }
 
   loop {
-    show(pos)
+    pause(pos)
     key = read()
     match key {
       1 => score_point()
@@ -8727,7 +8737,7 @@ program TerminalLoopScreen {
 
   fn score_point() {
     score = 1
-    show(pos)
+    pause(pos)
   }
 }
 )mkpro",
@@ -8740,7 +8750,7 @@ program TerminalLoopScreen {
           "terminal loop screen elision should report the TS strategy name");
   require(std::count_if(terminal_loop_screen.steps.begin(), terminal_loop_screen.steps.end(),
                         [](const ResolvedStep& step) { return step.comment == "show pos"; }) <= 1,
-          "terminal loop screen elision should remove the procedure-tail show(pos)");
+          "terminal loop screen elision should remove the procedure-tail pause(pos)");
 
   const CompileResult terminal_then_end = compile_source(R"mkpro(
 program TerminalThenEnd {
@@ -8751,7 +8761,7 @@ program TerminalThenEnd {
 
   loop {
     if flag == 1 {
-      show(crash_value)
+      pause(crash_value)
       halt(-999)
     }
     else {
@@ -8786,7 +8796,7 @@ program DirectTerminalBranch {
   }
 
   fn fail() {
-    show(crash_value)
+    pause(crash_value)
     halt(-999)
   }
 
@@ -8819,7 +8829,7 @@ program LocalTerminalTail {
       score = score * 2
     }
     else {
-      show(fail_value)
+      pause(fail_value)
       halt(-999)
     }
     halt(score)
@@ -8880,7 +8890,7 @@ program LateLayoutIfVariant {
   }
 
   fn exhausted() {
-    show(fail_value)
+    pause(fail_value)
     halt(-999)
   }
 }
@@ -9065,7 +9075,7 @@ program ResidualGuardedUpdate {
       shown = room
     }
     else {
-      show(room, shown)
+      pause(room, shown)
     }
     halt(room)
   }
@@ -9095,7 +9105,7 @@ program NestedDelayedResidualGuardedUpdate {
       if dynamite >= 2 {
         player = blocked
         dynamite -= 2
-        show(player)
+        pause(player)
       }
       else {
         halt(0)
@@ -9134,11 +9144,11 @@ program NestedGuardSharedFailure {
         score = 1
       }
       else {
-        show(0)
+        pause(0)
       }
     }
     else {
-      show(0)
+      pause(0)
     }
     halt(score)
   }
@@ -9160,7 +9170,7 @@ program ReadKeyResourceUnderflow {
   }
 
   loop {
-    show(pos)
+    pause(pos)
     key = read()
     food--
     if food < 0 {
@@ -9204,7 +9214,7 @@ program ReadKeyNestedResourceUnderflow {
   }
 
   loop {
-    show(pos)
+    pause(pos)
     key = read()
     food--
     if food < 0 {
@@ -9267,7 +9277,7 @@ program ReadKeyNestedResourceRecallSync {
   }
 
   loop {
-    show(pos)
+    pause(pos)
     key = read()
     food--
     if food < 0 {
@@ -9322,7 +9332,7 @@ program ReadKeyNestedResourceIndirectUnderflow {
   }
 
   loop {
-    show(pos)
+    pause(pos)
     key = read()
     food--
     if food < 0 {
@@ -9434,7 +9444,7 @@ program PromptDelayedBranchUnderflow {
   }
 
   loop {
-    show(score)
+    pause(score)
     key = read()
     if key == 0 {
       score++
@@ -9524,7 +9534,7 @@ program ReadKeyIndexedResourceIndirectUnderflow {
   }
 
   loop {
-    show(pos)
+    pause(pos)
     key = read()
     resources[1] -= 1
     if resources[1] < 0 {
@@ -9578,7 +9588,7 @@ program PackedDisplay {
   }
 
   loop {
-    show(a, b:02, c + 1)
+    pause(a, b:02, c + 1)
     halt(0)
   }
 }
@@ -9622,7 +9632,7 @@ program ShortDecimalLiteralField {
   }
 
   loop {
-    show(a, 0, b)
+    pause(a, 0, b)
     halt(0)
   }
 }
@@ -9654,7 +9664,7 @@ program LongDecimalLiteralField {
   }
 
   loop {
-    show(a, 012, b)
+    pause(a, 012, b)
     halt(0)
   }
 }
@@ -9679,7 +9689,7 @@ program DisplayCurrentXSuffixReuse {
 
   loop {
     b = b + 1
-    show(a, b)
+    pause(a, b)
     halt(0)
   }
 }
@@ -9708,7 +9718,7 @@ program DisplayCurrentXFirstReuse {
 
   loop {
     b = b + 1
-    show(b, a)
+    pause(b, a)
     halt(0)
   }
 }
@@ -9727,7 +9737,7 @@ program DisplayStorageReuse {
 
   loop {
     tail = tail + 1
-    show(screen, tail:02)
+    pause(screen, tail:02)
     halt(0)
   }
 }
@@ -9759,7 +9769,7 @@ program ResidualGuardedUpdateFalseBranch {
       dynamite -= 2
     }
     else {
-      show(dynamite - 2)
+      pause(dynamite - 2)
     }
     halt(dynamite)
   }
@@ -9788,7 +9798,7 @@ program DecimalPointDisplay {
   }
 
   loop {
-    show(room, ".", arrows:02)
+    pause(room, ".", arrows:02)
     halt(0)
   }
 }
@@ -9817,7 +9827,7 @@ program PackedRowDisplay {
   }
 
   loop {
-    show(floor, ".", row)
+    pause(floor, ".", row)
     halt(0)
   }
 }
@@ -9844,7 +9854,7 @@ program PackedRowExpressionDisplay {
   }
 
   loop {
-    show(floor, ".", bit_not(5 / 9))
+    pause(floor, ".", bit_not(5 / 9))
     halt(0)
   }
 }
@@ -9902,7 +9912,7 @@ program MixedDisplayMask {
   }
 
   loop {
-    show("--", cell:02, "-", bearing)
+    pause("--", cell:02, "-", bearing)
     halt(0)
   }
 }
@@ -9938,7 +9948,7 @@ program DisplayStringClue {
 
   loop {
     clue = "-"
-    show(room, " ", clue)
+    pause(room, " ", clue)
     halt(0)
   }
 }
@@ -9967,7 +9977,7 @@ program DisplayStringPrefix {
 
   loop {
     prefix = "L-L "
-    show(prefix, clue)
+    pause(prefix, clue)
     halt(0)
   }
 }
@@ -9995,7 +10005,7 @@ program GuardedSpacedDisplayStringDefault {
     if room < 0 {
       clue = 3
     }
-    show(room, " ", clue)
+    pause(room, " ", clue)
     halt(0)
   }
 }
@@ -10018,7 +10028,7 @@ program GuardedDisplayStringHelper {
 
   loop {
     sense()
-    show(room, " ", clue)
+    pause(room, " ", clue)
     halt(0)
   }
 
@@ -10044,7 +10054,7 @@ program EdgeSpaceMixedDisplay {
   }
 
   loop {
-    show(" L ", clue, " ")
+    pause(" L ", clue, " ")
     halt(0)
   }
 }
@@ -10068,7 +10078,7 @@ program LiteralSeparatedScoreboard {
   }
 
   loop {
-    show(die, ".-", score:02, "-", total:03, "-", roll:02)
+    pause(die, ".-", score:02, "-", total:03, "-", roll:02)
     halt(0)
   }
 }
@@ -10095,7 +10105,7 @@ program LiteralSeparatedScoreboard {
   const CompileResult literal_display_statement = compile_source(R"mkpro(
 program LiteralDisplay {
   loop {
-    show("8CEC6-L-")
+    pause("8CEC6-L-")
     halt(0)
   }
 }
@@ -10125,7 +10135,7 @@ program LiteralErrorDisplay {
   }
 
   loop {
-    show("ЕГГОГ")
+    pause("ЕГГОГ")
     score = 1
     halt(score)
   }
@@ -10155,8 +10165,8 @@ program LiteralErrorDisplay {
   const CompileResult first_splice_literal_display = compile_source(R"mkpro(
 program FirstSpliceLiteralDisplay {
   loop {
-    show("Е-LСГ90")
-    show("---")
+    pause("Е-LСГ90")
+    pause("---")
     halt(0)
   }
 }
@@ -10188,7 +10198,7 @@ program FirstSpliceLiteralDisplay {
   const CompileResult decimal_literal_display_statement = compile_source(R"mkpro(
 program DecimalLiteralDisplay {
   loop {
-    show("-20")
+    pause("-20")
     halt(0)
   }
 }
@@ -10204,9 +10214,10 @@ program DecimalLiteralDisplay {
   require(decimal_literal_display_statement.listing.find("negative number") != std::string::npos,
           "negative decimal literal display should preserve the sign");
 
-  const CompileResult raw_rule = compile_source(R"mkpro(
+  const std::string raw_source = R"mkpro(
 program RawRule {
   state {
+    expected_mode_only("grd")
     value: packed = 2
     result: packed = 0
   }
@@ -10219,7 +10230,6 @@ program RawRule {
       takes Y = value, X = 3
       returns X -> result
       clobbers X, Y, X1
-      preserves state
       code {
         +
         К ИНВ
@@ -10227,12 +10237,20 @@ program RawRule {
     }
   }
 }
-)mkpro");
+)mkpro";
+  const CompileResult raw_rule = compile_source(raw_source);
   require(raw_rule.implemented, "native compiler should lower contracted raw blocks");
   require(raw_rule.diagnostics.empty(),
           "contracted raw block compile should not report diagnostics");
-  require(has_optimization(raw_rule, "raw-block-contract"),
-          "contracted raw block should report raw-block-contract");
+  require(has_optimization_detail(raw_rule, "raw-block-contract", "preserves state"),
+          "the report should include the implicit state guarantee");
+  std::string explicit_raw_source = raw_source;
+  explicit_raw_source.insert(explicit_raw_source.find("      code {"), "      preserves state\n");
+  const CompileResult explicit_raw = compile_source(explicit_raw_source);
+  require(explicit_raw.implemented && explicit_raw.diagnostics.empty() &&
+              !raw_rule.setup_hex.empty() && explicit_raw.hex == raw_rule.hex &&
+              explicit_raw.setup_hex == raw_rule.setup_hex,
+          "explicit and implicit preserves state must produce identical program and setup codes");
   require(std::any_of(raw_rule.steps.begin(), raw_rule.steps.end(),
                       [](const ResolvedStep& step) { return step.opcode == 0x10; }),
           "contracted raw block should emit raw plus opcode");
@@ -10553,7 +10571,7 @@ program E64Digits {
   const CompileResult unsupported = compile_source(R"mkpro(
 program Unsupported {
   loop {
-    show("HELLO")
+    pause("HELLO")
   }
 }
 )mkpro");
@@ -11269,7 +11287,7 @@ program PrefixedOneShotInitFocused {
     }
     key = read()
     value += key
-    show(value)
+    pause(value)
   }
 }
 )mkpro");
@@ -11303,7 +11321,7 @@ program PrefixedOneShotWithElseFocused {
     }
     key = read()
     value += key
-    show(value)
+    pause(value)
   }
 }
 )mkpro");

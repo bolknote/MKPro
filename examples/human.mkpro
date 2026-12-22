@@ -16,7 +16,7 @@ program CounterGame {
   loop {
     // Invalid keys end quietly; the example is about state transitions, not
     // input validation ceremony.
-    show(score, food)
+    pause(score, food)
     key = read()
 
     match key {
@@ -30,11 +30,11 @@ program CounterGame {
     // Marked hot because "gain" is the common happy path in the optimizer
     // examples that inspect function metadata.
     score++
-    show(score, food)
+    pause(score, food)
   }
 
   fn spend() {
     food--
-    show(score, food)
+    pause(score, food)
   }
 }

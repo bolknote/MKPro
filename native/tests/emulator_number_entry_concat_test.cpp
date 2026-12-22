@@ -114,7 +114,7 @@ void emulator_number_entry_concat_matches_typescript_contract() {
     screen: counter 0..9 = 0
   }
   loop {
-    show(screen)
+    pause(screen)
     command = read()
     command -= 5
     halt(command)
@@ -141,10 +141,10 @@ void emulator_number_entry_concat_matches_typescript_contract() {
     key: counter 0..9 = 2
   }
   loop {
-    show(screen)
+    pause(screen)
     command = read()
     command -= 2
-    show(command)
+    pause(command)
     halt(key)
   }
 }
@@ -160,7 +160,7 @@ void emulator_number_entry_concat_matches_typescript_contract() {
           "reused input constant should preserve subtraction, got " + reused_input.trace);
 
   std::string mutable_constant = reusable_constant;
-  mutable_constant.insert(mutable_constant.find("    show(screen)"), "    key = 3\n");
+  mutable_constant.insert(mutable_constant.find("    pause(screen)"), "    key = 3\n");
   const CompileResult mutable_result = compile_source(mutable_constant);
   require(std::none_of(mutable_result.optimizations.begin(), mutable_result.optimizations.end(),
                        [](const OptimizationReport& optimization) {

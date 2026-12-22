@@ -709,9 +709,9 @@ program DataPreloadProvenance {
     value: counter 0..99 = 23
   }
   loop {
-    show(value * 99)
+    pause(value * 99)
     value = read()
-    show(value / 99)
+    pause(value / 99)
   }
 }
 )", preload_options);

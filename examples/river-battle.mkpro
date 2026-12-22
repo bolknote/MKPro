@@ -8,7 +8,7 @@
 // Terminal displays: 9 = player won, -7 = player lost.
 
 program RiverBattle {
-  river: board(0..9, 1..1)
+  board river(0..9, 1..1)
 
   state {
     expected_mode_only("grd")
@@ -33,7 +33,7 @@ program RiverBattle {
   }
 
   loop {
-    show(shells, report)
+    pause(shells, report)
     shot = read()
     shells--
     if shells <= 0 {
@@ -67,7 +67,7 @@ program RiverBattle {
 
   fn calculator_turn() {
     shot = random(river)
-    show(shot)
+    pause(shot)
     response = read()
 
     if response > 0 {

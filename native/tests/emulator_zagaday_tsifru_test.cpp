@@ -261,7 +261,7 @@ program IndependentPackedThreshold {
       answer = answer * 2 + classify(masks[index])
       index--
     }
-    show(answer)
+    pause(answer)
   }
 }
 )mkpro";

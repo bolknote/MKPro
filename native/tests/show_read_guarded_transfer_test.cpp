@@ -49,7 +49,7 @@ program GuardedReadTransfer {
   }
 
   loop {
-    show(pos)
+    pause(pos)
     amount = int(read())
     food -= amount
     if food < 0 {

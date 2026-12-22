@@ -659,7 +659,7 @@ program OpportunityReportProbe {
   }
 
   loop {
-    show(shown)
+    pause(shown)
     command = read()
     match command {
       1 => set_flag()

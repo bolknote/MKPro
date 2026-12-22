@@ -12,6 +12,6 @@ program NinetyNineBottles {
   }
 
   loop {
-    show("BEEr ", bottles:02)
+    pause("BEEr ", bottles:02)
   }
 }

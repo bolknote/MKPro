@@ -12,7 +12,7 @@ namespace {
 
 constexpr std::string_view kSegmentedProgram = R"mkpro(
 program SegmentedSmoke {
-  field: board(0..9, 0..9)
+  board field(0..9, 0..9)
 
   state {
     cell: coord(field)
@@ -34,7 +34,7 @@ program SegmentedSmoke {
 
 constexpr std::string_view kSegmentedLineCountProgram = R"mkpro(
 program SegmentedLineCount {
-  field: board(0..9, 0..9)
+  board field(0..9, 0..9)
 
   state {
     cell: coord(field)
@@ -52,7 +52,7 @@ program SegmentedLineCount {
 
 constexpr std::string_view kSegmentedFoxHuntProgram = R"mkpro(
 program SegmentedRandomSetup {
-  field: board(0..9, 0..9)
+  board field(0..9, 0..9)
 
   state {
     cell: coord(field)
@@ -148,7 +148,7 @@ void segmented_bitplanes_match_typescript_contract() {
 
   const CompileResult clear = compile_segmented(R"mkpro(
 program SegmentedClear {
-  field: board(0..9, 0..9)
+  board field(0..9, 0..9)
 
   state {
     cell: coord(field)
@@ -179,7 +179,7 @@ program SegmentedClear {
   direct_options.disable_candidate_search = true;
   const std::string direct_source = R"mkpro(
 program SegmentedDirectDispatch {
-  field: board(0..9, 0..9)
+  board field(0..9, 0..9)
 
   state {
     reserved: packed[7..7] = 0
@@ -237,7 +237,7 @@ program SegmentedDirectDispatch {
 
   const CompileResult condition_helper = compile_segmented_scan(R"mkpro(
 program SegmentedConditionHelper {
-  field: board(0..9, 0..9)
+  board field(0..9, 0..9)
 
   state {
     cell: coord(field)
@@ -249,7 +249,7 @@ program SegmentedConditionHelper {
   loop {
     cell = read()
     if cell in foxes {
-      show(hit_value)
+      pause(hit_value)
     }
     bearing = line_count(foxes, cell)
     halt(bearing)

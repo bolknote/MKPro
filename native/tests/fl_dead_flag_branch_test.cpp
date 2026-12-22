@@ -71,7 +71,7 @@ CompileResult compile_guarded_countdown_probe(int initial, const std::string& ex
       "    if count <= 0 {\n"
       "      halt(90)\n"
       "    }\n"
-      "    show(count)\n"
+      "    pause(count)\n"
       "  }\n"
       "}\n";
   return compile_probe_source(source);
@@ -86,8 +86,8 @@ std::string multi_flag_source(int flag_count) {
   for (int index = 0; index < flag_count; ++index) {
     const std::string name = "flag" + std::to_string(index);
     source += "    if " + name + predicates.at(static_cast<std::size_t>(index) % predicates.size()) +
-              " {\n      show(" + std::to_string(10 + index) +
-              ")\n    } else {\n      show(" + std::to_string(20 + index) +
+              " {\n      pause(" + std::to_string(10 + index) +
+              ")\n    } else {\n      pause(" + std::to_string(20 + index) +
               ")\n    }\n    " + name + " = 0\n";
   }
   source += "    halt(0)\n  }\n}\n";
@@ -263,7 +263,7 @@ program FlNestedGuardedCountdownProbe {
         halt(90)
       }
     }
-    show(count)
+    pause(count)
   }
 }
 )mkpro");
@@ -391,7 +391,7 @@ program FlNestedGuardedCountdownEmulatorProbe {
         halt(90)
       }
     }
-    show(count)
+    pause(count)
   }
 }
 )mkpro");

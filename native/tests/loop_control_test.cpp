@@ -219,7 +219,7 @@ program Remaining {
 
   const auto hit = compile_probe(R"mkpro(
 program Hits {
-  ocean: board(0..9, 0..9)
+  board ocean(0..9, 0..9)
   state {
     ships: cells(ocean)
     shot: coord(ocean) = 2

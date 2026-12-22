@@ -6,7 +6,7 @@ reference anvarov_game_100_pig
 // instead of spelling out the original display packing.
 
 program Game100Pig {
-  die_faces: board(1..6, 1..1)
+  board die_faces(1..6, 1..1)
 
   state {
     expected_mode_only("grd")
@@ -79,7 +79,7 @@ program Game100Pig {
     else {
       turn_score += die
       preview_total = calculator_total + turn_score
-      show(die, ".-", turn_score:02, "-", preview_total:03, "-", roll_count:02)
+      pause(die, ".-", turn_score:02, "-", preview_total:03, "-", roll_count:02)
       if turn_score >= 20 {
         hold_calculator()
       }
@@ -110,7 +110,7 @@ program Game100Pig {
   }
 
   fn player_choice() {
-    show(die, ".-", turn_score:02, "-", preview_total:03, "-", roll_count:02)
+    pause(die, ".-", turn_score:02, "-", preview_total:03, "-", roll_count:02)
     choice = read()
     if !choice {
       hold_player()

@@ -21,9 +21,9 @@ struct SourceLine {
 };
 
 const std::unordered_set<std::string> kReservedRuleNames = {
-    "break",  "continue", "else",      "fn",      "for",  "halt",          "if",
-    "loop",   "match",    "otherwise", "program", "read", "expected_mode", "expected_mode_only",
-    "return", "show",     "state",
+    "board",     "break", "continue", "else", "expected_mode", "expected_mode_only",
+    "fn",        "for",   "halt",     "if",   "loop",          "match",
+    "otherwise", "pause", "program",  "read", "return",        "state",
 };
 
 std::string trim(std::string value) {
@@ -1585,7 +1585,8 @@ private:
         continue;
       }
       if (starts_with(line.text, "board ")) {
-        throw ParseError("Board must look like 'name: board(0..9, 0..9)'", line.line);
+        throw ParseError("Board must look like 'board name(0..9, 0..9)' or 'board name(encoding)'",
+                         line.line);
       }
       if (starts_with(line.text, "fn ")) {
         program.rules.push_back(parse_rule(line.text));
@@ -1949,7 +1950,7 @@ private:
 
   std::optional<V2Board> parse_board_declaration(const SourceLine& line) {
     static const std::regex board_regex(
-        R"(^([A-Za-z_][A-Za-z0-9_]*)\s*:\s*board\(\s*(-?\d+)\.\.(-?\d+)\s*,\s*(-?\d+)\.\.(-?\d+)\s*\)$)");
+        R"(^board\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(\s*(-?\d+)\.\.(-?\d+)\s*,\s*(-?\d+)\.\.(-?\d+)\s*\)$)");
     std::smatch match;
     if (!std::regex_match(line.text, match, board_regex))
       return std::nullopt;
@@ -1973,7 +1974,7 @@ private:
 
   std::optional<V2World> parse_compact_board_declaration(const SourceLine& line) {
     static const std::regex world_regex(
-        R"(^([A-Za-z_][A-Za-z0-9_]*)\s*:\s*board\(\s*([A-Za-z_][A-Za-z0-9_]*)\s*\)$)");
+        R"(^board\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(\s*([A-Za-z_][A-Za-z0-9_]*)\s*\)$)");
     std::smatch match;
     if (!std::regex_match(line.text, match, world_regex))
       return std::nullopt;
@@ -2149,7 +2150,6 @@ private:
     statement.line = line;
     bool saw_code = false;
     bool saw_clobbers = false;
-    bool saw_preserves = false;
     while (!done()) {
       const SourceLine body_line = peek();
       if (body_line.text == "}") {
@@ -2158,10 +2158,8 @@ private:
           throw ParseError("Raw block must contain code { ... }", line);
         if (!saw_clobbers)
           throw ParseError("Raw block must declare clobbers", line);
-        if (!saw_preserves ||
-            std::ranges::find(statement.preserves, "state") == statement.preserves.end()) {
-          throw ParseError("Raw block must declare preserves state", line);
-        }
+        if (statement.preserves.empty())
+          statement.preserves.push_back("state");
         if (std::ranges::find(statement.clobbers, "state") != statement.clobbers.end()) {
           throw ParseError(
               "Raw block cannot clobber high-level state; return values through returns X -> name",
@@ -2204,11 +2202,12 @@ private:
       }
       if (starts_with(body_line.text, "preserves ")) {
         ++index_;
-        if (saw_preserves)
+        if (!statement.preserves.empty())
           throw ParseError("Raw block must declare preserves only once", body_line.line);
-        saw_preserves = true;
         statement.preserves = parse_raw_contract_list(
             body_line.text.substr(std::string("preserves ").size()), body_line.line);
+        if (std::ranges::find(statement.preserves, "state") == statement.preserves.end())
+          throw ParseError("Raw preserves list must include state", body_line.line);
         continue;
       }
       if (body_line.text == "code {") {
@@ -2315,8 +2314,8 @@ private:
       loop_transfers_.back() = true;
       return V2Statement{.kind = "v2_" + text, .line = line};
     }
-    if (auto show = parse_named_call(text, "show"); show.has_value())
-      return parse_show(show->second, line);
+    if (auto pause = parse_named_call(text, "pause"); pause.has_value())
+      return parse_pause(pause->second, line);
     if (auto preview = parse_named_call(text, "preview"); preview.has_value()) {
       const std::string expr = trim(preview->second);
       if (expr.empty())
@@ -2331,8 +2330,8 @@ private:
     if (std::regex_match(text, read_match, read_assignment)) {
       return V2Statement{.kind = "v2_read", .target = read_match[1].str(), .line = line};
     }
-    if (starts_with(text, "show "))
-      throw ParseError("Show must look like 'show(...)'", line);
+    if (starts_with(text, "pause "))
+      throw ParseError("Pause must look like 'pause(...)'", line);
     if (starts_with(text, "preview "))
       throw ParseError("Preview must look like 'preview(expr)'", line);
     if (std::regex_match(text, std::regex(R"(^read\s+[A-Za-z_][A-Za-z0-9_]*$)"))) {
@@ -2407,7 +2406,7 @@ private:
     throw ParseError("Unexpected statement '" + text + "'", line);
   }
 
-  V2Statement parse_show(const std::string& args_text, int line) {
+  V2Statement parse_pause(const std::string& args_text, int line) {
     V2Statement statement;
     statement.kind = "v2_show";
     apply_display_call(statement, args_text, line, false);

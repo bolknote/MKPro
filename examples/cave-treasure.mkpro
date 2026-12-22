@@ -27,14 +27,14 @@ program CaveTreasure {
 
   // Doors tax food on ordinary movement, while walls require an explicit
   // break action. That split mirrors how the original cave creates decisions.
-  cave: board(packed_decimal_zero_run)
+  board cave(packed_decimal_zero_run)
 
   fn exit_found() {
     halt(11)
   }
 
   loop {
-    show(pos)
+    pause(pos)
     key = read()
     resources[1] -= 1
     if resources[1] < 0 {
@@ -74,7 +74,7 @@ program CaveTreasure {
     else {
       // Bumping into a wall records intent: the next break_wall command knows
       // which obstacle the player chose to spend dynamite on.
-      show(0)
+      pause(0)
     }
   }
 
@@ -87,11 +87,11 @@ program CaveTreasure {
         resources[2] -= 2
       }
       else {
-        show(resources[2] - 2)
+        pause(resources[2] - 2)
       }
     }
     else {
-      show(0)
+      pause(0)
     }
   }
 
@@ -101,7 +101,7 @@ program CaveTreasure {
       cache_reward()
     }
     else {
-      show(0)
+      pause(0)
     }
   }
 
@@ -110,7 +110,7 @@ program CaveTreasure {
   }
 
   fn robber_fight(stake) {
-    show(stake)
+    pause(stake)
     return int(stake * (1 + sin(read())))
   }
 }

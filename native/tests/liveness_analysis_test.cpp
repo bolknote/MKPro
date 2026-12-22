@@ -361,7 +361,7 @@ void liveness_analysis_matches_typescript_contract() {
         remaining: counter 0..2 = 2
       }
       loop {
-        show(0)
+        pause(0)
         value = entered()
         first = value + 7
         remember()
@@ -376,7 +376,7 @@ void liveness_analysis_matches_typescript_contract() {
         if guard < 0 { halt(0) }
         halt(saved)
       }
-      fn remember() { show(first) }
+      fn remember() { pause(first) }
     })mkpro";
     const auto compile_and_run = [&](const std::string& text, bool should_share) {
       CompileOptions probe_options;
@@ -498,17 +498,17 @@ void liveness_analysis_matches_typescript_contract() {
       loop {
         first = phase + 3
         tick()
-        show(first)
+        pause(first)
         second = phase + 5
         tick()
-        show(second)
+        pause(second)
       }
       fn tick() {
         phase += 1
         if phase == 3 {
           halt(phase)
         }
-        show(phase)
+        pause(phase)
       }
     })mkpro";
     CompileOptions options;

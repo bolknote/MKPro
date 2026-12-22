@@ -133,8 +133,8 @@ reference demo_reference
 feature mk61s-mini-expand
 
 program Demo {
-  ocean: board(0..9, 0..9)
-  demo_world: board(decimal_player)
+  board ocean(0..9, 0..9)
+  board demo_world(decimal_player)
   state {
     line: group(1..2) {
       front: packed = 10
@@ -146,7 +146,7 @@ program Demo {
   }
 
   loop {
-    show("BEEr", score:02)
+    pause("BEEr", score:02)
     preview(score + 1)
     key = read()
     match key {
@@ -162,9 +162,12 @@ program Demo {
   require(rich_program.reference == "demo_reference", "reference should parse");
   require(rich_program.feature_profile == FeatureProfile::Mk61SMiniExpanded,
           "feature profile should parse");
-  require(rich_program.v2->boards.at(0).width == 10, "board width should parse");
-  require(rich_program.v2->worlds.at(0).position->encoding == "decimal_player",
-          "compact board encoding should parse");
+  const V2Board& ocean = rich_program.v2->boards.at(0);
+  require(ocean.name == "ocean" && ocean.width == 10 && ocean.height == 10,
+          "a rectangular board should retain its name and inclusive dimensions");
+  const V2World& world = rich_program.v2->worlds.at(0);
+  require(world.name == "demo_world" && world.position->encoding == "decimal_player",
+          "a compact board should retain its name and encoding");
   require(rich_program.v2->state.at(0).name == "line_front", "state group member should flatten");
   require(rich_program.v2->state.at(0).bank->member == "front", "state group member metadata");
   require(rich_program.v2->state.at(3).type == "coord_list", "coord_list should parse");
@@ -209,7 +212,7 @@ program StackZT {
   require(stack_zt_program.states.at(0).fields.at(1).initial_stack == "T",
           "generic state should preserve stack.T initial source");
   const V2Statement& loop = rich_program.v2->body.at(0);
-  require(loop.body.at(0).kind == "v2_show", "show should parse");
+  require(loop.body.at(0).kind == "v2_show", "pause should parse");
   require(loop.body.at(0).items->at(0).kind == "literal", "display literal should parse");
   require(loop.body.at(0).items->at(1).width == 2, "display width should parse");
   require(loop.body.at(0).items->at(1).pad == "zero", "display zero pad should parse");
@@ -259,8 +262,8 @@ program MultilineUpdates {
 
   const ProgramAst spatial_program = parse_program(R"mkpro(
 program Queries {
-  cave: board(row_scan)
-  dungeon: board(corridor_plan)
+  board cave(row_scan)
+  board dungeon(corridor_plan)
   state {
     pos: coord(cave) = 11
     room: coord(dungeon) = 8
@@ -305,7 +308,6 @@ program RawDemo {
       takes X = value
       returns X -> value
       clobbers stack, flags
-      preserves state
       code {
         00: 50
       }
@@ -318,10 +320,47 @@ program RawDemo {
   require(raw.inputs.at(0).slot == "X", "raw input slot should parse");
   require(raw.outputs.at(0).target == "value", "raw output should parse");
   require(raw.lines.at(0).text == "00: 50", "raw code line should parse");
+  require(raw.preserves.size() == 1 && raw.preserves.front() == "state",
+          "raw should preserve state by default");
+
+  const auto raw_with_contract = [](const std::string& contract) {
+    return "program RawContract {\n  loop {\n    raw {\n" + contract + R"mkpro(
+      code {
+        5F
+      }
+    }
+  }
+}
+)mkpro";
+  };
+  require_throws_contains(raw_with_contract(""), "Raw block must declare clobbers");
+  require_throws_contains(raw_with_contract("clobbers state"),
+                          "Raw block cannot clobber high-level state");
+  require_throws_contains(raw_with_contract("clobbers X\npreserves none"),
+                          "Raw preserves list must include state");
+  require_throws_contains(raw_with_contract("clobbers X\npreserves state\npreserves state"),
+                          "Raw block must declare preserves only once");
+
+  const auto board_program = [](const std::string& declaration) {
+    return "program BoardTest {\n  " + declaration + "\n  halt(0)\n}\n";
+  };
+  const ProgramAst offset_board = parse_program(board_program("board field( -2..2,1..3 )"));
+  const V2Board& field = offset_board.v2->boards.at(0);
+  require(field.x_min == -2 && field.x_max == 2 && field.width == 5 &&
+              field.y_min == 1 && field.y_max == 3 && field.height == 3,
+          "board ranges should retain both axes and their offsets");
+  require_throws_contains(board_program("field: board(0..9, 0..9)"), "Unexpected statement");
+  require_throws_contains(board_program("cave: board(row_scan)"), "Unexpected statement");
+  require_throws_contains(board_program("board field(9..0, 0..9)"), "Board ranges must be ascending");
+  require_throws_contains(board_program("board field(0..9)"), "board name(0..9, 0..9)");
+  require_throws_contains(board_program("state {\n    board field(0..9, 0..9)\n  }"),
+                          "State field must look like");
+  require_throws_contains(board_program("fn board(value) {\n    halt(value)\n  }"),
+                          "Function name 'board' is reserved");
 
   require_throws_contains(R"mkpro(
 program UnknownCompactBoard {
-  sky: board(bogus_perspective)
+  board sky(bogus_perspective)
   loop {
     halt(0)
   }
@@ -331,7 +370,7 @@ program UnknownCompactBoard {
   require_throws_contains(R"mkpro(
 program BadDisplay {
   loop {
-    show(score ".-" turn_score:02)
+    pause(score ".-" turn_score:02)
   }
 }
 )mkpro",
@@ -342,6 +381,7 @@ program FormerWords {
   loop {
     world()
     screen()
+    show(1)
   }
   fn world() {
     screen()
@@ -349,12 +389,35 @@ program FormerWords {
   fn screen() {
     halt(0)
   }
+  fn show(value) {
+    pause(value)
+  }
 }
 )mkpro");
   require(former_words_program.v2->rules.at(0).name == "world",
           "former legacy word should be allowed as a function name");
   require(former_words_program.v2->rules.at(1).name == "screen",
           "former legacy word should be allowed as a function name");
+  const V2Statement& call = former_words_program.v2->body.at(0).body.at(2);
+  require(call.kind == "v2_invoke" && call.name == "show",
+          "show should call a user function and never act as a built-in pause");
+
+  require_throws_contains(R"mkpro(
+program ReservedPause {
+  fn pause(value) {
+    halt(value)
+  }
+}
+)mkpro",
+                          "Function name 'pause' is reserved");
+  require_throws_contains(R"mkpro(
+program BarePause {
+  loop {
+    pause 1
+  }
+}
+)mkpro",
+                          "Pause must look like 'pause(...)'");
 
   require_throws_contains(R"mkpro(
 program OldRule {
@@ -373,10 +436,10 @@ program OldScreen {
     score: counter 0..9 = 0
   }
   screen main {
-    show(score)
+    pause(score)
   }
   loop {
-    show(score)
+    pause(score)
   }
 }
 )mkpro",

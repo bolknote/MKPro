@@ -2976,12 +2976,12 @@ program StackCarriedShowReadRegisterPressure {
   }
 
   loop {
-    show(v0)
+    pause(v0)
     key = read()
     if key != 1 {
       halt(v1)
     }
-    show(v2)
+    pause(v2)
     key = read()
     if key != 3 {
       halt(v3)
@@ -3014,12 +3014,12 @@ program ShowReadWithoutRegisterPressureKeepsStore {
   }
 
   loop {
-    show(screen)
+    pause(screen)
     key = read()
     if key != 1 {
       halt(screen)
     }
-    show(screen)
+    pause(screen)
     key = read()
     if key != 2 {
       halt(screen)
@@ -4113,9 +4113,9 @@ program StackCarriedLoopPrefixRead {
   }
 
   loop {
-    show(tmp)
+    pause(tmp)
     tmp = x + y
-    show(tmp)
+    pause(tmp)
   }
 }
 )mkpro",

@@ -50,7 +50,7 @@ contexts:
           pop: true
 
   invalid-legacy-syntax:
-    - match: '^\s*(show|preview|read|move)\b(?!\s*\()'
+    - match: '^\s*(pause|preview|read|move)\b(?!\s*\()'
       captures:
         1: invalid.deprecated.keyword.statement.mkpro
     - match: '\b(stop)\b'
@@ -79,11 +79,10 @@ contexts:
       captures:
         1: keyword.declaration.block.mkpro
         2: punctuation.section.block.begin.mkpro
-    - match: '^\s*({{ident}})\s*(:)\s*(board)\s*(?=\()'
+    - match: '^\s*(board)\s+({{ident}})\s*(?=\()'
       captures:
-        1: entity.name.type.domain.mkpro
-        2: punctuation.separator.key-value.mkpro
-        3: storage.type.domain.mkpro
+        1: keyword.declaration.board.mkpro
+        2: entity.name.type.domain.mkpro
     - match: '^\s*({{ident}})\s*(:)\s*(flag|counter|coord|cells|coord_list|packed)\b'
       captures:
         1: variable.other.state.mkpro
@@ -112,11 +111,11 @@ contexts:
       scope: keyword.control.mkpro
 
   state-types:
-    - match: '\b(flag|counter|coord|cells|coord_list|packed|board)\b'
+    - match: '\b(flag|counter|coord|cells|coord_list|packed)\b'
       scope: storage.type.mkpro
 
   builtin-calls:
-    - match: '\b(show|preview|read|halt|move|direction|memory_code|cell_at|line_count|neighbor_count|near_any|eq_any|pow|int|frac|abs|max|min|max0|min0|sign|random|bit_mask|bit_has|bit_set|bit_clear|bit_toggle|bit_or|bit_and|bit_not|digit_at|digit_add|digit_set|coord_list_has|coord_list_line_count|nonzero)\s*(?=\()'
+    - match: '\b(pause|preview|read|halt|move|direction|memory_code|cell_at|line_count|neighbor_count|near_any|eq_any|pow|int|frac|abs|max|min|max0|min0|sign|random|bit_mask|bit_has|bit_set|bit_clear|bit_toggle|bit_or|bit_and|bit_not|digit_at|digit_add|digit_set|coord_list_has|coord_list_line_count|nonzero)\s*(?=\()'
       scope: support.function.builtin.mkpro
 
   function-calls:

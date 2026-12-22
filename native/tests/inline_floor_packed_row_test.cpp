@@ -53,7 +53,7 @@ program InlineFloorPackedRow {
   }
 
   loop {
-    show(floor, ".", bit_not(5 / 9))
+    pause(floor, ".", bit_not(5 / 9))
   }
 }
 )mkpro",
@@ -84,7 +84,7 @@ program IndexedFloorPackedRow {
   }
 
   loop {
-    show(floor, ".", rows[floor])
+    pause(floor, ".", rows[floor])
   }
 }
 )mkpro",

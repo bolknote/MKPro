@@ -31,7 +31,7 @@ program RamboIII {
   }
 
   while time >= 1 {
-    show(time)
+    pause(time)
     random_92()
     event_target = int(random_state * 13 / 3)
     unless event_target {
@@ -56,7 +56,7 @@ program RamboIII {
   fn front_stop(target) {
     event_target = target
     slot = event_target - 3
-    show(slot)
+    pause(slot)
     scratch = int(read())
     cells[7] -= scratch
 

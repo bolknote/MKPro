@@ -170,7 +170,7 @@ program DotCounterDisplay {
     if floor == 9 {
       floor--
     }
-    show(floor, ".", room)
+    pause(floor, ".", room)
   }
 }
 )mkpro",
@@ -213,7 +213,7 @@ program PackedFloorRowCounters {
     if room < 6 {
       room++
     }
-    show(floor, ".", bit_not(row + 2 / pow10(room + 1)))
+    pause(floor, ".", bit_not(row + 2 / pow10(room + 1)))
   }
 }
 )mkpro",

@@ -218,7 +218,7 @@ program RegisterHelperStackEq {
     part_b()
     part_c()
     // The next iteration reads out: its register is observable across this stop.
-    show(out)
+    pause(out)
   }
 
   fn part_a() {
@@ -333,7 +333,7 @@ program RepeatedUnaryArgEq {
     c -= sqr(a)
     d = a + b
     c -= sqr(b)
-    show(c)
+    pause(c)
   }
 }
 )mkpro";

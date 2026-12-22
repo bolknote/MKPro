@@ -25,7 +25,7 @@ const char* kProcedureStateSource = R"mkpro(program ProcedureStateStore {
 
   fn update() {
     value = 7
-    show(value)
+    pause(value)
   }
 })mkpro";
 

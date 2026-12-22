@@ -15,7 +15,7 @@ namespace mkpro::tests {
 namespace {
 
 const char* kMembershipProgram = R"mkpro(program BitMembership {
-  cave: board(1..20, 1..1)
+  board cave(1..20, 1..1)
 
   state {
     marks: cells(cave)
@@ -40,7 +40,7 @@ const char* kMembershipProgram = R"mkpro(program BitMembership {
 })mkpro";
 
 const char* kClearProgram = R"mkpro(program BitClear {
-  cave: board(1..20, 1..1)
+  board cave(1..20, 1..1)
 
   state {
     marks: cells(cave)
@@ -63,7 +63,7 @@ const char* kClearProgram = R"mkpro(program BitClear {
 })mkpro";
 
 const char* kNeighborProgram = R"mkpro(program NeighborCount {
-  cave: board(1..20, 1..1)
+  board cave(1..20, 1..1)
 
   state {
     marks: cells(cave)

@@ -69,7 +69,7 @@ void search_root_contracts() {
 program SearchRoots {
   state { value: packed = 3 }
   loop {
-    show(value)
+    pause(value)
     value = entered()
     value = abs(value)
   }

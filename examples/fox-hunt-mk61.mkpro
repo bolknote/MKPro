@@ -6,7 +6,7 @@ reference monatkodenis_fox_hunt_mk61
 // or diagonal.
 
 program FoxHuntMK61 {
-  field: board(0..9, 0..9)
+  board field(0..9, 0..9)
 
   state {
     expected_mode_only("grd")
@@ -24,11 +24,11 @@ program FoxHuntMK61 {
     }
 
     scan_from_cell()
-    show("--", cell:02, "--", bearing)
+    pause("--", cell:02, "--", bearing)
   }
 
   fn found_fox() {
-    show("-20")
+    pause("-20")
   }
 
   fn scan_from_cell() {

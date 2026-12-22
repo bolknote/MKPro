@@ -125,6 +125,7 @@ Expression bit_membership_expression(Expression mask, Expression index);
 Expression cell_mask_expression(Expression x, Expression y, int width = k_default_board_width);
 Expression offset_expression(Expression expression, int offset);
 Expression board_cell_expression(Expression x, Expression y);
+bool is_zero_origin_ten_by_ten_board(const V2Board& board);
 Expression spatial_bit_index_expression_for_board(const V2Board* board, Expression cell);
 Expression spatial_hit_expression(Expression mask, Expression index);
 std::optional<RemainderByConstantMatch> match_remainder_by_constant(const Expression& expression);

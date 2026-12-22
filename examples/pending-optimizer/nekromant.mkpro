@@ -32,7 +32,7 @@ program Nekromant {
 
     advance()
     if work != 0 {
-      show(-850)
+      pause(-850)
       lives--
       if lives <= 0 {
         halt(-850)
@@ -81,7 +81,7 @@ program Nekromant {
 
   fn render() {
     preview(minutes)
-    show(
+    pause(
       lives,
       ".",
       bit_not(

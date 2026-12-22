@@ -57,9 +57,9 @@ program ZagadayTsifru {
     // The semantic source uses two ordinary resumable screens. The handwritten
     // listing packs the score and preceding prediction into X and Y at one stop,
     // accepts the next digit with С/П, and keeps the next prediction hidden.
-    show(score)
+    pause(score)
     player = entered(0, 7)
-    show(prediction)
+    pause(prediction)
 
     missed = player != prediction
     score = missed * 8 + score - 7

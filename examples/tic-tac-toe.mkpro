@@ -26,7 +26,7 @@ program TicTacToe {
   }
 
   loop {
-    show(screen_5)
+    pause(screen_5)
     offset = abs(screen_5 - read())
 
     match offset {
@@ -39,13 +39,13 @@ program TicTacToe {
   }
 
   fn outer_corner_line() {
-    show(screen_8)
+    pause(screen_8)
     reply = read()
     if reply != 2 {
       win(2)
     }
 
-    show(screen_9)
+    pause(screen_9)
     reply = read()
     if reply == 7 {
       win(1)
@@ -56,19 +56,19 @@ program TicTacToe {
   }
 
   fn side_line() {
-    show(screen_6)
+    pause(screen_6)
     reply = read()
     if reply != 4 {
       win(4)
     }
 
-    show(screen_1)
+    pause(screen_1)
     reply = read()
     if reply != 9 {
       win(9)
     }
 
-    show(screen_8)
+    pause(screen_8)
     reply = read()
     if reply == 2 {
       draw()
@@ -79,13 +79,13 @@ program TicTacToe {
   }
 
   fn inner_corner_line() {
-    show(screen_6)
+    pause(screen_6)
     reply = read()
     if reply != 4 {
       win(4)
     }
 
-    show(screen_9)
+    pause(screen_9)
     reply = read()
     if reply == 3 {
       win(1)
@@ -96,19 +96,19 @@ program TicTacToe {
   }
 
   fn middle_side_line() {
-    show(screen_6)
+    pause(screen_6)
     reply = read()
     if reply != 4 {
       win(4)
     }
 
-    show(screen_7)
+    pause(screen_7)
     reply = read()
     if reply != 3 {
       win(3)
     }
 
-    show(screen_2)
+    pause(screen_2)
     reply = read()
     if reply == 8 {
       draw()

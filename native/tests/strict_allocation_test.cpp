@@ -18,7 +18,7 @@ program Test {
   loop {
     temp = score + 1
     score = temp
-    show(score)
+    pause(score)
   }
 }
 )mkpro";
@@ -30,7 +30,7 @@ program Test {
   }
 
   loop {
-    show(score)
+    pause(score)
     key = read()
     score = key
   }
@@ -48,7 +48,7 @@ program Test {
   loop {
     temp = score + 1
     score = temp
-    show(score)
+    pause(score)
     key = read()
     score = key
   }

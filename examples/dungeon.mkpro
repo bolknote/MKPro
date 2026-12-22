@@ -22,16 +22,16 @@ program Dungeon {
 
   // Dungeon is a corridor, not an open board: left/right change the position,
   // up/down change height, and the plan cell decides whether the move stands.
-  dungeon: board(corridor_plan)
+  board dungeon(corridor_plan)
 
   fn lost() {
     halt("ЕГГОГ")
   }
 
   loop {
-    // Each show stops for the player. A turn shows the position once, then the plan.
-    show(pos, height)
-    show(plan)
+    // Each pause waits for the player. A turn shows the position once, then the plan.
+    pause(pos, height)
+    pause(plan)
     action = read()
 
     match action {
@@ -92,6 +92,6 @@ program Dungeon {
     // slice of dungeon and shifts positions 7 and 8 back to 1 and 2.
     pos = 2
     plan = random()
-    show(plan)
+    pause(plan)
   }
 }

@@ -620,7 +620,7 @@ void indirect_addressing_matches_typescript_contract() {
         output: packed = 0
       }
       loop {
-        show(output)
+        pause(output)
         value = entered()
         if value == 17 { output = -99999999 }
         else { output = value }

@@ -19,7 +19,7 @@ bool has_optimization(const CompileResult& result, const std::string& name) {
 void compiler_coord_list_lowering_matches_typescript_contract() {
   const CompileResult result = compile_source(R"mkpro(
 program CoordListLineCountAssignment {
-  field: board(0..9, 0..9)
+  board field(0..9, 0..9)
 
   state {
     cell: coord(field)
@@ -53,7 +53,7 @@ program CoordListLineCountAssignment {
 
   const CompileResult formatted_report = compile_source(R"mkpro(
 program FormattedCoordReportRun {
-  field: board(0..9, 0..9)
+  board field(0..9, 0..9)
 
   state {
     cell: coord(field) = 58
@@ -63,7 +63,7 @@ program FormattedCoordReportRun {
 
   loop {
     bearing = line_count(foxes, cell)
-    show("--", cell:02, "--", bearing)
+    pause("--", cell:02, "--", bearing)
   }
 }
 )mkpro");
@@ -87,7 +87,7 @@ program FormattedCoordReportRun {
 
   const CompileResult remove = compile_source(R"mkpro(
 program CoordListRemove {
-  river: board(0..9, 1..1)
+  board river(0..9, 1..1)
 
   state {
     shot: coord(river) = 0
@@ -119,7 +119,7 @@ program CoordListRemove {
 
   const CompileResult random_board = compile_source(R"mkpro(
 program RandomBoardCoordinate {
-  river: board(0..9, 1..1)
+  board river(0..9, 1..1)
 
   state {
     shot: coord(river) = 0

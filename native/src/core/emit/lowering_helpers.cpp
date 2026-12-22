@@ -848,6 +848,11 @@ Expression board_cell_expression(Expression x, Expression y) {
   return add_expression(std::move(x), multiply_expression(number_expression("10"), std::move(y)));
 }
 
+bool is_zero_origin_ten_by_ten_board(const V2Board& board) {
+  return board.x_min == 0 && board.x_max == 9 && board.y_min == 0 && board.y_max == 9 &&
+         board.width == 10 && board.height == 10;
+}
+
 Expression spatial_bit_index_expression_for_board(const V2Board* board, Expression cell) {
   if (board != nullptr && board->height == 1)
     return offset_expression(std::move(cell), -board->x_min);

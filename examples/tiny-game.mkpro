@@ -20,7 +20,7 @@ program TinyDialGame {
   }
 
   loop {
-    show(dial, charge)
+    pause(dial, charge)
     key = read()
 
     match key {
@@ -34,7 +34,7 @@ program TinyDialGame {
     // Losing charge is visible but not fatal until the counter's own terminal
     // declaration fires.
     charge--
-    show(dial, charge)
+    pause(dial, charge)
   }
 
 }

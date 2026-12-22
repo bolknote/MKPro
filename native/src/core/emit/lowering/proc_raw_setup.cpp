@@ -2008,11 +2008,6 @@ int board_cell_count(const V2Board& board) {
   return board.width * board.height;
 }
 
-bool is_zero_origin_ten_by_ten_board(const V2Board& board) {
-  return board.x_min == 0 && board.x_max == 9 && board.y_min == 0 && board.y_max == 9 &&
-         board.width == 10 && board.height == 10;
-}
-
 bool board_random_unique_candidate_supported(const V2Board& board) {
   return board.height == 1 || board.width == 1 ||
          is_zero_origin_ten_by_ten_board(board);

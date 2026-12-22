@@ -57,7 +57,7 @@ int count_steps_with_opcode_and_any_comment(const CompileResult& result, int opc
 void random_cell_helpers_match_typescript_contract() {
   const CompileResult result = compile_source(R"mkpro(
 program RandomLenReuse {
-  grid: board(1..20, 1..1)
+  board grid(1..20, 1..1)
 
   state {
     a: coord(grid) = 1

@@ -130,9 +130,9 @@ void stale_preload_owner(){
     state { total: packed = 7 }
     loop {
       update(-3)
-      show(total)
+      pause(total)
       update(3)
-      show(total)
+      pause(total)
     }
     fn update(amount) { total += amount }
   })MKPRO";
@@ -914,8 +914,8 @@ void repaired_allocation_preferences(){
       first: packed = 1
       second: packed = 2
     }
-    show(first)
-    show(second)
+    pause(first)
+    pause(second)
     halt(0)
   })";
   CompileOptions hard;hard.analysis=true;hard.budget=999999;hard.disable_candidate_search=true;
@@ -1147,11 +1147,11 @@ void allocation_preferences_are_not_lowering_aliases(){
     state { left: packed = 7
             right: packed = 11 }
     loop {
-      show(left)
+      pause(left)
       right = 3
       left += right
-      show(left)
-      show(right)
+      pause(left)
+      pause(right)
     }
   })MKPRO";
   CompileOptions options;options.analysis=true;options.disable_candidate_search=true;
@@ -1180,7 +1180,7 @@ void allocation_preferences_are_not_lowering_aliases(){
 void proved_neutral_layout_materialization(){
   const std::string source=R"MKPRO(program NeutralLayout {
     state { value: packed = 7 }
-    loop { show(value) }
+    loop { pause(value) }
   })MKPRO";
   CompileOptions options;options.analysis=true;options.disable_candidate_search=true;
   const auto root=compile_source(source,options);require(root.implemented,"neutral materialization source compiles");

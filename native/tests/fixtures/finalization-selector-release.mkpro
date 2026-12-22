@@ -3,7 +3,7 @@
 // intentional: changing that arithmetic changes the selector-release layout
 // whose second DSE opportunity this fixture is required to exercise.
 program SelectorReleaseRegression {
-  grid: board(1..4, 1..4)
+  board grid(1..4, 1..4)
   state {
     expected_mode_only("deg")
     occupied: packed = 0
@@ -25,7 +25,7 @@ program SelectorReleaseRegression {
   }
   loop {
     preview(y)
-    show(x)
+    pause(x)
     x = entered()
     y = entered()
     y = grid_norm(y)

@@ -35,7 +35,7 @@ program Teleport {
 
   loop {
     row = bit_xor(empty_row, bit_or(floors[floor] + 4 / pow10(int(floors[floor])), pow10(room) + 2))
-    show(floor, ".", row)
+    pause(floor, ".", row)
     command = read()
 
     unless frac(command) {

@@ -479,7 +479,7 @@ program AlternatingProducts {
     banks[5] = packed_add(banks[5], second, phase / 100)
     banks[6] = packed_add(banks[6], first, phase / 1000)
     preview(banks[5] + banks[6])
-    show(banks[4])
+    pause(banks[4])
     first = entered()
     second = entered()
   }

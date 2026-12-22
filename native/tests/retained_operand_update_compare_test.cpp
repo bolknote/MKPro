@@ -101,14 +101,14 @@ void compiler_retained_operand_update_compare_preserves_observations() {
     const std::string source =
         "program UpdateCompare {\n state {\n value: packed\n mask: packed\n"
         " snapshot: packed\n computed: packed\n }\n"
-        " show(0)\n value = entered()\n mask = entered()\n" +
+        " pause(0)\n value = entered()\n mask = entered()\n" +
         std::string(test.producer ? " computed = mask\n" : "") +
         " snapshot = value\n value = " + operation + "\n " +
         (test.negated ? "unless " : "if ") + comparison +
         " {\n" + (branch_field.empty() ? "" : " " + branch_field + " = mask\n") +
-        " preview(value)\n show(1)\n" + branch_continuation + " }\n else {\n" +
+        " preview(value)\n pause(1)\n" + branch_continuation + " }\n else {\n" +
         (branch_field.empty() ? "" : " " + branch_field + " = value\n") +
-        " preview(value)\n show(2)\n" + branch_continuation + " }\n" +
+        " preview(value)\n pause(2)\n" + branch_continuation + " }\n" +
         (test.live_snapshot && branch_field.empty() ? " preview(snapshot)\n" : "") +
         " halt(value)\n}\n";
     CompileOptions options;
@@ -166,10 +166,10 @@ void compiler_retained_operand_update_compare_preserves_observations() {
   // Full native AND includes a format digit. A raw AND test must not be
   // replaced by an OR-change test, or the zero input takes the wrong branch.
   const auto raw = compile_source(
-      "program RawAnd {\n grid: board(1..4,1..4)\n state {\n value: packed\n mask: packed\n"
+      "program RawAnd {\n board grid(1..4,1..4)\n state {\n value: packed\n mask: packed\n"
       " x: packed=1\n y: packed=1\n }\n value=entered()\n mask=cell_mask(x,y)\n"
-      " if bit_and(value,mask) != 0 {\n show(1)\n }\n else {\n"
-      " value=bit_or(value,mask)\n show(0)\n }\n halt(value)\n}\n",
+      " if bit_and(value,mask) != 0 {\n pause(1)\n }\n else {\n"
+      " value=bit_or(value,mask)\n pause(0)\n }\n halt(value)\n}\n",
       [] { CompileOptions o; o.analysis=true; o.budget=105; o.disable_candidate_search=true; return o; }());
   retained_require(raw.implemented && raw.diagnostics.empty(), "raw AND regression must compile");
   std::vector<int> raw_code;
@@ -191,10 +191,10 @@ void compiler_retained_operand_update_compare_preserves_observations() {
                                        "value=bit_or(value," + mask + ")\n";
     const auto guarded = compile_source(
         "program GuardedBits {\n state {\n value: packed\n mask: packed\n }\n"
-        " show(0)\n value=entered()\n mask=entered()\n"
+        " pause(0)\n value=entered()\n mask=entered()\n"
         " if bit_and(value," + mask + ") != 0 {\n" + (clear ? update : "") +
-        " preview(value)\n show(1)\n }\n else {\n" + (clear ? "" : update) +
-        " preview(value)\n show(0)\n }\n halt(value)\n}\n",
+        " preview(value)\n pause(1)\n }\n else {\n" + (clear ? "" : update) +
+        " preview(value)\n pause(0)\n }\n halt(value)\n}\n",
         [] { CompileOptions o; o.analysis=true; o.budget=105; o.disable_candidate_search=true; return o; }());
     retained_require(guarded.implemented && guarded.diagnostics.empty(), "guarded native bit operation must compile");
     std::vector<int> guarded_code;

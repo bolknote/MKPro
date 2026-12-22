@@ -163,7 +163,7 @@ void flow_structure_passes_match_typescript_contract() {
     unchanged({recall("1"), prompt, plain(7, "7"), store("2"), halt()});
 
     const std::string source =
-        "program TerminalError {\n  halt(\"ЕГГОГ\")\n  show(7)\n}\n";
+        "program TerminalError {\n  halt(\"ЕГГОГ\")\n  pause(7)\n}\n";
     const auto ordinary = compile_source(source, noop);
     const auto compiled = compile_source(source, terminal_options);
     const auto ordinary_again = compile_source(source, noop);
@@ -969,9 +969,9 @@ program RepeatedPrompts {
     turns: counter 0..9 = 0
   }
   loop {
-    show(turns, 0)
+    pause(turns, 0)
     turns++
-    show(turns, 0)
+    pause(turns, 0)
   }
 }
 )mkpro";

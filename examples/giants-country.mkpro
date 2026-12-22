@@ -27,7 +27,7 @@ program GiantsCountry {
 
   // A hall, not a free grid: most turns advance forward, while floor jumps are
   // paid shortcuts through a dangerous generated sequence.
-  giant_country: board(decimal_player)
+  board giant_country(decimal_player)
 
   fn exhausted() {
     // The original leaves the final score available in R6 after the death stop.
@@ -37,7 +37,7 @@ program GiantsCountry {
   }
 
   loop {
-    show("8.Е6-ЕГ C")
+    pause("8.Е6-ЕГ C")
     action = read()
 
     match action {
@@ -89,7 +89,7 @@ program GiantsCountry {
     // success into score or mobility and failure into strength loss.
     if tile {
       preview(warning_pattern)
-      show(tile)
+      pause(tile)
       answer = read()
       if answer == tile {
         if tile == 1 {

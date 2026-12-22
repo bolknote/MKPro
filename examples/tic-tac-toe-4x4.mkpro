@@ -11,7 +11,7 @@ program TicTacToe4x4 {
   // Keep the original observable score rounding, including the old tail.
   const SCORE_CENTER = 0.41200076
 
-  grid: board(1..4, 1..4)
+  board grid(1..4, 1..4)
 
   state {
     expected_mode_only("deg")
@@ -52,7 +52,7 @@ program TicTacToe4x4 {
     // The documented answer is the stack pair X:Y.  preview(y) prepares Y;
     // The response may be a coordinate, a retry sentinel, or a win report.
     preview(y)
-    show(display_x)
+    pause(display_x)
     // Source UI is X ПП Y С/П: ПП executes only the first entered() store,
     // then С/П resumes at the second one with the new X value. Keep both
     // entered() assignments explicit: y = entered() is the second interactive

@@ -1277,7 +1277,7 @@ std::set<std::string> collect_ephemeral_input_targets(const V2Program& program) 
           match_reads_only_input_target(program, *after_next, *next->target)) {
         targets.insert(*next->target);
       }
-      // Guarded-decrement show/read fusions keep the input on the stack, but TS still reserves
+      // Guarded-decrement pause/read fusions keep the input on the stack, but TS still reserves
       // a normal local register for the read target because later branchless consumers may recall
       // it while preserving the same byte layout.
       self(statement.body, self);
@@ -4068,7 +4068,7 @@ void elide_terminal_loop_header_shows(V2Program& program,
     return;
   std::vector<std::string> details;
   if (removed > 0) {
-    details.push_back("elided " + std::to_string(removed) + " terminal show" +
+    details.push_back("elided " + std::to_string(removed) + " terminal pause" +
                       (removed == 1 ? "" : "s") + " already provided by the next loop header");
   }
   if (inlined_headers > 0) {
@@ -7700,7 +7700,7 @@ void compile_stack_stop_risk_tail(LoweringContext& context, const StackStopRiskM
   context.emitter.current_x_aliases.clear();
   context.optimizations.push_back(OptimizationReport{
       .name = "show-read-stack-stop-risk-lowering",
-      .detail = "Lowered show/read risk expression through one calculator stop.",
+      .detail = "Lowered pause/read risk expression through one calculator stop.",
   });
 }
 
@@ -13744,9 +13744,7 @@ bool coord_list_eligible_for_scaled_decimal_storage(const LoweringContext& conte
   const auto board_it = context.boards.find(*field->domain);
   if (board_it == context.boards.end())
     return false;
-  const V2Board& board = *board_it->second;
-  return board.x_min == 0 && board.x_max == 9 && board.y_min == 0 && board.y_max == 9 &&
-         board.width == 10 && board.height == 10;
+  return core::emit::is_zero_origin_ten_by_ten_board(*board_it->second);
 }
 
 bool coord_list_call_is_scaled_safe(const std::optional<CoordListCall>& call,
@@ -17826,7 +17824,7 @@ bool lower_packed_numeric_display_statement(
     if (has_literal_field) {
       context.optimizations.push_back(OptimizationReport{
           .name = "display-decimal-literal-field",
-          .detail = "Packed decimal digit literals directly into show(...).",
+          .detail = "Packed decimal digit literals directly into pause(...).",
       });
     }
     report_packed_display_lowering(context);
@@ -17841,7 +17839,7 @@ bool lower_packed_numeric_display_statement(
   if (has_literal_field) {
     context.optimizations.push_back(OptimizationReport{
         .name = "display-decimal-literal-field",
-        .detail = "Packed decimal digit literals directly into show(...).",
+        .detail = "Packed decimal digit literals directly into pause(...).",
     });
   }
   report_packed_display_lowering(context);
@@ -38015,7 +38013,7 @@ bool lower_show_read_fusion(LoweringContext& context, const V2Statement& show,
   emit_store(context, *read.target, "read " + *read.target);
   context.optimizations.push_back(OptimizationReport{
       .name = "show-read-fusion",
-      .detail = "Fused show(...) and read " + *read.target + " into one calculator stop.",
+      .detail = "Fused pause(...) and read " + *read.target + " into one calculator stop.",
   });
   return true;
 }
@@ -38059,12 +38057,12 @@ bool lower_stack_only_show_read_consumer_run(LoweringContext& context,
   report_stack_only_state_field(context, *read.target, read.line);
   context.optimizations.push_back(OptimizationReport{
       .name = "show-read-fusion",
-      .detail = "Fused show(...) and read " + *read.target + " into one calculator stop.",
+      .detail = "Fused pause(...) and read " + *read.target + " into one calculator stop.",
   });
   context.optimizations.push_back(OptimizationReport{
       .name = "stack-carried-read",
       .detail = "Kept read target " + *read.target +
-                " in X after show for the immediately following consumer instead of storing it.",
+                " in X after pause for the immediately following consumer instead of storing it.",
   });
   consumed = 2;
   return true;
@@ -38112,7 +38110,7 @@ bool lower_show_read_assign_fusion(LoweringContext& context, const V2Statement& 
   emit_store(context, *input.target, "set " + *input.target);
   context.optimizations.push_back(OptimizationReport{
       .name = "show-read-fusion",
-      .detail = "Fused show " + show_display_name(show) + " and the read in " + *input.target +
+      .detail = "Fused pause " + show_display_name(show) + " and the read in " + *input.target +
                 " = " + expression_to_source(input_expression) +
                 " into one calculator stop at line " + std::to_string(input.line) + ".",
   });
@@ -38206,7 +38204,7 @@ bool lower_show_sequence_read(LoweringContext& context, const std::vector<V2Stat
   emit_store(context, *read.target, "read " + *read.target);
   context.optimizations.push_back(OptimizationReport{
       .name = "show-sequence-helper-call",
-      .detail = "Reused shared show-show-read helper before read " + *read.target + ".",
+      .detail = "Reused shared pause-pause-read helper before read " + *read.target + ".",
   });
   consumed = 3;
   return true;
@@ -39412,7 +39410,7 @@ void warn_show_halt_style_statements(const std::vector<V2Statement>& statements,
       const int line = statements.at(index + 1U).line;
       seen_lines.insert(line);
       warnings.push_back(
-          "show(...) immediately followed by halt() at line " + std::to_string(line) +
+          "pause(...) immediately followed by halt() at line " + std::to_string(line) +
           ": for one final screen put the visible value directly in halt(...) instead of "
           "describing two display effects");
     }
@@ -50879,7 +50877,7 @@ void materialize_display_expressions(V2Program& program,
   optimizations.push_back(OptimizationReport{
       .name = "display-expression-materialization",
       .detail = "Materialized " + std::to_string(materialized) + " display expression field" +
-                (materialized == 1 ? "" : "s") + " before show().",
+                (materialized == 1 ? "" : "s") + " before pause().",
   });
 }
 
@@ -57859,11 +57857,6 @@ int estimated_candidate_search_cost_ms(std::string_view name) {
     return 900;
   }
   return 300;
-}
-
-bool source_may_use_segmented_line_count_scan(const std::string& source) {
-  return source.find("line_count") != std::string::npos &&
-         source.find("board(0..9, 0..9)") != std::string::npos;
 }
 
 bool source_has_reference_declaration(const std::string& source) {
@@ -76415,6 +76408,10 @@ CompileResult compile_source_for_optimizer_profile(
     }
   } catch (const std::exception&) {
   }
+  const bool may_use_segmented_line_count_scan =
+      selector_probe_program.has_value() && source.find("line_count") != std::string::npos &&
+      std::any_of(selector_probe_program->boards.begin(), selector_probe_program->boards.end(),
+                  core::emit::is_zero_origin_ten_by_ten_board);
   const bool may_use_packed_score_accumulator =
       selector_probe_program.has_value() &&
       packed_score_accumulator_helper_has_cost_effective_family(*selector_probe_program);
@@ -77404,7 +77401,7 @@ CompileResult compile_source_for_optimizer_profile(
         "Combined compact shared bit_mask helper body with tail-branch inversion",
         CandidateGate::SizeRescue);
   }
-  if (source_may_use_segmented_line_count_scan(source)) {
+  if (may_use_segmented_line_count_scan) {
     add_candidate(
         [](CompileOptions& candidate_options) {
           candidate_options.segmented_bitplanes = true;
@@ -78085,7 +78082,7 @@ CompileResult compile_source_for_optimizer_profile(
           },
           "reverse-proc-layout", "Emitted procedures in reverse source order");
     }
-    if (source_may_use_segmented_line_count_scan(source)) {
+    if (may_use_segmented_line_count_scan) {
       add_candidate(
           [](CompileOptions& candidate_options) {
             candidate_options.segmented_bitplanes = true;
