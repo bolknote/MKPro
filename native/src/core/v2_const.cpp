@@ -1,5 +1,6 @@
 #include "mkpro/core/v2_const.hpp"
 
+#include "mkpro/core/expression_operators.hpp"
 #include "mkpro/core/parser.hpp"
 
 #include <cmath>
@@ -132,6 +133,8 @@ std::optional<double> numeric_value_of_expression(
     const std::optional<double> right = numeric_value_of_expression(*expression.right, constants);
     if (!left.has_value() || !right.has_value())
       return std::nullopt;
+    if (is_comparison_operator(expression.op))
+      return comparison_holds(expression.op, (*left > *right) - (*left < *right)) ? 1.0 : 0.0;
     if (expression.op == "+")
       return *left + *right;
     if (expression.op == "-")

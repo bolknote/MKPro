@@ -2,6 +2,7 @@
 
 #include "mkpro/core/builtin_stack_effects.hpp"
 #include "mkpro/core/emit/lowering_helpers.hpp"
+#include "mkpro/core/expression_operators.hpp"
 #include "mkpro/core/rules.hpp"
 #include "mkpro/core/state_banks.hpp"
 #include "mkpro/core/v2_const.hpp"
@@ -49,6 +50,8 @@ bool lower_isolated_binary(ExpressionEmitApi& api, LoweringContext& context,
 // draw or an indexed/destructive operand is not a license to delay a read.
 // An optional absent bound means "do not use this scheduling alternative".
 std::optional<unsigned> pure_numeric_stack_peak(const Expression& e) {
+  if (e.kind == "binary" && is_comparison_operator(e.op) && e.left && e.right)
+    return pure_numeric_stack_peak(comparison_value_expression(e));
   if (e.kind == "number" || e.kind == "identifier")
     return 1U;
   if (e.kind == "unary" && e.expr)
@@ -871,10 +874,6 @@ bool compile_current_x_derivation(
 
 int expression_precedence(const Expression& expression);
 
-int binary_precedence(const std::string& op) {
-  return op == "*" || op == "/" || op == "%" ? 2 : 1;
-}
-
 std::string expression_to_intent_text(const Expression& expression);
 
 std::string wrap_expression_text(const Expression& expression, int parent_precedence) {
@@ -886,7 +885,7 @@ int expression_precedence(const Expression& expression) {
   if (expression.kind == "unary")
     return 3;
   if (expression.kind == "binary")
-    return binary_precedence(expression.op);
+    return binary_operator_precedence(expression.op);
   return 4;
 }
 
@@ -914,16 +913,11 @@ std::string expression_to_intent_text(const Expression& expression) {
   if (expression.kind == "unary")
     return "-" + (expression.expr == nullptr ? "" : wrap_expression_text(*expression.expr, 3));
   if (expression.kind == "binary") {
-    const int precedence = binary_precedence(expression.op);
-    const bool group_right = expression.op == "-" || expression.op == "/" ||
-                             expression.op == "%" ||
-                             (expression.op == "*" && expression.right &&
-                              expression.right->op == "%");
-    const int right_precedence = precedence + (group_right ? 1 : 0);
-    return (expression.left == nullptr ? "" : wrap_expression_text(*expression.left, precedence)) +
+    const auto precedence =
+        operand_precedence(expression.op, expression.right ? expression.right->op : "");
+    return (expression.left ? wrap_expression_text(*expression.left, precedence.left) : "") +
            " " + expression.op + " " +
-           (expression.right == nullptr ? "" : wrap_expression_text(*expression.right,
-                                                                     right_precedence));
+           (expression.right ? wrap_expression_text(*expression.right, precedence.right) : "");
   }
   if (expression.kind == "call") {
     std::string text = expression.callee + "(";
@@ -1269,6 +1263,10 @@ std::optional<bool> lower_basic_expression_to_x(ExpressionEmitApi& api, Lowering
     return true;
   }
 
+  if (expression.kind == "unary" && expression.op != "-" && expression.expr != nullptr)
+    return lower_calculator_builtin_call_to_x(api, context,
+                                              call_expression(expression.op, {*expression.expr}));
+
   if (expression.kind == "unary" && expression.op == "-" && expression.expr != nullptr) {
     if (expression.expr->kind == "number") {
       std::string value =
@@ -1316,6 +1314,9 @@ bool lower_binary_expression_to_x(ExpressionEmitApi& api, LoweringContext& conte
 
   if (expression.left == nullptr || expression.right == nullptr)
     return false;
+
+  if (is_comparison_operator(expression.op))
+    return api.lower_expression_to_x(comparison_value_expression(expression));
 
   const std::map<std::string, int> arithmetic_opcodes = {
       {"+", 0x10},

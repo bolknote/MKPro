@@ -24,6 +24,7 @@
 #include "mkpro/core/int128.hpp"
 #include "mkpro/core/emit/machine_emitter.hpp"
 #include "mkpro/core/emit/stack_residency_analysis.hpp"
+#include "mkpro/core/expression_operators.hpp"
 #include "mkpro/core/formal_address.hpp"
 #include "mkpro/core/format.hpp"
 #include "mkpro/core/indirect_addressing.hpp"
@@ -168,6 +169,7 @@ using core::emit::packed_grid_expression_macro;
 using core::emit::packed_grid_macro_arity;
 using core::emit::pow10_expression;
 using core::emit::preferred_first_splice_display_literal_program;
+using core::emit::remainder_zero_test;
 using core::emit::should_use_preloaded_display_literal;
 using core::emit::sign_digit_literal_display_program;
 using core::emit::sign_expression;
@@ -26027,18 +26029,6 @@ bool lower_segmented_bitplane_condition_false_branch(LoweringContext& context,
   return true;
 }
 
-std::string swap_comparison_sides_op(const std::string& op) {
-  if (op == "<")
-    return ">";
-  if (op == "<=")
-    return ">=";
-  if (op == ">")
-    return "<";
-  if (op == ">=")
-    return "<=";
-  return op;
-}
-
 std::string condition_text(const V2Predicate& predicate) {
   const auto strip_outer_parens = [](const std::string& text) {
     if (text.size() < 2 || text.front() != '(' || text.back() != ')')
@@ -26195,13 +26185,6 @@ bool lower_direct_zero_false_branch(LoweringContext& context, const V2Predicate&
                 std::to_string(source_line) + ".",
   });
   return true;
-}
-
-Expression remainder_zero_test(const Expression& expression) {
-  if (const auto divisor = numeric_literal_value(*expression.right);
-      divisor && std::abs(*divisor) == 1)
-    return frac_expression(*expression.left);
-  return frac_expression(divide_expression(*expression.left, *expression.right));
 }
 
 bool lower_remainder_zero_false_branch(LoweringContext& context, const V2Predicate& predicate,
@@ -30163,16 +30146,8 @@ std::optional<Expression> arithmetic_if_one_minus_boolean_identifier(const Lower
 std::optional<Expression> arithmetic_if_comparison_mask(const V2Predicate& predicate, int line) {
   if (predicate.op != "==" && predicate.op != "!=")
     return std::nullopt;
-  Expression left = parse_expression(predicate.left, line);
-  Expression right = parse_expression(predicate.right, line);
-  if (left.kind == "binary" && left.op == "%" && is_numeric_literal_value(right, 0) &&
-      !is_numeric_literal_value(*left.right, 0))
-    left = remainder_zero_test(left);
-  Expression not_equal =
-      sign_expression(abs_expression(subtract_expression(std::move(left), std::move(right))));
-  if (predicate.op == "==")
-    return one_minus_expression(std::move(not_equal));
-  return not_equal;
+  return binary_expression(parse_expression(predicate.left, line), predicate.op,
+                           parse_expression(predicate.right, line));
 }
 
 std::optional<Expression> arithmetic_if_comparison_update_selector(const V2Predicate& predicate,
@@ -47030,10 +47005,6 @@ void canonicalize_constant_if_chains(V2Program& program,
   });
 }
 
-int expression_binary_precedence(const std::string& op) {
-  return op == "*" || op == "/" || op == "%" ? 2 : 1;
-}
-
 int expression_precedence(const Expression& expression) {
   if (expression.kind == "number" || expression.kind == "string" ||
       expression.kind == "identifier" || expression.kind == "call" ||
@@ -47043,7 +47014,7 @@ int expression_precedence(const Expression& expression) {
   if (expression.kind == "unary")
     return 3;
   if (expression.kind == "binary")
-    return expression_binary_precedence(expression.op);
+    return binary_operator_precedence(expression.op);
   return 0;
 }
 
@@ -47076,14 +47047,9 @@ std::string expression_to_source(const Expression& expression) {
   if (expression.kind == "unary" && expression.expr != nullptr)
     return expression.op + wrap_expression_source(*expression.expr, 3);
   if (expression.kind == "binary" && expression.left != nullptr && expression.right != nullptr) {
-    const int precedence = expression_binary_precedence(expression.op);
-    const bool group_right = expression.op == "-" || expression.op == "/" ||
-                             expression.op == "%" ||
-                             (expression.op == "*" && expression.right &&
-                              expression.right->op == "%");
-    const int right_precedence = precedence + (group_right ? 1 : 0);
-    return wrap_expression_source(*expression.left, precedence) + " " + expression.op + " " +
-           wrap_expression_source(*expression.right, right_precedence);
+    const auto precedence = operand_precedence(expression.op, expression.right->op);
+    return wrap_expression_source(*expression.left, precedence.left) + " " + expression.op + " " +
+           wrap_expression_source(*expression.right, precedence.right);
   }
   if (expression.kind == "call") {
     std::string text = expression.callee + "(";
@@ -49565,18 +49531,6 @@ std::optional<V2Predicate> rewrite_packed_counter_comparison(const std::string& 
   return std::nullopt;
 }
 
-std::string swapped_comparison_op_for_packed_counter(const std::string& op) {
-  if (op == "<")
-    return ">";
-  if (op == "<=")
-    return ">=";
-  if (op == ">")
-    return "<";
-  if (op == ">=")
-    return "<=";
-  return op;
-}
-
 V2Predicate rewrite_packed_counter_predicate(V2Predicate predicate,
                                              const PackedCounterStripePlan& plan) {
   if (predicate.kind == "v2_compare") {
@@ -49585,7 +49539,7 @@ V2Predicate rewrite_packed_counter_predicate(V2Predicate predicate,
       return *direct;
     }
     if (std::optional<V2Predicate> swapped = rewrite_packed_counter_comparison(
-            predicate.right, swapped_comparison_op_for_packed_counter(predicate.op), predicate.left,
+            predicate.right, swap_comparison_sides_op(predicate.op), predicate.left,
             0, plan)) {
       return *swapped;
     }

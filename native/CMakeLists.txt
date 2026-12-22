@@ -524,6 +524,7 @@ set(MKPRO_NATIVE_TEST_NAMES
   parser_loop_control
   parser_expression_operators
   emulator_expression_operators
+  emulator_comparison_expressions
   parser_random_ranges
   emulator_random_ranges
   emulator_condition_assignments

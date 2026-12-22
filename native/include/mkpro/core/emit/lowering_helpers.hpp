@@ -117,6 +117,8 @@ Expression abs_expression(Expression expression);
 Expression max0_expression(Expression left, Expression right);
 Expression min0_expression(const Expression& left, const Expression& right);
 Expression one_minus_expression(Expression expression);
+Expression remainder_zero_test(const Expression& expression);
+Expression comparison_value_expression(const Expression& comparison);
 double cell_mask_row_constant(int width);
 Expression grid_norm_expression(Expression expression, int width = k_default_board_width);
 Expression positive_grid_norm_expression(Expression expression, int width = k_default_board_width);

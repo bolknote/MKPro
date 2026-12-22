@@ -21,6 +21,22 @@ void same_code(const CompileResult& a, const CompileResult& b, const std::string
           label + " must keep the compact listing");
 }
 
+void check_random_initializer(const std::string& expression, const std::string& expected) {
+  const auto setup =
+      compile_probe("program Draw {\n state { n: packed = " + expression + " }\n halt(n)\n}");
+  require(setup.setup_program.has_value(), "a random initializer must run in setup");
+  std::vector<int> codes;
+  for (const auto& step : setup.setup_program->steps)
+    codes.push_back(step.opcode);
+  require(std::count(codes.begin(), codes.end(), 0x3b) == 1, "evaluate a random draw once");
+  emulator::MK61 calc;
+  require(calc.load_program(codes).diagnostics.empty(), "setup must fit on the MK-61");
+  calc.press_sequence({"В/О", "С/П"});
+  require(calc.run_until_stable(1000, 6).stopped &&
+              calc.read_register(setup.registers.at("n")) == expected,
+          "setup must compute " + expression + " correctly");
+}
+
 } // namespace
 
 void parser_expression_operators() {
@@ -38,6 +54,10 @@ program Tests {
   text = "a != b && c in d"
   hit = (a % 2 == 0)
   ready = !hit || (b > 0 && c in cells)
+  score = ((a != b) * 8 + score - 7)
+  same = (a < b) == (c > d)
+  if (a == b) + (b == c) >= 1 { halt(1) }
+  value = f(a >= b, weight[c != d])
 }
 )mkpro");
   const auto& body = program.v2->body;
@@ -45,7 +65,20 @@ program Tests {
               body[1].then_body.at(0).expr == "1" && body[1].else_body.at(0).expr == "0" &&
               body[2].kind == "v2_logical_if",
           "only a condition on the complete right-hand side should become conditional assignment");
-  for (const std::string bad : {"a %", "** b", "a ^ ^ b", "a *** b", "a % % b"}) {
+  require(body[3].kind == "v2_assign" && body[4].predicate->op == "==" &&
+              body[4].predicate->left == "(a < b)" && body[4].predicate->right == "(c > d)" &&
+              body[5].predicate->op == ">=" && body[5].predicate->left == "(a == b) + (b == c)" &&
+              body[6].kind == "v2_assign",
+          "only top-level operators split a condition or determine the type of an assignment");
+  const auto call = parse_expression(body[6].expr.value());
+  require(call.callee == "f" && call.args.size() == 2 && call.args[0].op == ">=" &&
+              call.args[1].index && call.args[1].index->op == "!=",
+          "function arguments and array indices may contain comparisons");
+  const auto comparison = parse_expression("a + b < c % 2");
+  require(comparison.op == "<" && comparison.left->op == "+" && comparison.right->op == "%",
+          "comparison binds less tightly than arithmetic on both sides");
+  for (const std::string bad : {"a %", "** b", "a ^ ^ b", "a *** b", "a % % b", "a < b < c",
+                                "a == b != c", "(a >= ) * 2", "a < = b"}) {
     try {
       (void)parse_expression(bad, 4);
     } catch (const ParseError& e) {
@@ -93,29 +126,89 @@ program Fold {
   check_display(formula("a % 3.5"), {{"a", 23}}, 2, "fractional divisor");
   check_display(formula("a % int(random(3, 4, 0.25))"), {{"a", 23}}, 2,
                 "seeded draw must preserve the dividend");
-  const auto setup = compile_probe(R"mkpro(
-program Draw {
-  state { n: packed = int(random(7, 8, 0.3)) % 3 }
-  halt(n)
-}
-)mkpro");
-  require(setup.setup_program.has_value(), "a random initializer must run in setup");
-  std::vector<int> codes;
-  for (const auto& step : setup.setup_program->steps)
-    codes.push_back(step.opcode);
-  require(std::count(codes.begin(), codes.end(), 0x3b) == 1, "evaluate a random dividend once");
-  emulator::MK61 calc;
-  require(calc.load_program(codes).diagnostics.empty(), "setup must fit on the MK-61");
-  calc.press_sequence({"В/О", "С/П"});
-  require(calc.run_until_stable(1000, 6).stopped &&
-              calc.read_register(setup.registers.at("n")) == "1,",
-          "setup must compute the same signed remainder as the main program");
+  check_random_initializer("int(random(7, 8, 0.3)) % 3", "1,");
   const auto invalid = compile_source("program Bad {\n halt(7 % 0)\n}");
   require(std::any_of(invalid.diagnostics.begin(), invalid.diagnostics.end(),
                       [](const auto& diagnostic) {
                         return diagnostic.severity == DiagnosticSeverity::Error;
                       }),
           "a zero divisor must be diagnosed");
+}
+
+void emulator_comparison_expressions() {
+  const auto compare = [](const std::string& op, int less, int equal, int greater) {
+    const auto test = formula("8 * (a / 10 " + op + " b / 10)");
+    check_display(test, {{"a", -2}, {"b", -1}}, less * 8, "-0.2 " + op + " -0.1");
+    check_display(test, {{"a", -1}, {"b", -1}}, equal * 8, "-0.1 " + op + " -0.1");
+    check_display(test, {{"a", 0}, {"b", -1}}, greater * 8, "0 " + op + " -0.1");
+  };
+  compare("==", 0, 1, 0);
+  compare("!=", 1, 0, 1);
+  compare("<", 1, 0, 0);
+  compare(">", 0, 0, 1);
+  compare("<=", 1, 1, 0);
+  compare(">=", 0, 1, 1);
+  same_code(formula("8 * (a != b)"), formula("8 * sign(abs(a - b))"), "comparison as a factor");
+  same_code(formula("8 * (1 + 2 > 2)"), formula("8"), "constant comparison");
+  same_code(formula("0 < a"), formula("a > 0"), "zero on either side");
+  same_code(formula("0 == a % 2"), formula("a % 2 == 0"), "symmetric divisibility test");
+  check_display(compile_probe(R"mkpro(
+program Shadow {
+  const BONUS = 8 * (2 < 3)
+  state { a: packed }
+  fn sign(n) { return 7 }
+  fn abs(n) { return 8 }
+  halt((a != 2) * BONUS)
+}
+)mkpro"),
+                {{"a", 3}}, 8, "user-defined functions cannot replace comparison operations");
+  const auto nested = formula("((a < b) == (a != b)) * 7");
+  check_display(nested, {{"a", 3}, {"b", 4}}, 7, "parenthesized comparison operands");
+  check_display(nested, {{"a", 4}, {"b", 3}}, 0, "unequal comparison operands");
+  const auto indexed = compile_probe(R"mkpro(
+program Lookup {
+  state {
+    a: packed
+    b: packed
+    values: packed[0..1] = [3, 8]
+  }
+  halt(values[a < b])
+}
+)mkpro");
+  check_display(indexed, {{"a", 2}, {"b", 5}}, 8, "true comparison selects index one");
+  check_display(indexed, {{"a", 2}, {"b", 2}}, 3, "false comparison selects index zero");
+  same_code(formula("a % 2 == 0"), formula("frac(a / 2) == 0"), "divisibility as a value");
+  const auto sum = formula("(a > b) + (a == b) * 2");
+  check_display(sum, {{"a", 3}, {"b", 3}}, 2, "two comparison results");
+  check_display(sum, {{"a", 4}, {"b", 3}}, 1, "strict comparison in a sum");
+  const auto score = compile_probe(R"mkpro(
+program Score {
+  state {
+    a: packed
+    b: packed
+    score: packed
+  }
+  score += (a != b) * 8
+  halt(score)
+}
+)mkpro");
+  check_display(score, {{"a", 4}, {"b", 4}, {"score", 10}}, 10, "unchanged score");
+  check_display(score, {{"a", 3}, {"b", 4}, {"score", 10}}, 18, "score update");
+  require(score.registers.size() == 3, "inline comparison needs no temporary flag register");
+  const auto formula_assignment = compile_probe(R"mkpro(
+program Miss {
+  state {
+    player: packed
+    prediction: packed
+  }
+  change = ((player != prediction) * 8 - 7)
+  halt(change)
+}
+)mkpro");
+  check_display(formula_assignment, {{"player", 2}, {"prediction", 2}}, -7,
+                "an arithmetic assignment must keep the entire number");
+  check_display(formula_assignment, {{"player", 4}, {"prediction", 2}}, 1, "missed prediction");
+  check_random_initializer("(random(7, 8, 0.3) >= 7) * 8", "8,");
 }
 
 void emulator_condition_assignments() {
@@ -153,7 +246,7 @@ program Effects {
     calls++
     return 7
   }
-  result = enabled || test() >= 7
+  result = enabled || (test() >= 7) * 8 == 8
   halt(10 * result + calls)
 }
 )mkpro");

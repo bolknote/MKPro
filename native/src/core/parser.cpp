@@ -1,4 +1,5 @@
 #include "mkpro/core/parser.hpp"
+#include "mkpro/core/expression_operators.hpp"
 #include "mkpro/core/rule_cfg.hpp"
 
 #include <algorithm>
@@ -611,14 +612,13 @@ std::vector<std::string> tokenize_expression(const std::string& source, int line
     }
     if (index + 1 < source.size()) {
       const std::string two = source.substr(index, 2);
-      if (two == "==" || two == "!=" || two == "<=" || two == ">=" || two == "**" ||
-          two == "..") {
+      if (is_comparison_operator(two) || two == "**" || two == "..") {
         tokens.push_back(two);
         index += 2;
         continue;
       }
     }
-    if (std::string("()[].+-*/%^,").find(ch) != std::string::npos) {
+    if (std::string("()[].+-*/%^,<>").find(ch) != std::string::npos) {
       tokens.emplace_back(1, ch);
       ++index;
       continue;
@@ -674,7 +674,7 @@ public:
       : source_(std::move(source)), line_(line), tokens_(tokenize_expression(source_, line_)) {}
 
   Expression parse() {
-    Expression expr = parse_additive();
+    Expression expr = parse_comparison();
     if (!done()) {
       throw ParseError("Unexpected token '" + peek() + "' in expression '" + source_ + "'", line_);
     }
@@ -682,6 +682,20 @@ public:
   }
 
 private:
+  Expression parse_comparison() {
+    auto left = parse_additive();
+    if (!is_comparison_operator(peek_optional()))
+      return left;
+    const auto op = next();
+    auto right = parse_additive();
+    if (is_comparison_operator(peek_optional()))
+      throw ParseError("Use '&&' or parentheses between comparisons", line_);
+    return Expression{.kind = "binary",
+                      .op = op,
+                      .left = std::make_shared<Expression>(std::move(left)),
+                      .right = std::make_shared<Expression>(std::move(right))};
+  }
+
   Expression parse_additive() {
     Expression left = parse_multiplicative();
     while (peek_optional() == "+" || peek_optional() == "-") {
@@ -736,7 +750,7 @@ private:
   Expression parse_primary() {
     const std::string token = next();
     if (token == "(") {
-      Expression expr = parse_additive();
+      Expression expr = parse_comparison();
       expect(")");
       return expr;
     }
@@ -761,7 +775,7 @@ private:
         expr.callee = token;
         if (peek_optional() != ")") {
           do {
-            expr.args.push_back(parse_additive());
+            expr.args.push_back(parse_comparison());
             if (peek_optional() == ".." && expr.args.size() == 1 &&
                 lower_ascii_text(token) == "random") {
               (void)next();
@@ -779,7 +793,7 @@ private:
       }
       if (peek_optional() == "[") {
         (void)next();
-        auto index = std::make_shared<Expression>(parse_additive());
+        auto index = std::make_shared<Expression>(parse_comparison());
         expect("]");
         Expression expr;
         expr.kind = "indexed";
@@ -1028,65 +1042,15 @@ std::optional<std::size_t> find_assignment_equal(const std::string& text) {
   return std::nullopt;
 }
 
-bool has_condition_operator(const std::string& text) {
-  bool quoted = false;
-  for (std::size_t i = 0; i < text.size(); ++i) {
-    const char ch = text[i];
-    if (quoted && ch == '\\') {
-      ++i;
-    } else if (ch == '"') {
-      quoted = !quoted;
-    } else if (!quoted) {
-      if (ch == '<' || ch == '>' || ch == '!' || text.compare(i, 2, "==") == 0 ||
-          text.compare(i, 2, "&&") == 0 || text.compare(i, 2, "||") == 0)
-        return true;
-      if (i > 0 && i + 2 < text.size() && text.compare(i, 2, "in") == 0 &&
-          std::isspace(static_cast<unsigned char>(text[i - 1])) &&
-          std::isspace(static_cast<unsigned char>(text[i + 2])))
-        return true;
-    }
-  }
-  return false;
-}
-
-V2Predicate parse_scalar_predicate(const std::string& text) {
-  const std::string trimmed = trim(text);
-  static const std::regex contains_regex(R"(^(.+?)\s+in\s+([A-Za-z_][A-Za-z0-9_]*)$)");
-  std::smatch contains;
-  if (std::regex_match(trimmed, contains, contains_regex)) {
-    return V2Predicate{
-        .kind = "v2_contains",
-        .collection = trim(contains[2].str()),
-        .item = trim(contains[1].str()),
-    };
-  }
-
-  static const std::regex compare_regex(R"(^(.+?)\s*(==|!=|<=|>=|<|>)\s*(.+)$)");
-  std::smatch compare;
-  if (std::regex_match(trimmed, compare, compare_regex)) {
-    return V2Predicate{
-        .kind = "v2_compare",
-        .left = trim(compare[1].str()),
-        .op = compare[2].str(),
-        .right = trim(compare[3].str()),
-    };
-  }
-
-  return V2Predicate{
-      .kind = "v2_compare",
-      .left = trimmed,
-      .op = "!=",
-      .right = "0",
-  };
-}
-
-// Split only at the current nesting level. Parentheses enclosing an entire
-// operand group predicates, whereas (x + 1) * 2 < y is a single comparison.
-V2Statement parse_condition(const std::string& text, int line) {
+// A condition tests a bare number against zero. An assignment must instead
+// keep the value of expressions such as (x < y) * 8, even inside extra parens.
+std::optional<V2Statement> parse_condition(const std::string& text, int line,
+                                           bool allow_implicit_test = true) {
   if (text.empty())
     throw ParseError("Expected a condition", line);
   std::vector<std::size_t> conjunctions;
   std::vector<std::size_t> disjunctions;
+  std::vector<std::pair<std::size_t, std::string_view>> comparisons;
   std::size_t first_close = std::string::npos;
   std::string delimiters;
   bool quoted = false;
@@ -1110,6 +1074,17 @@ V2Statement parse_condition(const std::string& text, int line) {
           throw ParseError("Use '&&' or '||' between conditions", line);
         (ch == '&' ? conjunctions : disjunctions).push_back(i);
         ++i;
+      } else if (delimiters.empty()) {
+        const auto token = std::string_view(text).substr(i, 2);
+        if (is_comparison_operator(token) ||
+            (token == "in" && i > 0 && i + 2 < text.size() &&
+             std::isspace(static_cast<unsigned char>(text[i - 1])) &&
+             std::isspace(static_cast<unsigned char>(text[i + 2])))) {
+          comparisons.emplace_back(i, token);
+          i += token.size() - 1;
+        } else if (ch == '<' || ch == '>') {
+          comparisons.emplace_back(i, token.substr(0, 1));
+        }
       }
     }
   }
@@ -1122,10 +1097,10 @@ V2Statement parse_condition(const std::string& text, int line) {
     node.op = disjunctions.empty() ? "&&" : "||";
     std::size_t start = 0;
     for (const auto split : splits) {
-      node.body.push_back(parse_condition(trim(text.substr(start, split - start)), line));
+      node.body.push_back(parse_condition(trim(text.substr(start, split - start)), line).value());
       start = split + 2;
     }
-    node.body.push_back(parse_condition(trim(text.substr(start)), line));
+    node.body.push_back(parse_condition(trim(text.substr(start)), line).value());
     return node;
   }
   std::size_t start = 0;
@@ -1136,24 +1111,44 @@ V2Statement parse_condition(const std::string& text, int line) {
       throw ParseError("Expected a condition after '!'", line);
   }
   if (text[start] == '(' && first_close == text.size() - 1) {
-    auto group = parse_condition(trim(text.substr(start + 1, text.size() - start - 2)), line);
-    group.negated = group.negated != node.negated;
+    auto group = parse_condition(trim(text.substr(start + 1, text.size() - start - 2)), line,
+                                 allow_implicit_test || start != 0);
+    if (group)
+      group->negated = group->negated != node.negated;
     return group;
   }
 
-  node.predicate = parse_scalar_predicate(text.substr(start));
-  const auto& predicate = *node.predicate;
-  if (predicate.kind == "v2_contains") {
-    (void)parse_expression(predicate.item, line);
+  if (comparisons.empty()) {
+    if (!allow_implicit_test && start == 0)
+      return std::nullopt;
+    node.predicate =
+        V2Predicate{.kind = "v2_compare", .left = text.substr(start), .op = "!=", .right = "0"};
   } else {
-    (void)parse_expression(predicate.left, line);
-    (void)parse_expression(predicate.right, line);
+    if (comparisons.size() != 1)
+      throw ParseError("Use '&&' or parentheses between comparisons", line);
+    const auto [pos, op] = comparisons.front();
+    auto left = trim(text.substr(start, pos - start));
+    auto right = trim(text.substr(pos + op.size()));
+    if (op == "in") {
+      if (!is_identifier_text(right))
+        throw ParseError("Expected a collection name after 'in'", line);
+      (void)parse_expression(left, line);
+      node.predicate = V2Predicate{
+          .kind = "v2_contains", .collection = std::move(right), .item = std::move(left)};
+      return node;
+    }
+    node.predicate = V2Predicate{.kind = "v2_compare",
+                                 .left = std::move(left),
+                                 .op = std::string(op),
+                                 .right = std::move(right)};
   }
+  (void)parse_expression(node.predicate->left, line);
+  (void)parse_expression(node.predicate->right, line);
   return node;
 }
 
-V2Statement conditional_statement(const std::string& text, int line, bool loop, bool negated) {
-  auto condition = parse_condition(trim(text), line);
+V2Statement conditional_statement(V2Statement condition, bool loop, bool negated) {
+  const int line = condition.line;
   condition.negated = condition.negated != negated;
   // Retain the scalar AST, including the existing unless representation.
   if (condition.predicate && !(loop && condition.negated)) {
@@ -2127,9 +2122,8 @@ private:
     if (starts_with(line.text, "while ") && ends_with(line.text, "{")) {
       ++index_;
       constexpr auto prefix_size = std::string_view("while ").size();
-      auto statement =
-          conditional_statement(line.text.substr(prefix_size, line.text.size() - prefix_size - 1),
-                                line.line, true, false);
+      const auto test = trim(line.text.substr(prefix_size, line.text.size() - prefix_size - 1));
+      auto statement = conditional_statement(parse_condition(test, line.line).value(), true, false);
       return parse_loop_body(std::move(statement));
     }
     if (line.text == "loop {") {
@@ -2240,7 +2234,8 @@ private:
     if (!std::regex_match(line.text, match, if_regex)) {
       throw ParseError("If must look like 'if predicate {'", line.line);
     }
-    auto statement = conditional_statement(match[1].str(), line.line, false, negated);
+    auto statement = conditional_statement(parse_condition(trim(match[1].str()), line.line).value(),
+                                           false, negated);
     statement.then_body = parse_statement_block();
     auto else_body = parse_else_body();
     if (else_body.has_value()) {
@@ -2373,9 +2368,9 @@ private:
       const std::string target = trim(text.substr(0, *equal));
       validate_assignment_target(target, line);
       const std::string rhs = trim(text.substr(*equal + 1));
-      if (has_condition_operator(rhs)) {
+      if (auto condition = parse_condition(rhs, line, false)) {
         // Reuse if lowering, including short circuiting and ordinary target validation.
-        auto result = conditional_statement(rhs, line, false, false);
+        auto result = conditional_statement(std::move(*condition), false, false);
         result.then_body.push_back(
             V2Statement{.kind = "v2_assign", .target = target, .expr = "1", .line = line});
         result.else_body.push_back(

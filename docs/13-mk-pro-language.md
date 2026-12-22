@@ -235,8 +235,9 @@ program RamboIII {
 Rules:
 
 - The right-hand side must be a **compile-time numeric expression**: literals,
-  references to earlier `const` names in the same program, `+ - * / % ^ **`
-  and unary `-`. Calls such as `random()`, reads, and state names are rejected.
+  references to earlier `const` names in the same program, `+ - * / % ^ **`,
+  unary `-`, and comparisons. Calls such as `random()`, reads, and state names
+  are rejected.
 - `const` names cannot be assigned; they are expanded inline wherever they are
   used.
 - A `const` cannot reuse a `state` field name.
@@ -474,24 +475,34 @@ if !loaded && (boat == 1 || boat == 8) {
 Before each iteration, `while` starts the test again at the leftmost operand.
 You can break a long condition after `&&` or `||`, or inside parentheses.
 
-### Assigning the result of a test
+### Using test results in expressions
 
-A condition can occupy the entire right-hand side of an assignment. The
-variable receives `1` for true or `0` for false. The same precedence and
-short-circuit rules apply as in `if`.
+The comparisons `==`, `!=`, `<`, `<=`, `>`, and `>=` give `1` for true
+or `0` for false. You can use the result directly in a formula, a function
+argument, or an index. Arithmetic binds more tightly, so put parentheses
+around a comparison before multiplying its result.
+
+```mkpro
+score += (player != prediction) * 8 - 7
+hits = (a == target) + (b == target)
+even = n % 2 == 0
+```
+
+The first line comes from [Guess the digit](../examples/zagaday-tsifru.mkpro).
+A miss earns the player one point (`1 * 8 - 7`). A correct prediction
+costs the player seven points (`0 * 8 - 7`).
+
+Comparisons cannot be chained. Use `low <= x && x <= high` to test a range.
+To use a condition with `in`, `!`, `&&`, or `||` in a formula, first assign
+its result to a variable. It short-circuits just as it would in `if`.
 
 ```mkpro
 hit = shot in fleet
 safe = lives > 0 && !(pos in traps)
-even = n % 2 == 0
-missed = player != prediction
-score = missed * 8 + score - 7
+score += safe * 2
 ```
 
-To use the result in arithmetic, save it in a variable first. In
-[Guess the digit](../examples/zagaday-tsifru.mkpro), multiplying `missed`
-immediately after the test lets the compiler use its value while it is still
-in X. An ordinary assignment `x = n` copies the number. Write `x = n != 0`
+An ordinary assignment `x = n` copies the number. Write `x = n != 0`
 to get `0` or `1`.
 
 ## Loops and Loop Control
@@ -813,6 +824,7 @@ lowest.
 | Unary minus | Prefix | `-2 ^ 2` gives `-4`, `(-2) ^ 2` gives `4` |
 | `*`, `/`, `%` | Left to right | `7 % 4 * 2` gives `6` |
 | `+`, `-` | Left to right | `8 - 3 + 1` gives `6` |
+| `==`, `!=`, `<`, `<=`, `>`, `>=` | No chaining | `2 + 3 > 4` gives `1` |
 
 ```mkpro
 accel = burn * 10 / fuel - 9.8

@@ -1,4 +1,5 @@
 #include "mkpro/core/emit/lowering_helpers.hpp"
+#include "mkpro/core/expression_operators.hpp"
 
 #include <algorithm>
 #include <array>
@@ -711,6 +712,46 @@ Expression min0_expression(const Expression& left, const Expression& right) {
 
 Expression one_minus_expression(Expression expression) {
   return subtract_expression(number_expression("1"), std::move(expression));
+}
+
+Expression remainder_zero_test(const Expression& expression) {
+  if (const auto divisor = numeric_literal_value(*expression.right);
+      divisor && std::abs(*divisor) == 1)
+    return unary_expression("frac", *expression.left);
+  return unary_expression("frac", divide_expression(*expression.left, *expression.right));
+}
+
+Expression comparison_value_expression(const Expression& comparison) {
+  const bool swap = numeric_literal_value(*comparison.left) == 0;
+  const auto op = swap ? swap_comparison_sides_op(comparison.op) : comparison.op;
+  const auto& left = swap ? *comparison.right : *comparison.left;
+  const auto& right = swap ? *comparison.left : *comparison.right;
+  const bool test_zero = numeric_literal_value(right) == 0;
+  // Use native unary operations here. A program can define functions named
+  // sign, abs or frac, and those functions must not intercept a comparison.
+  Expression difference = test_zero ? left : binary_expression(left, "-", right);
+  if (op == "==" || op == "!=") {
+    if (test_zero && left.kind == "binary" && left.op == "%" &&
+        numeric_literal_value(*left.right) != 0)
+      difference = remainder_zero_test(left);
+    auto different = unary_expression("sign", unary_expression("abs", std::move(difference)));
+    return op == "==" ? one_minus_expression(std::move(different)) : std::move(different);
+  }
+
+  // For s = sign(a - b), sign(s + 1) tests a >= b and sign(1 - s) tests a <= b.
+  // For a > b use sign(s - 1) + 1 to keep both constants off the stack until needed.
+  auto sign = unary_expression("sign", std::move(difference));
+  if (op == ">=" || op == "<") {
+    auto ge = unary_expression("sign", add_expression(std::move(sign), number_expression("1")));
+    return op == "<" ? one_minus_expression(std::move(ge)) : std::move(ge);
+  }
+  if (op == "<=")
+    return unary_expression("sign", one_minus_expression(std::move(sign)));
+  if (op == ">")
+    return add_expression(
+        unary_expression("sign", subtract_expression(std::move(sign), number_expression("1"))),
+        number_expression("1"));
+  throw std::invalid_argument("Unknown comparison operator: " + std::string(op));
 }
 
 std::string board_width_literal(int width) {
