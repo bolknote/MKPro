@@ -20,6 +20,12 @@ struct ConstantFoldResult {
   int centered_packed_scores = 0;
 };
 
+// Use the same decimal operations for named constants and inline formulas.
+std::optional<Expression> fold_numeric_constant(const Expression& expression,
+                                                const std::map<std::string, Expression>& constants);
+
+std::string expression_source(const Expression& expression);
+
 ConstantFoldResult fold_program_constants(V2Program& program,
                                           const std::map<std::string, Expression>& constants,
                                           ConstantFoldMode mode = ConstantFoldMode::Full,

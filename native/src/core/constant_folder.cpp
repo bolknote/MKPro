@@ -65,7 +65,7 @@ int expression_precedence(const Expression& expression) {
     return 4;
   }
   if (expression.kind == "unary")
-    return 3;
+    return expression.op == "!" ? -1 : 3;
   if (expression.kind == "binary")
     return binary_operator_precedence(expression.op);
   return 0;
@@ -1093,11 +1093,22 @@ class ConstantFolder {
     return result_;
   }
 
+  std::optional<Expression> numeric_constant(const Expression& expression) {
+    // A named constant must become one literal even when its decimal spelling
+    // costs more keystrokes than evaluating the original arithmetic.
+    evaluating_constant_ = true;
+    auto result = fold_expression(expression);
+    if (result.kind == "number")
+      return result;
+    return std::nullopt;
+  }
+
  private:
   bool grd_angle_mode_ = false;
   const std::map<std::string, Expression>& constants_;
   ConstantFoldMode mode_ = ConstantFoldMode::Full;
   bool recognize_centered_packed_scores_ = false;
+  bool evaluating_constant_ = false;
   ConstantFoldResult result_;
 
   Expression folded(Expression expression) {
@@ -1169,7 +1180,9 @@ class ConstantFolder {
     }
     if (expression.kind == "unary" && expression.expr != nullptr) {
       Expression inner = fold_expression(*expression.expr);
-      if (mode_ != ConstantFoldMode::Full) {
+      if (mode_ == ConstantFoldMode::Full && expression.op == "!" && inner.kind == "number")
+        return folded(number_expression(is_numeric_value(inner, 0) ? "1" : "0"));
+      if (mode_ != ConstantFoldMode::Full || expression.op != "-") {
         expression.expr = std::make_shared<Expression>(std::move(inner));
         return expression;
       }
@@ -1205,6 +1218,12 @@ class ConstantFolder {
     }
     if (expression.kind == "binary" && expression.left != nullptr && expression.right != nullptr) {
       Expression left = fold_expression(*expression.left);
+      if (mode_ == ConstantFoldMode::Full && left.kind == "number") {
+        if (expression.op == "&&" && is_numeric_value(left, 0))
+          return folded(number_expression("0"));
+        if (expression.op == "||" && !is_numeric_value(left, 0))
+          return folded(number_expression("1"));
+      }
       Expression right = fold_expression(*expression.right);
       if (mode_ != ConstantFoldMode::Full) {
         expression.left = std::make_shared<Expression>(std::move(left));
@@ -1223,7 +1242,8 @@ class ConstantFolder {
   std::optional<Expression> fold_binary(const std::string& op, const Expression& left,
                                         const Expression& right) {
     if (std::optional<Expression> numeric = fold_numeric_binary(op, left, right);
-        numeric.has_value() && estimate_expression_cost(*numeric) <= estimate_binary_cost(left, right)) {
+        numeric && (evaluating_constant_ ||
+                    estimate_expression_cost(*numeric) <= estimate_binary_cost(left, right))) {
       return numeric;
     }
 
@@ -1302,6 +1322,8 @@ class ConstantFolder {
       return std::nullopt;
     if (is_comparison_operator(op))
       return number_expression(comparison_holds(op, compare_decimal(*lhs, *rhs)) ? "1" : "0");
+    if (op == "&&" || op == "||")
+      return number_expression(is_decimal_zero(*rhs) ? "0" : "1");
     std::optional<DecimalValue> result;
     if (op == "+")
       result = add_decimal(*lhs, *rhs);
@@ -1372,10 +1394,42 @@ class ConstantFolder {
     }
     if (statement.otherwise != nullptr)
       fold_statement(*statement.otherwise);
+    if (mode_ == ConstantFoldMode::Full && statement.predicate &&
+        statement.predicate->kind == "v2_compare") {
+      auto& p = *statement.predicate;
+      const auto lhs = parse_expression(p.left, statement.line);
+      const auto rhs = parse_expression(p.right, statement.line);
+      if (lhs.kind == "number" && rhs.kind == "number") {
+        if (const auto result = fold_numeric_binary(p.op, lhs, rhs)) {
+          ++result_.applied;
+          if (statement.kind == "v2_if") {
+            const bool take = (result->raw == "1") != statement.negated;
+            auto chosen = std::move(take ? statement.then_body : statement.else_body);
+            statement =
+                V2Statement{.kind = "v2_block", .body = std::move(chosen), .line = statement.line};
+          } else {
+            p.left = result->raw;
+            p.op = "!=";
+            p.right = "0";
+          }
+        }
+      }
+    }
   }
 };
 
 }  // namespace
+
+std::string expression_source(const Expression& expression) {
+  return expression_to_source(expression);
+}
+
+std::optional<Expression>
+fold_numeric_constant(const Expression& expression,
+                      const std::map<std::string, Expression>& constants) {
+  return ConstantFolder(false, constants, ConstantFoldMode::Full, false)
+      .numeric_constant(expression);
+}
 
 ConstantFoldResult fold_program_constants(V2Program& program,
                                           const std::map<std::string, Expression>& constants,

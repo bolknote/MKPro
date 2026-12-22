@@ -1,10 +1,13 @@
 #include "mkpro/core/parser.hpp"
+#include "mkpro/core/constant_folder.hpp"
 #include "mkpro/core/expression_operators.hpp"
 #include "mkpro/core/rule_cfg.hpp"
+#include "mkpro/core/v2_const.hpp"
 
 #include <algorithm>
-#include <charconv>
 #include <cctype>
+#include <charconv>
+#include <cmath>
 #include <map>
 #include <regex>
 #include <set>
@@ -612,13 +615,13 @@ std::vector<std::string> tokenize_expression(const std::string& source, int line
     }
     if (index + 1 < source.size()) {
       const std::string two = source.substr(index, 2);
-      if (is_comparison_operator(two) || two == "**" || two == "..") {
+      if (is_comparison_operator(two) || two == "**" || two == ".." || two == "&&" || two == "||") {
         tokens.push_back(two);
         index += 2;
         continue;
       }
     }
-    if (std::string("()[].+-*/%^,<>").find(ch) != std::string::npos) {
+    if (std::string("()[].+-*/%^,<>!").find(ch) != std::string::npos) {
       tokens.emplace_back(1, ch);
       ++index;
       continue;
@@ -674,7 +677,7 @@ public:
       : source_(std::move(source)), line_(line), tokens_(tokenize_expression(source_, line_)) {}
 
   Expression parse() {
-    Expression expr = parse_comparison();
+    Expression expr = parse_value();
     if (!done()) {
       throw ParseError("Unexpected token '" + peek() + "' in expression '" + source_ + "'", line_);
     }
@@ -682,13 +685,37 @@ public:
   }
 
 private:
+  Expression parse_value() {
+    return parse_logical("||");
+  }
+
+  Expression parse_logical(std::string_view op) {
+    const auto operand = [&] { return op == "||" ? parse_logical("&&") : parse_comparison(); };
+    auto left = operand();
+    while (peek_optional() == op) {
+      (void)next();
+      left = Expression{.kind = "binary",
+                        .op = std::string(op),
+                        .left = std::make_shared<Expression>(std::move(left)),
+                        .right = std::make_shared<Expression>(operand())};
+    }
+    return left;
+  }
+
   Expression parse_comparison() {
+    if (peek_optional() == "!") {
+      (void)next();
+      return Expression{
+          .kind = "unary", .op = "!", .expr = std::make_shared<Expression>(parse_comparison())};
+    }
     auto left = parse_additive();
-    if (!is_comparison_operator(peek_optional()))
+    if (!is_comparison_operator(peek_optional()) && peek_optional() != "in")
       return left;
     const auto op = next();
     auto right = parse_additive();
-    if (is_comparison_operator(peek_optional()))
+    if (op == "in" && right.kind != "identifier")
+      throw ParseError("Expected a collection name after 'in'", line_);
+    if (is_comparison_operator(peek_optional()) || peek_optional() == "in")
       throw ParseError("Use '&&' or parentheses between comparisons", line_);
     return Expression{.kind = "binary",
                       .op = op,
@@ -750,7 +777,7 @@ private:
   Expression parse_primary() {
     const std::string token = next();
     if (token == "(") {
-      Expression expr = parse_comparison();
+      Expression expr = parse_value();
       expect(")");
       return expr;
     }
@@ -775,7 +802,7 @@ private:
         expr.callee = token;
         if (peek_optional() != ")") {
           do {
-            expr.args.push_back(parse_comparison());
+            expr.args.push_back(parse_value());
             if (peek_optional() == ".." && expr.args.size() == 1 &&
                 lower_ascii_text(token) == "random") {
               (void)next();
@@ -793,7 +820,7 @@ private:
       }
       if (peek_optional() == "[") {
         (void)next();
-        auto index = std::make_shared<Expression>(parse_comparison());
+        auto index = std::make_shared<Expression>(parse_value());
         expect("]");
         Expression expr;
         expr.kind = "indexed";
@@ -1030,8 +1057,23 @@ std::vector<std::string> expand_match_case_values(const std::string& left, int l
 }
 
 std::optional<std::size_t> find_assignment_equal(const std::string& text) {
+  bool quoted = false;
+  int depth = 0;
   for (std::size_t index = 0; index < text.size(); ++index) {
-    if (text.at(index) != '=')
+    const char ch = text[index];
+    if (quoted && ch == '\\') {
+      ++index;
+      continue;
+    }
+    if (ch == '"')
+      quoted = !quoted;
+    if (quoted)
+      continue;
+    if (ch == '(' || ch == '[')
+      ++depth;
+    if (ch == ')' || ch == ']')
+      --depth;
+    if (depth != 0 || ch != '=')
       continue;
     const char prev = index == 0 ? '\0' : text.at(index - 1);
     const char next = index + 1 < text.size() ? text.at(index + 1) : '\0';
@@ -1151,7 +1193,7 @@ V2Statement conditional_statement(V2Statement condition, bool loop, bool negated
   const int line = condition.line;
   condition.negated = condition.negated != negated;
   // Retain the scalar AST, including the existing unless representation.
-  if (condition.predicate && !(loop && condition.negated)) {
+  if (condition.predicate && condition.body.empty() && !(loop && condition.negated)) {
     return V2Statement{.kind = loop ? "v2_while" : "v2_if",
                        .predicate = std::move(condition.predicate),
                        .negated = condition.negated,
@@ -1484,10 +1526,292 @@ void rewrite_v2_spatial_expressions(V2Program& program) {
   }
 }
 
+// Arithmetic operands need values, whereas &&, || and membership need control
+// flow. Materialize a flag at the point of use. Each short-circuit operand
+// owns its own prelude, including inside the test of a loop.
+class ValueExpressions {
+  using Statements = std::vector<V2Statement>;
+  V2Program& program_;
+  const std::vector<SourceLine>& lines_;
+  std::size_t next_ = 0;
+
+  static bool logical(const Expression& e) {
+    return e.op == "&&" || e.op == "||" || e.op == "!" || e.op == "in";
+  }
+
+  std::string temporary(std::string type, int line) {
+    std::string name;
+    do {
+      name = "__mkpro_value_" + std::to_string(++next_);
+    } while (std::any_of(lines_.begin(), lines_.end(), [&](const SourceLine& source) {
+      return source.text.find(name) != std::string::npos;
+    }));
+    program_.state.push_back(V2StateField{.name = name, .type = std::move(type), .line = line});
+    return name;
+  }
+
+  static V2Statement assign(const std::string& target, std::string value, int line) {
+    return V2Statement{
+        .kind = "v2_assign", .target = target, .expr = std::move(value), .line = line};
+  }
+
+  V2Statement condition(Expression e, int line) {
+    if (e.op == "!") {
+      auto node = condition(std::move(*e.expr), line);
+      node.negated = !node.negated;
+      return node;
+    }
+    V2Statement node{.kind = "v2_condition", .line = line};
+    if (e.op == "&&" || e.op == "||") {
+      node.op = e.op;
+      node.body.push_back(condition(std::move(*e.left), line));
+      node.body.push_back(condition(std::move(*e.right), line));
+      return node;
+    }
+    if (e.op == "in") {
+      value(*e.left, node.body, line);
+      node.predicate = V2Predicate{.kind = "v2_contains",
+                                   .collection = e.right->name,
+                                   .item = core::expression_source(*e.left)};
+    } else if (is_comparison_operator(e.op)) {
+      value(e, node.body, line);
+      node.predicate = V2Predicate{.kind = "v2_compare",
+                                   .left = core::expression_source(*e.left),
+                                   .op = e.op,
+                                   .right = core::expression_source(*e.right)};
+    } else {
+      value(e, node.body, line);
+      node.predicate = V2Predicate{
+          .kind = "v2_compare", .left = core::expression_source(e), .op = "!=", .right = "0"};
+    }
+    return node;
+  }
+
+  void capture(Expression& e, Statements& before, int line) {
+    const auto name = temporary("packed", line);
+    before.push_back(assign(name, core::expression_source(e), line));
+    e = Expression{.kind = "identifier", .name = name};
+  }
+
+  static bool contains_test(const Expression& e) {
+    return logical(e) || (e.index && contains_test(*e.index)) ||
+           (e.expr && contains_test(*e.expr)) || (e.left && contains_test(*e.left)) ||
+           (e.right && contains_test(*e.right)) ||
+           std::any_of(e.args.begin(), e.args.end(), contains_test);
+  }
+
+  void preserve_left(Expression& left, const Expression& right, Statements& before, int line) {
+    // A test on the right may read a value changed on the left, or change
+    // one already read on the left. Keep both evaluations in source order.
+    if (left.kind != "number" && left.kind != "string" && contains_test(right) &&
+        (!core::expression_is_call_free(left) || !core::expression_is_call_free(right)))
+      capture(left, before, line);
+  }
+
+  void value(Expression& e, Statements& before, int line) {
+    if (logical(e)) {
+      auto test = conditional_statement(condition(std::move(e), line), false, false);
+      const auto name = temporary("flag", line);
+      test.then_body.push_back(assign(name, "1", line));
+      test.else_body.push_back(assign(name, "0", line));
+      test.has_else_body = true;
+      before.push_back(std::move(test));
+      e = Expression{.kind = "identifier", .name = name};
+      return;
+    }
+    if (e.index)
+      value(*e.index, before, line);
+    if (e.expr)
+      value(*e.expr, before, line);
+    if (e.left)
+      value(*e.left, before, line);
+    if (e.right) {
+      if (e.left)
+        preserve_left(*e.left, *e.right, before, line);
+      value(*e.right, before, line);
+    }
+    for (auto it = e.args.begin(); it != e.args.end(); ++it) {
+      value(*it, before, line);
+      for (auto next = it + 1; next != e.args.end(); ++next) {
+        const auto start = before.size();
+        preserve_left(*it, *next, before, line);
+        if (before.size() != start)
+          break;
+      }
+    }
+  }
+
+  static bool may_contain_test(const std::string& text) {
+    for (auto i = text.find_first_of("!&|i"); i != std::string::npos;
+         i = text.find_first_of("!&|i", i + 1)) {
+      if (text[i] == '&' || text[i] == '|' || (text[i] == '!' && text[i + 1] != '='))
+        return true;
+      if (text[i] == 'i' && i > 0 && text[i + 1] == 'n' && i + 2 < text.size() &&
+          !is_identifier_continue(static_cast<unsigned char>(text[i - 1])) &&
+          std::isspace(static_cast<unsigned char>(text[i + 2])))
+        return true;
+    }
+    return false;
+  }
+
+  void rewrite(std::string& text, Statements& before, int line) {
+    if (!may_contain_test(text))
+      return;
+    auto expression = parse_expression(text, line);
+    const auto start = before.size();
+    value(expression, before, line);
+    if (start != before.size())
+      text = core::expression_source(expression);
+  }
+
+  // Reuse ordinary arithmetic lowering for compound remainder and power.
+  // Capture a computed index once, before reading and updating the bank.
+  void compound(V2Statement& s, Statements& before) {
+    const bool expand = s.op == "%=" || s.op == "^=" || s.op == "**=";
+    if (s.target->find('[') != std::string::npos) {
+      auto target = parse_expression(*s.target, s.line);
+      if (target.index && target.index->kind != "identifier" && target.index->kind != "number" &&
+          (expand || !core::expression_is_call_free(*target.index))) {
+        capture(*target.index, before, s.line);
+        s.target = core::expression_source(target);
+      }
+    }
+    if (!expand)
+      return;
+    s.kind = "v2_assign";
+    s.expr = *s.target + (s.op == "%=" ? " % (" : " ^ (") + *s.expr + ")";
+    s.op.reset();
+  }
+
+  // A logical test already needs branches. Put a constant increment on
+  // the true path directly, without allocating a flag or multiplying by it.
+  bool guarded_update(const V2Statement& s, Statements& result) {
+    if ((s.op != "+=" && s.op != "-=") || !is_identifier_text(*s.target) ||
+        !may_contain_test(*s.expr))
+      return false;
+    for (const auto& field : program_.state) {
+      if (field.name == *s.target && (field.type == "cells" || field.type == "coord_list"))
+        return false;
+    }
+    auto delta = parse_expression(*s.expr, s.line);
+    auto* test = &delta;
+    std::string amount = "1";
+    if (delta.op == "*") {
+      const bool first = delta.left->kind == "number";
+      const auto& factor = first ? delta.left : delta.right;
+      if (factor->kind != "number")
+        return false;
+      amount = core::expression_source(*factor);
+      test = (first ? delta.right : delta.left).get();
+    }
+    if (!logical(*test))
+      return false;
+    auto guard = conditional_statement(condition(std::move(*test), s.line), false, false);
+    guard.then_body.push_back(s);
+    guard.then_body.back().expr = std::move(amount);
+    result.push_back(std::move(guard));
+    return true;
+  }
+
+  void action(V2StatementPtr& statement) {
+    if (!statement)
+      return;
+    Statements actions;
+    const auto line = statement->line;
+    lower(std::move(*statement), actions);
+    if (actions.size() == 1)
+      *statement = std::move(actions.front());
+    else
+      *statement = V2Statement{.kind = "v2_block", .body = std::move(actions), .line = line};
+  }
+
+  void lower(V2Statement s, Statements& result) {
+    if (s.kind == "v2_update" && guarded_update(s, result))
+      return;
+    statements(s.body);
+    statements(s.then_body);
+    statements(s.else_body);
+    for (auto& branch : s.cases)
+      action(branch.action);
+    action(s.otherwise);
+    Statements before;
+    if (s.predicate) {
+      auto& p = *s.predicate;
+      rewrite(p.left, before, s.line);
+      if (may_contain_test(p.right)) {
+        auto left = parse_expression(p.left, s.line);
+        auto right = parse_expression(p.right, s.line);
+        if (contains_test(right)) {
+          preserve_left(left, right, before, s.line);
+          value(right, before, s.line);
+          p.left = core::expression_source(left);
+          p.right = core::expression_source(right);
+        }
+      }
+      rewrite(p.item, before, s.line);
+      if (!before.empty() && s.kind == "v2_condition") {
+        s.body = std::move(before);
+      } else if (!before.empty() && s.kind == "v2_while") {
+        s.kind = "v2_logical_while";
+        s.then_body = std::move(s.body);
+        s.body.clear();
+        s.body.push_back(V2Statement{.kind = "v2_condition",
+                                     .predicate = std::move(s.predicate),
+                                     .body = std::move(before),
+                                     .line = s.line});
+        s.predicate.reset();
+      }
+    }
+    if (s.target)
+      rewrite(*s.target, before, s.line);
+    if (s.kind == "v2_update")
+      compound(s, before);
+    if (s.expr)
+      rewrite(*s.expr, before, s.line);
+    for (auto& arg : s.args)
+      rewrite(arg, before, s.line);
+    for (auto& input : s.inputs)
+      rewrite(input.expr, before, input.line);
+    if (s.items) {
+      for (auto& item : *s.items) {
+        if (!item.expr || !may_contain_test(item.name))
+          continue;
+        value(*item.expr, before, item.line);
+        item.name = core::expression_source(*item.expr);
+      }
+    }
+    for (auto& prelude : before)
+      result.push_back(std::move(prelude));
+    result.push_back(std::move(s));
+  }
+
+  void statements(Statements& body) {
+    if (body.empty())
+      return;
+    Statements next;
+    next.reserve(body.size());
+    for (auto& statement : body)
+      lower(std::move(statement), next);
+    body = std::move(next);
+  }
+
+public:
+  ValueExpressions(V2Program& program, const std::vector<SourceLine>& lines)
+      : program_(program), lines_(lines) {}
+
+  void run() {
+    statements(program_.body);
+    for (auto& rule : program_.rules)
+      statements(rule.body);
+  }
+};
+
 class Parser {
 public:
   Parser(std::string source, ParseOptions options)
-      : lines_(normalize_source(source)), options_(options) {}
+      : lines_(normalize_source(source)), options_(options) {
+    bind_language_calls(source);
+  }
 
   ProgramAst parse_program() {
     std::optional<std::string> reference;
@@ -1538,6 +1862,83 @@ public:
   }
 
 private:
+  // Bind explicit user calls before the parser inserts builtin calls for
+  // powers and integer draws. This also handles calls before a definition.
+  void bind_language_calls(const std::string& source) {
+    std::map<std::string, std::string> functions;
+    V2Program declarations;
+    static const std::regex shadow(R"(^fn\s+(pow|int|random)\s*\()");
+    for (const auto& line : lines_) {
+      if (starts_with(line.text, "fn ")) {
+        std::smatch match;
+        if (std::regex_search(line.text, match, shadow)) {
+          std::string internal = "__mkpro_user_" + match[1].str();
+          while (source.find(internal) != std::string::npos)
+            internal += "_";
+          functions[match[1].str()] = std::move(internal);
+        }
+      } else if (starts_with(line.text, "const ")) {
+        declarations.consts.push_back(parse_const(line));
+      }
+    }
+    if (functions.empty() &&
+        (declarations.consts.empty() || source.find("..") == std::string::npos))
+      return;
+
+    std::map<std::string, Expression> constants;
+    bool indexed = false;
+    const auto bound = [&](std::string value, int line) {
+      const auto name = value.starts_with('-') ? value.substr(1) : value;
+      if (!is_identifier_text(name))
+        return value;
+      if (!indexed) {
+        std::vector<Diagnostic> errors;
+        core::index_v2_constants(declarations, constants, errors);
+        indexed = true;
+      }
+      const auto it = constants.find(name);
+      if (it == constants.end())
+        throw ParseError("random range bound '" + name + "' must be an integer constant", line);
+      const auto number = core::numeric_value_of_expression(it->second, constants);
+      if (!number || std::trunc(*number) != *number || std::abs(*number) > 99'999'999)
+        throw ParseError(
+            "random range bound '" + name + "' must be an integer of at most eight digits", line);
+      return std::to_string(static_cast<int>(value.starts_with('-') ? -*number : *number));
+    };
+    // Match entire strings first so quoted examples and display text are inert.
+    static const std::regex calls(
+        R"re("(?:\\.|[^"\\])*"|\b(random)\s*\(\s*(-?\w+)\s*\.\.\s*(-?\w+)\s*\)|\b(pow|int|random)(?=\s*\())re",
+        std::regex::icase);
+    for (auto& line : lines_) {
+      if (line.text.find('(') == std::string::npos)
+        continue;
+      std::string result;
+      auto last = line.text.cbegin();
+      for (std::sregex_iterator it(last, line.text.cend(), calls), end; it != end; ++it) {
+        const auto& match = *it;
+        std::string replacement;
+        if (match[1].matched) {
+          const auto low = bound(match[2].str(), line.line);
+          const auto high = bound(match[3].str(), line.line);
+          if (low == match[2].str() && high == match[3].str())
+            continue;
+          replacement = "random(" + low + ".." + high + ")";
+        } else if (const auto fn = functions.find(match[4].str()); fn != functions.end()) {
+          replacement = fn->second;
+        } else {
+          continue;
+        }
+        result.append(last, match[0].first);
+        result += replacement;
+        last = match[0].second;
+      }
+      if (last != line.text.cbegin()) {
+        result.append(last, line.text.cend());
+        line.text = std::move(result);
+      }
+    }
+  }
+
   V2Program parse_v2_program() {
     const SourceLine header = next();
     static const std::regex program_regex(R"(^program\s+([A-Za-z_][A-Za-z0-9_]*)\s*\{$)");
@@ -1553,6 +1954,7 @@ private:
       const SourceLine line = peek();
       if (line.text == "}") {
         ++index_;
+        ValueExpressions(program, lines_).run();
         append_implicit_read_state_fields(program);
         collect_inline_screens(program);
         rewrite_v2_spatial_expressions(program);
@@ -2290,6 +2692,8 @@ private:
                                                       .line = body_line.line}
                                         : parse_inline_statement(right, body_line.line);
       if (left == "otherwise") {
+        if (statement.otherwise)
+          throw ParseError("Duplicate 'otherwise' in match", body_line.line);
         statement.otherwise = std::make_shared<V2Statement>(std::move(action));
       } else {
         statement.cases.push_back(V2MatchCase{
@@ -2340,34 +2744,35 @@ private:
         throw ParseError("'return' must return a value, e.g. 'return x + 1'", line);
       return V2Statement{.kind = "v2_return", .expr = expr, .line = line};
     }
-    static const std::regex step_regex(R"(^([A-Za-z_][A-Za-z0-9_]*)\s*(\+\+|--)$)");
-    std::smatch step_match;
-    if (std::regex_match(text, step_match, step_regex)) {
-      return V2Statement{
-          .kind = "v2_update",
-          .target = step_match[1].str(),
-          .expr = "1",
-          .op = step_match[2].str() == "++" ? "+=" : "-=",
-          .line = line,
-      };
-    }
-    static const std::regex update_regex(R"(^(.+?)\s*(\+=|-=|\*=|/=)\s*(.+)$)");
-    std::smatch update_match;
-    if (std::regex_match(text, update_match, update_regex)) {
-      const std::string target = trim(update_match[1].str());
+    if (ends_with(text, "++") || ends_with(text, "--")) {
+      const auto target = trim(text.substr(0, text.size() - 2));
       validate_assignment_target(target, line);
       return V2Statement{
           .kind = "v2_update",
           .target = target,
-          .expr = trim(update_match[3].str()),
-          .op = update_match[2].str(),
+          .expr = "1",
+          .op = text.back() == '+' ? "+=" : "-=",
           .line = line,
       };
     }
     if (auto equal = find_assignment_equal(text); equal.has_value()) {
-      const std::string target = trim(text.substr(0, *equal));
+      auto start = *equal;
+      if (start > 0 && std::string_view("+-*/%^").find(text[start - 1]) != std::string_view::npos) {
+        --start;
+        if (start > 0 && text[start] == '*' && text[start - 1] == '*')
+          --start;
+      }
+      const std::string target = trim(text.substr(0, start));
       validate_assignment_target(target, line);
       const std::string rhs = trim(text.substr(*equal + 1));
+      if (rhs.empty())
+        throw ParseError("Expected a value after assignment", line);
+      if (start != *equal)
+        return V2Statement{.kind = "v2_update",
+                           .target = target,
+                           .expr = rhs,
+                           .op = text.substr(start, *equal + 1 - start),
+                           .line = line};
       if (auto condition = parse_condition(rhs, line, false)) {
         // Reuse if lowering, including short circuiting and ordinary target validation.
         auto result = conditional_statement(std::move(*condition), false, false);

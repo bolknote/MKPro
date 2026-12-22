@@ -36,7 +36,12 @@ inline std::string swap_comparison_sides_op(const std::string& op) {
 }
 
 constexpr int binary_operator_precedence(std::string_view op) {
-  if (is_comparison_operator(op))
+  if (op == "||")
+    return -3;
+  if (op == "&&")
+    return -2;
+  // Prefix ! binds below a comparison and above &&.
+  if (is_comparison_operator(op) || op == "in")
     return 0;
   return op == "*" || op == "/" || op == "%" ? 2 : 1;
 }
@@ -49,7 +54,7 @@ struct OperandPrecedence {
 // Keep grouping when printing expressions for the next compiler pass.
 // Either operand of a comparison can itself be a parenthesized comparison.
 constexpr OperandPrecedence operand_precedence(std::string_view op, std::string_view right_op) {
-  if (is_comparison_operator(op))
+  if (is_comparison_operator(op) || op == "in")
     return {1, 1};
   const int precedence = binary_operator_precedence(op);
   const bool group_right = op == "-" || op == "/" || op == "%" || (op == "*" && right_op == "%");
