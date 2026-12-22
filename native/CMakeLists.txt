@@ -534,6 +534,10 @@ set(MKPRO_NATIVE_TEST_NAMES
   emulator_update_evaluation_order
   compiler_declaration_scopes
   compiler_compact_score_and_ranges
+  emulator_observable_calls
+  emulator_statement_parameters
+  emulator_display_field_order
+  compiler_bounded_values
   parser_random_ranges
   emulator_random_ranges
   emulator_condition_assignments

@@ -297,6 +297,14 @@ void compiler_compact_score_and_ranges() {
   for (int n : {0, 1, 2, 8, 9, 10, 99})
     check_display(test, {{"x", n}}, n >= 1 && n <= 9, "inclusive integer range");
   check_display(range("packed = 1.5", cases), {}, 0, "a fractional selector is not a range member");
+  const auto packed = range("packed", cases);
+  const auto guarded = range("packed", "if x >= 1 && x <= 9 && x % 1 == 0 { halt(1) }\nhalt(0)");
+  require(packed.steps.size() <= guarded.steps.size(), "packed interval must use bounds and frac");
+  for (int n : {-1, 0, 1, 5, 9, 10})
+    check_display(packed, {{"x", n}}, n >= 1 && n <= 9, "packed integer range");
+  const std::string negative = "match x {\n-3..1 => halt(1)\notherwise => halt(0)\n}";
+  check_display(range("packed = -1.5", negative), {}, 0, "exclude negative fractions");
+  check_display(range("packed = -2", negative), {}, 1, "include negative integers");
   const auto multiple = range("counter 0..99", "match x {\n1..9 => halt(5)\n11..22 => halt(6)\n"
                                                "25 => halt(7)\notherwise => halt(8)\n}");
   for (const auto& [n, expected] : std::map<int, int>{{1, 5}, {10, 8}, {22, 6}, {25, 7}})
@@ -305,6 +313,114 @@ void compiler_compact_score_and_ranges() {
       compile_probe("program Once {\nstate { n: packed = 0 }\nfn tick() {\nn++\nreturn n\n}\n"
                     "match tick() {\n2..5 => halt(1)\notherwise => halt(n+10)\n}\n}");
   check_display(call, {}, 11, "evaluate a match selector once");
+}
+
+void emulator_observable_calls() {
+  const auto check = [](const std::string& action, int expected) {
+    const auto program =
+        compile_probe("program Calls {\nstate {\ni: packed = 1\nn: packed = 0\ntmp: packed\n}\n"
+                      "fn bound() {\nn++\nreturn 3\n}\n" +
+                      action + "\n}");
+    check_display(program, {}, expected, action);
+  };
+  check("tmp = bound()\nhalt(n)", 1);
+  check("tmp = bound() + 10\ntmp = 5\nhalt(n)", 1);
+  check("i += bound()\nhalt(10*n+i)", 14);
+  check("i = bound() != 0\nhalt(10*n+i)", 11);
+  check("if bound() { i++ }\nhalt(10*n+i)", 12);
+  check("match bound() {\n1 => i++\notherwise => i--\n}\nhalt(10*n+i)", 10);
+  check("match bound() {\n1 => i++\n2 => i--\notherwise => i = 9\n}\nhalt(10*n+i)", 19);
+  check("if bound() { tmp = 1 }\nelse { tmp = 2 }\nhalt(n)", 1);
+  check("while i <= bound() { i++ }\nhalt(n)", 4);
+  check("while i <= bound() {\ni++\ncontinue\n}\nhalt(n)", 4);
+  check("if i == 0 && bound() { i++ }\nhalt(n)", 0);
+}
+
+void emulator_statement_parameters() {
+  const auto check = [](const std::string& body, int expected) {
+    check_display(compile_probe("program Params {\n" + body + "\n}"), {}, expected, body);
+  };
+  check("fn sum(a,b) { halt(a+b) }\nsum(2,3)", 5);
+  check("fn square(a) { halt(a*a) }\nsquare(3)", 9);
+  check("fn ignore(a) { halt(1) }\nignore(3)", 1);
+  check("state { n: packed = 1 }\nfn later(a) {\nn++\nhalt(n+a)\n}\nlater(7)", 9);
+  for (const auto& [args, expected] : std::map<std::string, int>{{"n, inc() > 0 && n > 0", 11},
+                                                                 {"inc(), inc() > 0 && n > 0", 21},
+                                                                 {"inc(), inc() + inc()", 27}}) {
+    check("state { n: packed = 1 }\nfn inc() {\nn++\nreturn n\n}\n"
+          "fn pair(a,b) { halt(10*a+b) }\npair(" +
+              args + ")",
+          expected);
+  }
+  check("state { n: packed = 0 }\nfn add(a,b) { n += a+b }\nadd(2,3)\nhalt(n)", 5);
+  check("state { n: packed = 0 }\nfn tick() {\nn++\nreturn 3\n}\n"
+        "fn show_n(a) { halt(n) }\nshow_n(tick())",
+        1);
+}
+
+void emulator_display_field_order() {
+  const auto fields = [](const std::string& body) {
+    return compile_probe("program Fields {\nstate {\na: packed = 1\nb: packed = 2\n}\n" + body +
+                         "\n}");
+  };
+  check_display(fields("halt(a,b:02)"), {}, 102, "scale packed prefix");
+  check_display(fields("pause(a:02,b:02)\nhalt(0)"), {}, 102, "scale packed pause");
+  check_display(fields("halt(a:01,a:01)"), {}, 11, "repeat packed field");
+  check_display(fields("halt(a:01,b:02,a:02)"), {}, 10201, "scale all packed fields");
+  check_display(compile_probe("program Changed {\nstate {\na: packed = 0\nb: packed = 2\n}\n"
+                              "a++\nhalt(a,b:02)\n}"),
+                {}, 102, "a zero initializer is not proof of a zero prefix");
+  const auto check = [](const std::string& display, int expected) {
+    const auto program = compile_probe(
+        "program Order {\nstate { a: counter 0..99 = 1 }\nfn inc() {\na++\nreturn a\n}\n"
+        "fn next() { return inc() }\n" +
+        display + "\n}");
+    check_display(program, {}, expected, display);
+  };
+  check("halt(a,inc())", 12);
+  check("pause(a,inc())\nhalt(0)", 12);
+  check("halt(a:02,next():02)", 102);
+  check("halt(inc(),a)", 202);
+  check("halt(inc(),inc())", 23);
+  check("halt(inc(),a,inc())", 2023);
+  check("halt(a,inc() != 0 && a == 2)", 11);
+
+  const auto needs_zero_check = [](const std::string& action) {
+    const auto test = compile_probe(
+        "program Rolls {\nstate {\ndie: counter 1..6 = 1\nscore: counter 0..99 = 0\n"
+        "total: counter 0..999 = 0\nroll: counter 0..99 = 0\n}\n"
+        "fn advance() { roll++ }\n" +
+        action + "\npause(die, \".-\", score:02, \"-\", total:03, \"-\", roll:02)\nhalt(0)\n}");
+    require(test.listing.find("display template exponent loop") != std::string::npos,
+            "expected a dynamic exponent");
+    return test.listing.find("display template zero exponent") != std::string::npos;
+  };
+  require(!needs_zero_check("advance()"), "a guaranteed increment excludes zero");
+  require(needs_zero_check("if die > 1 { advance() }"), "a skipped increment permits zero");
+  require(needs_zero_check("advance()\nroll = 0"), "a reset after the increment permits zero");
+}
+
+void compiler_bounded_values() {
+  for (const std::string body :
+       {"state { x: counter 0..9 = 1.5 }", "state { x: counter 0..4 = 9 }",
+        "state { x: counter -2..2 = -3 }", "state { x: flag = 2 }",
+        "const BAD = 5\nstate { x: counter 0..4 = BAD }", "state { x: counter 0..9 }\nx = 3/2",
+        "state { x: flag }\nif 1 { x = -1 }", "state { x: flag[0..1] = [1,2] }",
+        "state { x: flag[0..1] }\nx[1] = 2",
+        "state { g: group(1..2) { x: counter 0..4 } }\ng[1].x = 5"}) {
+    try {
+      (void)parse_program("program Bad {\n" + body + "\nhalt(0)\n}");
+    } catch (const ParseError& e) {
+      const std::string message = e.what();
+      require(e.line() >= 2 && message.find("integer in") != std::string::npos &&
+                  message.find("x") != std::string::npos,
+              "bounded value diagnostic for " + body + " got " + message);
+      continue;
+    }
+    throw std::runtime_error("invalid constant accepted in " + body);
+  }
+  (void)parse_program("program Bounds {\nstate {\nx: counter -2..2 = -2\nok: flag = 1\n"
+                      "y: counter 0..9 = stack.X\n}\nx = 2\nok = x == y\nx++\nhalt(x)\n}");
 }
 
 } // namespace mkpro::tests

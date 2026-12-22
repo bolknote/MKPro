@@ -3,6 +3,7 @@
 #include "mkpro/core/emit/lowering_helpers.hpp"
 #include "mkpro/core/machine_profile.hpp"
 #include "mkpro/core/parser.hpp"
+#include "mkpro/core/rule_cfg.hpp"
 #include "mkpro/core/state_banks.hpp"
 #include "mkpro/core/v2_const.hpp"
 
@@ -294,10 +295,49 @@ plan_mantissa_exponent_template(const LoweringContext& context,
   };
 }
 
+// A counter may start at zero and reset to zero between turns, yet always
+// be positive when displayed. Follow every path from entry and each reset
+// up to the first increment. An intervening read needs the zero check.
+bool counter_incremented_before_read(const V2Program& program, const std::string& name) {
+  auto copy = program;
+  const auto cfg = build_rule_cfg(copy);
+  std::vector<int> pending{cfg.entry_node};
+  std::vector<bool> seen(cfg.nodes.size());
+  bool has_read = false;
+  for (const auto& node : cfg.nodes) {
+    if (std::find(node.defs.begin(), node.defs.end(), name) != node.defs.end()) {
+      const auto* s = node.assign;
+      if (s && s->kind == "v2_update" && s->op == "+=" && s->expr == "1")
+        seen[static_cast<std::size_t>(node.id)] = true;
+      else if (s && s->kind == "v2_assign" && s->expr == "0")
+        pending.push_back(node.id);
+      else
+        return false;
+    } else if (std::find(node.uses.begin(), node.uses.end(), name) != node.uses.end()) {
+      has_read = true;
+    }
+  }
+  while (!pending.empty()) {
+    const auto id = static_cast<std::size_t>(pending.back());
+    pending.pop_back();
+    if (seen[id])
+      continue;
+    seen[id] = true;
+    const auto& node = cfg.nodes[id];
+    if (std::find(node.uses.begin(), node.uses.end(), name) != node.uses.end())
+      return false;
+    pending.insert(pending.end(), node.succ.begin(), node.succ.end());
+  }
+  return has_read;
+}
+
 bool display_source_can_be_zero(const LoweringContext& context, const DisplayItem& item) {
   const std::optional<std::pair<int, int>> bounds =
       decimal_display_field_bounds(context, item.name);
-  return !bounds.has_value() || bounds->first <= 0;
+  if (!bounds || bounds->first < 0)
+    return true;
+  return bounds->first == 0 &&
+         (!context.program || !counter_incremented_before_read(*context.program, item.name));
 }
 
 bool append_literal_display_mask_cells(std::vector<int>& mask_cells,

@@ -16,7 +16,7 @@ program Game100Pig {
     player_total: counter 0..100 = 0
     calculator_total: counter 0..100 = 0
     turn_score: counter 0..99 = 0
-    roll_count: counter 1..99 = 0
+    roll_count: counter 0..99 = 0
     preview_total: counter 0..100 = 0
   }
 
