@@ -241,6 +241,30 @@ private:
   }
 
   Fragment build_statement(V2Statement& statement) {
+    if (statement.is_loop_transfer()) {
+      const auto& targets = loop_targets_.back();
+      const int dest = statement.kind == "v2_break" ? targets.exit : targets.next;
+      return Fragment{.entry = add(RuleCfgNode{.succ = {dest}})};
+    }
+    if (statement.kind == "v2_control_loop") {
+      const int header = add(RuleCfgNode{});
+      const int exit = add(RuleCfgNode{});
+      int next = header;
+      if (!statement.else_body.empty()) {
+        const auto step = build_sequence(statement.else_body);
+        link(step.exits, header);
+        next = step.entry;
+      }
+      loop_targets_.push_back({exit, next});
+      const auto actions = build_sequence(statement.then_body);
+      loop_targets_.pop_back();
+      const int test = statement.body.empty()
+                           ? actions.entry
+                           : build_condition(statement.body.front(), actions.entry, exit);
+      link({header}, test);
+      link(actions.exits, next);
+      return Fragment{.entry = header, .exits = {exit}};
+    }
     if (statement.kind == "v2_assign")
       return build_assign(statement);
     if (statement.kind == "v2_update")
@@ -542,6 +566,11 @@ private:
   }
 
   V2Program& program_;
+  struct LoopTargets {
+    int exit;
+    int next;
+  };
+  std::vector<LoopTargets> loop_targets_;
   std::vector<RuleCfgNode> nodes_;
   std::map<std::string, int> routine_entry_;
   std::map<std::string, int> routine_exit_;

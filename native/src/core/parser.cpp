@@ -1,4 +1,5 @@
 #include "mkpro/core/parser.hpp"
+#include "mkpro/core/rule_cfg.hpp"
 
 #include <algorithm>
 #include <charconv>
@@ -20,8 +21,9 @@ struct SourceLine {
 };
 
 const std::unordered_set<std::string> kReservedRuleNames = {
-    "else", "fn",    "halt",   "if",     "loop", "match", "otherwise",
-    "program", "read", "expected_mode", "expected_mode_only", "return", "show", "state",
+    "break",  "continue", "else",      "fn",      "for",  "halt",          "if",
+    "loop",   "match",    "otherwise", "program", "read", "expected_mode", "expected_mode_only",
+    "return", "show",     "state",
 };
 
 std::string trim(std::string value) {
@@ -1506,13 +1508,13 @@ private:
         continue;
       }
       const bool known_statement_block =
-          std::regex_search(line.text, std::regex(R"(^(match|if|unless|while|loop)\b)")) ||
+          std::regex_search(line.text, std::regex(R"(^(match|if|unless|while|loop|for)\b)")) ||
           line.text == "raw {";
       if (starts_with(line.text, "input ") ||
           (ends_with(line.text, "{") && !known_statement_block)) {
         throw ParseError("Unexpected program line '" + line.text + "'", line.line);
       }
-      program.body.push_back(parse_statement());
+      append_statement(program.body);
     }
 
     throw ParseError("Unclosed program block", header.line);
@@ -1936,9 +1938,83 @@ private:
         ++index_;
         return statements;
       }
-      statements.push_back(parse_statement());
+      append_statement(statements);
     }
     throw ParseError("Unclosed statement block", lines_.empty() ? 1 : lines_.back().line);
+  }
+
+  // Use the ordinary counted-while representation whenever possible, so a
+  // range loop has the same optimization opportunities as its expanded form.
+  void append_statement(std::vector<V2Statement>& statements) {
+    if (!starts_with(peek().text, "for ") && !starts_with(peek().text, "for\t")) {
+      statements.push_back(parse_statement());
+      return;
+    }
+    const SourceLine header = next();
+    static const std::regex range(
+        R"(^for\s+([A-Za-z_][A-Za-z0-9_]*)\s+in\s+(.+?)\s*\.\.\s*(.+?)(?:\s+step\s+([+-]?\d+))?\s*\{$)");
+    std::smatch match;
+    if (!std::regex_match(header.text, match, range))
+      throw ParseError("Expected 'for name in first..last [step integer] {'", header.line);
+    const std::string name = match[1].str();
+    const std::string first = trim(match[2].str());
+    const std::string last = trim(match[3].str());
+    (void)parse_expression(first, header.line);
+    const auto bound = parse_expression(last, header.line);
+    std::string step = match[4].matched ? match[4].str() : "1";
+    const bool descending = step.front() == '-';
+    const auto start = step.find_first_not_of("+-0");
+    if (start == std::string::npos)
+      throw ParseError("The step of a for loop cannot be zero", header.line);
+    step.erase(0, start);
+    statements.push_back(
+        V2Statement{.kind = "v2_assign", .target = name, .expr = first, .line = header.line});
+    V2Statement loop{
+        .kind = "v2_while",
+        .predicate =
+            V2Predicate{
+                .kind = "v2_compare", .left = name, .op = descending ? ">=" : "<=", .right = last},
+        .line = header.line};
+    V2Statement update{.kind = "v2_update",
+                       .target = name,
+                       .expr = step,
+                       .op = descending ? "-=" : "+=",
+                       .line = header.line};
+    // Keep a call in the test itself. It must run once on entry and once
+    // after each step, and its effects must be visible to the call graph.
+    if (!core::expression_is_call_free(bound))
+      move_loop_predicate_to_condition(loop);
+    statements.push_back(parse_loop_body(std::move(loop), std::move(update)));
+  }
+
+  static void move_loop_predicate_to_condition(V2Statement& loop) {
+    loop.kind = "v2_logical_while";
+    loop.body.push_back(V2Statement{
+        .kind = "v2_condition", .predicate = std::move(loop.predicate), .line = loop.line});
+    loop.predicate.reset();
+  }
+
+  V2Statement parse_loop_body(V2Statement loop, std::optional<V2Statement> step = std::nullopt) {
+    loop_transfers_.push_back(false);
+    auto actions = parse_statement_block();
+    const bool transfers = loop_transfers_.back();
+    loop_transfers_.pop_back();
+    if (!transfers) {
+      if (step)
+        actions.push_back(std::move(*step));
+      (loop.has_logical_condition() ? loop.then_body : loop.body) = std::move(actions);
+      return loop;
+    }
+
+    // Keep the iteration step separate. A continue jumps to it and a break
+    // bypasses it. A plain loop has no condition and can exit via break.
+    if (loop.predicate)
+      move_loop_predicate_to_condition(loop);
+    loop.kind = "v2_control_loop";
+    loop.then_body = std::move(actions);
+    if (step)
+      loop.else_body.push_back(std::move(*step));
+    return loop;
   }
 
   V2Statement parse_statement() {
@@ -1966,17 +2042,11 @@ private:
       auto statement =
           conditional_statement(line.text.substr(prefix_size, line.text.size() - prefix_size - 1),
                                 line.line, true, false);
-      auto& body = statement.has_logical_condition() ? statement.then_body : statement.body;
-      body = parse_statement_block();
-      return statement;
+      return parse_loop_body(std::move(statement));
     }
     if (line.text == "loop {") {
       ++index_;
-      V2Statement statement;
-      statement.kind = "v2_loop";
-      statement.body = parse_statement_block();
-      statement.line = line.line;
-      return statement;
+      return parse_loop_body(V2Statement{.kind = "v2_loop", .line = line.line});
     }
     if (line.text == "raw {") {
       ++index_;
@@ -2152,6 +2222,12 @@ private:
   }
 
   V2Statement parse_inline_statement(const std::string& text, int line) {
+    if (text == "break" || text == "continue") {
+      if (loop_transfers_.empty())
+        throw ParseError("'" + text + "' is only allowed inside a loop", line);
+      loop_transfers_.back() = true;
+      return V2Statement{.kind = "v2_" + text, .line = line};
+    }
     if (auto show = parse_named_call(text, "show"); show.has_value())
       return parse_show(show->second, line);
     if (auto preview = parse_named_call(text, "preview"); preview.has_value()) {
@@ -2218,6 +2294,8 @@ private:
       };
     }
     if (auto call = parse_call(text); call.has_value()) {
+      if (call->first == "break" || call->first == "continue")
+        throw ParseError("Write '" + call->first + "' without parentheses", line);
       return V2Statement{
           .kind = "v2_invoke",
           .name = call->first,
@@ -2383,6 +2461,7 @@ private:
   }
 
   std::vector<SourceLine> lines_;
+  std::vector<bool> loop_transfers_;
   ParseOptions options_;
   std::size_t index_ = 0;
 };

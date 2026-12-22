@@ -171,6 +171,10 @@ void parser_matches_initial_v2_source_contract();
 void parser_logical_conditions();
 void logical_condition_call_domains();
 void emulator_logical_conditions();
+void parser_loop_control();
+void emulator_for_ranges();
+void emulator_loop_transfers();
+void loop_transfer_call_domains();
 void phase_selector_materializer_requires_proved_raw_phase_and_factor();
 void indirect_selector_seed_reuse_preserves_observations();
 void exact_decimal_remainder_correction_preserves_observations();
@@ -465,6 +469,10 @@ int main(int argc, char** argv) {
       MKPRO_TEST(parser_logical_conditions),
       MKPRO_TEST(logical_condition_call_domains),
       MKPRO_TEST(emulator_logical_conditions),
+      MKPRO_TEST(parser_loop_control),
+      MKPRO_TEST(emulator_for_ranges),
+      MKPRO_TEST(emulator_loop_transfers),
+      MKPRO_TEST(loop_transfer_call_domains),
       MKPRO_TEST(phase_selector_materializer_requires_proved_raw_phase_and_factor),
       MKPRO_TEST(indirect_selector_seed_reuse_preserves_observations),
       MKPRO_TEST(exact_decimal_remainder_correction_preserves_observations),

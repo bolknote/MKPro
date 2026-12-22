@@ -15,6 +15,18 @@ they do not occupy memory at the same time.
 - The [submarine example](pending-optimizer/podvodnaya-lodka-lazarev.mkpro)
   groups the detection checks with parentheses.
 
+## Loops
+
+- [E to 94 digits](e-94-digits.mkpro) counts down with `for n in 65..1 step -1`.
+- [Guess the digit](zagaday-tsifru.mkpro) uses `for` to walk the weights in
+  reverse order.
+- [Lunar Lander](lunar.mkpro) uses `break` to leave the flight loop before
+  checking the landing speed.
+- [Clock](clock.mkpro) uses `continue` to skip the hour update until the
+  minute counter reaches 60.
+- [Sea Battle](sea-battle.mkpro) uses `continue` to start the next turn
+  after a hit by the calculator.
+
 ## 4x4 tic-tac-toe
 
 From the repository root:
@@ -60,7 +72,7 @@ compiled size minus reference size. A dash means no measured reference.
 | [human.mkpro](human.mkpro) | 27 | - | - |
 | [jack-pot.mkpro](jack-pot.mkpro) | 94 | - | - |
 | [labyrinth777.mkpro](labyrinth777.mkpro) | 105 | 105 | 0 |
-| [lunar.mkpro](lunar.mkpro) | 44 | - | - |
+| [lunar.mkpro](lunar.mkpro) | 43 | - | - |
 | [minesweeper-9x7.mkpro](minesweeper-9x7.mkpro) | 76 | - | - |
 | [minesweeper-9x9.mkpro](minesweeper-9x9.mkpro) | 76 | 97 | -21 |
 | [raja-yoga.mkpro](raja-yoga.mkpro) | 85 | 98 | -13 |

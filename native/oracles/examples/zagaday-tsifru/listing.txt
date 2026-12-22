@@ -85,11 +85,11 @@
    31 |  44  | X→П 4                   | packed BCD Horner accumulator
    32 |  5D  | F L0                    | packed BCD Horner loop
    33 |  05  | 05                      | packed BCD Horner loop
-   34 |  66  | П→X 6                   | display __inline_show_64_0 source
-   35 |  50  | С/П                     | show __inline_show_64_0
+   34 |  66  | П→X 6                   | display __inline_show_59_0 source
+   35 |  50  | С/П                     | show __inline_show_59_0
    36 |  49  | X→П 9                   | set player
-   37 |  64  | П→X 4                   | display __inline_show_66_1 source
-   38 |  50  | С/П                     | show __inline_show_66_1
+   37 |  64  | П→X 4                   | display __inline_show_61_1 source
+   38 |  50  | С/П                     | show __inline_show_61_1
    39 |  66  | П→X 6                   | recall score
    40 |  08  | 8                       |
    41 |  69  | П→X 9                   | recall player

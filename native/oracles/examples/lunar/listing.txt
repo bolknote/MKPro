@@ -72,7 +72,7 @@
    30 |  63  | П→X 3                   | recall height
    31 |  02  | 2                       |
    32 |  11  | −                       | condition compare
-   33 |  C7  | К x<0 7                 | false branch for <; preloaded R7=B2 indirect-target=0 indirect flow
+   33 |  C7  | К x<0 7                 | direct tail branch for >=; preloaded R7=B2 indirect-target=0 indirect flow
    34 |  05  | 5                       |
    35 |  64  | П→X 4                   | recall speed
    36 |  31  | К |x|                   | abs()
@@ -82,4 +82,3 @@
    40 |  50  | С/П                     | halt
    41 |  6C  | П→X c                   | preload const 666
    42 |  50  | С/П                     | halt
-   43 |  87  | К БП 7                  | loop back; preloaded R7=B2 indirect-target=0 indirect flow

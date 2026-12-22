@@ -191,6 +191,7 @@ add_executable(mkpro_tests
   tests/compiler_display_test.cpp
   tests/compiler_test.cpp
   tests/logical_conditions_test.cpp
+  tests/loop_control_test.cpp
   tests/counted_loop_unroll_test.cpp
   tests/example_sizes_test.cpp
   tests/constant_folding_test.cpp
@@ -517,6 +518,10 @@ set(MKPRO_NATIVE_TEST_NAMES
   parser_logical_conditions
   logical_condition_call_domains
   emulator_logical_conditions
+  parser_loop_control
+  emulator_for_ranges
+  emulator_loop_transfers
+  loop_transfer_call_domains
   phase_selector_materializer_requires_proved_raw_phase_and_factor
   indirect_selector_seed_reuse_preserves_observations
   exact_decimal_remainder_correction_preserves_observations

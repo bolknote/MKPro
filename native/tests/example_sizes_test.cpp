@@ -1,5 +1,6 @@
 #include "example_input_contract.hpp"
 #include "mkpro/compiler.hpp"
+#include "mkpro/core/opcodes.hpp"
 
 #include "test_support.hpp"
 #include "example_selection.hpp"
@@ -232,7 +233,7 @@ void example_sizes_match_typescript_baselines() {
       {"human", 27},
       {"jack-pot", 94},
       {"labyrinth777", 105},
-      {"lunar", 44},
+      {"lunar", 43},
       {"minesweeper-9x7", 76},
       {"minesweeper-9x9", 76},
       {"raja-yoga", 85},
@@ -506,21 +507,16 @@ void example_sizes_match_typescript_baselines() {
           break;
         }
       }
-      const std::array<std::string, 5> expected_ui_comments{
-          "display __inline_show_64_0 source", "show __inline_show_64_0", "set player",
-          "display __inline_show_66_1 source", "show __inline_show_66_1"};
-      bool expected_ui_sequence = false;
-      for (std::size_t start = 0; start + expected_ui_comments.size() <= result.steps.size();
-           ++start) {
-        if (std::equal(expected_ui_comments.begin(), expected_ui_comments.end(),
-                       result.steps.begin() + static_cast<std::ptrdiff_t>(start),
-                       [](const std::string& comment, const ResolvedStep& step) {
-                         return step.comment == comment;
-                       })) {
-          expected_ui_sequence = true;
-          break;
-        }
-      }
+      // Check the score/input/prediction sequence independently of source line numbers.
+      const std::array<int, 5> expected_ui{
+          0x60 + register_index(result.registers.at("score")), 0x50,
+          0x40 + register_index(result.registers.at("player")),
+          0x60 + register_index(result.registers.at("prediction")), 0x50};
+      const bool expected_ui_sequence =
+          std::search(result.steps.begin(), result.steps.end(), expected_ui.begin(),
+                      expected_ui.end(), [](const ResolvedStep& step, int opcode) {
+                        return step.opcode == opcode;
+                      }) != result.steps.end();
       require(resumable_stops == 2 && prompt_anchors == 1 && single_step_anchors == 0 &&
                   continuous_resume_anchors == 1 && expected_ui_sequence &&
                   result.interaction_protocols.size() == 1U &&

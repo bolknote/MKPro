@@ -317,6 +317,11 @@ private:
   std::map<std::string, std::map<const V2Statement*, SiteFact>> facts_;
   std::map<std::string, std::map<const V2Statement*, std::vector<SiteFact>>> expression_facts_;
   bool sound_ = true;
+  struct LoopTransfers {
+    AbstractState exits;
+    AbstractState continues;
+  };
+  std::vector<LoopTransfers> loop_transfers_;
 
   bool expression_invokes_rule(const Expression& expression) const {
     if (expression.kind == "call" && rules_.contains(expression.callee))
@@ -777,17 +782,27 @@ private:
     AbstractState header = input;
     AbstractState returned;
     AbstractState exit;
+    const bool controlled = statement.kind == "v2_control_loop";
     const auto& body_statements =
-        statement.has_logical_condition() ? statement.then_body : statement.body;
+        controlled || statement.has_logical_condition() ? statement.then_body : statement.body;
     bool converged = false;
     for (int iteration = 0; iteration < kMaximumLoopIterations; ++iteration) {
       AbstractState body_input = header;
-      if (statement.kind != "v2_loop") {
-        auto states = analyze_condition(statement, header);
+      if (controlled ? !statement.body.empty() : statement.kind != "v2_loop") {
+        auto states = analyze_condition(controlled ? statement.body.front() : statement, header);
         body_input = std::move(states.when_true);
         exit = std::move(states.when_false);
       }
-      const FlowResult body = analyze_block(body_statements, body_input, call_stack);
+      if (controlled)
+        loop_transfers_.emplace_back();
+      FlowResult body = analyze_block(body_statements, body_input, call_stack);
+      if (controlled) {
+        const auto transfers = std::move(loop_transfers_.back());
+        loop_transfers_.pop_back();
+        exit = join(exit, transfers.exits);
+        const auto next = join(body.fallthrough, transfers.continues);
+        body.fallthrough = analyze_block(statement.else_body, next, call_stack).fallthrough;
+      }
       returned = join(returned, body.returned);
       const AbstractState next = join(input, body.fallthrough);
       if (same_state(header, next)) {
@@ -877,8 +892,14 @@ private:
       return FlowResult{.fallthrough = join(then_result.fallthrough, else_result.fallthrough),
                         .returned = join(then_result.returned, else_result.returned)};
     }
+    if (statement.is_loop_transfer()) {
+      auto& targets = loop_transfers_.back();
+      auto& dest = statement.kind == "v2_break" ? targets.exits : targets.continues;
+      dest = join(dest, input);
+      return {};
+    }
     if (statement.kind == "v2_while" || statement.kind == "v2_logical_while" ||
-        statement.kind == "v2_loop")
+        statement.kind == "v2_loop" || statement.kind == "v2_control_loop")
       return analyze_loop(statement, input, call_stack);
     observe_expression_calls(statement, input);
     if (statement.kind == "v2_assign" || statement.kind == "v2_update" ||

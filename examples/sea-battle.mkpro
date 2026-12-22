@@ -38,10 +38,9 @@ program SeaBattle {
 
     if response < 0 {
       calculator_hit()
+      continue
     }
-    else {
-      player_fire()
-    }
+    player_fire()
   }
 
   fn calculator_turn() {

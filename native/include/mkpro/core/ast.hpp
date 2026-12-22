@@ -152,6 +152,9 @@ struct V2Statement {
   // Logical if/while keep a single condition tree in body and their actions
   // in then_body/else_body. A v2_condition has either an op and ordered child
   // conditions, or a scalar predicate and its local call prelude in body.
+  // v2_control_loop uses the same condition layout (empty for loop), with
+  // actions in then_body and the optional for step in else_body. The step
+  // is reached on normal fallthrough and continue, never on break.
   // This keeps all operands visible to the normal statement visitors.
   std::vector<V2Statement> body;
   std::vector<V2Statement> then_body;
@@ -174,6 +177,10 @@ struct V2Statement {
 
   bool is_if() const {
     return kind == "v2_if" || kind == "v2_logical_if";
+  }
+
+  bool is_loop_transfer() const {
+    return kind == "v2_break" || kind == "v2_continue";
   }
 };
 

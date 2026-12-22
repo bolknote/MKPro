@@ -32,16 +32,13 @@ program ZagadayTsifru {
   fn hamming_distance(weight) {
     weight = frac(bit_and(bit_xor(history, weight), FULL_BITS))
     ones = 0
-    remaining = 7
 
-    while remaining >= 1 {
+    for remaining in 7..1 step -1 {
       weight *= 10
       digit = int(weight)
       half = int(digit / 2)
       ones += digit - half - int(half / 2)
       weight = frac(weight)
-
-      remaining--
     }
 
     // For integer ones in 0..21 this is exactly the published
@@ -52,10 +49,8 @@ program ZagadayTsifru {
 
   loop {
     prediction = 0
-    neuron_index = 3
-    while neuron_index >= 1 {
+    for neuron_index in 3..1 step -1 {
       prediction = prediction * 2 + hamming_distance(weights[neuron_index])
-      neuron_index--
     }
 
     // The semantic source uses two ordinary resumable screens. The handwritten
@@ -71,8 +66,7 @@ program ZagadayTsifru {
     // its mismatch mask zero. The final revision replaces К СЧ with a
     // deterministic BCD mask obtained from sin(correction).
     ones = 4
-    neuron_index = 3
-    while neuron_index >= 1 {
+    for neuron_index in 3..1 step -1 {
       correction = bit_and(
         bit_xor(
           bit_xor(history, weights[neuron_index]),
@@ -85,7 +79,6 @@ program ZagadayTsifru {
         weights[neuron_index]
       )
       ones /= 2
-      neuron_index--
     }
 
     // Adding 2 to the anchored 8.NNNNNNN value normalizes it to 10.NNNNNNN,

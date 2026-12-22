@@ -21,12 +21,14 @@ program MonatkodenisClock {
     wait_tick()
 
     minute++
-    if minute >= 60 {
-      minute = 0
-      hour++
-      if hour >= 24 {
-        hour = 0
-      }
+    if minute < 60 {
+      continue
+    }
+
+    minute = 0
+    hour++
+    if hour >= 24 {
+      hour = 0
     }
   }
 

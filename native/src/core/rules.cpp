@@ -303,7 +303,8 @@ bool statements_terminate_statically(const V2Program& program,
 
 bool statement_terminates_statically(const V2Program& program, const V2Statement& statement,
                                      std::set<std::string>& seen_rules) {
-  if (statement.kind == "v2_stop" || statement.kind == "v2_loop" || statement.kind == "v2_return") {
+  if (statement.kind == "v2_stop" || statement.kind == "v2_loop" || statement.kind == "v2_return" ||
+      statement.is_loop_transfer()) {
     return true;
   }
   if (statement.kind == "v2_block")
