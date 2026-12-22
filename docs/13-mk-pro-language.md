@@ -148,6 +148,12 @@ counter range gives the natural visible width (`0..99` is two digits,
 numeric output, packed display bytes, sign-digit forms, `К ИНВ`, or another
 proved MK-61 lowering.
 
+`pause` and `halt` evaluate fields from left to right. With `a = 1` and
+`b = 2`, `halt(a, b:02)` displays `102` even when both fields are
+`packed`. If `inc()` increments `a` and returns the new value,
+`halt(a, inc())` displays `12`. The first field retains the value of
+`a` from before the call.
+
 Text fragments in `pause(...)` use the MK-61 display alphabet: digits, spaces,
 `-`, `L`, `С`, `Г`, and `Е` (Latin `C`, `D`/`G`, `E`, `O`, and Cyrillic
 lookalikes are normalized where they map to calculator cells). Strings are
@@ -283,13 +289,22 @@ state {
 }
 ```
 
-Use `counter` for bounded numeric values, including consumables, scores, fuel,
+Use `counter` for bounded integers, including consumables, scores, fuel,
 and remaining-piece counts. Use `coord(domain)` for a cell coordinate,
 `cells(domain)` for generated map, mine, wall, or encounter masks, and
 `coord_list(domain, count)` for a fixed-size list of coordinates on a board.
 The complete canonical state set is `flag`, `counter`, `coord(domain)`,
 `cells(domain)`, `coord_list(domain, count)`, and `packed`. Register placement,
 address storage, and compact packing are compiler decisions.
+
+Both `counter` bounds are inclusive. A `flag` holds either `0` or `1`.
+The compiler checks constant initializers and direct `=` assignments,
+including array elements and group fields. For example, with
+`lives: counter 0..3`, both `lives = 4` and `lives = 3 / 2` are errors.
+Your program is responsible for values from `read()`, the stack, and
+runtime arithmetic. The compiler emits no extra checks for them. If a
+counter resets to zero, include zero in its range as in
+[Game 100 Pig](../examples/game-100-pig.mkpro).
 
 Use `packed` for ordinary numeric storage that is not a bounded counter: reserves,
 random seeds, scratch fields, terminal video values, and other calculator-shaped
@@ -608,6 +623,11 @@ its caller.
 
 ## Terminal Functions
 
+A function without `return` can accept several arguments. For example,
+given `fn finish(a, b) { halt(a + b) }`, calling `finish(2, 3)` displays
+`5`. Arguments are evaluated once each, from left to right. A function
+can use a parameter several times, as in `fn square(a) { halt(a * a) }`.
+
 Terminal outcomes are ordinary functions. Put the final display/halt sequence in
 a named function and call that function like any other action:
 
@@ -712,6 +732,12 @@ with `n = 0`, the first call to `tick()` returns `1` and the second returns
 `2`. This program displays `12`. Replacing the last statement with
 `halt(10 * n + tick())` gives `1` because the compiler saves the value
 read from `n` before the call.
+
+A call still changes state when its result goes unused. For example,
+`tmp = tick()` increments the counter even if the next statement
+overwrites `tmp`. In `while i <= bound() { i++ }`, starting at `i = 1`
+with `bound()` returning `3`, the function runs four times. The final
+test at `i = 4` ends the loop. In `match bound() { … }` it runs once.
 
 ```mkpro
 program Calls {
@@ -969,9 +995,15 @@ does not affect the range form `random(a..b)`.
 
 The compiler calculates the width at compile time. `random(0..9)` emits the
 same code as `int(random(10))`. For `random(-2..2)` it evaluates
-`int(random(5)) - 2`. Both the main program and the installer truncate the
-scaled draw with `x - frac(x)`. An MK-61 hardware bug can trap the generator
-in a short cycle if `К [x]` truncates a `К СЧ` draw.
+`int(random(5)) - 2`. Ordinary `int(x)` takes one `К [x]` instruction.
+When the argument of `int` contains a random draw, both the main program
+and the installer truncate it with `x - frac(x)`. An MK-61 hardware bug
+can trap the generator in a short cycle if `К [x]` truncates a `К СЧ` draw.
+
+Even after `halt`, restarting with `В/О С/П` carries over the generator
+state. In the [emulator test](../native/tests/emulator_rom_test.cpp),
+six runs of `halt(random(1..9))` with `К [x]` all yield 4. With the
+workaround they yield `4, 6, 9, 1, 8, 9`.
 
 `random()` runs the MK-61 pseudorandom command `К СЧ` and yields a fraction
 in `[0, 1)`. It never produces 1. Zero is possible in rare cases involving
@@ -1327,8 +1359,9 @@ match key {
 ```
 
   A `match` range lists integers. For `key: counter 0..99`, two bounds checks
-  suffice for `1..9`. A `packed` value of `1.5` skips this case. The program
-  evaluates the selector expression once.
+  suffice for `1..9`. For a `packed` field the compiler also checks
+  `key % 1 == 0`, so `1.5` skips the case without testing all nine values.
+  The program evaluates the selector expression once.
 
   Blocks stay in the enclosing function's scope, so `return` inside a block
   case returns from the surrounding `fn`. Single-action cases and helper

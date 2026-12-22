@@ -265,10 +265,8 @@ private:
       link(actions.exits, next);
       return Fragment{.entry = header, .exits = {exit}};
     }
-    if (statement.kind == "v2_assign")
+    if (statement.kind == "v2_assign" || statement.kind == "v2_update")
       return build_assign(statement);
-    if (statement.kind == "v2_update")
-      return build_update(statement);
     if (statement.kind == "v2_read" && statement.target.has_value()) {
       const int node = add(RuleCfgNode{.defs = {*statement.target}});
       return Fragment{.entry = node, .exits = {node}};
@@ -281,8 +279,10 @@ private:
     if (statement.kind == "v2_invoke")
       return build_invoke(statement);
     if (statement.kind == "v2_raw") {
-      const int node = add(RuleCfgNode{.barrier = true});
-      return Fragment{.entry = node, .exits = {node}};
+      auto defs = statement.clobbers;
+      for (const auto& output : statement.outputs)
+        defs.push_back(output.target);
+      return add_plain(RuleCfgNode{.defs = std::move(defs), .barrier = true});
     }
     if (statement.has_logical_condition()) {
       Fragment yes = build_sequence(statement.then_body);
@@ -324,55 +324,30 @@ private:
       const int node = add(RuleCfgNode{.barrier = true});
       return Fragment{.entry = node, .exits = {node}};
     }
-    if (target->kind == "identifier") {
-      return build_expression_call_fragment(*expr,
-                                            RuleCfgNode{.defs = {target->name},
-                                                        .uses = expression_uses(program_, *expr),
-                             .assign = &statement});
-    }
-    if (target->kind == "indexed") {
-      std::set<std::string> uses;
-      add_all(uses, expression_uses(program_, *expr));
-      if (target->index != nullptr)
-        collect_expression_vars(*target->index, uses);
-      const int node = add(RuleCfgNode{
-          .defs = indexed_state_storage_names(program_, *target),
-          .uses = sorted_vector(uses),
-      });
-      return Fragment{.entry = node, .exits = {node}};
-    }
-    const int node = add(RuleCfgNode{.barrier = true});
-    return Fragment{.entry = node, .exits = {node}};
-  }
-
-  Fragment build_update(V2Statement& statement) {
-    if (!statement.target.has_value() || !statement.expr.has_value()) {
-      const int node = add(RuleCfgNode{.barrier = true});
-      return Fragment{.entry = node, .exits = {node}};
-    }
-    const std::optional<Expression> target =
-        parse_expression_safe(*statement.target, statement.line);
     std::set<std::string> uses;
-    add_all(uses, expression_text_uses(program_, *statement.expr, statement.line));
+    add_all(uses, expression_uses(program_, *expr));
     std::vector<std::string> defs;
-    if (target.has_value() && target->kind == "identifier") {
+    if (target->kind == "identifier") {
       defs = {target->name};
-      uses.insert(target->name);
-    } else if (target.has_value() && target->kind == "indexed") {
+    } else if (target->kind == "indexed") {
       defs = indexed_state_storage_names(program_, *target);
-      uses.insert(defs.begin(), defs.end());
       if (target->index != nullptr)
         collect_expression_vars(*target->index, uses);
     } else {
       const int node = add(RuleCfgNode{.barrier = true});
       return Fragment{.entry = node, .exits = {node}};
     }
-    const int node = add(RuleCfgNode{
-        .defs = defs,
-        .uses = sorted_vector(uses),
-        .assign = target.has_value() && target->kind == "identifier" ? &statement : nullptr,
-    });
-    return Fragment{.entry = node, .exits = {node}};
+    if (statement.kind == "v2_update")
+      uses.insert(defs.begin(), defs.end());
+    auto write = build_expression_call_fragment(
+        *expr, RuleCfgNode{
+                   .defs = defs,
+                   .uses = sorted_vector(uses),
+                   .assign = target->kind == "identifier" ? &statement : nullptr,
+               });
+    if (target->index)
+      write.entry = prepend_calls(*target->index, write.entry);
+    return write;
   }
 
   Fragment build_expression_call_statement(V2Statement& statement, RuleCfgNode final_node) {
@@ -443,28 +418,21 @@ private:
       }
 
       std::set<std::string> uses;
-      bool has_call_arg = false;
+      std::vector<Expression> arguments;
       for (const std::string& arg : statement.args) {
-        const std::optional<Expression> expression = parse_expression_safe(arg, statement.line);
+        auto expression = parse_expression_safe(arg, statement.line);
         if (!expression.has_value()) {
           const int node = add(RuleCfgNode{.barrier = true});
           return Fragment{.entry = node, .exits = {node}};
         }
         add_all(uses, expression_uses(program_, *expression));
-        if (!expression_call_names(*expression).empty())
-          has_call_arg = true;
-      }
-      if (has_call_arg) {
-        const int barrier = add(RuleCfgNode{.barrier = true});
-        entry = barrier;
-        exits = {barrier};
+        arguments.push_back(std::move(*expression));
       }
       const int args_node =
           add(RuleCfgNode{.defs = rule->params, .uses = sorted_vector(uses)});
-      if (!entry.has_value())
-        entry = args_node;
-      else
-        link(exits, args_node);
+      entry = args_node;
+      for (auto it = arguments.rbegin(); it != arguments.rend(); ++it)
+        entry = prepend_calls(*it, *entry);
       exits = {args_node};
     }
     const int node = add(RuleCfgNode{.succ = {callee_entry->second}});
@@ -473,6 +441,25 @@ private:
     else
       link(exits, node);
     return Fragment{.entry = *entry, .exits = {callee_exit->second}};
+  }
+
+  int prepend_calls(const Expression& expression, int next) {
+    if (expression_is_call_free(expression))
+      return next;
+    return build_expression_call_fragment(expression, RuleCfgNode{.succ = {next}}).entry;
+  }
+
+  int prepend_predicate_calls(const V2Statement& statement, int test) {
+    if (!statement.predicate)
+      return test;
+    const auto& predicate = *statement.predicate;
+    for (const auto* text : {&predicate.item, &predicate.right, &predicate.left}) {
+      if (!text->empty()) {
+        if (const auto expr = parse_expression_safe(*text, statement.line))
+          test = prepend_calls(*expr, test);
+      }
+    }
+    return test;
   }
 
   // Wire each operand to the next test or directly to the chosen arm. A
@@ -490,13 +477,7 @@ private:
     const auto& predicate = *condition.predicate;
     int test = add(RuleCfgNode{.succ = {yes, no},
                                .uses = predicate_uses(program_, predicate, condition.line)});
-    for (const auto* text : {&predicate.item, &predicate.right, &predicate.left}) {
-      if (text->empty())
-        continue;
-      const auto expr = parse_expression_safe(*text, condition.line);
-      if (expr && !expression_is_call_free(*expr))
-        test = build_expression_call_fragment(*expr, RuleCfgNode{.succ = {test}}).entry;
-    }
+    test = prepend_predicate_calls(condition, test);
     if (condition.body.empty())
       return test;
     auto prelude = build_sequence(condition.body);
@@ -519,7 +500,7 @@ private:
     } else {
       exits.push_back(test);
     }
-    return Fragment{.entry = test, .exits = exits};
+    return Fragment{.entry = prepend_predicate_calls(statement, test), .exits = exits};
   }
 
   Fragment build_match(V2Statement& statement) {
@@ -546,7 +527,12 @@ private:
     } else {
       exits.push_back(test);
     }
-    return Fragment{.entry = test, .exits = exits};
+    int entry = test;
+    if (statement.expr) {
+      if (const auto expr = parse_expression_safe(*statement.expr, statement.line))
+        entry = prepend_calls(*expr, test);
+    }
+    return Fragment{.entry = entry, .exits = exits};
   }
 
   Fragment build_while(V2Statement& statement) {
@@ -556,8 +542,9 @@ private:
                                     : std::vector<std::string>{}});
     Fragment body = build_sequence(statement.body);
     link({test}, body.entry);
-    link(body.exits, test);
-    return Fragment{.entry = test, .exits = {test}};
+    const int entry = prepend_predicate_calls(statement, test);
+    link(body.exits, entry);
+    return Fragment{.entry = entry, .exits = {test}};
   }
 
   Fragment add_plain(RuleCfgNode node) {

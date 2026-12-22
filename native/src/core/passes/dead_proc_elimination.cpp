@@ -133,6 +133,11 @@ PassResult dead_proc_elimination(const std::vector<IrOp>& ops, const PassContext
     add_edge(edges, source_owner->second, *target_owner);
   };
 
+  // Jump threading can turn the last jump of main into a fallthrough
+  // to the first procedure, just as it can between two procedures.
+  if (can_fall_through_past_block(ops, ProcBlock{.end = blocks.front().start}))
+    root_targets.insert(blocks.front().name);
+
   for (const ProcBlock& block : blocks) {
     if (!can_fall_through_past_block(ops, block))
       continue;

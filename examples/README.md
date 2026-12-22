@@ -43,13 +43,14 @@ each move. It costs no extra steps.
 ## Scoring a move
 
 This example gives 8 points for a digit from 1 through 9 and another 2
-for beating the previous digit. The two bounds cover the whole interval
-because `digit` is an integer counter. Try 0, 5 and 6 for scores of 0, 8 and 10.
+for beating the previous digit. The input is `packed` so players can
+enter fractions. The range checks both bounds and the fractional part.
+Try 0, 5, 5.5 and 6 for scores of 0, 8, 0 and 10.
 
 ```mkpro
 program Points {
   state {
-    digit: counter 0..99
+    digit: packed
     previous: counter 0..9 = 5
     score: packed = 0
   }
@@ -61,6 +62,28 @@ program Points {
   halt(score)
 }
 ```
+
+## Calls and display order
+
+The first field keeps the original digit. The second field uses the
+result of `tick()` and occupies two places, so the display reads `102`.
+
+```mkpro
+program Pair {
+  state { n: packed = 1 }
+  fn tick() {
+    n++
+    return n
+  }
+  fn finish(a, b) {
+    halt(a, b:02)
+  }
+  finish(n, tick())
+}
+```
+
+[Game 100 Pig](game-100-pig.mkpro) resets `roll_count` at each turn.
+Its range includes zero even though the first roll displays one.
 
 ## Logical conditions
 

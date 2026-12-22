@@ -2,6 +2,7 @@
 #include "mkpro/core/constant_folder.hpp"
 #include "mkpro/core/expression_operators.hpp"
 #include "mkpro/core/rule_cfg.hpp"
+#include "mkpro/core/state_banks.hpp"
 #include "mkpro/core/statement_expressions.hpp"
 #include "mkpro/core/v2_const.hpp"
 
@@ -1770,9 +1771,13 @@ class ValueExpressions {
         preserve_left(*e.left, *e.right, before, line);
       value(*e.right, before, line);
     }
-    for (auto it = e.args.begin(); it != e.args.end(); ++it) {
+    arguments(e.args, before, line);
+  }
+
+  void arguments(std::vector<Expression>& args, Statements& before, int line) {
+    for (auto it = args.begin(); it != args.end(); ++it) {
       value(*it, before, line);
-      for (auto next = it + 1; next != e.args.end(); ++next) {
+      for (auto next = it + 1; next != args.end(); ++next) {
         const auto start = before.size();
         preserve_left(*it, *next, before, line);
         if (before.size() != start)
@@ -1809,6 +1814,67 @@ class ValueExpressions {
       text = core::expression_source(expression);
   }
 
+  void collect_writes(const Expression& expression, std::set<std::string>& modified) const {
+    core::visit_expression_nodes(expression, [&](const Expression& node) {
+      if (node.kind == "call") {
+        if (const auto it = writes_.find(node.callee); it != writes_.end())
+          modified.insert(it->second.begin(), it->second.end());
+      }
+    });
+  }
+
+  // The display packer reads simple fields after evaluating expressions.
+  // Save earlier values that a later call could change, in source order.
+  void display_items(std::vector<DisplayItem>& items, Statements& before) {
+    std::set<std::string> modified;
+    std::vector<bool> save(items.size());
+    bool later_prelude = false;
+    for (auto i = items.size(); i-- > 0;) {
+      const auto& item = items[i];
+      if (item.kind != "source")
+        continue;
+      if (!item.expr) {
+        save[i] = modified.contains(item.name);
+      } else {
+        // A later snapshot or lifted test must not overtake this expression.
+        save[i] = later_prelude && !core::expression_is_call_free(*item.expr);
+        core::visit_variable_names(*item.expr, [&](const auto& name) {
+          if (modified.contains(name))
+            save[i] = true;
+        });
+        collect_writes(*item.expr, modified);
+        later_prelude = later_prelude || contains_test(*item.expr) ||
+                        core::expression_calls_any(*item.expr, effectful_functions_);
+      }
+      later_prelude = later_prelude || save[i];
+    }
+    for (std::size_t i = 0; i < items.size(); ++i) {
+      auto& item = items[i];
+      if (item.expr && needs_ordering(item.name)) {
+        value(*item.expr, before, item.line);
+        item.name = core::expression_source(*item.expr);
+      }
+      if (!save[i])
+        continue;
+      const auto name = temporary("packed", item.line);
+      // Preserve the implicit decimal width of a counter.
+      if (!item.expr && !item.width) {
+        for (const auto& field : program_.state) {
+          if (field.name == item.name && field.type == "counter") {
+            auto& snapshot = program_.state.back();
+            snapshot.type = field.type;
+            snapshot.min = field.min;
+            snapshot.max = field.max;
+            break;
+          }
+        }
+      }
+      before.push_back(assign(name, item.name, item.line));
+      item.name = name;
+      item.expr.reset();
+    }
+  }
+
   // An update reads its destination before the RHS. Reuse ordinary binary
   // expression ordering when a lifted call could change that value.
   void compound(V2Statement& s, Statements& before) {
@@ -1816,14 +1882,8 @@ class ValueExpressions {
     if (!indexed && s.kind == "v2_assign")
       return;
     std::set<std::string> modified;
-    if (!writes_.empty() && s.expr->find('(') != std::string::npos) {
-      core::visit_expression_nodes(parse_expression(*s.expr, s.line), [&](const Expression& node) {
-        if (node.kind == "call") {
-          if (const auto it = writes_.find(node.callee); it != writes_.end())
-            modified.insert(it->second.begin(), it->second.end());
-        }
-      });
-    }
+    if (!writes_.empty() && s.expr->find('(') != std::string::npos)
+      collect_writes(parse_expression(*s.expr, s.line), modified);
     const auto name = trim(s.target->substr(0, s.target->find('[')));
     const bool expand = s.op == "%=" || s.op == "^=" || s.op == "**=" ||
                         (s.kind == "v2_update" && modified.contains(name));
@@ -2003,18 +2063,21 @@ class ValueExpressions {
       rewrite(*s.target, before, s.line);
     if (s.expr)
       rewrite(*s.expr, before, s.line);
-    for (auto& arg : s.args)
-      rewrite(arg, before, s.line);
+    if (std::any_of(s.args.begin(), s.args.end(),
+                    [&](const auto& arg) { return needs_ordering(arg); })) {
+      std::vector<Expression> args;
+      for (const auto& arg : s.args)
+        args.push_back(parse_expression(arg, s.line));
+      const auto start = before.size();
+      arguments(args, before, s.line);
+      if (before.size() != start)
+        for (std::size_t i = 0; i < args.size(); ++i)
+          s.args[i] = core::expression_source(args[i]);
+    }
     for (auto& input : s.inputs)
       rewrite(input.expr, before, input.line);
-    if (s.items) {
-      for (auto& item : *s.items) {
-        if (!item.expr || !needs_ordering(item.name))
-          continue;
-        value(*item.expr, before, item.line);
-        item.name = core::expression_source(*item.expr);
-      }
-    }
+    if (s.items)
+      display_items(*s.items, before);
     for (auto& prelude : before)
       result.push_back(std::move(prelude));
     result.push_back(std::move(s));
@@ -2034,7 +2097,7 @@ public:
   ValueExpressions(V2Program& program, const std::vector<SourceLine>& lines)
       : program_(program), lines_(lines) {}
 
-  void run() {
+  void run(const std::map<std::string, Expression>& constants) {
     writes_ = bind_parameters(program_, lines_);
     for (const auto& rule : program_.rules)
       observable_calls_.insert(rule.name);
@@ -2047,17 +2110,62 @@ public:
     };
     for (const auto& constant : program_.consts)
       check_initializer(constant.expr, constant.line);
+    // Validate only known constants, before boolean lowering creates synthetic
+    // assignments. Runtime values remain the program's responsibility.
+    const auto check_value = [&](const V2StateField& field, const std::string& text, int line) {
+      if ((field.type != "counter" && field.type != "flag") || text.starts_with("stack."))
+        return;
+      const auto expr = parse_expression(text, line);
+      if (core::expression_calls_any(expr, observable_calls_))
+        return;
+      const auto literal = core::fold_numeric_constant(expr, constants);
+      if (!literal)
+        return;
+      const auto number = core::numeric_value_of_expression(*literal, constants);
+      const int min = field.min.value_or(0);
+      const int max = field.max.value_or(1);
+      if (number && (std::trunc(*number) != *number || *number < min || *number > max))
+        throw ParseError(field.type + " '" + core::state_bank_key(field) +
+                             "' requires an integer in " + std::to_string(min) + ".." +
+                             std::to_string(max) + ", got '" + text + "'",
+                         line);
+    };
+    std::map<std::string, const V2StateField*> bounded;
     for (const auto& field : program_.state) {
+      if (field.type == "counter" || field.type == "flag")
+        bounded.emplace(core::state_bank_key(field), &field);
       if (!field.initial)
         continue;
+      const auto check = [&](const std::string& item) {
+        check_initializer(item, field.line);
+        check_value(field, item, field.line);
+      };
       const auto& text = *field.initial;
       if (text.starts_with('[') && text.ends_with(']')) {
         for (const auto& item : split_args(text.substr(1, text.size() - 2)))
-          check_initializer(item, field.line);
+          check(item);
       } else {
-        check_initializer(text, field.line);
+        check(text);
       }
     }
+    const auto check_assignments = [&](const Statements& body) {
+      if (bounded.empty())
+        return;
+      visit_statements(body, [&](const V2Statement& s) {
+        if (s.kind != "v2_assign" || !s.target || !s.expr)
+          return;
+        auto key = *s.target;
+        if (key.find('[') != std::string::npos) {
+          const auto target = parse_expression(key, s.line);
+          key = core::bank_member_key(target.base, target.field);
+        }
+        if (const auto it = bounded.find(key); it != bounded.end())
+          check_value(*it->second, *s.expr, s.line);
+      });
+    };
+    check_assignments(program_.body);
+    for (const auto& rule : program_.rules)
+      check_assignments(rule.body);
 
     observable_calls_.insert({"random", "read", "entered"});
     for (const auto& rule : program_.rules) {
@@ -2266,7 +2374,7 @@ private:
           declare(boards, world);
         for (const auto& rule : program.rules)
           declare(functions, rule);
-        ValueExpressions(program, lines_).run();
+        ValueExpressions(program, lines_).run(constants_);
         append_implicit_read_state_fields(program);
         collect_inline_screens(program);
         rewrite_v2_spatial_expressions(program);

@@ -858,7 +858,7 @@ std::optional<std::pair<int, std::string>> binary_opcode(const std::string& op) 
 bool expression_pure_for_substitution(const Expression& expression) {
   if (expression.kind == "call") {
     const std::string callee = lower_ascii(expression.callee);
-    if (callee == "random" || callee == "entered")
+    if (callee == "random" || callee == "entered" || callee == "read")
       return false;
   }
   if (expression.index != nullptr && !expression_pure_for_substitution(*expression.index))
@@ -4598,6 +4598,12 @@ void eliminate_unobserved_state(V2Program& program,
     }
     trace_set("assignments", assigned_names);
   }
+  std::set<std::string> functions;
+  for (const auto& rule : program.rules)
+    functions.insert(rule.name);
+  const auto discardable = [&](const Expression& value) {
+    return expression_pure_for_substitution(value) && !core::expression_calls_any(value, functions);
+  };
   std::set<std::string> removable;
   for (const V2StateField& field : program.state) {
     const bool pure_initial = state_initial_is_pure(field);
@@ -4607,7 +4613,7 @@ void eliminate_unobserved_state(V2Program& program,
       const auto assignment_it = assignments.find(name);
       const std::vector<Expression> writes =
           assignment_it == assignments.end() ? std::vector<Expression>{} : assignment_it->second;
-      if (std::all_of(writes.begin(), writes.end(), expression_pure_for_substitution))
+      if (std::all_of(writes.begin(), writes.end(), discardable))
         removable.insert(name);
     }
   }
@@ -6214,7 +6220,7 @@ bool common_branch_expression_is_deterministic(const Expression& expression) {
   }
   if (expression.kind == "call") {
     const std::string callee = lower_ascii(expression.callee);
-    if (callee == "random" || callee == "entered")
+    if (callee == "random" || callee == "entered" || callee == "read")
       return false;
     return std::all_of(expression.args.begin(), expression.args.end(),
                        common_branch_expression_is_deterministic);
@@ -6408,10 +6414,23 @@ V2Predicate common_branch_invert_predicate(V2Predicate predicate) {
   return predicate;
 }
 
-std::vector<V2Statement> simplify_common_branch_if_statement(V2Statement statement) {
+bool can_discard_branch_test(const V2Statement& statement, const CommonBranchTailContext& context) {
+  bool discardable = true;
+  core::visit_statement_expressions(statement, [&](const std::string& text, int line) {
+    const auto expr = parse_expression(text, line);
+    if (!expression_pure_for_substitution(expr) ||
+        core::expression_calls_any(expr, context.proc_map))
+      discardable = false;
+  });
+  return discardable;
+}
+
+std::vector<V2Statement>
+simplify_common_branch_if_statement(V2Statement statement, const CommonBranchTailContext& context) {
   if (!statement.has_else_body)
     return {std::move(statement)};
-  if (statement.then_body.empty() && statement.else_body.empty())
+  if (statement.then_body.empty() && statement.else_body.empty() &&
+      can_discard_branch_test(statement, context))
     return {};
   if (statement.then_body.empty()) {
     statement.predicate = common_branch_invert_predicate(*statement.predicate);
@@ -6485,14 +6504,13 @@ std::vector<V2Statement> hoist_common_branch_tail_statement(V2Statement statemen
                              item.action->body.empty();
                     }) &&
         statement.otherwise != nullptr && statement.otherwise->kind == "v2_block" &&
-        statement.otherwise->body.empty() &&
-        common_branch_expression_text_is_deterministic(statement.expr, statement.line)) {
+        statement.otherwise->body.empty() && can_discard_branch_test(statement, context)) {
       context.simplified += 1;
       return tails;
     }
 
     if (statement.cases.empty() && default_body.has_value() &&
-        common_branch_expression_text_is_deterministic(statement.expr, statement.line)) {
+        can_discard_branch_test(statement, context)) {
       context.compacted_dispatches += 1;
       std::vector<V2Statement> result = action_to_common_branch_body(statement.otherwise);
       result.insert(result.end(), std::make_move_iterator(tails.begin()),
@@ -6517,7 +6535,7 @@ std::vector<V2Statement> hoist_common_branch_tail_statement(V2Statement statemen
     context.hoisted += static_cast<int>(tails.size());
     V2Statement before_simplify = statement;
     std::vector<V2Statement> simplified_branch =
-        simplify_common_branch_if_statement(std::move(statement));
+        simplify_common_branch_if_statement(std::move(statement), context);
     if (simplified_branch.size() != 1U ||
         !common_branch_statement_equals(simplified_branch.front(), before_simplify)) {
       context.simplified += 1;
@@ -6576,18 +6594,23 @@ void hoist_common_branch_tails(V2Program& program, std::vector<OptimizationRepor
   }
 }
 
-// A match range denotes a set of integers. Two bounds are equivalent only
-// when the selector is integral and may safely be read twice. Keep the usual
-// dispatch for computed selectors, fractional values and dynamic labels.
-std::optional<std::size_t> integer_interval_case(const V2Statement& statement,
-                                                 const V2Program& program) {
+struct IntegerIntervalCase {
+  std::size_t index;
+  bool check_fraction;
+};
+
+// Reread only scalar storage. A range denotes a set of integers, so for
+// packed selectors the bounds alone are insufficient.
+std::optional<IntegerIntervalCase> integer_interval_case(const V2Statement& statement,
+                                                         const V2Program& program) {
   const auto selector =
       std::find_if(program.state.begin(), program.state.end(), [&](const auto& field) {
-        return field.name == *statement.expr && field.type == "counter" && field.min && field.max;
+        return field.name == *statement.expr && !field.bank &&
+               (field.type == "packed" || (field.type == "counter" && field.min && field.max));
       });
   if (selector == program.state.end())
     return std::nullopt;
-  std::optional<std::size_t> interval;
+  std::optional<IntegerIntervalCase> interval;
   for (std::size_t index = 0; index < statement.cases.size(); ++index) {
     const auto& values = statement.cases[index].values;
     bool contiguous = values.size() >= 3;
@@ -6603,7 +6626,7 @@ std::optional<std::size_t> integer_interval_case(const V2Statement& statement,
       last = value;
     }
     if (contiguous && !interval)
-      interval = index;
+      interval = IntegerIntervalCase{index, selector->type == "packed"};
   }
   return interval;
 }
@@ -6637,7 +6660,7 @@ void lower_small_case_matches(V2Program& program) {
       guard.predicate = predicate("==", branch.values.front());
       guard.then_body = actions(branch.action);
     } else if (const auto interval = integer_interval_case(s, program)) {
-      const auto& branch = s.cases[*interval];
+      const auto& branch = s.cases[interval->index];
       V2Statement test{.kind = "v2_condition", .op = "&&", .line = branch.line};
       test.body.push_back(V2Statement{.kind = "v2_condition",
                                       .predicate = predicate(">=", branch.values.front()),
@@ -6645,10 +6668,16 @@ void lower_small_case_matches(V2Program& program) {
       test.body.push_back(V2Statement{.kind = "v2_condition",
                                       .predicate = predicate("<=", branch.values.back()),
                                       .line = branch.line});
+      if (interval->check_fraction) {
+        auto integral = predicate("==", "0");
+        integral.left += " % 1";
+        test.body.push_back(V2Statement{
+            .kind = "v2_condition", .predicate = std::move(integral), .line = branch.line});
+      }
       guard.kind = "v2_logical_if";
       guard.body.push_back(std::move(test));
       guard.then_body = actions(branch.action);
-      s.cases.erase(s.cases.begin() + static_cast<std::ptrdiff_t>(*interval));
+      s.cases.erase(s.cases.begin() + static_cast<std::ptrdiff_t>(interval->index));
       if (!s.cases.empty()) {
         self(s, self);
         guard.else_body.push_back(std::move(s));
@@ -11770,8 +11799,6 @@ std::set<std::string> collect_stack_only_state_fields(LoweringContext& context,
 std::map<std::string, int> collect_rule_call_counts(const V2Program& program);
 std::set<std::string> compiler_inline_statement_rule_names(const LoweringContext& context,
                                                            const V2Program& program);
-bool inline_rule_consumes_param_from_x(const LoweringContext& context, const V2Program& program,
-                                       const V2Rule& rule, const std::string& param);
 bool program_contains_named_bit_mask_or_spatial_primitives(const V2Program& program);
 bool program_desugars_to_named_bit_primitive(const LoweringContext& context,
                                              const V2Program& program);
@@ -17758,16 +17785,23 @@ packed_storage_reuse_display_fields(const LoweringContext& context,
                                     const std::vector<DisplayItem>& items) {
   const std::optional<std::vector<PackedDisplayField>> fields =
       numeric_source_display_fields(context, items);
-  if (!fields.has_value() || fields->size() < 2)
+  if (!fields || fields->size() != 2 || !fields->back().item->width || !context.program)
     return std::nullopt;
+  // Direct addition drops the decimal shift. It is valid only when the
+  // entire prefix is known to be zero, regardless of its storage type.
   const auto first_state = context.state_fields.find(fields->front().item->name);
   if (first_state == context.state_fields.end() || first_state->second == nullptr ||
-      first_state->second->type != "packed") {
+      first_state->second->type != "packed" || first_state->second->initial != "0") {
     return std::nullopt;
   }
-  if (!std::all_of(std::next(fields->begin()), fields->end(), [](const PackedDisplayField& field) {
-        return field.item != nullptr && field.item->width.has_value();
-      })) {
+  const auto& name = first_state->first;
+  std::set<std::string> seen;
+  const auto written = [&](const auto& body) {
+    return residual_temp_statements_may_write_identifier(body, name, context.rules, seen);
+  };
+  if (written(context.program->body) ||
+      std::any_of(context.program->rules.begin(), context.program->rules.end(),
+                  [&](const auto& rule) { return written(rule.body); })) {
     return std::nullopt;
   }
   return fields;
@@ -20586,21 +20620,34 @@ bool lower_x_param_rule_call(LoweringContext& context, const V2Rule& rule,
   return true;
 }
 
+bool inline_argument_stays_in_x(LoweringContext& context, const V2Rule& rule) {
+  if (rule.params.size() != 1 || rule.body.empty())
+    return false;
+  const auto& param = rule.params.front();
+  return count_identifier_reads_in_statements(rule.body, param) == 1 &&
+         statement_directly_consumes_current_x_identifier(context, rule.body.front(), param);
+}
+
 bool lower_inline_param_rule_call(LoweringContext& context, const V2Rule& rule,
                                   const std::vector<Expression>& args, int line) {
-  if (!context.inline_statement_rules.contains(rule.name) || rule.params.size() != 1U ||
-      args.size() != 1U || rule.body.empty() || statements_contain_return(rule.body) ||
-      count_identifier_reads_in_statements(rule.body, rule.params.front()) != 1 ||
-      context.inline_call_stack.contains(rule.name)) {
+  if (!context.inline_statement_rules.contains(rule.name) || args.size() != rule.params.size() ||
+      statements_contain_return(rule.body) || context.inline_call_stack.contains(rule.name)) {
     return false;
   }
 
-  if (!lower_expression_to_x(context, args.front()))
+  // Only an immediate consumer can rely on X. Other inline procedures
+  // need the same parameter bindings as a regular subroutine.
+  const bool in_x = inline_argument_stays_in_x(context, rule);
+  if (in_x) {
+    if (!lower_expression_to_x(context, args.front()))
+      return false;
+    mark_current_x(context, rule.params.front());
+    context.emitter.current_x_known_zero = false;
+  } else if (!lower_rule_arguments(context, rule, args)) {
     return false;
+  }
 
   context.inline_call_stack.insert(rule.name);
-  mark_current_x(context, rule.params.front());
-  context.emitter.current_x_known_zero = false;
   const bool lowered = lower_statement_block(context, rule.body);
   context.inline_call_stack.erase(rule.name);
   if (lowered) {
@@ -20613,10 +20660,12 @@ bool lower_inline_param_rule_call(LoweringContext& context, const V2Rule& rule,
                             : "Inlined " + std::to_string(uses) + "-use rule " + rule.name +
                                   " because it is smaller than a ПП/В/О subroutine.",
     });
-    context.optimizations.push_back(OptimizationReport{
-        .name = "dead-store-elimination",
-        .detail = "Removed 1 store(s) to register(s) never read before the next assignment.",
-    });
+    if (in_x) {
+      context.optimizations.push_back(OptimizationReport{
+          .name = "dead-store-elimination",
+          .detail = "Removed 1 store(s) to register(s) never read before the next assignment.",
+      });
+    }
   }
   return lowered;
 }
@@ -21895,10 +21944,20 @@ bool expression_duplicates_current_x_identifier(const Expression& expression,
          expression_pure_for_substitution(*expression.left);
 }
 
-bool expression_consumes_current_x_identifier(const Expression& expression,
+bool expression_consumes_current_x_identifier(const LoweringContext& context,
+                                              const Expression& expression,
                                               const std::string& target) {
-  if (expression.kind == "call" && lower_ascii(expression.callee) == "sum") {
-    return expression_consumes_current_x_identifier(sum_expressions(expression.args), target);
+  if (expression.kind == "call" && !context.rules.contains(expression.callee)) {
+    const auto callee = lower_ascii(expression.callee);
+    if (callee == "sum")
+      return expression_consumes_current_x_identifier(context, sum_expressions(expression.args),
+                                                      target);
+    // Both the general and the compact forms of min/max evaluate the
+    // variable operand first when the second argument is a constant.
+    // Keeping sign(delta) in X also retains the proof of its unit range.
+    if ((callee == "min" || callee == "max") && expression.args.size() == 2 &&
+        numeric_value_of_expression(context, expression.args.back()).has_value())
+      return expression_consumes_current_x_identifier(context, expression.args.front(), target);
   }
   const int target_reads = count_identifier_reads(expression, target);
   if (target_reads == 2 && expression_duplicates_current_x_identifier(expression, target))
@@ -21918,7 +21977,7 @@ bool expression_consumes_current_x_identifier(const Expression& expression,
   if (left_uses == right_uses)
     return false;
   if (left_uses) {
-    return expression_consumes_current_x_identifier(*expression.left, target) &&
+    return expression_consumes_current_x_identifier(context, *expression.left, target) &&
            expression_preserves_previous_x_as_y_for_stack_analysis(*expression.right) &&
            !expression_contains_identifier(*expression.right, target);
   }
@@ -21993,14 +22052,14 @@ bool statement_directly_consumes_current_x_identifier(LoweringContext& context,
       const Expression expression = parse_expression(*statement.target, statement.line);
       return expression_is_shared_bit_mask_current_x_consumer(context, expression, target) ||
              expression_is_packed_score_current_x_consumer(context, expression, target) ||
-             expression_consumes_current_x_identifier(expression, target);
+             expression_consumes_current_x_identifier(context, expression, target);
     }
     if ((statement.kind == "v2_return" || statement.kind == "v2_preview") &&
         statement.expr.has_value()) {
       const Expression expression = parse_expression(*statement.expr, statement.line);
       return expression_is_shared_bit_mask_current_x_consumer(context, expression, target) ||
              expression_is_packed_score_current_x_consumer(context, expression, target) ||
-             expression_consumes_current_x_identifier(expression, target);
+             expression_consumes_current_x_identifier(context, expression, target);
     }
     if (statement.kind == "v2_assign" && statement.target.has_value() &&
         statement.expr.has_value()) {
@@ -22013,7 +22072,7 @@ bool statement_directly_consumes_current_x_identifier(LoweringContext& context,
       const Expression expression = parse_expression(*statement.expr, statement.line);
       return expression_is_shared_bit_mask_current_x_consumer(context, expression, target) ||
              expression_is_packed_score_current_x_consumer(context, expression, target) ||
-             expression_consumes_current_x_identifier(expression, target);
+             expression_consumes_current_x_identifier(context, expression, target);
     }
     if (statement.kind == "v2_update" && statement.target.has_value() &&
         statement.expr.has_value() && statement.op.has_value() &&
@@ -22054,7 +22113,7 @@ bool statement_directly_consumes_current_x_identifier(LoweringContext& context,
         return false;
       }
       return expression_consumes_current_x_identifier(
-          parse_expression(statement.args.front(), statement.line), target);
+          context, parse_expression(statement.args.front(), statement.line), target);
     }
   } catch (const std::exception&) {
   }
@@ -29107,17 +29166,16 @@ bool rule_is_directly_recursive(const V2Rule& rule) {
   return direct_statement_list_invokes_rule(rule.body, rule.name);
 }
 
-bool inline_rule_consumes_param_from_x(const LoweringContext& context, const V2Program& program,
+bool inline_rule_consumes_param_from_x(LoweringContext& context, const V2Program& program,
                                        const V2Rule& rule, const std::string& param) {
-  return context.inline_statement_rules.contains(rule.name) && rule.params.size() == 1U &&
-         rule.params.front() == param && !rule.body.empty() && !statements_contain_return(rule.body) &&
-         count_identifier_reads_in_statements(rule.body, param) == 1 &&
+  return context.inline_statement_rules.contains(rule.name) &&
+         inline_argument_stays_in_x(context, rule) && rule.params.front() == param &&
+         !statements_contain_return(rule.body) &&
          all_rule_calls_have_single_argument(program, rule.name);
 }
 
 void hide_inline_x_param_report_registers(std::map<std::string, std::string>& registers,
-                                          const LoweringContext& context,
-                                          const V2Program& program) {
+                                          LoweringContext& context, const V2Program& program) {
   for (const V2Rule& rule : program.rules) {
     if (rule.params.size() != 1U)
       continue;

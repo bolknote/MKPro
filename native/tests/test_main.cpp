@@ -183,6 +183,10 @@ void emulator_assignment_consumers();
 void emulator_update_evaluation_order();
 void compiler_declaration_scopes();
 void compiler_compact_score_and_ranges();
+void emulator_observable_calls();
+void emulator_statement_parameters();
+void emulator_display_field_order();
+void compiler_bounded_values();
 void parser_random_ranges();
 void emulator_random_ranges();
 void emulator_condition_assignments();
@@ -495,6 +499,10 @@ int main(int argc, char** argv) {
       MKPRO_TEST(emulator_update_evaluation_order),
       MKPRO_TEST(compiler_declaration_scopes),
       MKPRO_TEST(compiler_compact_score_and_ranges),
+      MKPRO_TEST(emulator_observable_calls),
+      MKPRO_TEST(emulator_statement_parameters),
+      MKPRO_TEST(emulator_display_field_order),
+      MKPRO_TEST(compiler_bounded_values),
       MKPRO_TEST(parser_random_ranges),
       MKPRO_TEST(emulator_random_ranges),
       MKPRO_TEST(emulator_condition_assignments),

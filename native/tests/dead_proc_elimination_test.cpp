@@ -100,6 +100,12 @@ bool has_label(const std::vector<IrOp>& ops, const std::string& name) {
 
 void dead_proc_elimination_matches_typescript_contract() {
   {
+    const auto result = run_dead_proc_elimination(
+        {plain(0x03, "3"), proc_start("square"), plain(0x22, "x^2"), halt(), proc_end("square")});
+    require(has_label(result.ops, "square"), "main falls through into a terminal procedure");
+  }
+
+  {
     const core::passes::PassResult result =
         run_dead_proc_elimination({jump_to("live"), proc_start("dead"), plain(0x09, "9"),
                                    ret(), proc_end("dead"), proc_start("live"), halt(),
