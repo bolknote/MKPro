@@ -25,6 +25,7 @@
 #include "mkpro/core/emit/machine_emitter.hpp"
 #include "mkpro/core/emit/stack_residency_analysis.hpp"
 #include "mkpro/core/expression_operators.hpp"
+#include "mkpro/core/rule_cfg.hpp"
 #include "mkpro/core/formal_address.hpp"
 #include "mkpro/core/format.hpp"
 #include "mkpro/core/indirect_addressing.hpp"
@@ -22743,9 +22744,15 @@ bool lower_delayed_stack_carried_assignment_run(LoweringContext& context,
   return true;
 }
 
-bool lower_stack_carried_update_expression_to_x(LoweringContext& context,
-                                                const std::string& target, Expression delta,
-                                                const std::string& op, int line) {
+bool lower_if_statement(LoweringContext& context, const V2Statement& statement);
+std::optional<V2Statement> smaller_guarded_update(const LoweringContext& context,
+                                                  const V2Statement& statement,
+                                                  const Expression& update, bool keep_in_x);
+
+bool lower_stack_carried_update_expression_to_x(LoweringContext& context, const std::string& target,
+                                                Expression delta, const std::string& op,
+                                                const V2Statement& statement) {
+  const int line = statement.line;
   const bool unit_update = is_numeric_literal_value(delta, 1);
   Expression base = identifier_expression(target);
   Expression update_expression = op == "+"
@@ -22761,6 +22768,12 @@ bool lower_stack_carried_update_expression_to_x(LoweringContext& context,
   }
   if (unit_update && op == "-" && can_lower_indirect_decrement_update(context, target, line)) {
     if (!lower_decrement_update(context, target, "set ", line))
+      return false;
+    emit_recall(context, target);
+    return true;
+  }
+  if (const auto guard = smaller_guarded_update(context, statement, update_expression, true)) {
+    if (!lower_if_statement(context, *guard))
       return false;
     emit_recall(context, target);
     return true;
@@ -22829,7 +22842,7 @@ bool lower_stack_carried_update_run(LoweringContext& context,
   }
 
   if (!lower_stack_carried_update_expression_to_x(context, target.name, std::move(delta),
-                                                  *update.op == "+=" ? "+" : "-", update.line)) {
+                                                  *update.op == "+=" ? "+" : "-", update)) {
     return false;
   }
   mark_current_x(context, target.name);
@@ -22915,7 +22928,7 @@ bool lower_delayed_stack_carried_update_run(LoweringContext& context,
   if (!lower_statement_block(context, delayed_prefix))
     return false;
   if (!lower_stack_carried_update_expression_to_x(context, target.name, std::move(delta),
-                                                  *update.op == "+=" ? "+" : "-", update.line)) {
+                                                  *update.op == "+=" ? "+" : "-", update)) {
     return false;
   }
   mark_current_x(context, target.name);
@@ -27389,30 +27402,22 @@ struct NegativeZeroThresholdMatch {
   std::string truth;
 };
 
-std::optional<V2Predicate> flip_numeric_left_condition(const V2Predicate& predicate) {
-  if (predicate.kind != "v2_compare")
-    return std::nullopt;
-  V2Predicate flipped = predicate;
-  flipped.left = predicate.right;
-  flipped.right = predicate.left;
-  flipped.op = swap_comparison_sides_op(predicate.op);
-  return flipped;
-}
-
 std::optional<NegativeZeroThresholdMatch>
 match_negative_zero_threshold_condition(const LoweringContext& context,
                                         const V2Predicate& predicate, int line) {
   if (predicate.kind != "v2_compare")
     return std::nullopt;
 
-  const Expression left = parse_expression(predicate.left, line);
+  Expression left = parse_expression(predicate.left, line);
+  Expression right = parse_expression(predicate.right, line);
+  std::string op = predicate.op;
   if (left.kind == "number") {
-    const std::optional<V2Predicate> flipped = flip_numeric_left_condition(predicate);
-    return flipped.has_value() ? match_negative_zero_threshold_condition(context, *flipped, line)
-                               : std::nullopt;
+    if (right.kind == "number")
+      return std::nullopt;
+    std::swap(left, right);
+    op = swap_comparison_sides_op(op);
   }
 
-  const Expression right = parse_expression(predicate.right, line);
   const std::optional<double> bound = numeric_literal_value(right);
   if (!bound.has_value() || !std::isfinite(*bound) || *bound <= 0.0 || *bound > 1e12)
     return std::nullopt;
@@ -27424,13 +27429,13 @@ match_negative_zero_threshold_condition(const LoweringContext& context,
   if (range->max.has_value() && *range->max / *bound >= 1e60)
     return std::nullopt;
 
-  if (predicate.op == ">=")
+  if (op == ">=")
     return NegativeZeroThresholdMatch{.value = left, .bound = *bound, .truth = "ge"};
-  if (predicate.op == "<")
+  if (op == "<")
     return NegativeZeroThresholdMatch{.value = left, .bound = *bound, .truth = "lt"};
-  if (predicate.op == ">" && std::floor(*bound + 1.0) == *bound + 1.0)
+  if (op == ">" && std::floor(*bound + 1.0) == *bound + 1.0)
     return NegativeZeroThresholdMatch{.value = left, .bound = *bound + 1.0, .truth = "ge"};
-  if (predicate.op == "<=" && std::floor(*bound + 1.0) == *bound + 1.0)
+  if (op == "<=" && std::floor(*bound + 1.0) == *bound + 1.0)
     return NegativeZeroThresholdMatch{.value = left, .bound = *bound + 1.0, .truth = "lt"};
   return std::nullopt;
 }
@@ -33165,6 +33170,61 @@ void report_indexed_subtract_indirect_y_reuse(LoweringContext& context,
   });
 }
 
+// A numeric comparison can be cheaper as a branch than as a 0/1 multiplier.
+// Measure both in the current register/stack context. Only move a literal
+// into the branch: the other factor might otherwise have observable effects.
+std::optional<V2Statement> smaller_guarded_update(const LoweringContext& context,
+                                                  const V2Statement& statement,
+                                                  const Expression& update, bool keep_in_x) {
+  if (!update.right || (statement.op != "+=" && statement.op != "-="))
+    return std::nullopt;
+  const Expression* test = update.right.get();
+  std::string amount = "1";
+  if (test->op == "*") {
+    const bool literal_first = test->left->kind == "number";
+    const auto& factor = literal_first ? test->left : test->right;
+    if (factor->kind != "number")
+      return std::nullopt;
+    amount = core::expression_source(*factor);
+    test = (literal_first ? test->right : test->left).get();
+  }
+  if (!is_comparison_operator(test->op) || !core::expression_is_call_free(*test))
+    return std::nullopt;
+  V2Statement guard{.kind = "v2_if",
+                    .predicate = V2Predicate{.kind = "v2_compare",
+                                             .left = core::expression_source(*test->left),
+                                             .op = test->op,
+                                             .right = core::expression_source(*test->right)},
+                    .then_body = {statement},
+                    .line = statement.line};
+  guard.then_body.front().expr = std::move(amount);
+  const auto cost = [&](bool branch) -> std::optional<std::ptrdiff_t> {
+    LoweringContext probe = context;
+    const auto start = static_cast<std::ptrdiff_t>(probe.emitter.items.size());
+    if (branch) {
+      if (!lower_if_statement(probe, guard))
+        return std::nullopt;
+      if (keep_in_x)
+        emit_recall(probe, *statement.target);
+    } else {
+      if (!lower_expression_to_x(probe, update))
+        return std::nullopt;
+      if (!keep_in_x)
+        emit_store(probe, *statement.target, "set " + *statement.target);
+    }
+    if (has_errors(probe.diagnostics))
+      return std::nullopt;
+    return std::count_if(
+        probe.emitter.items.begin() + start, probe.emitter.items.end(),
+        [](const MachineItem& item) { return item.kind != MachineItemKind::Label; });
+  };
+  const auto arithmetic = cost(false);
+  const auto branch = cost(true);
+  if (branch && (!arithmetic || *branch < *arithmetic))
+    return guard;
+  return std::nullopt;
+}
+
 bool lower_update_statement(LoweringContext& context, const V2Statement& statement) {
   const bool entered_with_errors = has_errors(context.diagnostics);
 
@@ -33350,6 +33410,8 @@ bool lower_update_statement(LoweringContext& context, const V2Statement& stateme
     return true;
   }
   Expression update = binary_expression(std::move(target), *arithmetic_operator, std::move(delta));
+  if (const auto guard = smaller_guarded_update(context, statement, update, false))
+    return lower_if_statement(context, *guard);
   if (!lower_expression_to_x(context, update))
     return false;
   emit_store(context, *statement.target, "set " + *statement.target);
@@ -47005,63 +47067,8 @@ void canonicalize_constant_if_chains(V2Program& program,
   });
 }
 
-int expression_precedence(const Expression& expression) {
-  if (expression.kind == "number" || expression.kind == "string" ||
-      expression.kind == "identifier" || expression.kind == "call" ||
-      expression.kind == "indexed") {
-    return 4;
-  }
-  if (expression.kind == "unary")
-    return 3;
-  if (expression.kind == "binary")
-    return binary_operator_precedence(expression.op);
-  return 0;
-}
-
-std::string wrap_expression_source(const Expression& expression, int parent_precedence) {
-  const std::string text = expression_to_source(expression);
-  return expression_precedence(expression) < parent_precedence ? "(" + text + ")" : text;
-}
-
 std::string expression_to_source(const Expression& expression) {
-  if (expression.kind == "number")
-    return expression.raw.empty() ? expression.text : expression.raw;
-  if (expression.kind == "identifier")
-    return expression.name;
-  if (expression.kind == "string") {
-    std::string escaped = "\"";
-    for (const char ch : expression.text) {
-      if (ch == '"' || ch == '\\')
-        escaped.push_back('\\');
-      escaped.push_back(ch);
-    }
-    escaped.push_back('"');
-    return escaped;
-  }
-  if (expression.kind == "indexed" && expression.index != nullptr) {
-    std::string text = expression.base + "[" + expression_to_source(*expression.index) + "]";
-    if (expression.field.has_value())
-      text += "." + *expression.field;
-    return text;
-  }
-  if (expression.kind == "unary" && expression.expr != nullptr)
-    return expression.op + wrap_expression_source(*expression.expr, 3);
-  if (expression.kind == "binary" && expression.left != nullptr && expression.right != nullptr) {
-    const auto precedence = operand_precedence(expression.op, expression.right->op);
-    return wrap_expression_source(*expression.left, precedence.left) + " " + expression.op + " " +
-           wrap_expression_source(*expression.right, precedence.right);
-  }
-  if (expression.kind == "call") {
-    std::string text = expression.callee + "(";
-    for (std::size_t index = 0; index < expression.args.size(); ++index) {
-      if (index != 0)
-        text += ", ";
-      text += expression_to_source(expression.args.at(index));
-    }
-    text += ")";
-    return text;
-  }
-  throw std::runtime_error("Cannot serialize expression kind '" + expression.kind + "'");
+  return core::expression_source(expression);
 }
 
 struct FunctionCallLiftState {
@@ -48015,7 +48022,9 @@ std::vector<V2Statement> lift_function_calls_in_statement(const V2Statement& sta
       if (rebuilt.kind == "v2_condition") {
         // The prelude belongs to this test, including on each while iteration.
         // Hoisting it before the enclosing branch would evaluate skipped calls.
-        rebuilt.body = std::move(prelude);
+        rebuilt.body = lift_function_calls_in_statements(rebuilt.body, state);
+        for (auto& call : prelude)
+          rebuilt.body.push_back(std::move(call));
         return {std::move(rebuilt)};
       }
     }

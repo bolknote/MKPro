@@ -36,7 +36,7 @@ program CaveTreasure {
   loop {
     pause(pos)
     key = read()
-    resources[1] -= 1
+    resources[1]--
     if resources[1] < 0 {
       loop {
       }

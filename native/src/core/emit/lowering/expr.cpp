@@ -645,6 +645,29 @@ std::optional<bool> lower_current_xy_leading_packed_digit_rmw_to_x_impl(
   return true;
 }
 
+// Match the single-instruction powers accepted by stack_unary_transform_call
+// during allocation. The other operand may live only in X, with no register.
+const Expression* current_x_unary_argument(const Expression& expression, std::string& name) {
+  if (expression.kind != "call")
+    return nullptr;
+  name = lower_ascii(expression.callee);
+  if (expression.args.size() == 1U)
+    return &expression.args.front();
+  if (name == "pow" && expression.args.size() == 2U) {
+    const auto& base = expression.args[0];
+    const auto& exponent = expression.args[1];
+    if (exponent.kind == "number" && numeric_value_of_expression(exponent, {}) == 2) {
+      name = "sqr";
+      return &base;
+    }
+    if (base.kind == "number" && numeric_value_of_expression(base, {}) == 10) {
+      name = "pow10";
+      return &exponent;
+    }
+  }
+  return nullptr;
+}
+
 bool expression_preserves_previous_x_as_y_for_current_x_operand(const Expression& expression) {
   if (is_simple_stack_load(expression))
     return true;
@@ -658,11 +681,10 @@ bool expression_preserves_previous_x_as_y_for_current_x_operand(const Expression
            expression_preserves_previous_x_as_y_for_current_x_operand(*expression.left) &&
            expression_preserves_previous_x_as_y_for_current_x_operand(*expression.right);
   }
-  if (expression.kind == "call") {
-    return expression.args.size() == 1U && current_x_unary_opcodes().contains(lower_ascii(expression.callee)) &&
-           expression_preserves_previous_x_as_y_for_current_x_operand(expression.args.front());
-  }
-  return false;
+  std::string name;
+  const Expression* arg = current_x_unary_argument(expression, name);
+  return arg && current_x_unary_opcodes().contains(name) &&
+         expression_preserves_previous_x_as_y_for_current_x_operand(*arg);
 }
 
 bool expression_contains_current_x_name(ExpressionEmitApi& api, const Expression& expression) {
@@ -703,13 +725,13 @@ bool lower_current_x_preserving_operand_to_x(ExpressionEmitApi& api, LoweringCon
 }
 
 bool compile_current_x_derivation(
-    ExpressionEmitApi& api, const Expression& expression,
+    ExpressionEmitApi& api, LoweringContext& context, const Expression& expression,
     const std::map<std::string, std::pair<int, std::string>>& unary_opcodes);
 
 bool lower_current_x_derivation_or_shared_helper(
     ExpressionEmitApi& api, LoweringContext& context, const Expression& expression,
     const std::map<std::string, std::pair<int, std::string>>& unary_opcodes) {
-  if (compile_current_x_derivation(api, expression, unary_opcodes))
+  if (compile_current_x_derivation(api, context, expression, unary_opcodes))
     return true;
   if (context.emitting_expression_helper ||
       !api.emitter.current_x_variable.has_value()) {
@@ -815,7 +837,7 @@ bool lower_noncommutative_with_current_x(ExpressionEmitApi& api, LoweringContext
   const auto& unary_opcodes = current_x_unary_opcodes();
   if (expression_preserves_previous_x_as_y_for_current_x_operand(*expression.right) &&
       !expression_contains_current_x_name(api, *expression.right) &&
-      compile_current_x_derivation(api, *expression.left, unary_opcodes)) {
+      compile_current_x_derivation(api, context, *expression.left, unary_opcodes)) {
     if (!lower_current_x_preserving_operand_to_x(api, context, *expression.right))
       return false;
     api.emitter.emit_op(opcode, expression.op, "expr " + expression.op);
@@ -830,7 +852,7 @@ bool lower_noncommutative_with_current_x(ExpressionEmitApi& api, LoweringContext
 
   if (expression_preserves_previous_x_as_y_for_current_x_operand(*expression.left) &&
       !expression_contains_current_x_name(api, *expression.left) &&
-      compile_current_x_derivation(api, *expression.right, unary_opcodes)) {
+      compile_current_x_derivation(api, context, *expression.right, unary_opcodes)) {
     if (!lower_current_x_preserving_operand_to_x(api, context, *expression.left))
       return false;
     api.emitter.emit_op(0x14, "<->", "current-X operand order");
@@ -848,27 +870,34 @@ bool lower_noncommutative_with_current_x(ExpressionEmitApi& api, LoweringContext
 }
 
 bool compile_current_x_derivation(
-    ExpressionEmitApi& api, const Expression& expression,
+    ExpressionEmitApi& api, LoweringContext& context, const Expression& expression,
     const std::map<std::string, std::pair<int, std::string>>& unary_opcodes) {
   if (expression.kind == "identifier")
     return current_x_holds_name(api, expression.name);
 
   if (expression.kind == "unary" && expression.op == "-" && expression.expr != nullptr) {
-    if (!compile_current_x_derivation(api, *expression.expr, unary_opcodes))
+    if (!compile_current_x_derivation(api, context, *expression.expr, unary_opcodes))
       return false;
     api.emitter.emit_op(0x0b, "/-/", "current-X unary minus");
     return true;
   }
 
-  if (expression.kind != "call" || expression.args.size() != 1)
+  std::string fn;
+  const Expression* arg = current_x_unary_argument(expression, fn);
+  if (!arg)
     return false;
-  const std::string fn = lower_ascii(expression.callee);
   const auto opcode_it = unary_opcodes.find(fn);
   if (opcode_it == unary_opcodes.end())
     return false;
-  if (!compile_current_x_derivation(api, expression.args.front(), unary_opcodes))
+  if (!compile_current_x_derivation(api, context, *arg, unary_opcodes))
     return false;
   api.emitter.emit_op(opcode_it->second.first, opcode_it->second.second, "current-X " + fn);
+  if (expression.args.size() == 2U) {
+    context.optimizations.push_back(OptimizationReport{
+        .name = fn == "sqr" ? "pow-square-lowering" : "pow10-opcode-lowering",
+        .detail = "Lowered " + expression.callee + "() through " + opcode_it->second.second + ".",
+    });
+  }
   return true;
 }
 
@@ -1943,7 +1972,7 @@ std::optional<bool> lower_calculator_builtin_call_to_x(ExpressionEmitApi& api,
       });
       return false;
     }
-    if (compile_current_x_derivation(api, expression, unary_opcodes)) {
+    if (compile_current_x_derivation(api, context, expression, unary_opcodes)) {
       context.optimizations.push_back(OptimizationReport{
           .name = "current-x-unary-derivation",
           .detail = "Reused value already in X for " + expression.callee + "().",

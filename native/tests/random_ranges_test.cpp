@@ -49,6 +49,14 @@ void parser_random_ranges() {
   require(loop.v2->body.at(0).expr == "random(2..4)" &&
               loop.v2->body.at(1).body.at(0).predicate->right == "random(0..1)",
           "for must split only the outer range");
+  for (const std::string bad : {"1.5", "100000000", "unknown"}) {
+    try {
+      (void)parse_program("program Test {\nconst HI = " + bad + "\nhalt(random(0..HI))\n}");
+      throw std::runtime_error("invalid random bound accepted: " + bad);
+    } catch (const ParseError& e) {
+      require(e.line() == 3, "invalid named range bound must identify the draw");
+    }
+  }
   for (const std::string bad :
        {"random(2..1)", "random(0.5..2)", "random(0..2.5)", "random(0..n)", "random(random()..9)",
         "random(1..2, 3)", "random(1, 2..3)", "random(1..)", "random(..3)", "random(1...3)",
@@ -74,6 +82,20 @@ void emulator_random_ranges() {
   compare("random(1..6)", "int(random(6)) + 1");
   compare("random(-5..-1)", "int(random(5)) - 5");
   compare("random(4..4)", "int(random()) + 4");
+  const auto named = compile_probe("program Named {\nconst LO = 2\nconst HI = LO + 1\n"
+                                   "halt(random(-LO..HI))\n}");
+  check_single_draw(opcodes(named.steps));
+  require(opcodes(named.steps) == opcodes(formula("random(-2..3)").steps),
+          "named bounds must not cost any steps");
+  const auto shadow = compile_probe(R"mkpro(
+program Shadow {
+  fn int(x) { return 12 }
+  fn random() { return 7 }
+  halt(random(3..3) + int(4) + random())
+}
+)mkpro");
+  check_single_draw(opcodes(shadow.steps));
+  check_display(shadow, {}, 22, "range draws bypass user functions but explicit calls use them");
   check_display(formula("10 - random(4..4)"), {}, 6, "preserve X before the right draw");
   check_display(formula("random(2..2) * random(3..3)"), {}, 6, "two successive draws");
   check_display(formula("10 - (20 - (30 - random(3..3)))"), {}, 17,
@@ -127,7 +149,8 @@ program Set {
 
   const auto setup = compile_probe(R"mkpro(
 program Draw {
-  state { value: packed = 10 + random(-3..-3) }
+  const LIMIT = 3
+  state { value: packed = 10 + random(-LIMIT..-LIMIT) }
   halt(value)
 }
 )mkpro");

@@ -42,7 +42,7 @@ program CaveHighlevelBaseline {
     command = read()
     // Food is the global turn clock. All useful actions spend the same survival
     // counter, which is what keeps the tiny program game-like.
-    resources[1] -= 1
+    resources[1]--
     if resources[1] < 0 {
       halt("ЕГГ0Г")
     }
@@ -101,7 +101,7 @@ program CaveHighlevelBaseline {
 
   fn break_wall() {
     if blocked {
-      resources[2] -= 1
+      resources[2]--
       if resources[2] < 0 {
         halt("ЕГГ0Г")
       }

@@ -1,5 +1,6 @@
 #include "mkpro/core/v2_const.hpp"
 
+#include "mkpro/core/constant_folder.hpp"
 #include "mkpro/core/expression_operators.hpp"
 #include "mkpro/core/parser.hpp"
 
@@ -124,17 +125,40 @@ std::optional<double> numeric_value_of_expression(
       return std::nullopt;
     return numeric_value_of_expression(it->second, constants);
   }
-  if (expression.kind == "unary" && expression.op == "-" && expression.expr != nullptr) {
+  if (expression.kind == "unary" && (expression.op == "-" || expression.op == "!") &&
+      expression.expr != nullptr) {
     const std::optional<double> value = numeric_value_of_expression(*expression.expr, constants);
+    if (value && expression.op == "!") {
+      if (const auto exact = fold_numeric_constant(expression, constants))
+        return numeric_value_of_expression(*exact, constants);
+      return *value == 0 ? 1.0 : 0.0;
+    }
     return value.has_value() ? std::optional<double>{-*value} : std::nullopt;
   }
   if (expression.kind == "binary" && expression.left != nullptr && expression.right != nullptr) {
-    const std::optional<double> left = numeric_value_of_expression(*expression.left, constants);
-    const std::optional<double> right = numeric_value_of_expression(*expression.right, constants);
-    if (!left.has_value() || !right.has_value())
+    const auto left = numeric_value_of_expression(*expression.left, constants);
+    if (!left)
       return std::nullopt;
-    if (is_comparison_operator(expression.op))
+    if (expression.op == "&&" || expression.op == "||") {
+      // Decide whether the right side is needed in decimal arithmetic too.
+      // For example, 0.1 + 0.2 - 0.3 is zero on the calculator.
+      const auto decimal = fold_numeric_constant(*expression.left, constants);
+      const auto value = decimal ? numeric_value_of_expression(*decimal, constants) : left;
+      if (expression.op == "&&" && value == 0)
+        return 0.0;
+      if (expression.op == "||" && value != 0)
+        return 1.0;
+    }
+    const std::optional<double> right = numeric_value_of_expression(*expression.right, constants);
+    if (!right.has_value())
+      return std::nullopt;
+    if (is_comparison_operator(expression.op) || expression.op == "&&" || expression.op == "||") {
+      if (const auto exact = fold_numeric_constant(expression, constants))
+        return numeric_value_of_expression(*exact, constants);
+      if (!is_comparison_operator(expression.op))
+        return *right == 0 ? 0.0 : 1.0;
       return comparison_holds(expression.op, (*left > *right) - (*left < *right)) ? 1.0 : 0.0;
+    }
     if (expression.op == "+")
       return *left + *right;
     if (expression.op == "-")
@@ -236,7 +260,10 @@ void index_v2_constants(const V2Program& program, std::map<std::string, Expressi
           "Const value must be a compile-time number expression, got '" + constant.expr + "'"));
       continue;
     }
-    constants[constant.name] = number_expression(format_number_literal(*value));
+    if (auto folded = fold_numeric_constant(expression, constants))
+      constants[constant.name] = std::move(*folded);
+    else
+      constants[constant.name] = number_expression(format_number_literal(*value));
   }
 
   assert_no_const_assignment(program, constants, diagnostics);

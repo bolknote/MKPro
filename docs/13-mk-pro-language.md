@@ -493,17 +493,26 @@ A miss earns the player one point (`1 * 8 - 7`). A correct prediction
 costs the player seven points (`0 * 8 - 7`).
 
 Comparisons cannot be chained. Use `low <= x && x <= high` to test a range.
-To use a condition with `in`, `!`, `&&`, or `||` in a formula, first assign
-its result to a variable. It short-circuits just as it would in `if`.
+Conditions with `in`, `!`, `&&`, and `||` also yield `0` or `1`.
+They short-circuit in formulas just as they do in `if`. The last line
+skips the division when `n` is zero.
 
 ```mkpro
-hit = shot in fleet
-safe = lives > 0 && !(pos in traps)
-score += safe * 2
+hits += (shot in fleet)
+score += (lives > 0 && !(pos in traps)) * 2
+bonus = 10 * (n != 0 && total / n > 3)
 ```
 
 An ordinary assignment `x = n` copies the number. Write `x = n != 0`
 to get `0` or `1`.
+
+For `score += (a > b) * 8`, the compiler compares the length of the
+arithmetic and conditional forms. If a branch saves steps, it emits the
+same code as `if a > b { score += 8 }`. A test inside a more complex
+formula may need a temporary register.
+
+Decimal comparisons in `const` use the same arithmetic as inline formulas.
+For example, `const OK = 0.1 + 0.2 == 0.3` gives `1`.
 
 ## Loops and Loop Control
 
@@ -824,7 +833,10 @@ lowest.
 | Unary minus | Prefix | `-2 ^ 2` gives `-4`, `(-2) ^ 2` gives `4` |
 | `*`, `/`, `%` | Left to right | `7 % 4 * 2` gives `6` |
 | `+`, `-` | Left to right | `8 - 3 + 1` gives `6` |
-| `==`, `!=`, `<`, `<=`, `>`, `>=` | No chaining | `2 + 3 > 4` gives `1` |
+| `==`, `!=`, `<`, `<=`, `>`, `>=`, `in` | No chaining | `2 + 3 > 4` gives `1` |
+| `!` | Prefix | `!x in cells` means `!(x in cells)` |
+| `&&` | Left to right | `0 && f()` skips the call |
+| `\|\|` | Left to right | `1 \|\| f()` skips the call |
 
 ```mkpro
 accel = burn * 10 / fuel - 9.8
@@ -833,7 +845,9 @@ scale = 2 ** -3
 last_digit = score % 10
 ```
 
-`a ^ b`, `a ** b` and `pow(a, b)` are equivalent. The compiler uses dedicated
+`a ^ b` and `a ** b` are equivalent to the built-in `pow(a, b)`. If you define
+`fn pow`, explicit `pow(a, b)` calls use your function. Both operators
+still raise `a` to the power `b`. The compiler uses dedicated
 MK-61 commands for `x ^ 2` and `10 ^ x`. A variable exponent uses the
 precision of `F x^y`. Even an integer result may have a small rounding error.
 
@@ -870,16 +884,18 @@ hit = eq_any(room, bat1, bat2)
 
 digit = random(0..9)
 die = random(1..6)
-shift = random(-2..2)
+const LIMIT = 2
+shift = random(-LIMIT..LIMIT)
 shot = random(0..99)
 ```
 
-`random(a..b)` draws **an integer from a through b, inclusive**. As in
-`counter 0..9`, both bounds are integer literals. Negative values and spaces
+`random(a..b)` draws **an integer from a through b, inclusive**. Each bound
+can be an integer literal or a named integer `const`. Negative values and spaces
 around `..` are allowed. The lower bound must be at most the upper bound.
 Each bound has an absolute value of at most 99,999,999 and the range can
 contain up to 100,000,000 integers. Even `random(4..4)`, which always
-returns 4, advances the generator once.
+returns 4, advances the generator once. Defining `fn random` or `fn int`
+does not affect the range form `random(a..b)`.
 
 The compiler calculates the width at compile time. `random(0..9)` emits the
 same code as `int(random(10))`. For `random(-2..2)` it evaluates
@@ -1202,12 +1218,11 @@ physical line.
 - `halt()`, `halt(expr)`, or `halt("text")`
 - `name = expr`
 - `name = predicate` stores `1` or `0`
-- `name += expr`
-- `name -= expr`
-- `name *= expr`
-- `name /= expr`
-- `name++`
-- `name--`
+- `name += expr`, `name -= expr`, `name *= expr`, `name /= expr`
+- `name %= expr` takes the remainder. `name ^= expr` and `name **= expr` raise a value to a power.
+- `name++` and `name--` add and subtract one. All these operations accept
+  an indexed target, such as `slots[i]++` or `slots[i] %= 10`.
+  In `slots[next()]++` the compiler evaluates `next()` once.
 - `if predicate { ... }`, `unless predicate { ... }`,
   `if predicate { ... } else { ... }`, and
   `if predicate { ... } else if predicate { ... } else { ... }`.
@@ -1220,7 +1235,8 @@ physical line.
 - `for i in first..last { ... }`, `for i in first..last step -1 { ... }`
 - `break` and `continue` inside [loops](#loops-and-loop-control)
 - `fn_name(arg1, arg2)`
-- `match expr { values => action }`. Case values are comma-separated and may
+- `match expr { values => action }` accepts at most one `otherwise` branch.
+  Case values are comma-separated and may
   include inclusive integer ranges: `1..3 => action` is the same as
   `1, 2, 3 => action`. A case action is either a single inline statement or a
   braced block:

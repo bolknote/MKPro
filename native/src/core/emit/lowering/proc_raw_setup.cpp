@@ -1599,16 +1599,28 @@ int setup_operand_scratch(const std::vector<PreloadReport>& preloads,
 }
 
 bool lower_setup_binary_operands(MachineEmitter& setup, const Expression& left,
-                                  const Expression& right,
-                                  const std::vector<PreloadReport>& preloads,
-                                  const std::set<int>& reserved,
-                                  bool remainder = false) {
+                                 const Expression& right,
+                                 const std::vector<PreloadReport>& preloads,
+                                 const std::set<int>& reserved, std::string_view op = {},
+                                 const std::string& done = {}) {
+  const bool remainder = op == "%";
   const auto divisor = remainder ? numeric_value_of_expression(right, {}) : std::nullopt;
   if (divisor == 0.0)
     return false;
+  const auto lower_left = [&] {
+    if (!lower_setup_expression_to_x(setup, left, preloads, reserved))
+      return false;
+    // Both operands are normalized before a logical operation. A skipped
+    // right operand leaves the result in X, even when the fallthrough spills.
+    if (op == "&&")
+      setup.emit_jump(0x57, "F x!=0", done, "short-circuit &&");
+    else if (op == "||")
+      setup.emit_jump(0x5e, "F x=0", done, "short-circuit ||");
+    return true;
+  };
   if (!BuiltinStackEffects().clobbers_pending_operands(right) &&
       (!remainder || right.kind == "number" || right.kind == "identifier")) {
-    if (!lower_setup_expression_to_x(setup, left, preloads, reserved))
+    if (!lower_left())
       return false;
     const auto lower_right = [&] {
       return lower_setup_expression_to_x(setup, right, preloads, reserved);
@@ -1618,7 +1630,7 @@ bool lower_setup_binary_operands(MachineEmitter& setup, const Expression& left,
   }
 
   const int scratch = setup_operand_scratch(preloads, reserved);
-  if (scratch < 0 || !lower_setup_expression_to_x(setup, left, preloads, reserved))
+  if (scratch < 0 || !lower_left())
     return false;
   const std::string name(1, "0123456789abcde"[scratch]);
   setup.emit_op(0x40 + scratch, "X->П " + name, "preserve setup operand", std::nullopt, true);
@@ -1661,6 +1673,17 @@ bool lower_setup_expression_to_x(MachineEmitter& setup, const Expression& expres
     setup.emit_op(0x0b, "/-/", "unary minus", std::nullopt, true);
     return true;
   }
+  if (expression.kind == "unary" && expression.op == "!" && expression.expr) {
+    // Load the 1 after the test. A random draw may need both X and Y while
+    // the enclosing arithmetic already has operands in Z and T.
+    const auto truth = binary_expression(*expression.expr, "!=", number_expression("0"));
+    if (!lower_setup_expression_to_x(setup, truth, preloads, reserved))
+      return false;
+    setup.emit_op(0x01, "1", "logical not", std::nullopt, true);
+    setup.emit_op(0x14, "<->", "logical not", std::nullopt, true);
+    setup.emit_op(0x11, "-", "logical not", std::nullopt, true);
+    return true;
+  }
   if (expression.kind == "unary" && expression.expr != nullptr)
     return lower_setup_expression_to_x(setup, call_expression(expression.op, {*expression.expr}),
                                        preloads, reserved);
@@ -1669,8 +1692,25 @@ bool lower_setup_expression_to_x(MachineEmitter& setup, const Expression& expres
       return lower_setup_expression_to_x(setup, comparison_value_expression(expression), preloads,
                                          reserved);
     if (expression.op == "%")
-      return lower_setup_binary_operands(setup, *expression.left, *expression.right,
-                                          preloads, reserved, true);
+      return lower_setup_binary_operands(setup, *expression.left, *expression.right, preloads,
+                                         reserved, expression.op);
+    if (expression.op == "&&" || expression.op == "||") {
+      const auto truth = [](const Expression& e) {
+        if (is_comparison_operator(e.op) || e.op == "!" || e.op == "&&" || e.op == "||")
+          return e;
+        return binary_expression(e, "!=", number_expression("0"));
+      };
+      const auto done = setup.fresh_label("setup_logic_done");
+      if (!lower_setup_binary_operands(setup, truth(*expression.left), truth(*expression.right),
+                                       preloads, reserved, expression.op, done))
+        return false;
+      // On fallthrough the left value is 1 for && and 0 for ||. Consume it
+      // along with the right result so the enclosing formula keeps its stack.
+      const bool both = expression.op == "&&";
+      setup.emit_op(both ? 0x12 : 0x10, both ? "×" : "+", expression.op, std::nullopt, true);
+      setup.emit_label(done, {.hidden = true});
+      return true;
+    }
     const std::optional<std::pair<int, std::string>> opcode = setup_binary_opcode(expression.op);
     if (!opcode.has_value())
       return false;

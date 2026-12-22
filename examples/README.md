@@ -10,7 +10,8 @@ they do not occupy memory at the same time.
 [Jack Pot](jack-pot.mkpro) draws a digit with `random(0..9)` and
 [Sea Battle](sea-battle.mkpro) selects a square with `random(0..99)`.
 Both endpoints count. [Labyrinth777](labyrinth777.mkpro) uses two independent
-calls to `random(1..7)` in its setup program, one for each coordinate.
+calls to `random(1..SIDE)` in its setup program, one for each coordinate.
+The constant `SIDE = 7` costs no extra steps.
 
 ## Arithmetic and comparisons
 
@@ -19,7 +20,9 @@ calls to `random(1..7)` in its setup program, one for each coordinate.
 - [Jack Pot](jack-pot.mkpro) tests whether the sum of three digits is divisible
   by five with `(digits[2] + digits[3] + digits[4]) % 5 == 0`.
 - [Nekromant](pending-optimizer/nekromant.mkpro) keeps the last three digits
-  with `left = left % 1000` after extracting the leading digit.
+  with `left %= 1000` after extracting the leading digit.
+- [Treasure Cave](cave-treasure.mkpro) decrements the first resource with
+  `resources[1]--`.
 - [Guess the digit](zagaday-tsifru.mkpro) assigns `missed = player != prediction`.
   The next line uses the result immediately, scoring +1 for a miss and −7 for
   a correct prediction.

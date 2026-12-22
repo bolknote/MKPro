@@ -77,8 +77,22 @@ program Tests {
   const auto comparison = parse_expression("a + b < c % 2");
   require(comparison.op == "<" && comparison.left->op == "+" && comparison.right->op == "%",
           "comparison binds less tightly than arithmetic on both sides");
-  for (const std::string bad : {"a %", "** b", "a ^ ^ b", "a *** b", "a % % b", "a < b < c",
-                                "a == b != c", "(a >= ) * 2", "a < = b"}) {
+  const auto logic = parse_expression("2 * (!a in cells || b && c > 0)");
+  require(logic.right->op == "||" && logic.right->left->op == "!" &&
+              logic.right->left->expr->op == "in" && logic.right->right->op == "&&" &&
+              logic.right->right->right->op == ">",
+          "logical operands keep the same precedence in an arithmetic expression and in if");
+  try {
+    (void)parse_program("program Test {\nmatch x {\notherwise => halt(1)\n"
+                        "otherwise => halt(2)\n}\n}");
+    throw std::runtime_error("a second otherwise silently replaced the first");
+  } catch (const ParseError& e) {
+    require(e.line() == 4 && std::string(e.what()).find("otherwise") != std::string::npos,
+            "duplicate otherwise must identify the second branch");
+  }
+  for (const std::string bad :
+       {"a %", "** b", "a ^ ^ b", "a *** b", "a % % b", "a < b < c", "a == b != c", "(a >= ) * 2",
+        "a < = b", "2 * (a &&)", "f(a || || b)", "!(a in b + c)", "a[!] + 1"}) {
     try {
       (void)parse_expression(bad, 4);
     } catch (const ParseError& e) {
@@ -90,6 +104,32 @@ program Tests {
 }
 
 void emulator_expression_operators() {
+  const auto update = [](const std::string& action) {
+    return compile_probe("program Update {\nstate { a: packed }\n" + action + "\nhalt(a)\n}");
+  };
+  same_code(update("a %= 3"), update("a = a % 3"), "compound remainder");
+  same_code(update("a ^= 2"), update("a = a ^ 2"), "compound power");
+  same_code(update("a **= 2"), update("a = a ** 2"), "compound power alias");
+  const auto bank = [](const std::string& action, int expected) {
+    const auto test = compile_probe("program Bank {\nstate {\nslots: packed[0..1] = [3,4]\n"
+                                    "calls: packed = 0\n}\nfn index() {\ncalls++\nreturn 1\n}\n"
+                                    "slots[index()]" +
+                                    action + "\nhalt(10 * slots[1] + calls)\n}");
+    check_display(test, {}, 10 * expected + 1, "compute index once for " + action);
+  };
+  bank("++", 5);
+  bank("--", 3);
+  bank(" %= 3", 1);
+  bank(" ^= 2", 16);
+  bank(" **= 2", 16);
+  check_display(compile_probe(R"mkpro(
+program Shadow {
+  state { a: packed }
+  halt(a ^ 2 + pow(3, 2))
+  fn pow(x, y) { return x + y }
+}
+)mkpro"),
+                {{"a", 3}}, 14, "power operator and explicit user call are distinct");
   same_code(formula("a ^ 2"), formula("sqr(a)"), "square");
   same_code(formula("a ** b"), formula("pow(a, b)"), "general power");
   same_code(formula("10 ^ a"), formula("pow10(a)"), "decimal power");
@@ -127,6 +167,9 @@ program Fold {
   check_display(formula("a % int(random(3, 4, 0.25))"), {{"a", 23}}, 2,
                 "seeded draw must preserve the dividend");
   check_random_initializer("int(random(7, 8, 0.3)) % 3", "1,");
+  check_random_initializer("4 + 8 * (random(0..0) && 1 / 0)", "4,");
+  check_random_initializer("4 + 8 * (random(2..2) || 1 / 0)", "12,");
+  check_random_initializer("4 + 8 * (!(random(0..0)) && 3)", "12,");
   const auto invalid = compile_source("program Bad {\n halt(7 % 0)\n}");
   require(std::any_of(invalid.diagnostics.begin(), invalid.diagnostics.end(),
                       [](const auto& diagnostic) {
@@ -136,6 +179,49 @@ program Fold {
 }
 
 void emulator_comparison_expressions() {
+  const auto constant = [](const std::string& expr, int expected) {
+    const auto program = [&](const std::string& body) {
+      return compile_probe("program Constant {\n" + body + "\n}");
+    };
+    const auto literal = program("halt(" + std::to_string(expected) + ")");
+    same_code(program("const OK = " + expr + "\nhalt(OK)"), literal, "const " + expr);
+    same_code(program("halt(" + expr + ")"), literal, "formula " + expr);
+    check_display(program("state { hit: flag }\nhit = " + expr + "\nhalt(hit)"), {}, expected,
+                  "assignment " + expr);
+    check_display(program("if " + expr + " { halt(1) }\nelse { halt(0) }"), {}, expected,
+                  "branch " + expr);
+  };
+  constant("1 < 2", 1);
+  constant("1 == 1", 1);
+  constant("0.1 + 0.2 == 0.3", 1);
+  constant("0.3 - 0.2 < 0.1", 0);
+  check_display(compile_probe("program Zero {\nconst SKIP = (0.1 + 0.2 - 0.3) && 1 / 0\n"
+                              "halt(SKIP)\n}"),
+                {}, 0, "an exact decimal zero skips the right side of a conjunction");
+  check_display(compile_probe("program Dec {\nconst N = 0.1 + 0.2\n"
+                              "const OK = !0 && (N == 0.3 || 1 / 0)\nhalt(OK)\n}"),
+                {}, 1, "logical constants short-circuit and compare decimals exactly");
+  const auto change = [](const std::string& action) {
+    return compile_probe("program Points {\nstate {\na: packed\nb: packed\nscore: packed\n}\n" +
+                         action + "\nhalt(score)\n}");
+  };
+  const auto bonus = [&](const std::string& test, bool when_less, bool when_equal) {
+    const auto inline_test = change("score += (" + test + ") * 8");
+    const auto branch = change("if " + test + " { score += 8 }");
+    require(inline_test.steps.size() <= branch.steps.size() && inline_test.registers.size() == 3,
+            "no extra steps or flag register for " + test);
+    check_display(inline_test, {{"a", 1}, {"b", 2}, {"score", 4}}, when_less ? 12 : 4, test);
+    check_display(inline_test, {{"a", 2}, {"b", 2}, {"score", 4}}, when_equal ? 12 : 4, test);
+  };
+  bonus("a > b", false, false);
+  bonus("a < b", true, false);
+  bonus("a <= b", true, true);
+  bonus("a >= b", false, true);
+  bonus("a == b", false, true);
+  bonus("a != b", true, false);
+  bonus("a != 0 && a < b", true, false);
+  check_display(change("score -= 8 * (a > b)"), {{"a", 3}, {"b", 2}, {"score", 10}}, 2,
+                "reversed factors and subtraction");
   const auto compare = [](const std::string& op, int less, int equal, int greater) {
     const auto test = formula("8 * (a / 10 " + op + " b / 10)");
     check_display(test, {{"a", -2}, {"b", -1}}, less * 8, "-0.2 " + op + " -0.1");
@@ -212,6 +298,27 @@ program Miss {
 }
 
 void emulator_condition_assignments() {
+  const auto guarded = formula("4 + 8 * (a != 0 && 10 / a > 2)");
+  check_display(guarded, {{"a", 0}}, 4, "skip division in a product");
+  check_display(guarded, {{"a", 2}}, 12, "true conjunction in a product");
+  const auto embedded = [](const std::string& body) {
+    return compile_probe("program Embedded {\nstate {\nenabled: flag\ncalls: packed = 0\n}\n"
+                         "fn test() {\ncalls++\nreturn 7\n}\n" +
+                         body + "\n}");
+  };
+  const auto calls = embedded("halt(10 * (enabled || test() > 0) + calls)");
+  const auto order = embedded("halt(10 * calls + (enabled && test() > 0) + 100 * calls)");
+  check_display(order, {{"enabled", 1}}, 101, "read the left operand before a guarded call");
+  const auto predicate = embedded("if calls + 1 == (enabled && test()) { halt(9) }\nhalt(0)");
+  check_display(predicate, {{"enabled", 1}}, 9, "preserve evaluation order in a predicate");
+  check_display(calls, {{"enabled", 1}}, 10, "skip a call inside a product");
+  check_display(calls, {{"enabled", 0}}, 11, "call once inside a product");
+  const auto nested =
+      embedded("halt(10 * (enabled && ((test() == 7 || !enabled) * 2 > 1)) + calls)");
+  check_display(nested, {{"enabled", 0}}, 0, "nested short circuit must skip the inner test");
+  check_display(nested, {{"enabled", 1}}, 11, "nested test must run once");
+  check_display(embedded("while (calls < 2 && test() > 0) * 2 > 1 { enabled++ }\nhalt(calls)"), {},
+                2, "repeat a logical operand on each iteration");
   const auto assigned = compile_probe(R"mkpro(
 program Assign {
   state {
@@ -260,10 +367,10 @@ program Member {
     foxes: coord_list(field, 1) = 0
   }
   hit = cell in foxes
-  halt(hit)
+  halt(hit + 2 * (cell in foxes))
 }
 )mkpro");
-  check_display(member, {{"cell", 0}}, 1, "membership hit");
+  check_display(member, {{"cell", 0}}, 3, "membership as assignment and factor");
   check_display(member, {{"cell", 3}}, 0, "membership miss");
   const auto parity = [](const std::string& test) {
     return compile_probe("program Parity {\n state { n: packed }\n if " + test +
