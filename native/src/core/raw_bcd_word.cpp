@@ -129,16 +129,39 @@ std::optional<std::string> addressed_decade_tangent(std::string_view word) {
 bool preserves_rounded_decade_update(std::string_view word, int width,
                                      long long lower, long long upper) {
   const auto seed = decode_addressed_decade(word);
-  if (!seed || (width != 2 && width != 4) || lower > upper || lower < 10000 || upper >= 100000)
+  if (!seed || lower <= 0 || lower > upper || upper >= 100000000 || width < 1)
     return false;
-  // Within order 4 the accumulator is an integral number of millesimals.
-  // Aligning the product, adding/subtracting and rounding the discarded
-  // digits commutes with translation by any whole number of these units
-  // provided the updated word stays in the same band. For subtraction
-  // of the signed product, ROM first disagrees at exponent 4, suffix
-  // 49 for a negative factor or 59 for a positive one. Disagreements
-  // at 3.2 and 3.6 lie beyond these cutoffs. Width 2 has none.
-  return width == 2 || seed->address < (seed->negative ? 49 : 59);
+
+  // A positive accumulator of order d is an integral number of 10^(d-7)
+  // units. Within that band the rounding of X - 10^e * coefficient is
+  // translation invariant. The caller must bound the entire trajectory.
+  int order = 0;
+  long long next_band = 10;
+  while (lower >= next_band) {
+    ++order;
+    next_band *= 10;
+  }
+  if (upper >= next_band || width > order + 1) return false;
+
+  // ROM image for the aligned product, NOT equality of the coefficients.
+  // Entries count the initial matching suffixes 00,09,10,19,...,90,99
+  // at relative exponents -0.9,-0.8,...,0.0, for each sign. At -1.0 or
+  // below the entire suffix is discarded; at +1.0 only 00 survives.
+  // The maximum exponent is always present, so the latter case already
+  // decides every lattice going above the accumulator order.
+  if (width > order) return seed->address == 0;
+  constexpr int matching[][10] = {
+      {3, 20, 20, 20, 20, 20, 13, 7, 8, 11},
+      {20, 15, 20, 20, 20, 15, 9, 3, 5, 9},
+  };
+  const int suffix = 2 * (seed->address / 10) + (seed->address % 10 == 9 ? 1 : 0);
+  const auto agrees = [&](int exponent_tenths) {
+    const int offset = exponent_tenths - 10 * order;
+    return offset <= -10 || suffix < matching[seed->negative ? 1 : 0][offset + 9];
+  };
+  for (int digit = 1; digit <= 10; ++digit)
+    if (!agrees(width * digit) || (digit <= width && !agrees(10 * digit))) return false;
+  return true;
 }
 
 std::optional<RawRightDecimalScale> evaluate_raw_right_decimal_scale(

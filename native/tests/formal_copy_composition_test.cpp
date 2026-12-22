@@ -451,31 +451,62 @@ void lazy_projection_without_null_completion() {
   require(std::none_of(original.begin(), original.end(), [](const auto& item) {
     return item.kind == MachineItemKind::Op && item.opcode >= 0x70 && item.opcode <= 0x73;
   }), "lazy projection fixture has no null-return branch or callback dispatcher");
-  const auto proved = candidates(original);
-  require(!proved.empty(), "sign-only storage projection must not require moving a null continuation");
-  for (const auto& candidate : proved) {
-    require(candidate.target_origins.empty() && candidate.selector_origins.empty(),
-        "an independent projection may not invent an address or retarget the fixed return");
-    const auto rewritten = lower_ir_to_machine(candidate.transformation.ops);
-    int address = 0, worker = -1;
-    for (const auto& item : rewritten) {
-      if (item.kind == MachineItemKind::Label) {
-        if (item.name == "worker") worker = address;
-      } else ++address;
+  const auto check_projection = [&](const auto& image) {
+    const auto proved = candidates(image);
+    require(!proved.empty(), "sign-only storage projection must not require moving a null continuation");
+    for (const auto& candidate : proved) {
+      require(candidate.target_origins.empty() && candidate.selector_origins.empty(),
+          "an independent projection may not invent an address or retarget the fixed return");
+      const auto rewritten = lower_ir_to_machine(candidate.transformation.ops);
+      int address = 0, worker = -1;
+      for (const auto& item : rewritten) {
+        if (item.kind == MachineItemKind::Label) {
+          if (item.name == "worker") worker = address;
+        } else ++address;
+      }
+      require(worker >= 0 && build_post_layout_control_flow(rewritten, control).proved,
+          "independent projection must retain a final rooted command identity");
+      // Rb is a control-only epoch, unlike the observed Ra. Do not hand-edit
+      // an unproved selector to make ROM pass: obtain the independent
+      // whole-program writeback/data certificate.
+      mkpro::core::detail::PreparedJointProofInput proof(image, words, control);
+      const auto rebound = proof.rebind_selector(words.back(), 50, worker);
+      require(rebound.has_value(), "moved worker requires its independent selector certificate");
+      auto delivered_words = words;
+      delivered_words.back().value = *rebound;
+      require(run(image, words) == run(rewritten, delivered_words),
+          "independent projection preserves stock ROM values, next input, hidden state and returns");
     }
-    require(worker >= 0 && build_post_layout_control_flow(rewritten, control).proved,
-        "independent projection must retain a final rooted command identity");
-    // Rb is a control-only epoch, unlike the observed Ra. Do not hand-edit
-    // an unproved selector to make ROM pass: obtain the independent
-    // whole-program writeback/data certificate.
-    mkpro::core::detail::PreparedJointProofInput proof(original, words, control);
-    const auto rebound = proof.rebind_selector(words.back(), 50, worker);
-    require(rebound.has_value(), "moved worker requires its independent selector certificate");
-    auto delivered_words = words;
-    delivered_words.back().value = *rebound;
-    require(run(original, words) == run(rewritten, delivered_words),
-        "independent projection preserves stock ROM values, next input, hidden state and returns");
-  }
+  };
+  check_projection(original);
+
+  // The sign and its destination are separated by a no-op, a transfer
+  // and a label. Both the positive and the general caller reach the store.
+  auto separated = original;
+  const auto entry = std::find_if(separated.begin(), separated.end(), [](const auto& item) {
+    return item.kind == MachineItemKind::Op && item.opcode == 0x32;
+  });
+  require(entry != separated.end(), "missing projection");
+  const auto gap = separated.insert(entry + 1, {
+      MachineItem::op(0x54, "neutral"), MachineItem::op(0x51, "transfer"),
+      MachineItem::address("save_unit"), MachineItem::label("save_unit")});
+  check_projection(separated);
+  auto observes_x = separated;
+  observes_x.at(static_cast<std::size_t>(gap - separated.begin())) = MachineItem::op(0x49, "save X");
+  require(candidates(observes_x).empty(), "an intervening observable X store blocks sign motion");
+
+  // Give the store an independent call frame, keeping the worker at 50
+  // by consuming two cells of the existing unreachable padding.
+  auto bypass = separated;
+  const auto spare = std::find_if(bypass.begin(), bypass.end(), [](const auto& item) {
+    return item.kind == MachineItemKind::Label && item.name == "spare";
+  });
+  require(spare != bypass.end() && bypass.end() - spare >= 3 && spare != bypass.begin() &&
+          (spare - 1)->opcode == 0x50 && (spare + 1)->opcode == 0x54 && (spare + 2)->opcode == 0x54,
+          "bypass fixture requires a terminal and two free cells");
+  const auto bypass_stop = bypass.erase(spare + 1, spare + 3) - 2;
+  bypass.insert(bypass_stop, {MachineItem::op(0x53, "independent call"), MachineItem::address("save_unit")});
+  require(candidates(bypass).empty(), "a separate unsignalled call must not inherit the unit proof");
   auto opaque = original;
   const auto sign = std::find_if(opaque.begin(), opaque.end(), [](const auto& item) {
     return item.kind == MachineItemKind::Op && item.opcode == 0x32;

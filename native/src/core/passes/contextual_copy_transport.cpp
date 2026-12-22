@@ -2003,6 +2003,37 @@ struct LazySignPlan {
   Id projection=0, store=0; int reg=-1;
   std::set<Id> calls, reads;
 };
+// Follow the value, not physical adjacency. A direct jump or a no-op
+// preserves X, but another entry, a formal PC or a second transfer would
+// require a separate proof. State identities include the return context.
+std::optional<Id> unit_store_state(const Model& m, Id source, Id& spent, Id budget) {
+  while (spent < budget) {
+    ++spent;
+    const auto& edges = m.flow.execution_edges[source];
+    if (edges.size() != 1U) return std::nullopt;
+    const auto& edge = edges.front();
+    const auto& origin = m.ops[m.instruction[source]];
+    const auto expected = origin.kind == IrKind::Jump ? PostLayoutExecutionEdgeKind::DirectTarget
+                                                      : PostLayoutExecutionEdgeKind::Fallthrough;
+    if (edge.kind != expected || edge.indirect_formal_opcode) return std::nullopt;
+    const auto next = edge.target_state;
+    const auto& pred = m.predecessors[next];
+    if (pred.size() != 1U || pred.front() != source || m.entries.external[next] ||
+        m.entries.main[next] || has_noncanonical_post_layout_counter(
+            m.flow.execution_states[next], m.control.address_space_model)) return std::nullopt;
+    const auto& op = m.ops[m.instruction[next]];
+    if (op.kind == IrKind::Store && direct(op)) return next;
+    if (!((op.kind == IrKind::Plain && op.opcode == 0x54) ||
+          (op.kind == IrKind::Jump && op.opcode == 0x51)) ||
+        op.meta.raw || op.meta.manual_interaction || op.meta.tactic || op.procedure_boundary ||
+        op.meta.logical_register_analysis || !op.meta.semantic_call_origins.empty() ||
+        op.target_meta.formal_opcode || !descriptive(op.meta.roles) || !descriptive(op.target_meta.roles))
+      return std::nullopt;
+    source = next;
+  }
+  return std::nullopt;
+}
+
 std::optional<LazySignPlan> lazy_sign_plan(const Model& m, Id projection,
     const ContextualCopyTransportOptions& limits, const std::set<Id>* requested_calls = nullptr) {
   const auto trace = [&](std::string_view stage) {
@@ -2010,24 +2041,41 @@ std::optional<LazySignPlan> lazy_sign_plan(const Model& m, Id projection,
       std::cerr << "[lazy-unit-projection] at=" << projection << ' ' << stage << '\n';
   };
   const auto& op=m.ops[projection];
-  if(op.kind!=IrKind::Plain || op.opcode!=0x32 || op.meta.raw || op.meta.manual_interaction ||
-      projection+1U>=m.ops.size() || !direct(m.ops[projection+1U]) ||
-      m.ops[projection+1U].kind!=IrKind::Store) return std::nullopt;
-  const Id store=projection+1U; const int reg=register_index(m.ops[store].register_name);
-  trace("shape proved");
-  const auto lift=analyze_post_layout_automatic_entry_lift_with_indirect_store_facts(m.items,m.flow,limits.maximum_work);
-  if(!lift)return std::nullopt;
+  if (op.kind != IrKind::Plain || op.opcode != 0x32 || op.meta.raw || op.meta.manual_interaction)
+    return std::nullopt;
   std::vector<Id> states;
-  for(Id s=0;s<m.instruction.size();++s)if(m.instruction[s]==projection)states.push_back(s);
-  const auto signs=prove_post_layout_packed_sign_inputs(m.items,m.flow,*lift,states,
-      limits.runtime_preloads,limits.maximum_work);
-  if(states.empty()||signs.exhausted)return std::nullopt;
+  std::map<Id, Id> destinations;
+  std::set<Id> definitions;
+  Id store = m.ops.size(), spent = 0;
+  for (Id s = 0; s < m.instruction.size(); ++s) {
+    if (m.instruction[s] != projection) continue;
+    const auto end = unit_store_state(m, s, spent, limits.maximum_work);
+    if (!end || (store != m.ops.size() && store != m.instruction[*end])) return std::nullopt;
+    store = m.instruction[*end];
+    states.push_back(s);
+    destinations.emplace(s, *end);
+    definitions.insert(*end);
+  }
+  if (states.empty() || spent >= limits.maximum_work) return std::nullopt;
+  // A distinct return context can enter the same store without passing
+  // through the producer. Do not mark that definition as a known unit.
+  for (Id s = 0; s < m.instruction.size(); ++s)
+    if (m.instruction[s] == store && !definitions.contains(s)) return std::nullopt;
+  const int reg = register_index(m.ops[store].register_name);
+  trace("storage paths proved");
+  const auto lift = analyze_post_layout_automatic_entry_lift_with_indirect_store_facts(
+      m.items, m.flow, limits.maximum_work - spent);
+  if (!lift) return std::nullopt;
+  const auto signs = prove_post_layout_packed_sign_inputs(m.items, m.flow, *lift, states,
+      limits.runtime_preloads, limits.maximum_work - spent);
+  if (signs.exhausted || signs.work > limits.maximum_work - spent) return std::nullopt;
+  spent += signs.work;
   trace("entry numeric proof completed");
   LazySignPlan plan{projection,store,reg,{},{}};
   std::optional<PostLayoutNumericRangeProof> ordinary_inputs;
   const auto ordinary_positive = [&](Id state) {
     if (!ordinary_inputs) {
-      const auto remaining = limits.maximum_work - std::min(limits.maximum_work, signs.work);
+      const auto remaining = limits.maximum_work - spent;
       if (!remaining) return false;
       ordinary_inputs = prove_post_layout_stack_numeric_values(m.items, m.flow, *lift,
           {m.item[projection]}, limits.runtime_preloads, remaining,
@@ -2052,8 +2100,7 @@ std::optional<LazySignPlan> lazy_sign_plan(const Model& m, Id projection,
                 << " sign=" << (signs.signs.contains(s) ? signs.signs.at(s) : 9) << '\n';
     if(m.entries.external[s] || m.predecessors[s].size()!=1U ||
         m.flow.execution_successors[s].size()!=1U)return std::nullopt;
-    const auto next=m.flow.execution_successors[s].front();
-    if(m.instruction[next]!=store || m.predecessors[next]!=std::vector<Id>{s})return std::nullopt;
+    const auto next = destinations.at(s);
     const auto previous=m.predecessors[s].front();
     const auto caller_site=m.instruction[previous];
     const auto& caller=m.ops[caller_site];
@@ -2107,7 +2154,11 @@ std::optional<LazySignPlan> lazy_sign_plan(const Model& m, Id projection,
   std::vector<std::optional<bool>> unit(m.instruction.size());std::vector<Id> work;
   const auto merge=[&](Id s,bool value){if(unit[s]){value=value&&*unit[s];if(value==*unit[s])return;}unit[s]=value;work.push_back(s);};
   for(Id s=0;s<unit.size();++s)if(m.entries.external[s]||m.entries.main[s])merge(s,false);
-  Id spent=signs.work+(ordinary_inputs ? ordinary_inputs->work : 0);
+  if (ordinary_inputs) {
+    if (ordinary_inputs->exhausted || ordinary_inputs->work > limits.maximum_work - spent)
+      return std::nullopt;
+    spent += ordinary_inputs->work;
+  }
   while(!work.empty()){
     if(++spent>=limits.maximum_work)return std::nullopt;
     const auto s=work.back();work.pop_back();const auto i=m.instruction[s];const auto& effect=m.effects[i];
@@ -2344,12 +2395,22 @@ std::vector<ContextualCopyTransportCandidate> contextual_eager_unit_projection_c
   const auto call = [](const IrOp& op) {
     return op.kind == IrKind::Call || op.kind == IrKind::IndirectCall;
   };
+  // Labels have no instruction of their own. Keep the executable neighbors
+  // for discovery; pair() below independently rules out bypass entries.
+  std::vector<Id> previous(ops.size(), ops.size()), following(ops.size(), ops.size());
   std::set<std::string> homes;
   bool signed_call = false;
-  for (Id i = 1; i < ops.size(); ++i) {
-    if (sign(ops[i]) && direct(ops[i-1]) && ops[i-1].kind == IrKind::Recall)
-      homes.insert(ops[i-1].register_name);
-    if (sign(ops[i-1]) && call(ops[i])) signed_call = true;
+  Id last = ops.size();
+  for (Id i = 0; i < ops.size(); ++i) {
+    if (ops[i].kind == IrKind::Label) continue;
+    if (last < ops.size()) {
+      previous[i] = last;
+      following[last] = i;
+      if (sign(ops[i]) && direct(ops[last]) && ops[last].kind == IrKind::Recall)
+        homes.insert(ops[last].register_name);
+      if (sign(ops[last]) && call(ops[i])) signed_call = true;
+    }
+    last = i;
   }
   if (!signed_call || homes.empty()) return result;
   Model m(ops, context, limits);
@@ -2390,8 +2451,8 @@ std::vector<ContextualCopyTransportCandidate> contextual_eager_unit_projection_c
       }
       for (const auto p : m.predecessors[s]) {
         const auto site = m.instruction[p];
-        if (call(ops[site]) && site && sign(ops[site-1])) {
-          if (!pair(site-1,site)) { eligible = false; break; }
+        if (call(ops[site]) && previous[site] < ops.size() && sign(ops[previous[site]])) {
+          if (!pair(previous[site], site)) { eligible = false; break; }
           calls.insert(site);
         } else {
           const auto& successors = m.flow.execution_successors[s];
@@ -2413,7 +2474,8 @@ std::vector<ContextualCopyTransportCandidate> contextual_eager_unit_projection_c
       if (ops[i].kind == IrKind::Store && ops[i].register_name == target.register_name)
         continue;
       if (ops[i].kind == IrKind::Recall && ops[i].register_name == target.register_name) {
-        if (i+1 >= ops.size() || !direct(ops[i]) || !sign(ops[i+1]) || !pair(i,i+1))
+        const auto decoder = following[i];
+        if (decoder == ops.size() || !direct(ops[i]) || !sign(ops[decoder]) || !pair(i, decoder))
           eligible = false;
         else reads.insert(i);
       }
@@ -2422,8 +2484,8 @@ std::vector<ContextualCopyTransportCandidate> contextual_eager_unit_projection_c
     }
     if (!eligible || reads.empty()) continue;
     std::set<Id> removed;
-    for (auto i : calls) removed.insert(i-1);
-    for (auto i : reads) removed.insert(i+1);
+    for (auto i : calls) removed.insert(previous[i]);
+    for (auto i : reads) removed.insert(following[i]);
     if (removed.size() != calls.size() + reads.size()) continue;
     if (++trials > limits.maximum_copy_sites) break;
     ContextualCopyTransportCandidate candidate;

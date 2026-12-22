@@ -1,5 +1,6 @@
 #pragma once
 
+#include "mkpro/core/indirect_addressing.hpp"
 #include "mkpro/core/ir.hpp"
 
 #include <map>
@@ -9,6 +10,22 @@
 #include <vector>
 
 namespace mkpro::core {
+
+// A captured setup value can compete with any counter participating in
+// an indirect recall. Discover the counter class from the machine law;
+// neither a particular spelling of the source nor a particular register
+// is a prerequisite for trying a different allocation.
+inline std::set<std::string> mutating_recall_selectors(const std::vector<MachineItem>& items) {
+  std::set<std::string> selectors;
+  for (const auto& item : items) {
+    if (item.kind != MachineItemKind::Op || item.raw || item.manual_interaction ||
+        item.opcode < 0xd0 || item.opcode > 0xdf) continue;
+    const int reg = item.opcode & 15;
+    if (indirect_selector_mutation(reg) != IndirectSelectorMutation::Stable)
+      selectors.emplace(1, "0123456789abcdef"[reg]);
+  }
+  return selectors;
+}
 
 struct HardwareAllocationOpportunity {
   std::string logical_name;

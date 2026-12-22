@@ -81810,16 +81810,17 @@ CompileResult close_final_contextual_layout_roots(
   // and every formal entry must be proved afresh. Do not carry a layout
   // certificate, or assume that two different initial values are equal.
   bool allocation_improved = false;
-  const auto captured_home = std::find_if(original.preloads.begin(), original.preloads.end(),
-      [](const auto& p) {
-        return p.register_name == "3" && p.setup_target_name &&
-            (!p.setup_input_values.empty() || p.setup_expression);
-      });
-  if (captured_home != original.preloads.end() &&
-      !has_optimization_named(original.optimizations,"source-home-allocation-replay") &&
-      std::any_of(original.items.begin(),original.items.end(),[](const auto& item){
-        return item.kind==MachineItemKind::Op && !item.raw && item.opcode==0xd3;
-      })) {
+  // Replay allocation for every captured home that is also a mutating
+  // indirect-read selector. A specific rematerialization may require a
+  // particular register; that is a property of its own proof, not of replay.
+  const auto replay_selectors = core::mutating_recall_selectors(original.items);
+  for (auto captured_home = original.preloads.begin(); captured_home != original.preloads.end();
+       ++captured_home) {
+    if (has_optimization_named(original.optimizations, "source-home-allocation-replay")) break;
+    const auto& home = captured_home->register_name;
+    if (!captured_home->setup_target_name ||
+        (captured_home->setup_input_values.empty() && !captured_home->setup_expression) ||
+        !replay_selectors.contains(home)) continue;
     const bool has_entered = lower_ascii(source).find("entered") != std::string::npos;
     auto assignments = lowering_options.forced_logical_register_assignments;
     if (assignments.empty()) {
@@ -81830,7 +81831,7 @@ CompileResult close_final_contextual_layout_roots(
     const auto anchor = std::find_if(assignments.begin(),assignments.end(),[&](const auto& a){
       return a.name == *captured_home->setup_target_name;
     });
-    if (anchor != assignments.end() && anchor->register_name=="3") {
+    if (anchor != assignments.end() && anchor->register_name == home) {
       std::set<std::string> read, written, pinned;
       for (const auto& p : original.preloads) pinned.insert(p.register_name);
       for (const auto& item : original.items) if (item.kind == MachineItemKind::Op) {
@@ -81847,15 +81848,15 @@ CompileResult close_final_contextual_layout_roots(
             if (target >= 0 && target < 15) pinned.insert(core::register_name_for_index(target));
       }
       for (const auto& dest : read) {
-        if (!written.contains(dest) || pinned.contains(dest) || dest.size()!=1 ||
-            std::string_view("789abcde").find(dest)==std::string_view::npos) continue;
+        if (!written.contains(dest) || pinned.contains(dest) || dest.size() != 1 ||
+            !core::is_stable_indirect_selector(dest)) continue;
         auto replay = lowering_options;
         replay.forced_register_shares.clear();
         replay.collect_logical_register_allocation = false;
         replay.forced_logical_register_assignments = assignments;
         for (auto& a : replay.forced_logical_register_assignments) {
-          if (a.register_name == "3") a.register_name = dest;
-          else if (a.register_name == dest) a.register_name = "3";
+          if (a.register_name == home) a.register_name = dest;
+          else if (a.register_name == dest) a.register_name = home;
         }
         replay.analysis = true; replay.budget = 999999;
         auto candidate = compile_source_once(source,replay,has_entered,true,true);
@@ -82468,9 +82469,10 @@ CompileResult compile_source(std::string source, const CompileOptions& requested
     // A transfer can free a data register even when every addressable
     // selector remains occupied. Price the continuation under its delivered
     // profile, not the profile that produced the symbolic root.
-    if (result.implemented && result.setup_program && result.steps.size() >= 5 &&
-        result.steps[result.steps.size() - 4].opcode == 0x32 && result.layout_search_continuation &&
-        result.layout_search_continuation->completed_options) {
+    if (result.implemented && result.setup_program && result.layout_search_continuation &&
+        result.layout_search_continuation->completed_options &&
+        std::any_of(result.steps.begin(), result.steps.end(),
+                    [](const auto& step) { return step.opcode == 0x32; })) {
       auto owner = *result.layout_search_continuation->completed_options;
       owner.feature_profile = options.feature_profile;
       owner.optimizer_feature_profile_override.reset();

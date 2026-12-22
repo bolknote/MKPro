@@ -1,23 +1,27 @@
 #pragma once
 
 #include "mkpro/compiler.hpp"
+#include "mkpro/core/formal_address.hpp"
 #include "mkpro/core/post_layout_control_flow.hpp"
+#include "mkpro/core/resolved_address.hpp"
 #include "mkpro/emulator/mk61.hpp"
 #include <algorithm>
-#include <deque>
+#include <cstddef>
 #include <map>
+#include <optional>
 #include <set>
 #include <stdexcept>
+#include <string>
+#include <vector>
 
 namespace mkpro::tests {
 // Test loader, not a calculator memory profile. Execute an oversized routine
-// in a scratch window of the same stock ROM. Only explicit addresses inside
-// the moved routine are rebased. Indirect operands, all arithmetic and all
+// in a scratch window of the same stock ROM. Only explicit control transfers to
+// relocated commands are rebased. Indirect operands, all arithmetic and all
 // live hardware return frames are left to the ROM.
 class PendingRomOverlay {
   std::vector<int> main_,worker_;
-  std::set<int> incoming_,outgoing_;
-  int first_=0;
+  std::set<int> outgoing_;
   std::map<int,int> worker_pc_;
   std::set<int> internal_gates_;
   std::map<int,int> gate_to_entry_;
@@ -33,235 +37,344 @@ class PendingRomOverlay {
     must(at>=0&&at<=99,"test trampoline target is not keyboard-addressable");
     m.press_sequence({"БП",std::to_string(at/10),std::to_string(at%10),"С/П"});
   }
+  // A return address into the relocated page keeps that page active even
+  // inside a helper whose code is resident on both pages. Merely comparing
+  // the current address with a cut misclassifies nested calls.
+  static bool on_worker(const auto& state, int cut) {
+    return state.address >= cut ||
+        std::any_of(state.return_stack.begin(), state.return_stack.end(),
+                    [cut](int pc) { return pc >= cut; });
+  }
+
+  struct Pages {
+    std::set<int> resident, exits, internal, entries;
+    std::map<int, int> gate, location;
+    std::map<int, int> main_operands, worker_operands;
+    int terminal = -1;
+    int split = -1;
+  };
+
+  static bool classify(const CompileResult& r, const core::AuthoritativePostLayoutControlFlow& flow,
+                       const std::vector<int>& addresses, int cut, int limit, Pages& p) {
+    using Edge = core::PostLayoutExecutionEdgeKind;
+    std::map<int, int> direct;
+    for (std::size_t s = 0; s < flow.execution_states.size(); ++s) {
+      const auto& from = flow.execution_states[s];
+      const bool worker = on_worker(from, cut);
+      const auto& item = r.items.at(from.item_index);
+      if (worker) {
+        if (core::has_noncanonical_post_layout_counter(from, flow.address_space_model)) return false;
+        if (from.address < cut) p.resident.insert(from.address);
+        if (from.operand_item_index && addresses.at(*from.operand_item_index) < cut)
+          p.resident.insert(addresses.at(*from.operand_item_index));
+        if (item.opcode == 0x50) {
+          if (item.stop_disposition != StopDisposition::Terminal || from.address < cut ||
+              (p.terminal >= 0 && p.terminal != from.address)) return false;
+          p.terminal = from.address;
+        }
+      }
+      for (const auto& e : flow.execution_edges[s]) {
+        const auto& to = flow.execution_states.at(e.target_state);
+        const bool next_worker = on_worker(to, cut);
+        if (worker != next_worker) {
+          // A page switch may only follow a real transfer. In particular
+          // never intercept the middle of input or manufacture a call frame.
+          if (e.kind != Edge::DirectTarget && e.kind != Edge::IndirectTarget &&
+              e.kind != Edge::Return) return false;
+          if (worker) {
+            if (to.address < 0 || to.address >= cut || to.address > 99) return false;
+            p.exits.insert(to.address);
+          } else {
+            if (to.address < cut || e.kind == Edge::Return) return false;
+            p.entries.insert(to.address);
+          }
+        }
+        if (to.address < cut) continue;
+        if (e.kind == Edge::IndirectTarget) {
+          // Indirect operands are never patched. They land on their exact
+          // original address, including calls from a resident helper.
+          // A placed, ordinary indirect PC also carries a formal byte.
+          // It must name this exact gate on both the source model and
+          // the stock ROM. Side aliases of the same fetch are not gates.
+          if (to.address >= limit - 1 || to.address > 99 ||
+              e.indirect_formal_opcode != to.formal_opcode ||
+              core::has_noncanonical_post_layout_counter(to, flow.address_space_model) ||
+              core::has_noncanonical_post_layout_counter(to, AddressSpaceModel::Standard))
+            return false;
+          if (worker) p.internal.insert(to.address);
+        } else if (e.kind == Edge::DirectTarget) {
+          if (!from.operand_item_index || r.items.at(*from.operand_item_index).formal_opcode)
+            return false;
+          const int operand = addresses.at(*from.operand_item_index);
+          auto& targets = worker ? p.worker_operands : direct;
+          const auto [it, fresh] = targets.emplace(operand, to.address);
+          if (!fresh && it->second != to.address) return false;
+        } else if (worker && from.address < cut && e.kind != Edge::Return) {
+          return false;
+        }
+      }
+    }
+    if (p.entries.empty() || (p.exits.empty() && p.terminal < 0)) return false;
+    for (int target : p.exits)
+      if (p.resident.contains(target)) return false;
+    std::map<int, int> gates;
+    for (int target : p.entries) {
+      int gate = target;
+      if (gate >= limit - 1) {
+        gate = cut;
+        while (gate < limit - 1 && (p.entries.contains(gate) || p.gate.contains(gate))) ++gate;
+        if (gate >= limit - 1) return false;
+      }
+      gates.emplace(target, gate);
+      p.gate.emplace(gate, target);
+    }
+    for (const auto& [operand, target] : direct) {
+      if (operand >= cut) return false;
+      p.main_operands.emplace(operand, gates.at(target));
+    }
+    return true;
+  }
+
+  // A link is a test-loader relocation, not a way to abbreviate the
+  // program under test. Demand the same numeric-entry, X2, control and
+  // return-stack certificate as for a compiler-inserted direct transfer.
+  static bool transparent_link(const CompileResult& r, const std::vector<int>& addresses,
+                               const core::AuthoritativePostLayoutControlFlow& before,
+                               const core::PostLayoutControlFlowOptions& control, int split) {
+    const auto at = static_cast<std::size_t>(
+        std::lower_bound(addresses.begin(), addresses.end(), split) - addresses.begin());
+    if (at == 0 || at >= r.items.size()) return false;
+    std::string name = "__overlay_link";
+    while (std::any_of(r.items.begin(), r.items.end(), [&](const auto& m) {
+      return m.kind == MachineItemKind::Label && m.name == name;
+    })) name += '_';
+    auto linked = r.items;
+    // Finalized listings can contain logical integers instead of labels.
+    // Move their destinations with the original commands, not to the
+    // inserted link. Never alter a formal word or an indirect selector.
+    for (auto& item : linked) {
+      if (item.kind != MachineItemKind::Address) continue;
+      auto* target = std::get_if<int>(&item.target);
+      if (!target || *target < split) continue;
+      if (item.formal_opcode) return false;
+      *target += 2;
+    }
+    linked.insert(linked.begin() + static_cast<std::ptrdiff_t>(at),
+                  {MachineItem::op(0x51, "BP"), MachineItem::address(name), MachineItem::label(name)});
+    const auto after = core::build_post_layout_control_flow(linked, control);
+    if (!after.proved) return false;
+    std::vector<std::optional<std::size_t>> mapping;
+    for (std::size_t i = 0; i < r.items.size(); ++i)
+      mapping.emplace_back(i < at ? i : i + 3U);
+    core::PostLayoutExecutionRelocationOptions proof;
+    proof.inserted_transparent_jump_items.push_back(at);
+    return core::prove_post_layout_execution_relocation(
+        r.items, linked, before, after, mapping, proof).proved;
+  }
+
+  // A return need not switch pages when every continuation executes
+  // identical resident bytes up to another gate. Keep the hardware return
+  // PC unchanged and use the same indirect landing pad on both pages.
+  static void share_return_paths(const CompileResult& r,
+                                 const core::AuthoritativePostLayoutControlFlow& flow,
+                                 int cut, Pages& p) {
+    using Edge = core::PostLayoutExecutionEdgeKind;
+    std::map<int, std::vector<std::size_t>> contexts;
+    for (std::size_t i = 0; i < flow.execution_states.size(); ++i)
+      contexts[flow.execution_states[i].address].push_back(i);
+    const auto exits = p.exits;
+    for (int entry : exits) {
+      // Only a linear run ending in a proved, unmodified indirect transfer.
+      // An unknown context, nested call, alternate exit or interaction
+      // requires the normal page switch instead.
+      for (int at = entry; at < cut; ++at) {
+        if (!contexts.contains(at) || (at != entry && exits.contains(at))) break;
+        std::set<int> gates;
+        bool linear = true, terminal = true;
+        for (const auto s : contexts.at(at)) {
+          const auto& from = flow.execution_states[s];
+          const auto& op = r.items.at(from.item_index);
+          if (core::has_noncanonical_post_layout_counter(from, flow.address_space_model) ||
+              from.operand_item_index || op.kind != MachineItemKind::Op || op.raw ||
+              op.manual_interaction || op.opcode == 0x50 || flow.execution_edges[s].empty()) {
+            linear = terminal = false;
+            break;
+          }
+          for (const auto& edge : flow.execution_edges[s]) {
+            const auto& to = flow.execution_states.at(edge.target_state);
+            linear = linear && edge.kind == Edge::Fallthrough && to.address == at + 1;
+            terminal = terminal && edge.kind == Edge::IndirectTarget &&
+                       to.address >= cut && p.gate.contains(to.address) &&
+                       p.gate.at(to.address) == to.address &&
+                       !core::has_noncanonical_post_layout_counter(to, flow.address_space_model) &&
+                       !core::has_noncanonical_post_layout_counter(to, AddressSpaceModel::Standard);
+            gates.insert(to.address);
+          }
+        }
+        if (linear) continue;
+        if (terminal && !gates.empty()) {
+          p.exits.erase(entry);
+          p.internal.insert(gates.begin(), gates.end());
+          for (int a = entry; a <= at; ++a) p.resident.insert(a);
+        }
+        break;
+      }
+    }
+  }
+
+  static bool pack(const CompileResult& r, int cut, int limit, int split, Pages& p) {
+    struct Run { int from, end, size; };
+    std::vector<Run> runs;
+    const int n = static_cast<int>(r.steps.size());
+    int begin = cut;
+    for (int pc = cut; pc < n; ++pc) {
+      const auto& step = r.steps.at(static_cast<std::size_t>(pc));
+      const bool closed = step.address_target
+          ? pc > cut && r.steps.at(static_cast<std::size_t>(pc - 1)).opcode == 0x51
+          : step.opcode == 0x52 || (step.opcode >= 0x80 && step.opcode <= 0x8e);
+      if (pc + 1 == split && closed) return false;
+      if (pc + 1 != n && !closed && pc + 1 != split) continue;
+      runs.push_back({begin, pc + 1, pc + 1 - begin + (pc + 1 == split ? 2 : 0)});
+      begin = pc + 1;
+    }
+    std::stable_sort(runs.begin(), runs.end(),
+                     [](auto a, auto b) { return a.size > b.size; });
+    auto occupied = p.resident;
+    occupied.insert(p.internal.begin(), p.internal.end());
+    occupied.insert(p.exits.begin(), p.exits.end());
+    std::map<int, int> location;
+    for (const auto& run : runs) {
+      int start = 2;
+      for (; start + run.size <= limit; ++start) {
+        const auto next = occupied.lower_bound(start);
+        if (next != occupied.end() && *next < start + run.size) continue;
+        bool fits = true;
+        for (int pc = run.from; pc < run.end; ++pc) {
+          const int slot = start + pc - run.from;
+          if ((slot > 99 && (p.entries.contains(pc) || p.internal.contains(pc))) ||
+              (slot == limit - 1 && pc == p.terminal)) fits = false;
+        }
+        if (fits) break;
+      }
+      if (start + run.size > limit) return false;
+      for (int pc = run.from; pc < run.end; ++pc)
+        location.emplace(pc, start + pc - run.from);
+      for (int slot = start; slot < start + run.size; ++slot) occupied.insert(slot);
+    }
+    p.location = std::move(location);
+    p.split = split;
+    return true;
+  }
+
 public:
-  explicit PendingRomOverlay(const CompileResult& r){
-    const int limit=emulator::MK61{}.command_limit(),n=static_cast<int>(r.steps.size());
-    for(const auto& step:r.steps)main_.push_back(step.opcode);
-    if(n<=limit)return;
-    std::map<std::string,int> labels;std::vector<int> addresses;int address=0;
-    for(const auto& it:r.items){addresses.push_back(address);if(it.kind==MachineItemKind::Label){labels[it.name]=address;continue;}
-      if(std::find(it.roles.begin(),it.roles.end(),"selector-sunk-literal-coalesced")!=it.roles.end()){
-        must(!first_,"multiple terminal routines");first_=address;}
-      ++address;
+  explicit PendingRomOverlay(const CompileResult& r) {
+    const int limit = emulator::MK61{}.command_limit();
+    const int n = static_cast<int>(r.steps.size());
+    for (const auto& step : r.steps) main_.push_back(step.opcode);
+    if (n <= limit) return;
+    core::PostLayoutControlFlowOptions control;
+    control.empty_return_target = 1;
+    control.address_space_model = address_space_model_for_feature_profile(r.feature_profile);
+    std::vector<int> addresses;
+    std::map<std::string, int> labels;
+    int pc = 0;
+    for (const auto& item : r.items) {
+      addresses.push_back(pc);
+      if (item.kind == MachineItemKind::Label)
+        must(labels.emplace(item.name, pc).second, "duplicate overlay label");
+      else ++pc;
     }
-    must(address==n,"compiled image and command addresses disagree");
-    core::PostLayoutControlFlowOptions c;c.empty_return_target=1;
-    c.address_space_model=address_space_model_for_feature_profile(r.feature_profile);
-    auto g=core::shared_post_layout_control_flow(r.items,c);
-    auto sel=core::shared_selector_consistent_execution_graph(r.items,g,20000,core::SelectorLiteralTransport::ProveStableBranches);
-    auto f=core::shared_post_layout_projected_flow(g,sel);
-    must(f&&f->proved,"unproved overlay CFG");
-    // A final straight-line helper may be the only overflowing component.
-    // Prefer a complete, independently enterable suffix over a selector
-    // store earlier in the resident page. Keep all gate and return checks.
-    if (r.steps.back().opcode == 0x52) {
-      int latest = 0;
-      for (std::size_t s = 0; s < f->execution_states.size(); ++s) {
-        const auto& from = f->execution_states[s];
-        for (const auto& edge : f->execution_edges[s]) {
-          const int to = f->execution_states[edge.target_state].address;
-          if ((edge.kind == core::PostLayoutExecutionEdgeKind::DirectTarget ||
-               edge.kind == core::PostLayoutExecutionEdgeKind::IndirectTarget) &&
-              from.address < to && to < limit - 1)
-            latest = std::max(latest, to);
+    must(pc == n, "compiled image and command addresses disagree");
+    for (std::size_t i = 0; i < r.items.size(); ++i) {
+      const auto& item = r.items[i];
+      if (item.kind == MachineItemKind::Label) continue;
+      const auto& step = r.steps.at(static_cast<std::size_t>(addresses[i]));
+      if (item.kind != MachineItemKind::Address) {
+        must(step.opcode == item.opcode, "overlay command differs from delivered byte");
+        continue;
+      }
+      const auto* name = std::get_if<std::string>(&item.target);
+      const auto* absolute = std::get_if<int>(&item.target);
+      must(absolute || (name && labels.contains(*name)), "overlay branch has no destination");
+      const int target = absolute ? *absolute : labels.at(*name);
+      if (item.formal_opcode) {
+        // The formal PC is part of the instruction. A different encoding
+        // that happens to fetch the same first command is not equivalent.
+        must(step.address_target && std::holds_alternative<FormalCodeAddress>(*step.address_target) &&
+             step.opcode == *item.formal_opcode,
+             "overlay would conceal a different formal address word");
+        must(resolved_step_target(step, control.address_space_model) == target,
+             "overlay formal target disagrees with the physical fetch");
+      } else {
+        must(step.address_target && std::holds_alternative<LogicalCodeAddress>(*step.address_target) &&
+             resolved_logical_target(step, control.address_space_model) == target,
+             "overlay would conceal a wrong logical target or physical byte");
+      }
+    }
+    const auto graph = core::shared_post_layout_control_flow(r.items, control);
+    const auto selected = core::shared_selector_consistent_execution_graph(
+        r.items, graph, 20000, core::SelectorLiteralTransport::ProveStableBranches);
+    const auto flow = core::shared_post_layout_projected_flow(graph, selected);
+    must(flow && flow->proved, "unproved overlay CFG");
+    // Prefer unsplit chains. A second pass may use one proved link; never
+    // change arithmetic, indirect target words or the hardware return stack.
+    for (bool link : {false, true}) {
+      for (int cut = limit - 1; cut > 1 && n - cut <= limit - 2; --cut) {
+        if (r.steps.at(static_cast<std::size_t>(cut)).address_target) continue;
+        Pages p;
+        if (!classify(r, *flow, addresses, cut, limit, p)) continue;
+        if (!link) {
+          auto shared = p;
+          share_return_paths(r, *flow, cut, shared);
+          if (shared.exits.size() < p.exits.size() && pack(r, cut, limit, -1, shared))
+            p = std::move(shared);
+          else if (!pack(r, cut, limit, -1, p))
+            continue;
+        } else {
+          bool found = false;
+          for (int split = cut + 1; split < n; ++split) {
+            if (r.steps.at(static_cast<std::size_t>(split)).address_target ||
+                !pack(r, cut, limit, split, p)) continue;
+            if (transparent_link(r, addresses, *graph, control, split)) {
+              found = true;
+              break;
+            }
+          }
+          if (!found) continue;
         }
-      }
-      bool leaf = latest > first_;
-      for (std::size_t s = 0; leaf && s < f->execution_states.size(); ++s) {
-        const auto& from = f->execution_states[s];
-        if (from.address < latest) continue;
-        for (const auto& edge : f->execution_edges[s]) {
-          const int to = f->execution_states[edge.target_state].address;
-          if (edge.kind == core::PostLayoutExecutionEdgeKind::Return)
-            leaf = leaf && to < latest && to <= 99;
-          else
-            leaf = leaf && edge.kind == core::PostLayoutExecutionEdgeKind::Fallthrough &&
-                   to == from.address + 1;
+        main_.resize(static_cast<std::size_t>(limit));
+        std::fill(main_.begin() + cut, main_.end(), 0x54);
+        worker_.assign(main_.size(), 0x54);
+        for (int resident : p.resident)
+          worker_.at(static_cast<std::size_t>(resident)) = main_.at(static_cast<std::size_t>(resident));
+        for (const auto& [original, slot] : p.location)
+          worker_.at(static_cast<std::size_t>(slot)) = r.steps.at(static_cast<std::size_t>(original)).opcode;
+        for (const auto& [operand, target] : p.worker_operands) {
+          const int slot = operand < cut ? operand : p.location.at(operand);
+          worker_.at(static_cast<std::size_t>(slot)) = official_address_to_opcode(p.location.at(target));
         }
-      }
-      if (leaf) first_ = latest;
-    }
-    // A worker can also contain a final, typed terminal continuation.
-    // Keep room for resident entry traps. A direct forward edge beyond
-    // the physical page gets its own trap; an indirect edge must keep
-    // its original numeric address.
-    if(r.steps.back().opcode==0x50 && !r.items.empty()){
-      for(const auto& item:r.items)
-        if(item.kind==MachineItemKind::Op && item.opcode==0x50 &&
-           item.stop_disposition==StopDisposition::Terminal &&
-           addresses[static_cast<std::size_t>(&item-r.items.data())]==n-1)
-          terminal_=n-1;
-      if(terminal_>=0) {
-        int cut=limit-3;
-        while(cut>0 && r.steps.at(static_cast<std::size_t>(cut)).address_target)--cut;
-        must(cut>0 && cut<terminal_, "missing executable worker boundary");
-        first_=cut;
-      }
-    }
-    // A selector store can itself lie beyond the first ROM page. Include
-    // the last addressable helper as well, so all of its return frames are
-    // resident in the same page as the caller.
-    if(first_ >= limit) {
-      int helper = 0;
-      for(std::size_t s=0;s<f->execution_states.size();++s) {
-        if(f->execution_states[s].address < first_) continue;
-        for(const auto& e:f->execution_edges[s]) {
-          const int to=f->execution_states[e.target_state].address;
-          if(e.kind==core::PostLayoutExecutionEdgeKind::IndirectTarget && to<limit-1)
-            helper=std::max(helper,to);
+        if (p.split >= 0) {
+          const int jump = p.location.at(p.split - 1) + 1;
+          worker_.at(static_cast<std::size_t>(jump)) = 0x51;
+          worker_.at(static_cast<std::size_t>(jump + 1)) = official_address_to_opcode(p.location.at(p.split));
         }
-      }
-      must(helper>0,"no addressable worker helper");
-      first_=helper;
-    }
-    if(!first_){
-      // Separate selector and data literals need not carry the literal-sinking
-      // annotation. Find a single shared store reached both by a call and by
-      // straight-line code. The marker is only a hint: the same page, return
-      // and scratch-window checks below apply whichever way we find the cut.
-      std::set<int> called,straight;
-      for(std::size_t s=0;s<f->execution_states.size();++s){
-        const auto& from=f->execution_states[s];
-        const auto& command=r.items.at(from.item_index);
-        for(const auto& e:f->execution_edges[s]){
-          const auto& to=f->execution_states[e.target_state];
-          const auto& store=r.items.at(to.item_index);
-          if(to.address<=from.address||to.address>=limit-1||n-to.address>98||
-             store.kind!=MachineItemKind::Op||store.raw||store.manual_interaction||
-             store.opcode<0x47||store.opcode>0x4e)continue;
-          if(e.kind==core::PostLayoutExecutionEdgeKind::Fallthrough&&to.address==from.address+1)
-            straight.insert(to.address);
-          if((e.kind==core::PostLayoutExecutionEdgeKind::DirectTarget||
-              e.kind==core::PostLayoutExecutionEdgeKind::IndirectTarget)&&
-             command.kind==MachineItemKind::Op&&!command.raw&&
-             (command.opcode==0x53||(command.opcode>=0xa0&&command.opcode<=0xae)))
-            called.insert(to.address);
-        }
-      }
-      for(int candidate:called)if(straight.contains(candidate)){
-        must(!first_,"ambiguous bankable store entries");first_=candidate;
+        for (const auto& [operand, gate] : p.main_operands)
+          main_.at(static_cast<std::size_t>(operand)) = official_address_to_opcode(gate);
+        gate_to_entry_ = std::move(p.gate);
+        worker_pc_ = std::move(p.location);
+        internal_gates_ = std::move(p.internal);
+        outgoing_ = std::move(p.exits);
+        terminal_ = p.terminal;
+        for (const auto& entry : gate_to_entry_) main_.at(static_cast<std::size_t>(entry.first)) = 0x50;
+        for (int gate : internal_gates_) worker_.at(static_cast<std::size_t>(gate)) = 0x50;
+        for (int gate : outgoing_) worker_.at(static_cast<std::size_t>(gate)) = 0x50;
+        const auto byte = [](int code) { return code >= 0 && code <= 255; };
+        must(std::all_of(main_.begin(), main_.end(), byte) &&
+             std::all_of(worker_.begin(), worker_.end(), byte), "unresolved overlay operand");
+        return;
       }
     }
-    must(first_>0&&first_<limit,"no bankable compiled tail");
-    std::deque<std::size_t> todo;std::set<std::size_t> seen;std::set<int> occupied{0,1};
-    for(std::size_t i=0;i<f->execution_states.size();++i){
-      const auto& s=f->execution_states[i];if(s.address>=first_)continue;
-      for(const auto& e:f->execution_edges[i]){
-        const auto& t=f->execution_states[e.target_state];
-        if(e.kind==core::PostLayoutExecutionEdgeKind::Return||t.address<first_)continue;
-        incoming_.insert(t.address);todo.push_back(e.target_state);
-        outgoing_.insert(t.return_stack.empty()?1:t.return_stack.back());
-      }
-    }
-    must(!incoming_.empty()&&!outgoing_.empty(),"no overlay entry/return");
-    std::map<int,int> entry_to_gate;
-    for(int a:incoming_) {
-      int gate=a;
-      if(a>=limit-1){
-        // Every displaced gate is checked against its direct operand below.
-        // An independent returning arm can need one just like a terminal arm.
-        gate=first_;
-        while(gate<limit-1 && (incoming_.contains(gate)||gate_to_entry_.contains(gate)))++gate;
-        must(gate<limit-1,"insufficient resident entry gates");
-      }
-      entry_to_gate.emplace(a,gate);
-      gate_to_entry_.emplace(gate,a);
-    }
-    std::map<int,int> rebase;
-    for(std::size_t i=0;i<f->execution_states.size();++i) {
-      const auto& from=f->execution_states[i];
-      if(from.address>=first_)continue;
-      for(const auto& e:f->execution_edges[i]){
-        const int to=f->execution_states[e.target_state].address;
-        if(!entry_to_gate.contains(to)||entry_to_gate.at(to)==to)continue;
-        must(e.kind==core::PostLayoutExecutionEdgeKind::DirectTarget && from.operand_item_index &&
-             !r.items.at(*from.operand_item_index).formal_opcode &&
-             addresses.at(*from.operand_item_index)<first_,"not a relocatable direct worker target");
-        const int operand = addresses.at(*from.operand_item_index);
-        // Check the real target byte before substituting the stock-ROM gate.
-        // A logical overflow in the stock listing has no such byte yet.
-        if (n <= official_program_step_limit(c.address_space_model))
-          must(main_.at(static_cast<std::size_t>(operand)) ==
-                   official_address_to_opcode(to, c.address_space_model),
-               "worker relocation would conceal a wrong physical address");
-        rebase[operand] = entry_to_gate.at(to);
-      }
-    }
-    for(int a:outgoing_){must(a>=0&&a<first_&&a<=99,"return gate not keyboard-addressable in main image");occupied.insert(a);}
-    while(!todo.empty()){
-      auto s=todo.front();todo.pop_front();if(!seen.insert(s).second)continue;
-      const auto& st=f->execution_states[s];
-      must(st.address<first_||!core::has_noncanonical_post_layout_counter(st,c.address_space_model),
-           "cannot relocate a formal fetch window");
-      if(st.address<first_)occupied.insert(st.address);
-      if(st.operand_item_index&&addresses.at(*st.operand_item_index)<first_)occupied.insert(addresses.at(*st.operand_item_index));
-      for(auto e:f->execution_edges[s]){
-        const int target=f->execution_states[e.target_state].address;
-        if(target>=first_ && e.kind==core::PostLayoutExecutionEdgeKind::IndirectTarget) {
-          must(st.address>=first_ && target<limit-1 && target<=99 && !e.indirect_formal_opcode,
-               "an indirect worker target has no canonical gate");
-          internal_gates_.insert(target);
-          occupied.insert(target);
-        }
-        must(target<first_||st.address>=first_||e.kind==core::PostLayoutExecutionEdgeKind::Return,
-             "a resident worker helper would enter an unrelocated tail");
-        if(outgoing_.contains(target)){
-          must(e.kind==core::PostLayoutExecutionEdgeKind::Return,"non-return enters ROM page gate");continue;}
-        todo.push_back(e.target_state);
-      }
-    }
-    // Never cut a fallthrough or a call/return pair. Prefer a single
-    // window; otherwise pack independent chains in decreasing length.
-    const auto place=[&](int from,int end) {
-      for(int start=2;start+end-from<=std::min(first_,100);++start) {
-        const auto next=occupied.lower_bound(start);
-        if(next!=occupied.end() && *next<start+end-from) continue;
-        for(int p=from;p<end;++p) {
-          worker_pc_.emplace(p,start+p-from);
-          occupied.insert(start+p-from);
-        }
-        return true;
-      }
-      return false;
-    };
-    const auto resident=occupied;
-    if(!place(first_,n)) {
-      std::vector<std::pair<int,int>> chains;
-      int begin=first_;
-      for(int p=first_;p<n;++p) {
-        const auto& step=r.steps.at(static_cast<std::size_t>(p));
-        if(p+1!=n && (step.address_target ||
-            (step.opcode!=0x52 && (step.opcode<0x80 || step.opcode>0x8e)))) continue;
-        chains.emplace_back(p+1-begin,begin);
-        begin=p+1;
-      }
-      std::sort(chains.rbegin(),chains.rend());
-      for(const auto& [length,from]:chains)
-        must(place(from,from+length),"no independent stock-ROM window");
-    }
-    main_.resize(static_cast<std::size_t>(limit));worker_=main_;
-    for(std::size_t i=0;i<r.items.size();++i){
-      const auto& it=r.items[i];int a=addresses[i];
-      if(it.kind==MachineItemKind::Label||a<first_)continue;
-      int byte=r.steps.at(static_cast<std::size_t>(a)).opcode;
-      if(it.kind==MachineItemKind::Address){
-        if(auto l=std::get_if<std::string>(&it.target);l&&labels.at(*l)>=first_){
-          must(!it.formal_opcode,"cannot move a required side-space operand");
-          byte=official_address_to_opcode(worker_pc_.at(labels.at(*l)));
-        }
-      }
-      worker_.at(static_cast<std::size_t>(worker_pc_.at(a)))=byte;
-    }
-    for(const auto& [operand, gate] : rebase) {
-      must(!resident.contains(operand),"resident trampoline overlaps a worker command");
-      main_.at(static_cast<std::size_t>(operand))=official_address_to_opcode(gate);
-    }
-    for(const auto& [gate, entry]:gate_to_entry_){
-      (void)entry;
-      main_.at(static_cast<std::size_t>(gate))=0x50;
-    }
-    for(int gate:internal_gates_)worker_.at(static_cast<std::size_t>(gate))=0x50;
-    for(int a:outgoing_)worker_.at(static_cast<std::size_t>(a))=0x50;
+    throw std::runtime_error("no proved two-page stock-ROM placement");
   }
   void install(emulator::MK61& m){active_=false;must(m.load_program(main_).diagnostics.empty(),"main page truncated");}
   void until_visible(emulator::MK61& m){

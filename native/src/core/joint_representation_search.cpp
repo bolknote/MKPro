@@ -6155,17 +6155,13 @@ nullable_callback_projection_layout_transactions(const LayoutSearchArtifact& roo
       std::any_of(root.items.begin(), root.items.end(),
           [](const auto& item) { return item.manual_interaction.has_value(); }))
     return result;
-  bool unit=false,literal=false;
-  for(std::size_t i=0;i<root.items.size();++i){
-    const auto& item=root.items[i];
-    auto next=i+1U;while(next<root.items.size()&&root.items[next].kind==MachineItemKind::Label)++next;
-    unit=unit || (item.kind==MachineItemKind::Op && !item.raw && item.opcode==0x32 &&
-        next<root.items.size() && root.items[next].kind==MachineItemKind::Op &&
-        root.items[next].opcode>=0x40 && root.items[next].opcode<=0x4e);
-    literal=literal || std::any_of(item.roles.begin(),item.roles.end(),
-        [](const auto& role){return role.starts_with("selector-sunk-literal-id:");});
-  }
-  if(!unit || !literal)return result;
+  // Null completion is independent of unit storage. The transport pass
+  // decides whether a sign projection can also move on this graph.
+  if (std::none_of(root.items.begin(), root.items.end(), [](const auto& item) {
+        return std::any_of(item.roles.begin(), item.roles.end(), [](const auto& role) {
+          return role.starts_with("selector-sunk-literal-id:");
+        });
+      })) return result;
   const bool trace=std::getenv("MKPRO_NATIVE_TRACE_COPY_TRANSPORT")!=nullptr ||
       std::getenv("MKPRO_NATIVE_TRACE_ORDER_REDUCTION")!=nullptr;
   if(trace)std::cerr<<"[nullable-root] cells="<<cells(root)

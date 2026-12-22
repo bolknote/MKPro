@@ -362,13 +362,49 @@ void addressed_decade_rom_contract() {
         saw_difference = saw_difference || !matches;
         require(core::preserves_rounded_decade_update(word, 4, 48000, 52000) == matches,
                 "rounded translation boundary: " + word);
+        // Compare whole lattices to ROM, not just the largest exponent.
+        // For each order probe all tenths in the last decade (where the
+        // suffix may survive), a discarded decade and the first larger
+        // order. The integral part of the lattice is checked separately.
+        for (int order = 0, band = 1; order <= 7; ++order, band *= 10) {
+          calc.set_register("1", std::to_string(5 * band));
+          const auto equal_update = [&](int tenths) {
+            calc.set_register("2", std::to_string(tenths / 10) + "." + std::to_string(tenths % 10));
+            calc.set_register("c", prefix + "E-2");
+            const auto plain = run();
+            calc.set_register("c", word);
+            return run() == plain;
+          };
+          bool last = true;
+          if (order > 0) {
+            for (int digit = 1; digit <= 10; ++digit) {
+              const int exponent = digit * order;
+              if (exponent > 10 * (order - 1))
+                last = equal_update(exponent) && last;
+            }
+          }
+          if (order > 1)
+            require(equal_update(10 * (order - 1)), "discarded suffix changed ROM: " + word);
+          const bool above = equal_update(10 * (order + 1));
+          for (int width = 1; width <= order + 1; ++width) {
+            const bool expected = width > order ? above : width < order || last;
+            require(core::preserves_rounded_decade_update(word, width, band, 10 * band - 1) == expected,
+                    "rounded lattice at order " + std::to_string(order) +
+                    " width " + std::to_string(width) + ": " + word);
+          }
+        }
       }
     }
   }
   require(saw_difference &&
               !core::preserves_rounded_decade_update("A.F000010E-2", 4, 9999, 50000) &&
               !core::preserves_rounded_decade_update("B.F000020E-2", 4, 50000, 100000) &&
-              !core::preserves_rounded_decade_update("C.F000020E-2", 3, 25000, 75000) &&
+              core::preserves_rounded_decade_update("C.F000020E-2", 3, 25000, 75000) &&
+              !core::preserves_rounded_decade_update("C.F000020E-2", 3, 2500, 7500) &&
+              !core::preserves_rounded_decade_update("C.F000020E-2", 0, 25000, 75000) &&
+              !core::preserves_rounded_decade_update("C.F000000E-2", 6, 25000, 75000) &&
+              !core::preserves_rounded_decade_update("C.F000000E-2", 1, 0, 1) &&
+              !core::preserves_rounded_decade_update("C.F000000E-2", 1, 100000000, 100000000) &&
               !core::decode_addressed_decade("C.F000021E-2") &&
               !core::decode_addressed_decade("D.F000029E-3"),
           "unknown lattices, orders and unconstructible mantissas must fail closed");

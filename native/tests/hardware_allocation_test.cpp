@@ -30,6 +30,21 @@ void opportunity_tests() {
   auto store = MachineItem::op(0x48, "destination");
   store.logical_register_name = "unrelated_result";
   const std::map<std::string, std::string> constants{{"c", "-99999999"}};
+  auto recall_selector = load;
+  for (int index = 0; index < 16; ++index) {
+    recall_selector.opcode = 0xd0 + index;
+    const auto counters = core::mutating_recall_selectors({recall_selector, recall_selector, store});
+    if (index < 7)
+      require(counters.size() == 1 && counters.contains(std::to_string(index)),
+              "every predecrement and preincrement selector must be eligible for replay");
+    else
+      require(counters.empty(), "stable selectors must not activate allocation replay");
+  }
+  recall_selector.opcode = 0xd1;
+  recall_selector.raw = true;
+  require(core::mutating_recall_selectors({recall_selector}).empty(),
+          "a raw byte must not select a source-home allocation");
+
   const auto requests = core::hardware_allocation_opportunities({load, store}, constants);
   require(requests.size() == 1 && requests[0].logical_name == "unrelated_result" &&
               requests[0].register_index == 3,
