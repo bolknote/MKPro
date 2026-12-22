@@ -530,6 +530,10 @@ set(MKPRO_NATIVE_TEST_NAMES
   emulator_expression_effects
   compiler_compact_conditional_values
   parser_named_ranges_and_match_cases
+  emulator_assignment_consumers
+  emulator_update_evaluation_order
+  compiler_declaration_scopes
+  compiler_compact_score_and_ranges
   parser_random_ranges
   emulator_random_ranges
   emulator_condition_assignments

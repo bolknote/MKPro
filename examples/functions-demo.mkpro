@@ -15,8 +15,8 @@ program FunctionsDemo {
     return n ^ 2
   }
 
-  fn sum_of_squares(a, b) {
-    return square(a) + square(b)
+  fn sum_of_squares(x, y) { // These parameters are local copies of the inputs.
+    return square(x) + square(y)
   }
 
   loop {

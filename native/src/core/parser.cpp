@@ -2,6 +2,7 @@
 #include "mkpro/core/constant_folder.hpp"
 #include "mkpro/core/expression_operators.hpp"
 #include "mkpro/core/rule_cfg.hpp"
+#include "mkpro/core/statement_expressions.hpp"
 #include "mkpro/core/v2_const.hpp"
 
 #include <algorithm>
@@ -1504,22 +1505,150 @@ void rewrite_v2_spatial_expressions(V2Program& program) {
   }
 }
 
-void visit_statements(const std::vector<V2Statement>& statements, const auto& visit) {
-  const auto walk = [&](const V2Statement& statement, const auto& self) -> void {
+void visit_statements(auto& statements, const auto& visit) {
+  const auto walk = [&](auto& statement, const auto& self) -> void {
     visit(statement);
-    for (const auto* body : {&statement.body, &statement.then_body, &statement.else_body}) {
-      for (const auto& child : *body)
+    for (auto* body : {&statement.body, &statement.then_body, &statement.else_body}) {
+      for (auto& child : *body)
         self(child, self);
     }
-    for (const auto& branch : statement.cases) {
+    for (auto& branch : statement.cases) {
       if (branch.action)
         self(*branch.action, self);
     }
     if (statement.otherwise)
       self(*statement.otherwise, self);
   };
-  for (const auto& statement : statements)
+  for (auto& statement : statements)
     walk(statement, walk);
+}
+
+using NamesByFunction = std::map<std::string, std::set<std::string>>;
+
+// The backend allocates by name. Give overlapping bindings distinct names
+// and record which state each call (including nested calls) can modify.
+NamesByFunction bind_parameters(V2Program& program, const std::vector<SourceLine>& lines) {
+  if (program.rules.empty())
+    return {};
+  NamesByFunction owners, calls, writes;
+  std::map<std::string, const V2Rule*> same_arguments;
+  for (const auto& rule : program.rules) {
+    for (const auto& param : rule.params)
+      owners[param].insert(rule.name);
+    if (rule.body.size() == 1 && rule.body.front().kind == "v2_return")
+      same_arguments.emplace(rule.name, &rule);
+  }
+  std::set<std::string> names;
+  for (const auto& field : program.state) {
+    names.insert(field.name);
+    if (field.bank)
+      names.insert(field.bank->name);
+  }
+  for (const auto& c : program.consts)
+    names.insert(c.name);
+  const auto collect_free = [&](const auto& body, const V2Rule* rule) {
+    visit_statements(body, [&](const V2Statement& s) {
+      if (s.kind == "v2_invoke" && s.name) {
+        same_arguments.erase(*s.name);
+        if (rule)
+          calls[rule->name].insert(*s.name);
+      }
+      if (rule) {
+        const auto written = [&](const std::string& target) {
+          const auto name = trim(target.substr(0, target.find('[')));
+          if (std::find(rule->params.begin(), rule->params.end(), name) == rule->params.end())
+            writes[rule->name].insert(name);
+        };
+        if (s.target && (s.kind == "v2_assign" || s.kind == "v2_update" || s.kind == "v2_read"))
+          written(*s.target);
+        for (const auto& output : s.outputs)
+          written(output.target);
+      }
+      core::visit_statement_expressions(s, [&](const std::string& text, int line) {
+        const auto expr = parse_expression(text, line);
+        core::visit_expression_nodes(expr, [&](const Expression& node) {
+          if (node.kind != "call")
+            return;
+          if (rule)
+            calls[rule->name].insert(node.callee);
+          const auto it = same_arguments.find(node.callee);
+          if (it == same_arguments.end())
+            return;
+          const auto& params = it->second->params;
+          if (rule || !std::equal(params.begin(), params.end(), node.args.begin(), node.args.end(),
+                                  [](const auto& param, const Expression& arg) {
+                                    return arg.kind == "identifier" && arg.name == param;
+                                  }))
+            same_arguments.erase(it);
+        });
+        core::visit_variable_names(expr, [&](const std::string& name) {
+          if (!rule ||
+              std::find(rule->params.begin(), rule->params.end(), name) == rule->params.end())
+            names.insert(name);
+        });
+      });
+    });
+  };
+  if (!owners.empty())
+    collect_free(program.body, nullptr);
+  for (const auto& rule : program.rules)
+    collect_free(rule.body, &rule);
+  for (auto& rule : program.rules) {
+    // A pure leaf called only as f(x, y) with the matching parameters
+    // already has its inputs in place. No local copy can differ from them.
+    if (same_arguments.contains(rule.name) && calls[rule.name].empty())
+      continue;
+    // Independent functions can share parameter storage. Keep that opportunity
+    // for the register allocator and for merging similar function bodies.
+    std::set<std::string> reachable;
+    const auto follow = [&](const std::string& name, const auto& self) -> void {
+      for (const auto& callee : calls[name])
+        if (reachable.insert(callee).second)
+          self(callee, self);
+    };
+    follow(rule.name, follow);
+    for (const auto& fn : reachable) {
+      if (auto found = writes.find(fn); fn != rule.name && found != writes.end())
+        writes[rule.name].insert(found->second.begin(), found->second.end());
+    }
+    std::map<std::string, std::string> local;
+    for (auto& param : rule.params) {
+      const auto& others = owners.at(param);
+      if (!names.contains(param) && std::none_of(others.begin(), others.end(), [&](const auto& fn) {
+            return fn != rule.name && reachable.contains(fn);
+          }))
+        continue;
+      std::string name = "__mkpro_param_" + rule.name + "_" + param;
+      while (names.contains(name) || std::any_of(lines.begin(), lines.end(), [&](const auto& src) {
+               return src.text.find(name) != std::string::npos;
+             }))
+        name += "_";
+      names.insert(name);
+      local.emplace(param, name);
+      param = std::move(name);
+    }
+    if (local.empty())
+      continue;
+    visit_statements(rule.body, [&](V2Statement& s) {
+      core::visit_statement_expressions(s, [&](std::string& text, int line) {
+        auto expr = parse_expression(text, line);
+        bool changed = false;
+        core::visit_variable_names(expr, [&](std::string& name) {
+          if (auto it = local.find(name); it != local.end()) {
+            name = it->second;
+            changed = true;
+          }
+        });
+        if (changed)
+          text = core::expression_source(expr);
+      });
+      if (s.items)
+        for (auto& item : *s.items)
+          if (item.expr)
+            item.expr = parse_expression(item.name, item.line);
+    });
+  }
+  return writes;
 }
 
 // Arithmetic operands need values, whereas &&, || and membership need control
@@ -1532,6 +1661,7 @@ class ValueExpressions {
   std::set<std::string> effectful_functions_;
   std::set<std::string> observable_calls_;
   std::set<std::string> written_by_functions_;
+  NamesByFunction writes_;
   std::size_t next_ = 0;
 
   static bool logical(const Expression& e) {
@@ -1679,14 +1809,34 @@ class ValueExpressions {
       text = core::expression_source(expression);
   }
 
-  // Reuse ordinary arithmetic lowering for compound remainder and power.
-  // Capture a computed index once, before reading and updating the bank.
+  // An update reads its destination before the RHS. Reuse ordinary binary
+  // expression ordering when a lifted call could change that value.
   void compound(V2Statement& s, Statements& before) {
-    const bool expand = s.op == "%=" || s.op == "^=" || s.op == "**=";
-    if (s.target->find('[') != std::string::npos) {
+    const bool indexed = s.target->find('[') != std::string::npos;
+    if (!indexed && s.kind == "v2_assign")
+      return;
+    std::set<std::string> modified;
+    if (!writes_.empty() && s.expr->find('(') != std::string::npos) {
+      core::visit_expression_nodes(parse_expression(*s.expr, s.line), [&](const Expression& node) {
+        if (node.kind == "call") {
+          if (const auto it = writes_.find(node.callee); it != writes_.end())
+            modified.insert(it->second.begin(), it->second.end());
+        }
+      });
+    }
+    const auto name = trim(s.target->substr(0, s.target->find('[')));
+    const bool expand = s.op == "%=" || s.op == "^=" || s.op == "**=" ||
+                        (s.kind == "v2_update" && modified.contains(name));
+    if (indexed) {
       auto target = parse_expression(*s.target, s.line);
-      if (target.index && target.index->kind != "identifier" && target.index->kind != "number" &&
-          (expand || core::expression_calls_any(*target.index, observable_calls_))) {
+      bool changed = false;
+      if (target.index && !modified.empty())
+        core::visit_variable_names(*target.index, [&](const auto& variable) {
+          changed = changed || modified.contains(variable);
+        });
+      if (target.index &&
+          ((expand && target.index->kind != "identifier" && target.index->kind != "number") ||
+           changed || core::expression_calls_any(*target.index, observable_calls_))) {
         capture(*target.index, before, s.line);
         s.target = core::expression_source(target);
       }
@@ -1694,20 +1844,21 @@ class ValueExpressions {
     if (!expand)
       return;
     s.kind = "v2_assign";
-    s.expr = *s.target + (s.op == "%=" ? " % (" : " ^ (") + *s.expr + ")";
+    const auto op = s.op == "**=" ? "^" : s.op->substr(0, 1);
+    s.expr = *s.target + " " + op + " (" + *s.expr + ")";
     s.op.reset();
   }
 
-  // Logical tests already need branches. Use the literal directly in each
-  // branch. For simple comparisons the emitter also considers arithmetic.
+  // A scaled test with a literal offset has exactly two possible values.
+  // Fold those values separately, without distributing arithmetic over the
+  // previous score (each MK-61 operation rounds independently).
   bool guarded_value(V2Statement& s, Statements& result) {
     const bool stop = s.kind == "v2_stop" && !s.items;
     const bool assign = s.kind == "v2_assign";
     if (!stop && !assign && (s.kind != "v2_update" || (s.op != "+=" && s.op != "-=")))
       return false;
     const auto& text = stop ? s.target : s.expr;
-    if (!text ||
-        (!may_contain_test(*text) && (!assign || text->find_first_of("<>=") == std::string::npos)))
+    if (!text || (!may_contain_test(*text) && text->find_first_of("<>=") == std::string::npos))
       return false;
     if (!stop) {
       if (!is_identifier_text(*s.target))
@@ -1717,32 +1868,68 @@ class ValueExpressions {
           return false;
       }
     }
-    const auto formula = parse_expression(*text, s.line);
-    if (assign && ((formula.op != "+" && formula.op != "-") || !formula.left ||
-                   formula.left->kind != "identifier" || formula.left->name != *s.target ||
-                   !core::expression_is_call_free(*formula.right)))
+
+    auto formula = parse_expression(*text, s.line);
+    const Expression* delta = &formula;
+    const Expression* base = nullptr;
+    if ((assign || stop) && formula.kind == "binary" && (formula.op == "+" || formula.op == "-")) {
+      // Only commute a pure addition. An intervening call could modify the base.
+      if (formula.op == "+" && formula.right->kind == "identifier" &&
+          (stop || formula.right->name == *s.target))
+        std::swap(formula.left, formula.right);
+      if (formula.left->kind == "identifier" && (stop || formula.left->name == *s.target) &&
+          core::expression_is_call_free(*formula.right)) {
+        base = formula.left.get();
+        delta = formula.right.get();
+      }
+    }
+    const bool offset = delta->kind == "binary" && (delta->op == "+" || delta->op == "-") &&
+                        delta->right->kind == "number";
+    auto [test, amount] = split_literal_product(offset ? *delta->left : *delta);
+    if (!logical(test) && !is_comparison_operator(test.op))
       return false;
-    const auto& delta = assign ? *formula.right : formula;
-    auto [test, amount] = split_literal_product(delta);
-    if (assign) {
-      if (!logical(test) && !is_comparison_operator(test.op))
-        return false;
+    const bool update = !stop && (!assign || base);
+    if (assign && base) {
       s.kind = "v2_update";
       s.op = formula.op + "=";
-      s.expr = core::expression_source(delta);
+      s.expr = core::expression_source(*delta);
     }
-    if (!logical(test))
-      return false;
+    if (!logical(test)) {
+      // Plain increments and stops already compare the costs of arithmetic
+      // and branching in the emitter. Equality has a short sign/abs form.
+      if ((!offset && (update || (stop && !base))) || test.op == "!=" || test.op == "==" ||
+          !core::expression_is_call_free(test) || core::fold_numeric_constant(test, {}))
+        return false;
+    }
+    std::string fallback = "0";
+    if (offset) {
+      const auto suffix = " " + delta->op + " " + core::expression_source(*delta->right);
+      const auto yes = core::fold_numeric_constant(parse_expression(amount + suffix, s.line), {});
+      const auto no = core::fold_numeric_constant(parse_expression("0" + suffix, s.line), {});
+      if (!yes || !no)
+        return false;
+      amount = core::expression_source(*yes);
+      fallback = core::expression_source(*no);
+    }
+
+    const auto action = [&](const std::string& value) {
+      V2Statement branch = s;
+      if (stop) {
+        branch.target = value;
+        if (base)
+          branch.target = value == "0" ? base->name : base->name + " " + formula.op + " " + value;
+      } else {
+        branch.expr = value;
+        if (update)
+          normalize_update_sign(branch);
+      }
+      return branch;
+    };
     auto guard = conditional_statement(condition(test, s.line), false, false);
-    guard.then_body.push_back(s);
-    if (stop) {
-      guard.then_body.back().target = std::move(amount);
-      guard.else_body.push_back(s);
-      guard.else_body.back().target = "0";
+    guard.then_body.push_back(action(amount));
+    if (!update || fallback != "0") {
+      guard.else_body.push_back(action(fallback));
       guard.has_else_body = true;
-    } else {
-      guard.then_body.back().expr = std::move(amount);
-      normalize_update_sign(guard.then_body.back());
     }
     result.push_back(std::move(guard));
     return true;
@@ -1761,6 +1948,21 @@ class ValueExpressions {
   }
 
   void lower(V2Statement s, Statements& result) {
+    if (s.kind == "v2_assign" || s.kind == "v2_update") {
+      // Resolve an indexed destination once, before turning a boolean RHS
+      // into branches. Neither branch may evaluate the index a second time.
+      rewrite(*s.target, result, s.line);
+      compound(s, result);
+      if (s.kind == "v2_assign") {
+        if (auto test = parse_condition(*s.expr, s.line, false)) {
+          auto guard = conditional_statement(std::move(*test), false, false);
+          guard.then_body.push_back(assign(*s.target, "1", s.line));
+          guard.else_body.push_back(assign(*s.target, "0", s.line));
+          guard.has_else_body = true;
+          s = std::move(guard);
+        }
+      }
+    }
     if (guarded_value(s, result))
       return;
     statements(s.body);
@@ -1797,10 +1999,8 @@ class ValueExpressions {
         s.predicate.reset();
       }
     }
-    if (s.target)
+    if (s.target && s.kind != "v2_update" && s.kind != "v2_assign")
       rewrite(*s.target, before, s.line);
-    if (s.kind == "v2_update" || s.kind == "v2_assign")
-      compound(s, before);
     if (s.expr)
       rewrite(*s.expr, before, s.line);
     for (auto& arg : s.args)
@@ -1835,6 +2035,7 @@ public:
       : program_(program), lines_(lines) {}
 
   void run() {
+    writes_ = bind_parameters(program_, lines_);
     for (const auto& rule : program_.rules)
       observable_calls_.insert(rule.name);
     // Neither compile-time constants nor the standalone installer can call
@@ -2049,11 +2250,22 @@ private:
     V2Program program;
     program.name = match[1].str();
     program.line = header.line;
+    std::set<std::string> boards, functions;
+    const auto declare = [](auto& names, const auto& declaration) {
+      if (!names.insert(declaration.name).second)
+        throw ParseError("Duplicate declaration '" + declaration.name + "'", declaration.line);
+    };
 
     while (!done()) {
       const SourceLine line = peek();
       if (line.text == "}") {
         ++index_;
+        for (const auto& board : program.boards)
+          declare(boards, board);
+        for (const auto& world : program.worlds)
+          declare(boards, world);
+        for (const auto& rule : program.rules)
+          declare(functions, rule);
         ValueExpressions(program, lines_).run();
         append_implicit_read_state_fields(program);
         collect_inline_screens(program);
@@ -2068,6 +2280,8 @@ private:
       if (line.text == "state {") {
         ++index_;
         auto fields = parse_state_block(program);
+        for (const auto& field : fields)
+          declare(state_names_, field);
         program.state.insert(program.state.end(), fields.begin(), fields.end());
         continue;
       }
@@ -2309,6 +2523,8 @@ private:
       throw ParseError("State group must look like 'name: group(1..3) {'", header.line);
     }
     const std::string name = match[1].str();
+    if (!state_names_.insert(name).second)
+      throw ParseError("Duplicate state group '" + name + "'", header.line);
     const int min = integer_bound(match[2].str(), header.line);
     const int max = integer_bound(match[3].str(), header.line);
     if (max < min)
@@ -2495,9 +2711,12 @@ private:
       throw ParseError("Function name '" + name + "' is reserved", header.line);
     }
     auto params = parse_comma_identifier_list(match[2].str(), header.line);
+    std::set<std::string> seen;
     for (const auto& param : params) {
       if (!is_identifier_text(param))
         throw ParseError("Invalid function parameter '" + param + "'", header.line);
+      if (!seen.insert(param).second)
+        throw ParseError("Duplicate function parameter '" + param + "'", header.line);
     }
     return V2Rule{.name = name,
                   .params = std::move(params),
@@ -2879,16 +3098,6 @@ private:
                            .expr = rhs,
                            .op = text.substr(start, *equal + 1 - start),
                            .line = line};
-      if (auto condition = parse_condition(rhs, line, false)) {
-        // Reuse if lowering, including short circuiting and ordinary target validation.
-        auto result = conditional_statement(std::move(*condition), false, false);
-        result.then_body.push_back(
-            V2Statement{.kind = "v2_assign", .target = target, .expr = "1", .line = line});
-        result.else_body.push_back(
-            V2Statement{.kind = "v2_assign", .target = target, .expr = "0", .line = line});
-        result.has_else_body = true;
-        return result;
-      }
       return V2Statement{
           .kind = "v2_assign",
           .target = target,
@@ -3064,6 +3273,7 @@ private:
   }
 
   std::vector<SourceLine> lines_;
+  std::set<std::string> state_names_;
   std::map<std::string, Expression> constants_;
   std::vector<bool> loop_transfers_;
   ParseOptions options_;

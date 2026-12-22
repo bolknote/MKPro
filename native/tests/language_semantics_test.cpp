@@ -2,6 +2,8 @@
 
 #include "control_flow_test_support.hpp"
 
+#include <algorithm>
+
 namespace mkpro::tests {
 using control_flow::check_display;
 using control_flow::compile_probe;
@@ -154,6 +156,155 @@ program Ranges {
   const auto global = compile_source("program Bad {\nfn f(x) { return x }\nx = 3\nhalt(f(x))\n}",
                                      CompileOptions{.strict = true});
   require(!global.implemented, "a parameter cannot declare a global with the same name");
+}
+
+void emulator_assignment_consumers() {
+  const auto branch = [](const std::string& assignment, const std::string& test) {
+    return compile_probe("program Compare {\nstate { x: packed = 0 }\n" + assignment + "\nif " +
+                         test + " { halt(1) }\nhalt(0)\n}");
+  };
+  for (const std::string assign : {"x = 5", "x += 5"}) {
+    for (const auto& [test, expected] : std::map<std::string, int>{{"x > 3", 1},
+                                                                   {"3 < x", 1},
+                                                                   {"x <= 3", 0},
+                                                                   {"3 >= x", 0},
+                                                                   {"x > 5", 0},
+                                                                   {"x <= 5", 1},
+                                                                   {"x > 0", 1},
+                                                                   {"x <= 0", 0}}) {
+      check_display(branch(assign, test), {}, expected, assign + " before " + test);
+    }
+  }
+
+  const auto bank = [](const std::string& lines) {
+    return compile_probe("program Write {\nstate {\nslots: packed[0..1] = [3,4]\ni:packed=0\n"
+                         "x:packed=0\n}\nfn get() { return 7 }\n" +
+                         lines + "\nhalt(slots[0])\n}");
+  };
+  for (const std::string lines :
+       {"x = 8\nslots[i] = x", "x += 8\nslots[i] = x", "x = 7\nslots[i] = x + 1",
+        "slots[i] = get() + 1", "slots[i] = 1 + get()", "slots[0] = get() + 1"}) {
+    check_display(bank(lines), {}, 8, lines);
+  }
+}
+
+void emulator_update_evaluation_order() {
+  const auto update = [](const std::string& statement, const std::string& value = "n") {
+    return compile_probe("program Update {\nstate { n: packed = 2 }\n"
+                         "fn tick() {\nn++\nreturn n\n}\n" +
+                         statement + "\nhalt(" + value + ")\n}");
+  };
+  for (const auto& [op, expected] :
+       std::map<std::string, int>{{"+", 5}, {"-", -1}, {"*", 6}, {"%", 2}}) {
+    check_display(update("n " + op + "= tick()"), {}, expected, "compound " + op);
+    check_display(update("n = n " + op + " tick()"), {}, expected, "expanded " + op);
+  }
+  // The MK-61 computes a variable power approximately (2^3 displays 7.9999993).
+  for (const std::string op : {"^=", "**=", "= n ^"})
+    check_display(update("n " + op + " tick()", "n > 7.99 && n < 8.01"), {}, 1, op);
+  for (const std::string op : {"/=", "= n /"})
+    check_display(update("n " + op + " tick()", "n > 0.66 && n < 0.67"), {}, 1, op);
+  for (const std::string value : {"n != 0", "(n != 0) * 1", "n == 1", "n > 0 && n < 2"}) {
+    const auto index =
+        compile_probe("program Index {\nstate {\nslots: packed[0..1] = [3,4]\nn: packed = 0\n}\n"
+                      "fn bump() {\nn++\nreturn 1\n}\nslots[bump()] = " +
+                      value + "\nhalt(10 * slots[1] + n)\n}");
+    check_display(index, {}, 11, "compute target before " + value);
+  }
+  const auto changed =
+      compile_probe("program Index {\nstate {\nslots: packed[0..1] = [3,4]\ni: packed = 0\n}\n"
+                    "fn bump() {\ni++\nslots[0] = 4\nreturn 2\n}\nslots[i] += bump()\n"
+                    "halt(10 * slots[0] + slots[1])\n}");
+  check_display(changed, {}, 54, "preserve both index and old value across a call");
+}
+
+void compiler_declaration_scopes() {
+  const auto strict = [](const std::string& body) {
+    return compile_source("program Scope {\n" + body + "\n}", CompileOptions{.strict = true});
+  };
+  for (const std::string param : {"x", "y"}) {
+    const auto local = strict("state { x: packed = 9 }\nfn f(" + param + ") {\n" + param +
+                              "++\nreturn " + param + "\n}\nhalt(f(2) + x)");
+    require(local.implemented && local.diagnostics.empty(), "local parameter " + param);
+    check_display(local, {}, 12, "parameter must not overwrite state");
+  }
+  const auto nested = strict("fn g(x) {\n x++\n return x\n}\nfn f(x) { return g(2)+x }\n"
+                             "halt(f(8))");
+  require(nested.implemented && nested.diagnostics.empty(), "nested parameters");
+  check_display(nested, {}, 11, "callee cannot change its caller's parameter");
+  for (const std::string use :
+       {"halt(socre)", "halt(socre + 1)", "if socre { halt(1) }", "score = socre", "pause(socre)",
+        "state { a: packed[0..1] }\nhalt(a[socre])", "fn f(x) { return x }\nhalt(f(socre))",
+        "if 1 { halt(0) }\nelse { halt(socre) }", "fn f(x) { return x }\nhalt(socre)",
+        "fn f(socre) { return socre }\nhalt(socre)"}) {
+    const auto typed = strict("state { score: packed = 2 }\n" + use);
+    require(!typed.implemented && std::any_of(typed.diagnostics.begin(), typed.diagnostics.end(),
+                                              [](const auto& d) {
+                                                return d.code == "strict-allocation" &&
+                                                       d.message.find("socre") != std::string::npos;
+                                              }),
+            "strict must reject " + use);
+  }
+  for (const std::string body :
+       {"state {\nx: packed = 1\nx: packed = 2\n}",
+        "state { x: packed = 1 }\nstate { x: packed = 2 }", "fn f(x,x) { return x }",
+        "fn f() { return 1 }\nfn f() { return 2 }", "board f(0..1,0..1)\nboard f(0..2,0..2)",
+        "state {\ng: group(1..2) { x: packed }\ng: group(1..2) { y: packed }\n}"}) {
+    try {
+      (void)parse_program("program Bad {\n" + body + "\nhalt(0)\n}");
+    } catch (const ParseError& e) {
+      require(e.line() >= 2 && std::string(e.what()).find("Duplicate") != std::string::npos,
+              "duplicate declaration diagnostic: " + std::string(e.what()));
+      continue;
+    }
+    throw std::runtime_error("duplicate declaration accepted: " + body);
+  }
+}
+
+void compiler_compact_score_and_ranges() {
+  const auto formula = [](const std::string& body) {
+    return compile_probe("program Points {\nstate {\na: packed\nb: packed\nscore: packed\n}\n" +
+                         body + "\n}");
+  };
+  const auto compare = [&](const std::string& body, const std::string& expanded, int yes, int no) {
+    const auto test = formula(body);
+    const auto reference = formula(expanded);
+    require(test.steps.size() <= reference.steps.size() &&
+                test.registers.size() <= reference.registers.size(),
+            body + " must be as compact as " + expanded);
+    std::map<std::string, int> inputs{{"a", 3}, {"b", 2}};
+    if (test.registers.contains("score"))
+      inputs["score"] = 10;
+    check_display(test, inputs, yes, body);
+    inputs["a"] = 2;
+    check_display(test, inputs, no, body);
+  };
+  compare("score = (a>b)*8 + score\nhalt(score)", "score += (a>b)*8\nhalt(score)", 18, 10);
+  compare("score = (a>b)*8\nhalt(score)", "if a>b { score=8 }\nelse { score=0 }\nhalt(score)", 8,
+          0);
+  compare("score = (a>b)*8-7\nhalt(score)", "if a>b { score=1 }\nelse { score=-7 }\nhalt(score)", 1,
+          -7);
+  compare("halt(score + (a>b)*8)", "if a>b { halt(score + 8) }\nelse { halt(score) }", 18, 10);
+  compare("score += (a>b)*8-1\nhalt(score)", "if a>b { score += 8 }\nscore--\nhalt(score)", 17, 9);
+
+  const auto range = [](const std::string& type, const std::string& body) {
+    return compile_probe("program Range {\nstate { x: " + type + " }\n" + body + "\n}");
+  };
+  const std::string cases = "match x {\n1..9 => halt(1)\notherwise => halt(0)\n}";
+  const auto test = range("counter 0..99", cases);
+  const auto reference = range("counter 0..99", "if x >= 1 && x <= 9 { halt(1) }\nhalt(0)");
+  require(test.steps.size() <= reference.steps.size(), "integer interval must use bounds");
+  for (int n : {0, 1, 2, 8, 9, 10, 99})
+    check_display(test, {{"x", n}}, n >= 1 && n <= 9, "inclusive integer range");
+  check_display(range("packed = 1.5", cases), {}, 0, "a fractional selector is not a range member");
+  const auto multiple = range("counter 0..99", "match x {\n1..9 => halt(5)\n11..22 => halt(6)\n"
+                                               "25 => halt(7)\notherwise => halt(8)\n}");
+  for (const auto& [n, expected] : std::map<int, int>{{1, 5}, {10, 8}, {22, 6}, {25, 7}})
+    check_display(multiple, {{"x", n}}, expected, "several match intervals");
+  const auto call =
+      compile_probe("program Once {\nstate { n: packed = 0 }\nfn tick() {\nn++\nreturn n\n}\n"
+                    "match tick() {\n2..5 => halt(1)\notherwise => halt(n+10)\n}\n}");
+  check_display(call, {}, 11, "evaluate a match selector once");
 }
 
 } // namespace mkpro::tests

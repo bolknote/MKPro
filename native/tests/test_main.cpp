@@ -179,6 +179,10 @@ void emulator_indexed_operand_order();
 void emulator_expression_effects();
 void compiler_compact_conditional_values();
 void parser_named_ranges_and_match_cases();
+void emulator_assignment_consumers();
+void emulator_update_evaluation_order();
+void compiler_declaration_scopes();
+void compiler_compact_score_and_ranges();
 void parser_random_ranges();
 void emulator_random_ranges();
 void emulator_condition_assignments();
@@ -487,6 +491,10 @@ int main(int argc, char** argv) {
       MKPRO_TEST(emulator_expression_effects),
       MKPRO_TEST(compiler_compact_conditional_values),
       MKPRO_TEST(parser_named_ranges_and_match_cases),
+      MKPRO_TEST(emulator_assignment_consumers),
+      MKPRO_TEST(emulator_update_evaluation_order),
+      MKPRO_TEST(compiler_declaration_scopes),
+      MKPRO_TEST(compiler_compact_score_and_ranges),
       MKPRO_TEST(parser_random_ranges),
       MKPRO_TEST(emulator_random_ranges),
       MKPRO_TEST(emulator_condition_assignments),
