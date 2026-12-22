@@ -80,7 +80,7 @@ program Placement {
     temporary: packed = 0
   }
   loop {
-    show(shown)
+    pause(shown)
     temporary = entered()
     temporary -= 1
     if temporary == 0 {

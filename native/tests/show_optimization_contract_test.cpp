@@ -39,7 +39,7 @@ program CurrentXMiddleDisplayField {
 
   loop {
     b = 7
-    show(a, b, c)
+    pause(a, b, c)
   }
 }
 )mkpro",
@@ -82,7 +82,7 @@ program DynamicLineReportBranch {
   {
     const CompileResult result = compile_source(R"mkpro(
 program FormattedCoordReportRun {
-  field: board(0..9, 0..9)
+  board field(0..9, 0..9)
 
   state {
     cell: coord(field) = 58
@@ -92,7 +92,7 @@ program FormattedCoordReportRun {
 
   loop {
     bearing = line_count(foxes, cell)
-    show("--", cell:02, "--", bearing)
+    pause("--", cell:02, "--", bearing)
   }
 }
 )mkpro",
@@ -111,7 +111,7 @@ program FormattedCoordReportRun {
   {
     const CompileResult result = compile_source(R"mkpro(
 program UnverifiedCoordReport {
-  field: board(0..9, 0..9)
+  board field(0..9, 0..9)
 
   state {
     cell: coord(field) = 58
@@ -121,7 +121,7 @@ program UnverifiedCoordReport {
 
   loop {
     bearing = line_count(foxes, cell)
-    show("--", cell:02, "--", bearing:02)
+    pause("--", cell:02, "--", bearing:02)
   }
 }
 )mkpro",
@@ -137,7 +137,7 @@ program UnverifiedCoordReport {
   {
     const CompileResult result = compile_source(R"mkpro(
 program FusedFoxScan {
-  field: board(0..9, 0..9)
+  board field(0..9, 0..9)
 
   state {
     cell: coord(field)
@@ -148,10 +148,10 @@ program FusedFoxScan {
   loop {
     cell = read()
     if cell in foxes {
-      show("-20")
+      pause("-20")
     }
     bearing = line_count(foxes, cell)
-    show("--", cell:02, "--", bearing)
+    pause("--", cell:02, "--", bearing)
   }
 }
 )mkpro",
@@ -195,7 +195,7 @@ program IndexedFloorPackedRowRegisterRescue {
     c = c + b
     d = d + c
     e = e + d
-    show(floor, ".", rows[floor])
+    pause(floor, ".", rows[floor])
     halt(a + b + c + d + e)
   }
 }
@@ -215,9 +215,9 @@ program IndexedFloorPackedRowRegisterRescue {
     const CompileResult result = compile_source(R"mkpro(
 program EmptyLiteralScreen {
   loop {
-    show("")
-    show()
-    show()
+    pause("")
+    pause()
+    pause()
   }
 }
 )mkpro",

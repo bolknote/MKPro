@@ -734,9 +734,9 @@ program FunctionEntryAlternatives {
   }
   loop {
     adjust(1)
-    show(value)
+    pause(value)
     adjust(-1)
-    show(value)
+    pause(value)
   }
 }
 )mkpro";

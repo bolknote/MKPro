@@ -74,7 +74,7 @@ CompileResult compile_grid_norm_probe(int width, bool shared) {
       "    result: packed = 0\n"
       "  }\n"
       "  loop {\n"
-      "    show(0)\n"
+      "    pause(0)\n"
       "    raw = entered()\n"
       "    " + calculation + "\n"
       "    halt(result)\n"
@@ -175,7 +175,7 @@ program GridNormPhasedInput {
     y: packed = 0
   }
   loop {
-    show(0)
+    pause(0)
     x = entered()
     x = grid_norm(x)
     y = entered()
@@ -223,7 +223,7 @@ program FiniteGridNorm {
     result: packed = 0
   }
   loop {
-    show(0)
+    pause(0)
     raw = entered(-3, 8)
     if raw == 8 {
       result = grid_norm(raw, 4)
@@ -256,7 +256,7 @@ program OutsideFiniteGridNorm {
     result: packed = 0
   }
   loop {
-    show(0)
+    pause(0)
     raw = entered(-4, 8)
     if raw == 8 {
       result = grid_norm(raw, 4)

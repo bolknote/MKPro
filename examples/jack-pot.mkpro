@@ -20,12 +20,12 @@ program JackPot {
   }
 
   fn game_over() {
-    show("С-Е O-Г")
+    pause("С-Е O-Г")
   }
 
   loop {
     unless reels {
-      show("1ЕС")
+      pause("1ЕС")
       angle_cos = cos(100)
 
       if angle_cos < 0 {
@@ -33,12 +33,12 @@ program JackPot {
       }
     }
     else {
-      show(reels)
+      pause(reels)
       angle_cos = cos(100)
 
       if angle_cos >= 0 {
         unless angle_cos {
-          show(money)
+          pause(money)
         }
 
         reels = 0

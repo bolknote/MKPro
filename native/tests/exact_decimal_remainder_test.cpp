@@ -241,7 +241,7 @@ void compiler_exact_decimal_remainder_correction_is_generic() {
     const auto result = compile_source(std::string("program ") + name + R"mkpro( {
   state { value: packed = 0 }
   loop {
-    show(0)
+    pause(0)
     value = entered()
     halt(grid_norm(value))
   }
@@ -266,7 +266,7 @@ program ProcedureNormalization {
     normalized: packed = 0
   }
   loop {
-    show(0)
+    pause(0)
     input_value = entered()
     canonicalize(input_value)
     halt(grid_norm(normalized))

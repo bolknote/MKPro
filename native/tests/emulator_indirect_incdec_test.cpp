@@ -88,7 +88,7 @@ void emulator_indirect_incdec_facts_match_typescript_contract() {
           "program CounterValue {\n state {\n n: counter " +
           std::string(increment ? "0..99" : "1..14") +
           " = 9\n }\n loop {\n n " + (increment ? "+=" : "-=") +
-          " 1\n show(" + (expression_consumer ? "n * 2" : "n") + " )\n }\n}\n";
+          " 1\n pause(" + (expression_consumer ? "n * 2" : "n") + " )\n }\n}\n";
       CompileOptions options;
       options.disable_candidate_search = true;
       const CompileResult result = compile_source(source, options);

@@ -342,7 +342,7 @@ void indirect_store_literal_contract() {
 void input_contract() {
   const std::string source = R"(program DecimalInput {
     state { value: packed }
-    show(0)
+    pause(0)
     value = entered()
     halt(frac(value))
   })";
@@ -457,7 +457,7 @@ void read_only_word_contract() {
 void independent_enclosures_preserve_sign() {
   const auto compiled = compile_source(R"(program RemainderInterval {
     state { v: packed }
-    show(0)
+    pause(0)
     v = entered()
     halt((frac(frac(v) - 1) + 1) * 6)
   })", {.analysis=true,.disable_candidate_search=true});

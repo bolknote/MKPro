@@ -17,14 +17,14 @@ program CaveSketch {
 
   // One floor is enough here; the example is a readable stepping stone before
   // the full three-floor treasure program.
-  cave: board(packed_decimal_zero_run)
+  board cave(packed_decimal_zero_run)
 
   fn ignored() {
     halt(0)
   }
 
   loop {
-    show(player)
+    pause(player)
     command = read()
     // Time pressure is food pressure. Movement and searching share the same
     // clock, so the player cannot inspect forever.
@@ -68,6 +68,6 @@ program CaveSketch {
 
   fn search_cache() {
     treasure++
-    show(player)
+    pause(player)
   }
 }

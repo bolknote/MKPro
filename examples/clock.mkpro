@@ -17,7 +17,7 @@ program MonatkodenisClock {
   }
 
   loop {
-    show(hour:02, minute:02)
+    pause(hour:02, minute:02)
     wait_tick()
 
     minute++

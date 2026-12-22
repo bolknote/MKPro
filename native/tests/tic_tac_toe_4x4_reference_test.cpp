@@ -316,7 +316,7 @@ program ManualUiProbe {
 
   loop {
     preview(y)
-    show(x)
+    pause(x)
     x = entered()
     y = entered()
     y = grid_norm(y)
@@ -838,7 +838,7 @@ void tic_tac_toe_4x4_source_manual_ui_contract_is_explicit() {
        }}) {
     const std::string fixture =
         "program OccupancyContract {\n"
-        "  grid: board(1..4, 1..4)\n"
+        "  board grid(1..4, 1..4)\n"
         "  state {\n"
         "    x: packed = " + query.x + "\n"
         "    y: packed = " + query.y + "\n"
@@ -848,7 +848,7 @@ void tic_tac_toe_4x4_source_manual_ui_contract_is_explicit() {
         "  }\n"
         "  occupied = entered()\n"
         + update_and_guard +
-        "{\n show(1)\n }\n else {\n show(0)\n }\n halt(occupied)\n}\n";
+        "{\n pause(1)\n }\n else {\n pause(0)\n }\n halt(occupied)\n}\n";
     const auto membership = compile_source(fixture, options);
     require(membership.implemented && membership.diagnostics.empty() && membership.steps.size() <= 105U,
             "actual occupied-cell guard must compile within real emulator memory");
@@ -941,7 +941,7 @@ emulator::MK61 compile_response_contract(const std::string& source,
   }
   std::string fixture =
       "program ResponseContract {\n" + response_contract_constants(source) +
-      "  grid: board(1..4, 1..4)\n"
+      "  board grid(1..4, 1..4)\n"
       "  state {\n"
       "    expected_mode_only(\"deg\")\n"
       "    lines: packed[4..7] = [" + fields + "]\n"
@@ -1127,7 +1127,7 @@ program MixedCenters {
 
         const std::string fixture =
             "program ScoreContract {\n" + response_contract_constants(source) +
-            "  grid: board(1..4, 1..4)\n"
+            "  board grid(1..4, 1..4)\n"
             "  state {\n"
             "    expected_mode_only(\"deg\")\n"
             "    lines: packed[4..7] = [" + fields + "]\n"
@@ -1183,7 +1183,7 @@ void tic_tac_toe_4x4_source_moves_match_original_listing() {
     // real ROM memory. All banks stay live; later turns are checked below.
     const auto opening_source = source.substr(0, input_end) +
         "    preview(y)\n"
-        "    show(x)\n"
+        "    pause(x)\n"
         "    halt(occupied + lines[4] + lines[5] + lines[6] + lines[7])\n"
         "  }\n"
         "}\n";
@@ -1238,7 +1238,7 @@ void tic_tac_toe_4x4_source_moves_match_original_listing() {
 
     const std::string fixture =
         "program MoveContract {\n" + response_contract_constants(source) +
-        "  grid: board(1..4, 1..4)\n"
+        "  board grid(1..4, 1..4)\n"
         "  state {\n"
         "    expected_mode_only(\"deg\")\n"
         "    lines: packed[4..7] = [" + fields + "]\n"

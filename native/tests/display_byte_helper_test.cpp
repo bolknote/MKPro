@@ -67,8 +67,8 @@ program RepeatedLiteralSeparatedScoreboard {
 
   loop {
     match selector {
-      1 => show(die, ".-", score:02, "-", total:03, "-", roll:02)
-      2 => show(die, ".-", score:02, "-", total:03, "-", roll:02)
+      1 => pause(die, ".-", score:02, "-", total:03, "-", roll:02)
+      2 => pause(die, ".-", score:02, "-", total:03, "-", roll:02)
       otherwise => halt(0)
     }
   }

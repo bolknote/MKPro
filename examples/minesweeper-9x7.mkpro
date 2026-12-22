@@ -5,7 +5,7 @@ reference lordbss_pmk39
 // the hidden mine mask and answers each probe with an adjacent-mine count.
 
 program Minesweeper9x7 {
-  minefield: board(1..9, 0..6)
+  board minefield(1..9, 0..6)
 
   state {
     expected_mode_only("grd")
@@ -37,6 +37,6 @@ program Minesweeper9x7 {
     // pmk39 has no flagging, opened-cell state, or victory counter. Like the
     // published game, safe cells only report the eight-neighbor mine count.
     clue = neighbor_count(mines, probe)
-    show(clue)
+    pause(clue)
   }
 }

@@ -161,7 +161,7 @@ program Effects {
   check_display(effects, {{"enabled", 0}}, 11, "evaluate the required call exactly once");
   const auto member = compile_probe(R"mkpro(
 program Member {
-  field: board(0..9, 0..9)
+  board field(0..9, 0..9)
   state {
     cell: coord(field)
     foxes: coord_list(field, 1) = 0

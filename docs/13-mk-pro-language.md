@@ -20,7 +20,7 @@ program CounterGame {
   }
 
   fn main_screen() {
-    show(score, food)
+    pause(score, food)
   }
 
   fn game_over() {
@@ -58,10 +58,10 @@ The compiler owns implementation choices such as X2, dark entries, overlays,
 register placement, display bytes, and undocumented opcodes.
 
 The modern parser surface uses only the current command shapes:
-`show(...)`, `preview(...)`, `halt(...)`, `name = read()`,
+`pause(...)`, `preview(...)`, `halt(...)`, `name = read()`,
 `if`, `unless`, `match`, `for`, `while`, `loop`, `break`, `continue`, `raw`,
 and `fn` blocks. Old command-shaped
-source such as `read X`, `show X`, `stop X`, `move X <dir>`, `screen ...`,
+source such as `read X`, `pause X`, `stop X`, `move X <dir>`, `screen ...`,
 `turn ...`, `rule ...`, `challenge ...`, `fleet ...`, `encounters ...`, or
 `world ...` is not a separate parser surface; it fails as ordinary invalid
 syntax instead of being kept as legacy keywords.
@@ -97,8 +97,8 @@ The current human DSL surface inside `program` is:
 
 - `state { ... }` for game state, counters, masks, coordinates, and
   scratch fields.
-- `name: board(0..9, 0..9)` for fixed-board coordinate domains.
-- `name: board(encoding)` for compact generated coordinate domains.
+- `board name(0..9, 0..9)` for fixed-board coordinate domains.
+- `board name(encoding)` for compact generated coordinate domains.
 - `loop { ... }` for the main game loop and `fn name(...) { ... }` for named
   actions.
 - `name = read()` inside a loop or function for a player-entered value.
@@ -130,13 +130,13 @@ state {
 }
 
 fn beer() {
-  show("BEEr ", bottles:02)
+  pause("BEEr ", bottles:02)
 }
 ```
 
-Commas separate fragments; they do not add visible characters. `show(a, b)`
-means `a` directly followed by `b`; write `show(a, " ", b)` for an explicit
-space or `show(a, "-", b)` for `a-b`. Adjacent fragments without commas are a
+Commas separate fragments; they do not add visible characters. `pause(a, b)`
+means `a` directly followed by `b`; write `pause(a, " ", b)` for an explicit
+space or `pause(a, "-", b)` for `a-b`. Adjacent fragments without commas are a
 syntax error. A source can request a fixed width with zero
 padding, such as `bottles:02` or `score:03`; without an explicit width, the
 counter range gives the natural visible width (`0..99` is two digits,
@@ -144,47 +144,54 @@ counter range gives the natural visible width (`0..99` is two digits,
 numeric output, packed display bytes, sign-digit forms, `К ИНВ`, or another
 proved MK-61 lowering.
 
-Text fragments in `show(...)` use the MK-61 display alphabet: digits, spaces,
+Text fragments in `pause(...)` use the MK-61 display alphabet: digits, spaces,
 `-`, `L`, `С`, `Г`, and `Е` (Latin `C`, `D`/`G`, `E`, `O`, and Cyrillic
 lookalikes are normalized where they map to calculator cells). Strings are
 display-only; they are not runtime string values. A temporary assignment such
-as `clue = "-"` is only propagated into a following `show(...)` when the
+as `clue = "-"` is only propagated into a following `pause(...)` when the
 compiler can prove the value is used as a display fragment. This lets code write
 patterns such as:
 
 ```mkpro
 clue = "-"
-show(room, " ", clue)
+pause(room, " ", clue)
 ```
 
-and still lower it as the display template `show(room, " -")`, without storing
+and still lower it as the display template `pause(room, " -")`, without storing
 `"-"` in a numeric register.
 
 The lowering keeps short special cases first (`ЕГГОГ`, prebuilt literal video
 strings, sign/exponent tricks, and other known compact forms). If no special
 case applies, a generic display-cell builder handles fixed-width mixed screens
 up to eight display cells, including combinations of numeric fields and literal
-cells such as `show(room, " ", arrows, " ", clue)`, `show("L-L ", clue)`, and
-`show("0 L", clue)`. Leading and trailing literal spaces are trimmed because the
+cells such as `pause(room, " ", arrows, " ", clue)`, `pause("L-L ", clue)`, and
+`pause("0 L", clue)`. Leading and trailing literal spaces are trimmed because the
 calculator display has no stable visible edge space.
 
 A packed video row can also be spliced under a one-digit leading field with
-`show(floor, ".", row)` when `row` is a `packed` value that already contains the
+`pause(floor, ".", row)` when `row` is a `packed` value that already contains the
 seven fractional display cells. This matches source listings that build a room
 picture first and then insert the current floor with `↔; F↻; ВП`.
 
-`show(...)` is a resumable visible stop. Use it for screens where the player
-continues the program, often followed by `name = read()`. For terminal screens,
-put the visible value directly in `halt(...)`.
+`pause(...)` displays a value and waits for the player to press `С/П`.
+Execution then resumes. If the next statement reads input, the compiler can
+combine both actions into a single stop.
 
-`show("ЕГГОГ")` lowers as a resumable error pause: the compiler emits the
+```mkpro
+pause(score:03)
+move_number = read()
+```
+
+Use `halt(...)` for the final screen. To update the display while the program
+keeps running, use `preview(expr)`.
+
+`pause("ЕГГОГ")` lowers as a resumable error pause: the compiler emits the
 one-cell error opcode plus a skipped padding cell because the calculator resumes
 at the cell after that padding. `halt("ЕГГОГ")` can use only the one-cell error
 opcode because the source-level terminal path has no resumable continuation.
 
 `preview(expr)` computes a numeric expression and leaves it visible without
-emitting `С/П`. Use it for source listings that intentionally flash or prepare a
-running display value before the next real stop.
+emitting `С/П`. The next calculation may overwrite the displayed value.
 
 Do not write setup or storage tactics as top-level implementation blocks:
 
@@ -458,7 +465,7 @@ Parentheses change the grouping. Here a loaded boat skips both dock checks.
 
 ```mkpro
 if !loaded && (boat == 1 || boat == 8) {
-  show(boat)
+  pause(boat)
 }
 ```
 
@@ -579,9 +586,9 @@ fn teleport_to_vault() {
 
 Use `halt(value)` when the terminal display is a value, and `halt("text")` for
 a terminal calculator video literal such as `halt("ЕГГОГ")` or
-`halt("8СГ-Е-78")`. Do not write `show(...); halt()` for one final screen:
+`halt("8СГ-Е-78")`. Do not write `pause(...); halt()` for one final screen:
 that describes two source-level effects even if a specific lowering can fuse
-some cases. The compiler enforces this as a style lint: a `show(...)`
+some cases. The compiler enforces this as a style lint: a `pause(...)`
 immediately followed by a bare `halt()` adds a note to `report.warnings`. Single-use terminal functions are inlined, and shared terminal
 functions can be lowered as direct jumps by the optimizer, so authors do not
 need a separate terminal form for layout reasons. Function names must be unique,
@@ -638,12 +645,12 @@ destroyed. The optimizer reclaims those temporaries when it can.
 
 ## Boards And Cell Sets
 
-Use `board` when a game is about probes, shots, pieces, or generated movement
-domains. Rectangular board coordinates are ranges, not a
-separate `10x10` mini-syntax:
+Declare the board directly inside `program`, outside `state`. Give the board
+a name and two inclusive coordinate ranges. Use that name in the types of
+the fields that track the game.
 
 ```mkpro
-ocean: board(0..9, 0..9)
+board ocean(0..9, 0..9)
 
 state {
   player_shot: coord(ocean)
@@ -652,18 +659,15 @@ state {
 }
 ```
 
-`board` describes the coordinate system. `cells(domain)` describes a generated
-set of occupied cells. Counters that count remaining pieces are ordinary
-`counter` fields, not hidden inside a special block. This keeps games
-such as Sea Battle, Minesweeper, fox hunting, or board puzzles from pretending
-to be hallway movement games while still using the same declaration form as
-other state.
+`ocean` defines a 10×10 coordinate system. The game stores the current shot
+in `player_shot`, the occupied cells in `enemy_fleet`, and the number of ships
+left in `enemy_ships`. Those values can change while the board stays fixed.
 
 Use `coord_list(domain, count)` when a game needs an exact number of distinct
 board coordinates, not a bitmask. Fox Hunt on the MK-61 is the reference shape:
 
 ```mkpro
-field: board(0..9, 0..9)
+board field(0..9, 0..9)
 
 state {
   cell: coord(field)
@@ -679,7 +683,7 @@ loop {
   }
 
   bearing = line_count(foxes, cell)
-  show("--", cell:02, "--", bearing)
+  pause("--", cell:02, "--", bearing)
 }
 ```
 
@@ -733,16 +737,18 @@ cell queries are part of the language surface, not a separate draft bucket.
 
 ## Board Domains
 
-`board` declares a coordinate domain. Rectangular boards use explicit ranges:
+Write `board name(x_range, y_range)` for a rectangular board. Both ranges
+include their endpoints and must run from low to high.
 
 ```mkpro
-field: board(0..9, 0..9)
+board field(0..9, 0..9)
 ```
 
-Compact generated boards use an encoding name:
+For a generated board, write `board name(encoding)`. The encoding defines how
+to interpret positions.
 
 ```mkpro
-giant_country: board(decimal_player)
+board giant_country(decimal_player)
 ```
 
 This is a semantic commitment, not a storage hint: if the compiler has no lowerer
@@ -764,7 +770,7 @@ fn move_dir(dir) {
   next = player + dir
   if next in walls {
     blocked = next
-    show(0)
+    pause(0)
   }
   else {
     player = next
@@ -988,7 +994,6 @@ fn invert_sum() {
     takes Y = left, X = right
     returns X -> result
     clobbers X, Y, X1
-    preserves state
     code {
       +
       К ИНВ
@@ -1002,11 +1007,14 @@ from `X`: `Y` requires `X`, `Z` requires `Y` and `X`, and `T` requires `Z`, `Y`,
 and `X`. The compiler loads them bottom-to-top, so `takes Y = left, X = right`
 enters the raw code with `X = right` and `Y = left`.
 
-`returns X -> name` stores the final `X` value into a declared state field after
-the raw code. `clobbers` records the stack/register/display side effects that the
-author expects. `preserves state` is required: raw code must not mutate
-compiler-owned state registers directly. Return high-level values through
-`returns`, not by guessing register allocation.
+`clobbers` and `code` are required. List the stack slots, registers and other
+resources the commands may change. Use `clobbers none` for a block with no
+such effects. Omit `takes` or `returns` when the block has no inputs or output.
+
+Every block implicitly promises `preserves state`. Keep compiler-allocated
+state registers intact. To update a field, use `returns X -> name` so the
+compiler stores the final `X` after the block. The parser rejects
+`clobbers state`. An explicit `preserves` list must include `state`.
 
 Inside `code`, lines are MK-61 commands or two-digit hex opcodes understood by
 the raw instruction parser, plus local labels written as `label:`. Unknown raw
@@ -1176,7 +1184,7 @@ open, or after an unfinished operator such as `+`, `*`, `=`, or `,`. The whole
 expression remains one source statement and keeps the line number of its first
 physical line.
 
-- `show(...)`
+- `pause(...)`
 - `preview(expr)`
 - `name = read()`
 - `halt()`, `halt(expr)`, or `halt("text")`
@@ -1260,11 +1268,11 @@ the lowerer specializes those calls automatically.
 
 Statement-level actions use the same call shape as the rest of the language:
 write `apply_step(player + 1)`, because `apply_step` is a function call and
-`player + 1` is an expression. Syntax words and built-in names such as `show`,
+`player + 1` is an expression. Syntax words and built-in names such as `pause`,
 `read`, and `halt` cannot be used as function names.
-The parser reserves `break`, `continue`, `else`, `expected_mode`,
+The parser reserves `board`, `break`, `continue`, `else`, `expected_mode`,
 `expected_mode_only`, `fn`, `for`, `halt`, `if`, `loop`, `match`, `otherwise`,
-`program`, `read`, `return`, `show`, and `state` as function names.
+`pause`, `program`, `read`, `return`, and `state` as function names.
 
 Current scalar lowerings are still deliberately small and auditable:
 
@@ -1294,7 +1302,7 @@ order are maintained in
 
 For source authors, the practical rules are:
 
-- Write semantic MK-Pro constructs (`show`, `read`, `fn`, `match`, `loop`,
+- Write semantic MK-Pro constructs (`pause`, `read`, `fn`, `match`, `loop`,
   state updates, and `raw`) rather than machine-placement hints.
 - The compiler may fuse prompts, inline or share functions, reorder dispatch
   layout, reuse stack/register state, activate X2/display-byte forms, and

@@ -121,7 +121,7 @@ program Guarded {
 
   const auto membership = compile_probe(R"mkpro(
 program Membership {
-  field: board(0..9, 0..9)
+  board field(0..9, 0..9)
   state {
     cell: coord(field)
     foxes: coord_list(field, 1) = 0

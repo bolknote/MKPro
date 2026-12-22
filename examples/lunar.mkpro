@@ -25,9 +25,9 @@ program LunarLander {
   }
 
   loop {
-    show(height)
-    show(speed)
-    show(fuel)
+    pause(height)
+    pause(speed)
+    pause(fuel)
     burn = read()
 
     // The model is intentionally compact, but it keeps the landing-game idea:

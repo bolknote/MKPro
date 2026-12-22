@@ -12,7 +12,7 @@
 // program checks the R-GRD-G angle switch and traps with ЕГГОГ unless it is R.
 
 program Wumpus {
-  cave: board(1..20, 1..1)
+  board cave(1..20, 1..1)
 
   state {
     expected_mode_only("rad")
@@ -45,8 +45,8 @@ program Wumpus {
   loop {
     sense()
 
-    show(room, ".", arrows)
-    show(clue)
+    pause(room, ".", arrows)
+    pause(clue)
 
     target = read()
 

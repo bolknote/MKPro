@@ -80,7 +80,7 @@ program Test {
   }
 
   loop {
-    show(score)
+    pause(score)
     key = read()
     match key {
       1 => {
@@ -108,7 +108,7 @@ program Test {
   }
 
   loop {
-    show(score)
+    pause(score)
     key = read()
     match key {
       1 => big_win()
@@ -134,7 +134,7 @@ program Test {
   }
 
   loop {
-    show(score)
+    pause(score)
     key = read()
     match key {
       1 => {
@@ -161,7 +161,7 @@ program Test {
   }
 
   loop {
-    show(score)
+    pause(score)
     key = read()
     match key {
       1 => score += 1
@@ -192,7 +192,7 @@ program Test {
   }
 
   loop {
-    show(score)
+    pause(score)
     key = read()
     score += bonus(key)
   }
@@ -208,7 +208,7 @@ program Test {
     4, 6..7 => score += 2
     otherwise => score = 0
   }
-  show(score)
+  pause(score)
 }
 )mkpro");
   std::vector<std::string> values = first_match_values(range_program.v2->body);
@@ -222,7 +222,7 @@ program Test {
     4, 6..7 => score += 2
     otherwise => score = 0
   }
-  show(score)
+  pause(score)
 }
 )mkpro"),
                         "match case ranges");
@@ -234,7 +234,7 @@ program Test {
     3..1 => score += 1
     otherwise => score = 0
   }
-  show(score)
+  pause(score)
 }
 )mkpro",
                                 "must be ascending");
@@ -248,7 +248,7 @@ program Test {
   }
 
   loop {
-    show(score)
+    pause(score)
     key = read()
     match key {
       1..3 => {

@@ -52,9 +52,9 @@ program RepeatedPackedDisplay {
 
   loop {
     match selector {
-      1 => show(a, b, c)
-      2 => show(a, b, c)
-      3 => show(a, b, c)
+      1 => pause(a, b, c)
+      2 => pause(a, b, c)
+      3 => pause(a, b, c)
       otherwise => halt(0)
     }
   }

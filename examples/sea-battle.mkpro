@@ -4,7 +4,7 @@ reference anvarov_sea_battle
 // The player and the calculator start with the same ship count.
 
 program SeaBattle {
-  ocean: board(0..9, 0..9)
+  board ocean(0..9, 0..9)
 
   state {
     expected_mode_only("grd")
@@ -29,7 +29,7 @@ program SeaBattle {
   }
 
   fn player_win() {
-    show("-8CEC6-L-")
+    pause("-8CEC6-L-")
   }
 
   loop {
@@ -47,7 +47,7 @@ program SeaBattle {
     // The calculator reveals a target cell, then waits for the player to report
     // whether that shot hit.
     calculator_shot = random(0..99)
-    show(calculator_shot)
+    pause(calculator_shot)
   }
 
   fn calculator_hit() {
@@ -75,7 +75,7 @@ program SeaBattle {
       }
       else {
         enemy_report = -enemy_ships
-        show(enemy_report)
+        pause(enemy_report)
       }
     }
   }

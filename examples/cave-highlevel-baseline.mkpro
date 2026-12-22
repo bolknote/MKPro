@@ -27,7 +27,7 @@ program CaveHighlevelBaseline {
 
   // Original setup R1..R3: each floor stores a packed passability mask produced
   // by disjoining the two printed mask literals from the article.
-  cave: board(packed_decimal_zero_run)
+  board cave(packed_decimal_zero_run)
 
   fn ignored() {
     halt(0)
@@ -38,7 +38,7 @@ program CaveHighlevelBaseline {
   }
 
   loop {
-    show(screen)
+    pause(screen)
     command = read()
     // Food is the global turn clock. All useful actions spend the same survival
     // counter, which is what keeps the tiny program game-like.
@@ -130,7 +130,7 @@ program CaveHighlevelBaseline {
   }
 
   fn robber_fight(stake) {
-    show(stake)
+    pause(stake)
     return int(stake * (1 + sin(read())))
   }
 }

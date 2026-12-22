@@ -31,7 +31,7 @@ CompileResult compile_pinned(const std::string& source) {
 void compiler_display_lowering_matches_typescript_contract() {
   const CompileResult result = compile_pinned(R"mkpro(
 program FormattedCoordReport {
-  field: board(0..9, 0..9)
+  board field(0..9, 0..9)
 
   state {
     cell: coord(field)
@@ -41,7 +41,7 @@ program FormattedCoordReport {
   loop {
     cell = read()
     bearing = 3
-    show("--", cell:02, "--", bearing)
+    pause("--", cell:02, "--", bearing)
   }
 }
 )mkpro");
@@ -69,7 +69,7 @@ program FormattedCoordReport {
   const CompileResult leading_zero = compile_pinned(R"mkpro(
 program LeadingZeroLiteralDisplay {
   loop {
-    show("020")
+    pause("020")
   }
 }
 )mkpro");
@@ -110,7 +110,7 @@ program LeadingZeroLiteralDisplay {
   const CompileResult zero_tail = compile_pinned(R"mkpro(
 program ZeroDigitTailScreen {
   loop {
-    show("2Е")
+    pause("2Е")
   }
 }
 )mkpro");
@@ -144,7 +144,7 @@ program ZeroDigitTailScreen {
   const CompileResult sign_digit = compile_pinned(R"mkpro(
 program SignDigitLiteralScreen {
   loop {
-    show("3Е0000021")
+    pause("3Е0000021")
   }
 }
 )mkpro");
@@ -179,9 +179,9 @@ program SignDigitLiteralScreen {
   const CompileResult text_literal_preload = compile_source(R"mkpro(
 program LiteralAlphabetScreen {
   loop {
-    show("---")
-    show("8-LСГ90")
-    show("700-----8")
+    pause("---")
+    pause("8-LСГ90")
+    pause("700-----8")
   }
 }
 )mkpro",
@@ -223,7 +223,7 @@ program VariableLeadingSpaceLow {
   }
 
   loop {
-    show(room, " ", arrows, " ", clue)
+    pause(room, " ", arrows, " ", clue)
   }
 }
 )mkpro");
@@ -256,7 +256,7 @@ program GenericBeerTextDisplay {
   }
 
   loop {
-    show("BEEr ", level:02)
+    pause("BEEr ", level:02)
   }
 }
 )mkpro");
@@ -317,8 +317,8 @@ program AlternateLabels {
     amount: counter 0..999 = 120
   }
   loop {
-    show("8E ", amount:03)
-    show("8Er ", count:02)
+    pause("8E ", amount:03)
+    pause("8Er ", count:02)
   }
 }
 )mkpro");
@@ -330,9 +330,9 @@ program TwoStops {
     digit: counter 0..9 = stack.X
   }
   loop {
-    show(digit)
-    show(digit)
-    show(3)
+    pause(digit)
+    pause(digit)
+    pause(3)
   }
 }
 )mkpro");
@@ -345,7 +345,7 @@ program DynamicLineReportShow {
   }
 
   loop {
-    show("8.-0", line)
+    pause("8.-0", line)
   }
 }
 )mkpro");
@@ -384,7 +384,7 @@ program DynamicLineReportWidth {
   }
 
   loop {
-    show("8.-0", line:1)
+    pause("8.-0", line:1)
   }
 }
 )mkpro");
@@ -398,10 +398,10 @@ program DynamicLineReportWidth {
   const CompileResult literal_helper = compile_pinned(R"mkpro(
 program RepeatedLiteralScreenHelper {
   loop {
-    show("8-LСГ90")
-    show("8-LСГ90")
-    show("8-LСГ90")
-    show("8-LСГ90")
+    pause("8-LСГ90")
+    pause("8-LСГ90")
+    pause("8-LСГ90")
+    pause("8-LСГ90")
   }
 }
 )mkpro");
@@ -426,7 +426,7 @@ program RepeatedLiteralScreenHelper {
   const CompileResult resumable_error = compile_pinned(R"mkpro(
 program ResumableErrorDisplay {
   loop {
-    show("ЕГГ0Г")
+    pause("ЕГГ0Г")
   }
 }
 )mkpro");

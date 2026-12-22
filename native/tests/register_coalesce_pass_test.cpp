@@ -496,8 +496,8 @@ void register_coalesce_matches_typescript_contract() {
       loop {
         remembered = input
         advance()
-        show(remembered)
-        show(input)
+        pause(remembered)
+        pause(input)
         halt(0)
       }
       fn advance() {
@@ -609,14 +609,14 @@ void register_coalesce_matches_typescript_contract() {
       loop {
         first = epoch + 3
         tick()
-        show(first)
+        pause(first)
         second = epoch + 5
         tick()
-        show(second)
+        pause(second)
       }
       fn tick() {
         epoch += 1
-        show(epoch)
+        pause(epoch)
       }
     })mkpro";
     CompileOptions options;

@@ -45,7 +45,7 @@ void parser_random_ranges() {
               fractional.args[0].raw == "0.5" && fractional.args[1].raw == "2.5",
           "commas and decimal points retain the fractional form");
   const auto loop =
-      parse_program("program Test { for i in random(2..4)..random(0..1) step -1 { show(i) } }");
+      parse_program("program Test { for i in random(2..4)..random(0..1) step -1 { pause(i) } }");
   require(loop.v2->body.at(0).expr == "random(2..4)" &&
               loop.v2->body.at(1).body.at(0).predicate->right == "random(0..1)",
           "for must split only the outer range");
@@ -98,7 +98,7 @@ program Bank {
                 {}, 13, "an indexed update must keep the original value");
   check_display(compile_probe(R"mkpro(
 program Set {
-  field: board(1..7, 1..1)
+  board field(1..7, 1..1)
   state { marks: cells(field) = 0 }
   marks += 1
   marks += random(2..2)
@@ -108,7 +108,7 @@ program Set {
 )mkpro"),
                 {}, 1, "a random cell update retains previously marked cells");
 
-  const auto rolling = compile_probe("program Roll { loop { show(random(-2..2)) } }");
+  const auto rolling = compile_probe("program Roll { loop { pause(random(-2..2)) } }");
   const auto codes = opcodes(rolling.steps);
   check_single_draw(codes);
   emulator::MK61 calc;

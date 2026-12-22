@@ -32,7 +32,7 @@ void spatial_helpers_match_typescript_contract() {
 
   const CompileResult spatial_sum = compile_source(R"mkpro(
 program SpatialSumLoopHelperReports {
-  field: board(0..9, 0..9)
+  board field(0..9, 0..9)
 
   state {
     cell: coord(field)
@@ -58,7 +58,7 @@ program SpatialSumLoopHelperReports {
 
   const CompileResult line_progression = compile_source(R"mkpro(
 program SpatialLineProgressionHelperReports {
-  field: board(1..4, 1..4)
+  board field(1..4, 1..4)
 
   state {
     cell: coord(field)
@@ -82,7 +82,7 @@ program SpatialLineProgressionHelperReports {
 
   const CompileResult shared_line_count = compile_source(R"mkpro(
 program SpatialLineCountSharedHelperReports {
-  field: board(1..4, 1..4)
+  board field(1..4, 1..4)
 
   state {
     cell: coord(field)
@@ -111,7 +111,7 @@ program SpatialLineCountSharedHelperReports {
   segmented_options.segmented_bitplanes = true;
   const CompileResult segmented_sum = compile_source(R"mkpro(
 program SegmentedSpatialSumLoopHelperReports {
-  field: board(0..9, 0..9)
+  board field(0..9, 0..9)
 
   state {
     cell: coord(field)
@@ -141,7 +141,7 @@ program SegmentedSpatialSumLoopHelperReports {
 
   const CompileResult expression_mask_count = compile_source(R"mkpro(
 program SpatialCountHitHelperFallback {
-  field: board(0..9, 0..9)
+  board field(0..9, 0..9)
 
   state {
     cell: coord(field)

@@ -4,7 +4,7 @@ reference anvarov_minesweeper_9x9
 // mine mask and reports the number of mines adjacent to each requested cell.
 
 program Minesweeper9x9 {
-  minefield: board(1..9, 1..9)
+  board minefield(1..9, 1..9)
 
   state {
     expected_mode_only("grd")
@@ -38,6 +38,6 @@ program Minesweeper9x9 {
     // cells. Tracking opened cells or a victory counter is left to the player,
     // just as in the original paper-board game.
     clue = neighbor_count(mines, probe)
-    show(clue)
+    pause(clue)
   }
 }

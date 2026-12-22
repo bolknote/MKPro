@@ -113,7 +113,7 @@ void completed_cache_contracts() {
   const std::string source = R"(program RootOwner {
     state { value: packed = 3 }
     loop {
-      show(value)
+      pause(value)
       value = entered()
       value = abs(value)
     }

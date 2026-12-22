@@ -18,7 +18,7 @@ program DangerousLoading {
 
   // The eight-room lane encodes shore-to-ship travel. Room 1 loads cargo,
   // room 8 unloads it, and the threat chooses a new water cell each turn.
-  harbor: board(pier_to_ship)
+  board harbor(pier_to_ship)
 
   fn delivered() {
     halt(777)
@@ -29,7 +29,7 @@ program DangerousLoading {
   }
 
   loop {
-    show(cargo_left, boat, threat, boats_left)
+    pause(cargo_left, boat, threat, boats_left)
     command = read()
 
     match command {
@@ -65,7 +65,7 @@ program DangerousLoading {
     }
 
     threat = random(harbor)
-    show(cargo_left, boat, threat, boats_left)
+    pause(cargo_left, boat, threat, boats_left)
   }
 
   fn handle_dock() {

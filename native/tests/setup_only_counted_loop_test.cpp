@@ -40,7 +40,7 @@ program SetupCountedLoop {
   }
 
   while time >= 1 {
-    show(time)
+    pause(time)
     time--
   }
   halt(0)

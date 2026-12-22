@@ -81,7 +81,7 @@ void check_rectangular_membership(const CompileResult& rectangular) {
 void bit_mask_quotient_reuse_matches_typescript_contract() {
   const CompileResult result = compile_source(R"mkpro(
 program AdjacentSetUpdates {
-  grid: board(1..4, 1..4)
+  board grid(1..4, 1..4)
   state {
     cell: coord(grid) = 11
     mine: cells(grid)
@@ -126,7 +126,7 @@ program AdjacentSetUpdates {
 
   std::string membership = R"mkpro(
 program SharedBitMaskHelper {
-  grid: board(1..7, 1..4)
+  board grid(1..7, 1..4)
   state {
     cell: coord(grid)
     first: cells(grid)
@@ -183,7 +183,7 @@ program SharedBitMaskHelper {
   variant_options.disable_candidate_search = true;
   const CompileResult repeated_clear = compile_source(R"mkpro(
 program RepeatedBitClearScratch {
-  grid: board(1..7, 1..4)
+  board grid(1..7, 1..4)
   state {
     pos: coord(grid) = 11
     plans: cells(grid)

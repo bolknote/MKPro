@@ -76,7 +76,7 @@ entries, overlays, X2/display bytes, or other MK-61 tricks.
 feature mk61s-mini-expand
 
 program TinyGame {
-  field: board(0..9, 0..9)
+  board field(0..9, 0..9)
 
   state {
     player: coord(field) = 1
@@ -88,7 +88,7 @@ program TinyGame {
   }
 
   fn main() {
-    show(player, ".", score(player, food))
+    pause(player, ".", score(player, food))
   }
 
   loop {
@@ -202,7 +202,7 @@ program reports, and emulator-equivalence facts.
 - Peephole optimization for redundant `X->П r ; П->X r` pairs at synthetic
   boundaries in compiler-generated lowering.
 - MK-Pro lowers high-level `program`, `state`, `loop`, `read`, `match`,
-  `show`, counter updates, and function calls through ordinary compiler IR.
+  `pause`, counter updates, and function calls through ordinary compiler IR.
 - JSON reports include IR stats, layout cell roles, candidate lowerings, and
   a budget summary.
 - JSON/explain reports include an automatic optimizer capability matrix:

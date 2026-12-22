@@ -112,7 +112,7 @@ program TreasureHunter2 {
   }
 
   fn draw() {
-    show(floor, ".", bit_not(rows[floor].row + 2 * pos))
+    pause(floor, ".", bit_not(rows[floor].row + 2 * pos))
   }
 
   fn collect_treasure() {

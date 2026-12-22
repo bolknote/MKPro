@@ -414,7 +414,7 @@ program StackStopRiskProbe {
   }
 
   fn robber_fight(stake) {
-    show(stake)
+    pause(stake)
     fight_entry = read()
     return int(stake * (1 + sin(fight_entry)))
   }
@@ -463,7 +463,7 @@ program StakeCosProbe {
   }
 
   fn robber_fight(stake) {
-    show(stake)
+    pause(stake)
     return int(stake * (1 + cos(read())))
   }
 }
