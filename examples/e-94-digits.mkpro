@@ -6,12 +6,10 @@ program E94Digits {
   }
 
   digits = 94
-  n = 65
   e = 1
 
-  while n >= 1 {
+  for n in 65..1 step -1 {
     e = 1 + e / n
-    n--
   }
 
   halt(e)

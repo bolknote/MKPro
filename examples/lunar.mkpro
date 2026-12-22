@@ -38,9 +38,11 @@ program LunarLander {
     fuel -= burn
 
     if height < 2 {
-      touchdown()
+      break
     }
   }
+
+  touchdown()
 
   fn touchdown() {
     if abs(speed) <= 5 {

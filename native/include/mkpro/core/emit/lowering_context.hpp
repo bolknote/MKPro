@@ -347,6 +347,11 @@ struct LoweringContext {
   int constant_indexed_state_resolutions = 0;
   std::optional<std::string> current_rule_name;
   std::optional<std::string> current_loop_label;
+  struct LoopTargets {
+    std::string exit;
+    std::string next;
+  };
+  std::vector<LoopTargets> loop_targets;
   bool uses_formatted_coord_report = false;
   bool segmented_bitplanes = false;
   bool segmented_line_count_scan = false;

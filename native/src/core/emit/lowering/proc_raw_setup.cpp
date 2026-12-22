@@ -410,10 +410,15 @@ std::optional<DecimalSeriesProgram> match_decimal_series_program(const V2Program
   }
 
   const V2Statement& precision = program.body.at(0);
-  const V2Statement& counter_init = program.body.at(1);
-  const V2Statement& value_init = program.body.at(2);
   const V2Statement& loop = program.body.at(3);
   const V2Statement& stop = program.body.at(4);
+  if (loop.kind != "v2_while" || !loop.predicate || loop.body.size() != 2)
+    return std::nullopt;
+  // Both initializers are independent literals. A range loop places the
+  // counter assignment immediately before the test, after the initial value.
+  const bool counter_first = program.body.at(1).target == normalized_v2_text(loop.predicate->left);
+  const V2Statement& counter_init = program.body.at(counter_first ? 1 : 2);
+  const V2Statement& value_init = program.body.at(counter_first ? 2 : 1);
   if (precision.kind != "v2_assign" || precision.target != "digits" ||
       !precision.expr.has_value()) {
     return std::nullopt;
@@ -437,8 +442,7 @@ std::optional<DecimalSeriesProgram> match_decimal_series_program(const V2Program
 
   const std::string& counter_name = *counter_init.target;
   const std::string& value_name = *value_init.target;
-  if (loop.kind != "v2_while" || !loop.predicate.has_value() || loop.body.size() != 2 ||
-      stop.kind != "v2_stop" || !stop.target.has_value() ||
+  if (counter_name == value_name || stop.kind != "v2_stop" || !stop.target.has_value() ||
       normalized_v2_text(*stop.target) != value_name) {
     return std::nullopt;
   }

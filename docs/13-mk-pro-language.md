@@ -59,7 +59,8 @@ register placement, display bytes, and undocumented opcodes.
 
 The modern parser surface uses only the current command shapes:
 `show(...)`, `preview(...)`, `halt(...)`, `name = read()`,
-`if/unless/while/match`, `loop`, `raw`, and `fn` blocks. Old command-shaped
+`if`, `unless`, `match`, `for`, `while`, `loop`, `break`, `continue`, `raw`,
+and `fn` blocks. Old command-shaped
 source such as `read X`, `show X`, `stop X`, `move X <dir>`, `screen ...`,
 `turn ...`, `rule ...`, `challenge ...`, `fleet ...`, `encounters ...`, or
 `world ...` is not a separate parser surface; it fails as ordinary invalid
@@ -468,6 +469,54 @@ You can break a long condition after `&&` or `||`, or inside parentheses.
 Logical operators are available only in conditions. The result of a test
 cannot be assigned to a variable.
 
+## Loops and Loop Control
+
+Use `for` to iterate over a range, `while` to repeat while a condition holds,
+and `loop` to repeat without a test at the top. This example skips 3, exits
+the loop at 6, and displays the sum `1 + 2 + 4 + 5 = 12`.
+
+```mkpro
+program Sum {
+  state {
+    i: counter 1..10
+    total: packed = 0
+  }
+  for i in 1..9 {
+    if i == 3 { continue }
+    if i > 5 { break }
+    total += i
+  }
+  halt(total)
+}
+```
+
+The range in `for i in first..last` includes both endpoints. The default
+step is `1`. An explicit `step` takes a nonzero integer literal.
+
+| Header | Counter values in the body |
+| --- | --- |
+| `for i in 0..3` | 0, 1, 2, 3 |
+| `for i in 1..6 step 2` | 1, 3, 5 |
+| `for i in 3..1 step -1` | 3, 2, 1 |
+| `for i in 3..1` | No iterations |
+
+The counter is an ordinary variable. Declare it in `state` when using
+`--strict`. The loop assigns `first` to the counter once, then evaluates
+`last` on every test, including the first. A positive step tests
+`i <= last` and a negative step tests `i >= last`. On normal exit the
+counter holds the first value outside the range. Include that value in
+the declared range of a `counter` field.
+
+- `break` immediately exits the innermost loop. A `for` counter keeps its
+  current value.
+- `continue` skips the rest of the iteration. A `for` loop takes its step
+  and tests the bound again. A `while` loop re-evaluates its condition.
+  A `loop` jumps to the start of its body.
+
+Both statements work inside `if`, `unless`, and `match` arms. Using either
+outside a loop is an error. A function cannot break or continue a loop in
+its caller.
+
 ## Terminal Functions
 
 Terminal outcomes are ordinary functions. Put the final display/halt sequence in
@@ -553,8 +602,8 @@ Semantics and rules:
 - A value-returning function must `return` on **every** control path. End each
   branch of an `if`/`match` with `return` (or `halt`); a function that can fall
   off the end is a compile error.
-- `return` is only valid inside an `fn`. Using it in the `loop` block or the main
-  body is a compile error.
+- `return` is only valid inside an `fn`. Inside a loop it exits the function.
+  Use `break` to leave just the innermost loop.
 - Tail recursion is supported. A recursive cycle is accepted only when every call
   in the cycle is the whole `return other_fn(...)` expression; the compiler lowers
   that tail call to `БП`, so it does not consume another return-stack frame.
@@ -889,8 +938,8 @@ value equals at least one candidate; `eq_any(...) != 0` means it equals none.
 ## Raw Blocks
 
 Use `raw` only when a program really needs a calculator command sequence that
-does not yet have a semantic helper. A raw block is allowed inside `loop`, `fn`,
-`if`, and `match` bodies, but it must declare its contract:
+does not yet have a semantic helper. A raw block can appear inside a loop,
+a function or a conditional branch. Each block declares its contract.
 
 ```mkpro
 fn invert_sum() {
@@ -1106,6 +1155,8 @@ physical line.
   and short-circuit evaluation.
 - `while predicate { ... }`
 - `loop { ... }`
+- `for i in first..last { ... }`, `for i in first..last step -1 { ... }`
+- `break` and `continue` inside [loops](#loops-and-loop-control)
 - `fn_name(arg1, arg2)`
 - `match expr { values => action }`. Case values are comma-separated and may
   include inclusive integer ranges: `1..3 => action` is the same as
@@ -1169,9 +1220,9 @@ Statement-level actions use the same call shape as the rest of the language:
 write `apply_step(player + 1)`, because `apply_step` is a function call and
 `player + 1` is an expression. Syntax words and built-in names such as `show`,
 `read`, and `halt` cannot be used as function names.
-The full parser-reserved function-name list is:
-`else`, `fn`, `halt`, `if`, `loop`, `match`, `otherwise`, `program`, `read`,
-`requires`, `return`, `show`, and `state`.
+The parser reserves `break`, `continue`, `else`, `expected_mode`,
+`expected_mode_only`, `fn`, `for`, `halt`, `if`, `loop`, `match`, `otherwise`,
+`program`, `read`, `return`, `show`, and `state` as function names.
 
 Current scalar lowerings are still deliberately small and auditable:
 

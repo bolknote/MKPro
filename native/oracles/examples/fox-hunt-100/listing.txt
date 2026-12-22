@@ -56,9 +56,9 @@
    06 | 35       | К {x}                   | bit membership fraction
    07 | 57       | F x≠0                   | false branch for !=
    08 | 22       | 22                      | false branch for !=
-   09 | 3A       | К ИНВ                   | reuse membership mask for clear
+   09 | 14       | X↔Y                     | reuse membership mask for clear
    10 | 66       | П→X 6                   | recall foxes
-   11 | 37       | К ∧                     | clear matched cell with reused mask
+   11 | 39       | К ⊕                     | clear matched cell with reused mask
    12 | 46       | X→П 6                   | set foxes
    13 | 58       | F L2                    | decrement/test remaining_foxes
    14 | 18       | 18                      | decrement/test remaining_foxes

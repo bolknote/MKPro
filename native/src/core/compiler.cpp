@@ -4898,8 +4898,14 @@ struct SourceLifetimeProjection {
   void append(const V2Statement& statement, const std::string& break_label,
               const std::string& continue_label) {
     const std::string header = fresh_label();
-    if (statement.kind == "v2_loop" || statement.kind == "v2_while")
+    if (statement.kind == "v2_loop" || statement.kind == "v2_while" ||
+        statement.kind == "v2_control_loop")
       label(header);
+
+    // The packed Horner loop initializes its own counter before the first
+    // read. It cannot observe the preceding countdown's exit value.
+    if (statement.kind == core::kPackedBcdHornerThresholdStatement && statement.args.size() == 12)
+      effect(IrKind::Store, statement.args.at(1));
 
     V2Statement local = statement;
     local.body.clear();
@@ -4943,6 +4949,21 @@ struct SourceLifetimeProjection {
       flow(IrKind::Jump, end);
       label(otherwise);
       block(statement.else_body, break_label, continue_label);
+      label(end);
+    } else if (statement.kind == "v2_control_loop") {
+      const auto end = fresh_label();
+      const auto step = statement.else_body.empty() ? header : fresh_label();
+      if (!statement.body.empty()) {
+        // A short-circuit test can skip its local call preludes.
+        opaque_reads();
+        flow(IrKind::CondJump, end);
+      }
+      block(statement.then_body, end, step);
+      if (!statement.else_body.empty()) {
+        label(step);
+        block(statement.else_body);
+      }
+      flow(IrKind::Jump, header);
       label(end);
     } else if (statement.kind == "v2_loop" || statement.kind == "v2_while") {
       const std::string end = fresh_label();
@@ -6646,7 +6667,8 @@ bool guarded_action_terminates_statically(const V2Program& program, const V2Stat
 
 bool guarded_statement_terminates_statically(const V2Program& program, const V2Statement& statement,
                                              std::set<std::string>& seen_rules) {
-  if (statement.kind == "v2_stop" || statement.kind == "v2_loop" || statement.kind == "v2_return") {
+  if (statement.kind == "v2_stop" || statement.kind == "v2_loop" || statement.kind == "v2_return" ||
+      statement.is_loop_transfer()) {
     return true;
   }
   if (statement.kind == "v2_if") {
@@ -16465,10 +16487,14 @@ bool lower_membership_clear_operands_to_stack(LoweringContext& context,
     emit_recall(context, collection);
     return true;
   }
-  emit_recall(context, collection);
   const std::optional<Expression> mask =
       cell_mask_expression_for_collection(context, collection, item);
-  return lower_expression_to_x(context, mask.value_or(bit_mask_expression(item)));
+  // Computing a mask can use the entire stack. Load the collection last
+  // so both paths deliver X = collection and Y = mask.
+  if (!lower_expression_to_x(context, mask.value_or(bit_mask_expression(item))))
+    return false;
+  emit_recall(context, collection);
+  return true;
 }
 
 bool lower_bit_membership_to_x(LoweringContext& context, const Expression& mask,
@@ -22266,12 +22292,15 @@ bool stack_carried_assignment_future_safe(LoweringContext& context,
                                           bool assignment_must_escape_block,
                                           bool update_persists_in_register = false) {
   const V2Statement& consumer = statements.at(consumer_index);
-  if ((consumer.kind == "v2_if" || consumer.kind == "v2_match" || consumer.kind == "v2_return") &&
+  const bool may_repeat = !context.loop_targets.empty();
+  if ((consumer.kind == "v2_if" || consumer.kind == "v2_match" || consumer.kind == "v2_return" ||
+       may_repeat) &&
       !update_persists_in_register && !context.stack_only_state_fields.contains(target) &&
       context.program != nullptr) {
     // A caller can read the field or call the function again, e.g. on the
     // next while test. An update reads its previous value on each call.
-    const auto first_local_read = consumer.kind == "v2_return" ? consumer_index : start;
+    const auto first_local_read =
+        consumer.kind == "v2_return" || may_repeat ? consumer_index : start;
     int local_reads = 0;
     for (std::size_t index = first_local_read; index <= consumer_index; ++index)
       local_reads += count_identifier_reads_in_statement(statements.at(index), target);
@@ -29222,7 +29251,8 @@ bool direct_terminal_statements_stop(LoweringContext& context,
 
 bool direct_terminal_statement_stops(LoweringContext& context, const V2Statement& statement,
                                      std::set<std::string>& seen_rules) {
-  if (statement.kind == "v2_stop" || statement.kind == "v2_loop" || statement.kind == "v2_return") {
+  if (statement.kind == "v2_stop" || statement.kind == "v2_loop" || statement.kind == "v2_return" ||
+      statement.is_loop_transfer()) {
     return true;
   }
   if (statement.kind == "v2_block")
@@ -31138,12 +31168,12 @@ bool lower_cells_contains_clear_if(LoweringContext& context, const V2Statement& 
   context.emitter.emit_op(0x35, "К {x}",
                           uses_shared_membership_helper ? "bit membership fraction" : "frac()",
                           statement.line);
-  if (!uses_shared_membership_helper)
-    context.emitter.emit_op(0x32, "К ЗН", "sign()", statement.line);
+  // К ∧ keeps the single-cell mask in Y. Test the fraction directly, then
+  // recover the anchored mask on a hit and toggle the known set bit off.
   context.emitter.emit_jump(0x57, "F x≠0", false_label, "false branch for !=", statement.line);
-  context.emitter.emit_op(0x3a, "К ИНВ", "reuse membership mask for clear", clear.line);
+  context.emitter.emit_op(0x14, "X↔Y", "reuse membership mask for clear", clear.line);
   emit_recall(context, collection);
-  context.emitter.emit_op(0x37, "К ∧", "clear matched cell with reused mask", clear.line);
+  context.emitter.emit_op(0x39, "К ⊕", "clear matched cell with reused mask", clear.line);
   emit_store(context, collection, "set " + collection);
 
   std::vector<V2Statement> rest(then_body.begin() + 1, then_body.end());
@@ -31355,6 +31385,34 @@ bool lower_logical_if(LoweringContext& context, const V2Statement& statement) {
   if (skip_else)
     emit_logical_join(context, end);
   return true;
+}
+
+bool lower_control_loop(LoweringContext& context, const V2Statement& loop) {
+  const auto header = context.emitter.fresh_label("loop_test");
+  const auto exit = context.emitter.fresh_label("loop_exit");
+  const auto next = loop.else_body.empty() ? header : context.emitter.fresh_label("for_step");
+  emit_logical_join(context, header);
+  if (!loop.body.empty() && !lower_logical_branch(context, loop.body.front(), false, exit))
+    return false;
+
+  context.loop_targets.push_back({exit, next});
+  const bool ok = lower_statement_block(context, loop.then_body);
+  context.loop_targets.pop_back();
+  if (!ok)
+    return false;
+  if (!loop.else_body.empty()) {
+    emit_logical_join(context, next);
+    if (!lower_statement_block(context, loop.else_body))
+      return false;
+  }
+  context.emitter.emit_jump(0x51, "БП", header, "loop back", loop.line);
+  emit_logical_join(context, exit);
+  return true;
+}
+
+std::string loop_transfer_target(const LoweringContext& context, const V2Statement& transfer) {
+  const auto& targets = context.loop_targets.back();
+  return transfer.kind == "v2_break" ? targets.exit : targets.next;
 }
 
 bool lower_while_statement(LoweringContext& context, const V2Statement& statement) {
@@ -34819,6 +34877,35 @@ bool lower_statement(LoweringContext& context, const V2Statement& statement,
     return lower_statement_block(context, statement.body);
   }
 
+  if (statement.kind == "v2_control_loop")
+    return lower_control_loop(context, statement);
+
+  if (statement.is_loop_transfer()) {
+    if (context.loop_targets.empty()) {
+      context.diagnostics.push_back(
+          diagnostic(DiagnosticSeverity::Error, "parse-error", "Loop transfer outside a loop"));
+      return false;
+    }
+    context.emitter.emit_jump(0x51, "БП", loop_transfer_target(context, statement),
+                              statement.kind == "v2_break" ? "break" : "continue", statement.line);
+    return true;
+  }
+  // An isolated transfer in either arm can be the conditional jump itself.
+  if (statement.is_if() && !context.loop_targets.empty()) {
+    for (bool on_true : {true, false}) {
+      const auto& arm = on_true ? statement.then_body : statement.else_body;
+      if (arm.size() != 1 || !arm.front().is_loop_transfer())
+        continue;
+      const auto target = loop_transfer_target(context, arm.front());
+      const bool ok =
+          statement.has_logical_condition()
+              ? lower_logical_branch(context, statement.body.front(), on_true, target)
+              : lower_condition_false_branch(context, *statement.predicate,
+                                             on_true != statement.negated, target, statement.line);
+      return ok &&
+             lower_statement_block(context, on_true ? statement.else_body : statement.then_body);
+    }
+  }
   if (statement.kind == "v2_logical_if")
     return lower_logical_if(context, statement);
 
@@ -37281,7 +37368,8 @@ bool delayed_action_may_terminate_before_decrement(LoweringContext& context,
 bool statement_may_terminate_before_delayed_decrement(LoweringContext& context,
                                                       const V2Statement& statement,
                                                       std::set<std::string>& seen_rules) {
-  if (statement.kind == "v2_stop" || statement.kind == "v2_loop" || statement.kind == "v2_return") {
+  if (statement.kind == "v2_stop" || statement.kind == "v2_loop" || statement.kind == "v2_return" ||
+      statement.is_loop_transfer() || statement.kind == "v2_control_loop") {
     return true;
   }
   if (statement.kind == "v2_if") {
@@ -38857,7 +38945,8 @@ void collect_scalar_writes_from_statement(const V2Statement& statement,
   if (statement.kind == "v2_loop" || statement.kind == "v2_while" || statement.kind == "v2_block") {
     collect_scalar_writes(statement.body, rules, out, seen_rules);
   }
-  if (statement.kind == "v2_if") {
+  if (statement.is_if() || statement.kind == "v2_logical_while" ||
+      statement.kind == "v2_control_loop") {
     collect_scalar_writes(statement.then_body, rules, out, seen_rules);
     collect_scalar_writes(statement.else_body, rules, out, seen_rules);
   }
@@ -39814,6 +39903,15 @@ std::optional<std::string> unit_decrement_counted_while_target(LoweringContext& 
   if (!target.has_value() || *target != *decrement.target)
     return std::nullopt;
 
+  // F L and a post-test decrement both require the loop itself to be
+  // the only writer of the counter.
+  std::set<std::string> writes;
+  std::set<std::string> seen_rules;
+  for (auto it = loop.body.begin(); it != loop.body.end() - 1; ++it)
+    collect_scalar_writes_from_statement(*it, context.rules, writes, seen_rules);
+  if (writes.contains(*target))
+    return std::nullopt;
+
   return target;
 }
 
@@ -39823,6 +39921,36 @@ bool intervening_statement_is_safe_for_counted_loop(LoweringContext& context,
   std::set<std::string> seen_rules;
   return statement_first_identifier_access(context, statement, target, seen_rules) ==
          IdentifierAccess::None;
+}
+
+bool counted_exit_is_observable(LoweringContext& context, const V2Statement& loop,
+                                const std::string& counter) {
+  if (!context.program)
+    return true;
+  const auto& program = *context.program;
+  if (count_identifier_reads_in_program(program, counter) ==
+      count_identifier_reads_in_statement(loop, counter))
+    return false;
+
+  const SourceLifetimeProjection projection(program);
+  const auto liveness =
+      core::passes::compute_liveness(projection.ops, {.include_physical_register_universe = false});
+  if (const auto it = projection.statement_exits.find(&loop);
+      it != projection.statement_exits.end())
+    return liveness.live_in.at(it->second).contains(counter);
+
+  // Lowering an enclosing countdown copies its body without the final
+  // decrement. For a detached inner loop, require the counter to be dead
+  // at every possible source exit before omitting its final zero.
+  bool found = false;
+  for (const auto& [source, exit] : projection.statement_exits) {
+    if (unit_decrement_counted_while_target(context, *source) != counter)
+      continue;
+    found = true;
+    if (liveness.live_in.at(exit).contains(counter))
+      return true;
+  }
+  return !found;
 }
 
 bool emit_counted_while_body(LoweringContext& context, const V2Statement& loop,
@@ -39838,6 +39966,11 @@ bool emit_counted_while_body(LoweringContext& context, const V2Statement& loop,
     return false;
   context.emitter.emit_jump(fl.first, fl.second, start_label, jump_comment, loop.line);
   mark_last_emitted_loop_logical_register(context, counter);
+  // F L exits with 1 in the register. A source-level decrement leaves 0.
+  if (counted_exit_is_observable(context, loop, counter)) {
+    emit_number_or_preload(context, "0", "countdown exit", loop.line);
+    emit_store(context, counter, "set " + counter);
+  }
   return true;
 }
 
@@ -39845,11 +39978,6 @@ bool emit_post_test_counted_while_body(LoweringContext& context, const V2Stateme
                                        const std::string& target) {
   std::vector<V2Statement> body_tail(loop.body.begin(), loop.body.end() - 1);
   if (statements_always_stop(context, body_tail))
-    return false;
-  std::set<std::string> writes;
-  std::set<std::string> seen_rules;
-  collect_scalar_writes(body_tail, context.rules, writes, seen_rules);
-  if (writes.contains(target))
     return false;
 
   const std::string start_label = context.emitter.fresh_label("post_test_counted_while");
@@ -43744,6 +43872,8 @@ bool lower_statement_block(LoweringContext& context, const std::vector<V2Stateme
       context.deferred_value_region_end = 0;
     }
     const V2Statement& current_statement = statements.at(index);
+    if (current_statement.is_loop_transfer())
+      return lower_statement(context, current_statement, nullptr);
     const auto entered_anchor = context.entered_interaction_anchors.find(&current_statement);
     if (entered_anchor != context.entered_interaction_anchors.end()) {
       if (entered_anchor->second.kind == ManualInteractionAnchorKind::SingleStepCommand) {

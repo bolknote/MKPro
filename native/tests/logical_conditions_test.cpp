@@ -1,44 +1,11 @@
-#include "mkpro/compiler.hpp"
 #include "mkpro/core/flow_sensitive_call_domains.hpp"
 #include "mkpro/core/parser.hpp"
-#include "mkpro/emulator/mk61.hpp"
 
-#include "test_support.hpp"
-
-#include <map>
-#include <string>
-#include <vector>
+#include "control_flow_test_support.hpp"
 
 namespace mkpro::tests {
-namespace {
-
-CompileResult compile_probe(const std::string& source) {
-  const auto result = compile_source(source);
-  for (const auto& diagnostic : result.diagnostics)
-    require(diagnostic.severity != DiagnosticSeverity::Error, diagnostic.message);
-  require(result.implemented, "logical condition probe must compile");
-  return result;
-}
-
-void check_display(const CompileResult& program, const std::map<std::string, int>& inputs,
-                   int expected, const std::string& description) {
-  emulator::MK61 calc;
-  std::vector<int> codes;
-  for (const auto& step : program.steps)
-    codes.push_back(step.opcode);
-  require(calc.load_program(codes).diagnostics.empty(), "probe must fit in the MK-61");
-  for (const auto& preload : program.preloads)
-    calc.set_register(preload.register_name, preload.value);
-  for (const auto& [name, value] : inputs)
-    calc.set_register(program.registers.at(name), std::to_string(value));
-  calc.press_sequence({"В/О", "С/П"});
-  require(calc.run_until_stable(1000, 6).stopped, description + " did not stop");
-  const auto wanted = std::to_string(expected) + ",";
-  require(calc.display_text() == wanted,
-          description + " expected " + wanted + " got " + calc.display_text());
-}
-
-} // namespace
+using control_flow::check_display;
+using control_flow::compile_probe;
 
 void parser_logical_conditions() {
   const auto ast = parse_program(R"mkpro(
