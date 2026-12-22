@@ -55,16 +55,11 @@ program RajaYoga {
     old_age++
     obstacles += random(life)
 
-    if adept in obstacles {
+    if adept in obstacles || old_age > 7 {
       failed()
     }
     else {
-      if old_age > 7 {
-        failed()
-      }
-      else {
-        pursue_goal()
-      }
+      pursue_goal()
     }
   }
 

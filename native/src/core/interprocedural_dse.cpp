@@ -97,7 +97,7 @@ V2Statement prune_statement(const V2Statement& statement,
   V2Statement result = statement;
   if (statement.kind == "v2_loop" || statement.kind == "v2_while" || statement.kind == "v2_block") {
     result.body = prune_statements(statement.body, doomed);
-  } else if (statement.kind == "v2_if") {
+  } else if (statement.is_if() || statement.kind == "v2_logical_while") {
     result.then_body = prune_statements(statement.then_body, doomed);
     result.else_body = prune_statements(statement.else_body, doomed);
   } else if (statement.kind == "v2_match") {

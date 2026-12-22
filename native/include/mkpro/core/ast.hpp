@@ -149,6 +149,10 @@ struct V2Statement {
   std::vector<std::string> args;
   std::optional<V2Predicate> predicate;
   bool negated = false;
+  // Logical if/while keep a single condition tree in body and their actions
+  // in then_body/else_body. A v2_condition has either an op and ordered child
+  // conditions, or a scalar predicate and its local call prelude in body.
+  // This keeps all operands visible to the normal statement visitors.
   std::vector<V2Statement> body;
   std::vector<V2Statement> then_body;
   std::vector<V2Statement> else_body;
@@ -163,6 +167,14 @@ struct V2Statement {
   V2StatementPtr otherwise;
   int line = 0;
   bool has_else_body = false;
+
+  bool has_logical_condition() const {
+    return kind == "v2_logical_if" || kind == "v2_logical_while";
+  }
+
+  bool is_if() const {
+    return kind == "v2_if" || kind == "v2_logical_if";
+  }
 };
 
 struct V2Rule {

@@ -266,19 +266,18 @@
   >E3 | 6B          | П→X b                   | recall ship
   >E4 | 06          | 6                       |
   >E5 | 11          | −                       | condition compare
-  >E6 | 59          | F x≥0                   | false branch for >=
-  >E7 | @233        | @233                    | false branch for >=; logical address; requires final physical layout
-  >E8 | 29          | К ÷                     | halt literal ЕГГ0Г
-  >E9 | 6B          | П→X b                   | recall ship
-  >EA | 05          | 5                       |
-  >EB | 11          | −                       | condition compare
-  >EC | 5E          | F x=0                   | false branch for ==
-  >ED | @245        | @245                    | false branch for ==; logical address; requires final physical layout
-  >EE | 67          | П→X 7                   | recall draw
-  >EF | 35          | К {x}                   | frac()
-  >F0 | 65          | П→X 5                   | recall chance
-  >F1 | 11          | −                       | condition compare
-  >F2 | 5C          | F x<0                   | false branch for <
-  >F3 | @245        | @245                    | false branch for <; logical address; requires final physical layout
-  >F4 | 29          | К ÷                     | halt literal ЕГГ0Г
-  >F5 | 52          | В/О                     | implicit return from proc
+  >E6 | 5C          | F x<0                   | false branch for <
+  >E7 | @243        | @243                    | false branch for <; logical address; requires final physical layout
+  >E8 | 6B          | П→X b                   | recall ship
+  >E9 | 05          | 5                       |
+  >EA | 11          | −                       | condition compare
+  >EB | 5E          | F x=0                   | false branch for ==
+  >EC | @244        | @244                    | false branch for ==; logical address; requires final physical layout
+  >ED | 67          | П→X 7                   | recall draw
+  >EE | 35          | К {x}                   | frac()
+  >EF | 65          | П→X 5                   | recall chance
+  >F0 | 11          | −                       | condition compare
+  >F1 | 5C          | F x<0                   | false branch for <
+  >F2 | @244        | @244                    | false branch for <; logical address; requires final physical layout
+  >F3 | 29          | К ÷                     | halt literal ЕГГ0Г
+  >F4 | 52          | В/О                     | implicit return from proc

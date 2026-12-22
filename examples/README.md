@@ -5,6 +5,16 @@ documented input contracts. The two [pending examples](pending-optimizer/README.
 are still too large. The main listing and the installer are loaded separately;
 they do not occupy memory at the same time.
 
+## Logical conditions
+
+- [Dangerous Loading](dangerous-loading.mkpro) checks `boat == 8 && loaded`
+  before unloading.
+- [Raja Yoga](raja-yoga.mkpro) uses `adept in obstacles || old_age > 7`
+  for two ways to lose.
+- [Game 100 Pig](game-100-pig.mkpro) uses `!choice` for a zero input.
+- The [submarine example](pending-optimizer/podvodnaya-lodka-lazarev.mkpro)
+  groups the detection checks with parentheses.
+
 ## 4x4 tic-tac-toe
 
 From the repository root:
@@ -32,19 +42,19 @@ compiled size minus reference size. A dash means no measured reference.
 
 | Example | MK-Pro | MK-61 ref | Delta |
 | --- | ---: | ---: | ---: |
-| [99-bottles.mkpro](99-bottles.mkpro) | 52 | 53 | -1 |
+| [99-bottles.mkpro](99-bottles.mkpro) | 9 | 53 | -44 |
 | [alaram.mkpro](alaram.mkpro) | 66 | - | - |
 | [basic.mkpro](basic.mkpro) | 7 | - | - |
 | [cave-highlevel-baseline.mkpro](cave-highlevel-baseline.mkpro) | 103 | 105 | -2 |
 | [cave-sketch.mkpro](cave-sketch.mkpro) | 38 | 105 | -67 |
 | [cave-treasure.mkpro](cave-treasure.mkpro) | 105 | 105 | 0 |
 | [clock.mkpro](clock.mkpro) | 33 | 63 | -30 |
-| [dangerous-loading.mkpro](dangerous-loading.mkpro) | 87 | 103 | -16 |
+| [dangerous-loading.mkpro](dangerous-loading.mkpro) | 84 | 103 | -19 |
 | [dungeon.mkpro](dungeon.mkpro) | 75 | - | - |
 | [e-94-digits.mkpro](e-94-digits.mkpro) | 64 | 64 | 0 |
 | [fox-hunt-100.mkpro](fox-hunt-100.mkpro) | 103 | 105 | -2 |
 | [fox-hunt-mk61.mkpro](fox-hunt-mk61.mkpro) | 65 | 92 | -27 |
-| [functions-demo.mkpro](functions-demo.mkpro) | 13 | - | - |
+| [functions-demo.mkpro](functions-demo.mkpro) | 12 | - | - |
 | [game-100-pig.mkpro](game-100-pig.mkpro) | 103 | 103 | 0 |
 | [giants-country.mkpro](giants-country.mkpro) | 103 | - | - |
 | [human.mkpro](human.mkpro) | 27 | - | - |

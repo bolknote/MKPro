@@ -260,6 +260,16 @@ private:
       const int node = add(RuleCfgNode{.barrier = true});
       return Fragment{.entry = node, .exits = {node}};
     }
+    if (statement.has_logical_condition()) {
+      Fragment yes = build_sequence(statement.then_body);
+      Fragment no = build_sequence(statement.else_body);
+      const int test = build_condition(statement.body.front(), yes.entry, no.entry);
+      if (statement.kind == "v2_logical_while")
+        link(yes.exits, test);
+      else
+        no.exits.insert(no.exits.end(), yes.exits.begin(), yes.exits.end());
+      return Fragment{.entry = test, .exits = std::move(no.exits)};
+    }
     if (statement.kind == "v2_if")
       return build_if(statement);
     if (statement.kind == "v2_match")
@@ -439,6 +449,35 @@ private:
     else
       link(exits, node);
     return Fragment{.entry = *entry, .exits = {callee_exit->second}};
+  }
+
+  // Wire each operand to the next test or directly to the chosen arm. A
+  // skipped call must not kill values that are live on the bypass edge.
+  int build_condition(V2Statement& condition, int yes, int no) {
+    if (condition.negated)
+      std::swap(yes, no);
+    if (!condition.predicate) {
+      const bool conjunction = condition.op == "&&";
+      int& next = conjunction ? yes : no;
+      for (auto it = condition.body.rbegin(); it != condition.body.rend(); ++it)
+        next = build_condition(*it, yes, no);
+      return next;
+    }
+    const auto& predicate = *condition.predicate;
+    int test = add(RuleCfgNode{.succ = {yes, no},
+                               .uses = predicate_uses(program_, predicate, condition.line)});
+    for (const auto* text : {&predicate.item, &predicate.right, &predicate.left}) {
+      if (text->empty())
+        continue;
+      const auto expr = parse_expression_safe(*text, condition.line);
+      if (expr && !expression_is_call_free(*expr))
+        test = build_expression_call_fragment(*expr, RuleCfgNode{.succ = {test}}).entry;
+    }
+    if (condition.body.empty())
+      return test;
+    auto prelude = build_sequence(condition.body);
+    link(prelude.exits, test);
+    return prelude.entry;
   }
 
   Fragment build_if(V2Statement& statement) {

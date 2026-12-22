@@ -14,7 +14,7 @@
    10 |  43  | X→П 3                   | setup R3
    11 |  00  | 0                       |
    12 |  40  | X→П 0                   | setup R0
-   13 |  4A  | X→П a                   | setup Ra
+   13 |  4B  | X→П b                   | setup Rb
    14 |  01  | 1                       |
    15 |  00  | 0                       |
    16 |  4C  | X→П c                   | setup Rc
@@ -28,17 +28,17 @@
    24 |  0B  | /-/                     | negative number
    25 |  4E  | X→П e                   | setup Re
    26 |  03  | 3                       |
-   27 |  00  | 0                       |
+   27 |  01  | 1                       |
    28 |  47  | X→П 7                   | setup R7
    29 |  07  | 7                       |
-   30 |  07  | 7                       |
+   30 |  04  | 4                       |
    31 |  48  | X→П 8                   | setup R8
-   32 |  02  | 2                       |
-   33 |  01  | 1                       |
+   32 |  06  | 6                       |
+   33 |  09  | 9                       |
    34 |  49  | X→П 9                   | setup R9
    35 |  02  | 2                       |
-   36 |  03  | 3                       |
-   37 |  4B  | X→П b                   | setup Rb
+   36 |  02  | 2                       |
+   37 |  4A  | X→П a                   | setup Ra
    38 |  50  | С/П                     | setup complete
 
 # Main Listing
@@ -61,73 +61,70 @@
    14 |  0E  | В↑                      | separate adjacent number entry
    15 |  04  | 4                       |
    16 |  11  | −                       | dispatch compare
-   17 |  EB  | К x=0 b                 | case mismatch; preloaded Rb=D5 indirect-target=23 shifted-forward indirect flow
-   18 |  62  | П→X 2                   | recall boat
-   19 |  01  | 1                       |
-   20 |  11  | −                       | expr -
-   21 |  42  | X→П 2                   | set boat
-   22 |  87  | К БП 7                  | shared call tail resolve_turn; preloaded R7=30 indirect-target=30 shifted-forward indirect flow
-   23 |  02  | 2                       |
-   24 |  11  | −                       | dispatch residual compare
-   25 |  E7  | К x=0 7                 | case mismatch; preloaded R7=30 indirect-target=30 shifted-forward indirect flow
-   26 |  01  | 1                       |
-   27 |  62  | П→X 2                   | recall boat
-   28 |  10  | +                       | expr +
-   29 |  89  | К БП 9                  | shared terminal tail; preloaded R9=D3 indirect-target=21 indirect flow
-   30 |  62  | П→X 2                   | recall boat
-   31 |  64  | П→X 4                   | recall threat
-   32 |  11  | −                       | condition compare
-   33 |  5E  | F x=0                   | false branch for ==
-   34 |  49  | 49                      | false branch for ==
-   35 |  61  | П→X 1                   | recall boats_left
-   36 |  01  | 1                       |
-   37 |  11  | −                       | expr -
-   38 |  41  | X→П 1                   | set boats_left
-   39 |  00  | 0                       | set loaded
-   40 |  40  | X→П 0                   | set loaded
-   41 |  08  | 8                       |
-   42 |  42  | X→П 2                   | set boat
-   43 |  61  | П→X 1                   | recall boats_left
-   44 |  0B  | /-/                     | negate boats_left for zero test
-   45 |  98  | К x≥0 8                 | false branch for <=; preloaded R8=77 indirect-target=77 shifted-forward indirect flow
-   46 |  6E  | П→X e                   | preload const -999
-   47 |  50  | С/П                     | halt
-   48 |  88  | К БП 8                  | if end; preloaded R8=77 indirect-target=77 shifted-forward indirect flow
-   49 |  62  | П→X 2                   | recall boat
-   50 |  01  | 1                       |
-   51 |  11  | −                       | condition compare
-   52 |  5E  | F x=0                   | false branch for ==
-   53 |  56  | 56                      | false branch for ==
-   54 |  01  | 1                       |
-   55 |  40  | X→П 0                   | set loaded
-   56 |  62  | П→X 2                   | recall boat
-   57 |  08  | 8                       |
-   58 |  11  | −                       | condition compare
-   59 |  5E  | F x=0                   | false branch for ==
-   60 |  72  | 72                      | false branch for ==
+   17 |  5E  | F x=0                   | case mismatch
+   18 |  24  | 24                      | case mismatch
+   19 |  62  | П→X 2                   | recall boat
+   20 |  01  | 1                       |
+   21 |  11  | −                       | expr -
+   22 |  42  | X→П 2                   | set boat
+   23 |  87  | К БП 7                  | shared call tail resolve_turn; preloaded R7=31 indirect-target=31 shifted-forward indirect flow
+   24 |  02  | 2                       |
+   25 |  11  | −                       | dispatch residual compare
+   26 |  E7  | К x=0 7                 | case mismatch; preloaded R7=31 indirect-target=31 shifted-forward indirect flow
+   27 |  01  | 1                       |
+   28 |  62  | П→X 2                   | recall boat
+   29 |  10  | +                       | expr +
+   30 |  8A  | К БП a                  | shared terminal tail; preloaded Ra=D4 indirect-target=22 indirect flow
+   31 |  62  | П→X 2                   | recall boat
+   32 |  64  | П→X 4                   | recall threat
+   33 |  11  | −                       | condition compare
+   34 |  5E  | F x=0                   | false branch for ==
+   35 |  50  | 50                      | false branch for ==
+   36 |  61  | П→X 1                   | recall boats_left
+   37 |  01  | 1                       |
+   38 |  11  | −                       | expr -
+   39 |  41  | X→П 1                   | set boats_left
+   40 |  00  | 0                       | set loaded
+   41 |  40  | X→П 0                   | set loaded
+   42 |  08  | 8                       |
+   43 |  42  | X→П 2                   | set boat
+   44 |  61  | П→X 1                   | recall boats_left
+   45 |  0B  | /-/                     | negate boats_left for zero test
+   46 |  98  | К x≥0 8                 | false branch for <=; preloaded R8=74 indirect-target=74 shifted-forward indirect flow
+   47 |  6E  | П→X e                   | preload const -999
+   48 |  50  | С/П                     | halt
+   49 |  88  | К БП 8                  | if end; preloaded R8=74 indirect-target=74 shifted-forward indirect flow
+   50 |  62  | П→X 2                   | recall boat
+   51 |  01  | 1                       |
+   52 |  11  | −                       | condition compare
+   53 |  5E  | F x=0                   | false branch for ==
+   54 |  57  | 57                      | false branch for ==
+   55 |  01  | 1                       |
+   56 |  40  | X→П 0                   | set loaded
+   57 |  62  | П→X 2                   | recall boat
+   58 |  08  | 8                       |
+   59 |  11  | −                       | condition compare
+   60 |  E9  | К x=0 9                 | false branch for ==; preloaded R9=69 indirect-target=69 shifted-forward indirect flow
    61 |  60  | П→X 0                   | recall loaded
-   62 |  01  | 1                       |
-   63 |  11  | −                       | condition compare
-   64 |  5E  | F x=0                   | false branch for ==
-   65 |  72  | 72                      | false branch for ==
-   66 |  63  | П→X 3                   | recall cargo_left
-   67 |  01  | 1                       |
-   68 |  11  | −                       | expr -
-   69 |  43  | X→П 3                   | set cargo_left
-   70 |  00  | 0                       | set loaded
-   71 |  40  | X→П 0                   | set loaded
-   72 |  63  | П→X 3                   | recall cargo_left
-   73 |  0B  | /-/                     | negate cargo_left for zero test
-   74 |  98  | К x≥0 8                 | false branch for <=; reused preloaded R8=77 indirect-target=77 direct flow
-   75 |  6D  | П→X d                   | preload const 777
-   76 |  50  | С/П                     | halt
-   77 |  3B  | К СЧ                    | random()
-   78 |  08  | 8                       |
-   79 |  12  | ×                       | expr *
-   80 |  0E  | В↑                      | random int keep scaled draw
-   81 |  35  | К {x}                   | random int fractional part
-   82 |  11  | −                       | random int floor
-   83 |  01  | 1                       |
-   84 |  10  | +                       | expr +
-   85 |  44  | X→П 4                   | set threat
-   86 |  8A  | К БП a                  | tail continuation; preloaded Ra=B2 indirect-target=0 indirect flow
+   62 |  79  | К x≠0 9                 | false branch for !=; preloaded R9=69 indirect-target=69 shifted-forward indirect flow
+   63 |  63  | П→X 3                   | recall cargo_left
+   64 |  01  | 1                       |
+   65 |  11  | −                       | expr -
+   66 |  43  | X→П 3                   | set cargo_left
+   67 |  00  | 0                       | set loaded
+   68 |  40  | X→П 0                   | set loaded
+   69 |  63  | П→X 3                   | recall cargo_left
+   70 |  0B  | /-/                     | negate cargo_left for zero test
+   71 |  98  | К x≥0 8                 | false branch for <=; reused preloaded R8=74 indirect-target=74 direct flow
+   72 |  6D  | П→X d                   | preload const 777
+   73 |  50  | С/П                     | halt
+   74 |  3B  | К СЧ                    | random()
+   75 |  08  | 8                       |
+   76 |  12  | ×                       | expr *
+   77 |  0E  | В↑                      | random int keep scaled draw
+   78 |  35  | К {x}                   | random int fractional part
+   79 |  11  | −                       | random int floor
+   80 |  01  | 1                       |
+   81 |  10  | +                       | expr +
+   82 |  44  | X→П 4                   | set threat
+   83 |  8B  | К БП b                  | tail continuation; preloaded Rb=B2 indirect-target=0 indirect flow
