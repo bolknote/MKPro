@@ -8,6 +8,7 @@
 #include <cctype>
 #include <charconv>
 #include <cmath>
+#include <limits>
 #include <map>
 #include <regex>
 #include <set>
@@ -1033,29 +1034,6 @@ std::vector<DisplayItem> parse_display_item_list(const std::string& text, int li
   return items;
 }
 
-std::vector<std::string> expand_match_case_values(const std::string& left, int line) {
-  constexpr int kRangeLimit = 100;
-  std::vector<std::string> values;
-  for (const auto& part : split_args(left)) {
-    static const std::regex range_regex(R"(^(-?\d+)\s*\.\.\s*(-?\d+)$)");
-    std::smatch match;
-    if (!std::regex_match(part, match, range_regex)) {
-      values.push_back(part);
-      continue;
-    }
-    const int min = std::stoi(match[1].str());
-    const int max = std::stoi(match[2].str());
-    if (min > max)
-      throw ParseError("Match range '" + part + "' must be ascending", line);
-    if (max - min + 1 > kRangeLimit) {
-      throw ParseError("Match range '" + part + "' expands to more than 100 values", line);
-    }
-    for (int value = min; value <= max; ++value)
-      values.push_back(std::to_string(value));
-  }
-  return values;
-}
-
 std::optional<std::size_t> find_assignment_equal(const std::string& text) {
   bool quoted = false;
   int depth = 0;
@@ -1526,6 +1504,24 @@ void rewrite_v2_spatial_expressions(V2Program& program) {
   }
 }
 
+void visit_statements(const std::vector<V2Statement>& statements, const auto& visit) {
+  const auto walk = [&](const V2Statement& statement, const auto& self) -> void {
+    visit(statement);
+    for (const auto* body : {&statement.body, &statement.then_body, &statement.else_body}) {
+      for (const auto& child : *body)
+        self(child, self);
+    }
+    for (const auto& branch : statement.cases) {
+      if (branch.action)
+        self(*branch.action, self);
+    }
+    if (statement.otherwise)
+      self(*statement.otherwise, self);
+  };
+  for (const auto& statement : statements)
+    walk(statement, walk);
+}
+
 // Arithmetic operands need values, whereas &&, || and membership need control
 // flow. Materialize a flag at the point of use. Each short-circuit operand
 // owns its own prelude, including inside the test of a loop.
@@ -1533,6 +1529,9 @@ class ValueExpressions {
   using Statements = std::vector<V2Statement>;
   V2Program& program_;
   const std::vector<SourceLine>& lines_;
+  std::set<std::string> effectful_functions_;
+  std::set<std::string> observable_calls_;
+  std::set<std::string> written_by_functions_;
   std::size_t next_ = 0;
 
   static bool logical(const Expression& e) {
@@ -1600,11 +1599,22 @@ class ValueExpressions {
            std::any_of(e.args.begin(), e.args.end(), contains_test);
   }
 
+  bool affected_by_call(const Expression& e) const {
+    // Keep an unrelated scalar expression in place. A bank may be aliased
+    // through any index. A nested call can itself have observable effects.
+    return e.kind == "indexed" || e.kind == "call" ||
+           (e.kind == "identifier" && written_by_functions_.contains(e.name)) ||
+           (e.expr && affected_by_call(*e.expr)) || (e.left && affected_by_call(*e.left)) ||
+           (e.right && affected_by_call(*e.right));
+  }
+
   void preserve_left(Expression& left, const Expression& right, Statements& before, int line) {
-    // A test on the right may read a value changed on the left, or change
-    // one already read on the left. Keep both evaluations in source order.
-    if (left.kind != "number" && left.kind != "string" && contains_test(right) &&
-        (!core::expression_is_call_free(left) || !core::expression_is_call_free(right)))
+    // Both short-circuit tests and user calls can be lifted out of the
+    // expression. Save earlier reads before a later call can change them.
+    if (left.kind != "number" && left.kind != "string" &&
+        ((core::expression_calls_any(right, effectful_functions_) && affected_by_call(left)) ||
+         (contains_test(right) &&
+          (!core::expression_is_call_free(left) || !core::expression_is_call_free(right)))))
       capture(left, before, line);
   }
 
@@ -1654,8 +1664,13 @@ class ValueExpressions {
     return false;
   }
 
+  bool needs_ordering(const std::string& text) const {
+    return may_contain_test(text) ||
+           (!effectful_functions_.empty() && text.find('(') != std::string::npos);
+  }
+
   void rewrite(std::string& text, Statements& before, int line) {
-    if (!may_contain_test(text))
+    if (!needs_ordering(text))
       return;
     auto expression = parse_expression(text, line);
     const auto start = before.size();
@@ -1671,7 +1686,7 @@ class ValueExpressions {
     if (s.target->find('[') != std::string::npos) {
       auto target = parse_expression(*s.target, s.line);
       if (target.index && target.index->kind != "identifier" && target.index->kind != "number" &&
-          (expand || !core::expression_is_call_free(*target.index))) {
+          (expand || core::expression_calls_any(*target.index, observable_calls_))) {
         capture(*target.index, before, s.line);
         s.target = core::expression_source(target);
       }
@@ -1683,32 +1698,52 @@ class ValueExpressions {
     s.op.reset();
   }
 
-  // A logical test already needs branches. Put a constant increment on
-  // the true path directly, without allocating a flag or multiplying by it.
-  bool guarded_update(const V2Statement& s, Statements& result) {
-    if ((s.op != "+=" && s.op != "-=") || !is_identifier_text(*s.target) ||
-        !may_contain_test(*s.expr))
+  // Logical tests already need branches. Use the literal directly in each
+  // branch. For simple comparisons the emitter also considers arithmetic.
+  bool guarded_value(V2Statement& s, Statements& result) {
+    const bool stop = s.kind == "v2_stop" && !s.items;
+    const bool assign = s.kind == "v2_assign";
+    if (!stop && !assign && (s.kind != "v2_update" || (s.op != "+=" && s.op != "-=")))
       return false;
-    for (const auto& field : program_.state) {
-      if (field.name == *s.target && (field.type == "cells" || field.type == "coord_list"))
-        return false;
-    }
-    auto delta = parse_expression(*s.expr, s.line);
-    auto* test = &delta;
-    std::string amount = "1";
-    if (delta.op == "*") {
-      const bool first = delta.left->kind == "number";
-      const auto& factor = first ? delta.left : delta.right;
-      if (factor->kind != "number")
-        return false;
-      amount = core::expression_source(*factor);
-      test = (first ? delta.right : delta.left).get();
-    }
-    if (!logical(*test))
+    const auto& text = stop ? s.target : s.expr;
+    if (!text ||
+        (!may_contain_test(*text) && (!assign || text->find_first_of("<>=") == std::string::npos)))
       return false;
-    auto guard = conditional_statement(condition(std::move(*test), s.line), false, false);
+    if (!stop) {
+      if (!is_identifier_text(*s.target))
+        return false;
+      for (const auto& field : program_.state) {
+        if (field.name == *s.target && (field.type == "cells" || field.type == "coord_list"))
+          return false;
+      }
+    }
+    const auto formula = parse_expression(*text, s.line);
+    if (assign && ((formula.op != "+" && formula.op != "-") || !formula.left ||
+                   formula.left->kind != "identifier" || formula.left->name != *s.target ||
+                   !core::expression_is_call_free(*formula.right)))
+      return false;
+    const auto& delta = assign ? *formula.right : formula;
+    auto [test, amount] = split_literal_product(delta);
+    if (assign) {
+      if (!logical(test) && !is_comparison_operator(test.op))
+        return false;
+      s.kind = "v2_update";
+      s.op = formula.op + "=";
+      s.expr = core::expression_source(delta);
+    }
+    if (!logical(test))
+      return false;
+    auto guard = conditional_statement(condition(test, s.line), false, false);
     guard.then_body.push_back(s);
-    guard.then_body.back().expr = std::move(amount);
+    if (stop) {
+      guard.then_body.back().target = std::move(amount);
+      guard.else_body.push_back(s);
+      guard.else_body.back().target = "0";
+      guard.has_else_body = true;
+    } else {
+      guard.then_body.back().expr = std::move(amount);
+      normalize_update_sign(guard.then_body.back());
+    }
     result.push_back(std::move(guard));
     return true;
   }
@@ -1726,7 +1761,7 @@ class ValueExpressions {
   }
 
   void lower(V2Statement s, Statements& result) {
-    if (s.kind == "v2_update" && guarded_update(s, result))
+    if (guarded_value(s, result))
       return;
     statements(s.body);
     statements(s.then_body);
@@ -1738,10 +1773,10 @@ class ValueExpressions {
     if (s.predicate) {
       auto& p = *s.predicate;
       rewrite(p.left, before, s.line);
-      if (may_contain_test(p.right)) {
+      if (needs_ordering(p.right)) {
         auto left = parse_expression(p.left, s.line);
         auto right = parse_expression(p.right, s.line);
-        if (contains_test(right)) {
+        if (contains_test(right) || core::expression_calls_any(right, effectful_functions_)) {
           preserve_left(left, right, before, s.line);
           value(right, before, s.line);
           p.left = core::expression_source(left);
@@ -1764,7 +1799,7 @@ class ValueExpressions {
     }
     if (s.target)
       rewrite(*s.target, before, s.line);
-    if (s.kind == "v2_update")
+    if (s.kind == "v2_update" || s.kind == "v2_assign")
       compound(s, before);
     if (s.expr)
       rewrite(*s.expr, before, s.line);
@@ -1774,7 +1809,7 @@ class ValueExpressions {
       rewrite(input.expr, before, input.line);
     if (s.items) {
       for (auto& item : *s.items) {
-        if (!item.expr || !may_contain_test(item.name))
+        if (!item.expr || !needs_ordering(item.name))
           continue;
         value(*item.expr, before, item.line);
         item.name = core::expression_source(*item.expr);
@@ -1800,6 +1835,45 @@ public:
       : program_(program), lines_(lines) {}
 
   void run() {
+    for (const auto& rule : program_.rules)
+      observable_calls_.insert(rule.name);
+    // Neither compile-time constants nor the standalone installer can call
+    // a program routine, even when it happens to share a builtin's name.
+    const auto check_initializer = [&](const std::string& text, int line) {
+      if (!observable_calls_.empty() && text.find('(') != std::string::npos &&
+          core::expression_calls_any(parse_expression(text, line), observable_calls_))
+        throw ParseError("A const or state initializer cannot call a user function", line);
+    };
+    for (const auto& constant : program_.consts)
+      check_initializer(constant.expr, constant.line);
+    for (const auto& field : program_.state) {
+      if (!field.initial)
+        continue;
+      const auto& text = *field.initial;
+      if (text.starts_with('[') && text.ends_with(']')) {
+        for (const auto& item : split_args(text.substr(1, text.size() - 2)))
+          check_initializer(item, field.line);
+      } else {
+        check_initializer(text, field.line);
+      }
+    }
+
+    observable_calls_.insert({"random", "read", "entered"});
+    for (const auto& rule : program_.rules) {
+      // Include writes through nested calls, even if a callee is defined later.
+      visit_statements(rule.body, [&](const V2Statement& s) {
+        if ((s.kind == "v2_assign" || s.kind == "v2_update" || s.kind == "v2_read") && s.target)
+          written_by_functions_.insert(*s.target);
+        for (const auto& output : s.outputs)
+          written_by_functions_.insert(output.target);
+      });
+      // A single return of a scalar formula cannot modify the caller's state.
+      // Leave such calls on the stack, e.g. square(a) + square(b).
+      if (rule.body.size() != 1 || rule.body.front().kind != "v2_return" ||
+          core::expression_calls_any(parse_expression(*rule.body.front().expr, rule.line),
+                                     observable_calls_))
+        effectful_functions_.insert(rule.name);
+    }
     statements(program_.body);
     for (auto& rule : program_.rules)
       statements(rule.body);
@@ -1862,6 +1936,47 @@ public:
   }
 
 private:
+  int integer_bound(const std::string& token, int line) const {
+    const auto name = token.starts_with('-') || token.starts_with('+') ? token.substr(1) : token;
+    int value = 0;
+    const auto end = name.data() + name.size();
+    const auto parsed = std::from_chars(name.data(), end, value);
+    if (parsed.ec != std::errc{} || parsed.ptr != end || value < 0) {
+      const auto it = constants_.find(name);
+      if (it == constants_.end())
+        throw ParseError("Expected an integer constant, got '" + token + "'", line);
+      const auto number = core::numeric_value_of_expression(it->second, constants_);
+      if (!number || std::trunc(*number) != *number ||
+          std::abs(*number) > std::numeric_limits<int>::max())
+        throw ParseError("Bound '" + token + "' must be an integer in range", line);
+      value = static_cast<int>(*number);
+    }
+    return token.starts_with('-') ? -value : value;
+  }
+
+  std::vector<std::string> expand_match_case_values(const std::string& left, int line) {
+    constexpr int kRangeLimit = 100;
+    std::vector<std::string> values;
+    for (const auto& part : split_args(left)) {
+      static const std::regex range_regex(R"(^([+-]?\w+)\s*\.\.\s*([+-]?\w+)$)");
+      std::smatch match;
+      if (!std::regex_match(part, match, range_regex)) {
+        values.push_back(part);
+        continue;
+      }
+      const int min = integer_bound(match[1].str(), line);
+      const int max = integer_bound(match[2].str(), line);
+      if (min > max)
+        throw ParseError("Match range '" + part + "' must be ascending", line);
+      if (static_cast<long long>(max) - min + 1 > kRangeLimit) {
+        throw ParseError("Match range '" + part + "' expands to more than 100 values", line);
+      }
+      for (long long value = min; value <= max; ++value)
+        values.push_back(std::to_string(value));
+    }
+    return values;
+  }
+
   // Bind explicit user calls before the parser inserts builtin calls for
   // powers and integer draws. This also handles calls before a definition.
   void bind_language_calls(const std::string& source) {
@@ -1881,30 +1996,15 @@ private:
         declarations.consts.push_back(parse_const(line));
       }
     }
+    if (!declarations.consts.empty()) {
+      // The compiler reports invalid const declarations. Here only their
+      // resolved values are needed for static bounds and case labels.
+      std::vector<Diagnostic> errors;
+      core::index_v2_constants(declarations, constants_, errors);
+    }
     if (functions.empty() &&
         (declarations.consts.empty() || source.find("..") == std::string::npos))
       return;
-
-    std::map<std::string, Expression> constants;
-    bool indexed = false;
-    const auto bound = [&](std::string value, int line) {
-      const auto name = value.starts_with('-') ? value.substr(1) : value;
-      if (!is_identifier_text(name))
-        return value;
-      if (!indexed) {
-        std::vector<Diagnostic> errors;
-        core::index_v2_constants(declarations, constants, errors);
-        indexed = true;
-      }
-      const auto it = constants.find(name);
-      if (it == constants.end())
-        throw ParseError("random range bound '" + name + "' must be an integer constant", line);
-      const auto number = core::numeric_value_of_expression(it->second, constants);
-      if (!number || std::trunc(*number) != *number || std::abs(*number) > 99'999'999)
-        throw ParseError(
-            "random range bound '" + name + "' must be an integer of at most eight digits", line);
-      return std::to_string(static_cast<int>(value.starts_with('-') ? -*number : *number));
-    };
     // Match entire strings first so quoted examples and display text are inert.
     static const std::regex calls(
         R"re("(?:\\.|[^"\\])*"|\b(random)\s*\(\s*(-?\w+)\s*\.\.\s*(-?\w+)\s*\)|\b(pow|int|random)(?=\s*\())re",
@@ -1918,11 +2018,11 @@ private:
         const auto& match = *it;
         std::string replacement;
         if (match[1].matched) {
-          const auto low = bound(match[2].str(), line.line);
-          const auto high = bound(match[3].str(), line.line);
-          if (low == match[2].str() && high == match[3].str())
-            continue;
-          replacement = "random(" + low + ".." + high + ")";
+          const int low = integer_bound(match[2].str(), line.line);
+          const int high = integer_bound(match[3].str(), line.line);
+          if (std::abs(low) > 99'999'999 || std::abs(high) > 99'999'999)
+            throw ParseError("random range bounds must have at most eight digits", line.line);
+          replacement = "random(" + std::to_string(low) + ".." + std::to_string(high) + ")";
         } else if (const auto fn = functions.find(match[4].str()); fn != functions.end()) {
           replacement = fn->second;
         } else {
@@ -2039,26 +2139,17 @@ private:
       });
     };
 
-    const auto visit_action = [&](const V2StatementPtr& action, const auto& self) -> void {
-      if (action != nullptr)
-        self(std::vector<V2Statement>{*action}, self);
-    };
-    const auto visit = [&](const std::vector<V2Statement>& statements, const auto& self) -> void {
-      for (const V2Statement& statement : statements) {
-        if (statement.kind == "v2_read" && statement.target.has_value())
-          add(*statement.target, statement.line);
-        self(statement.body, self);
-        self(statement.then_body, self);
-        self(statement.else_body, self);
-        for (const V2MatchCase& match_case : statement.cases)
-          visit_action(match_case.action, self);
-        visit_action(statement.otherwise, self);
-      }
+    const auto collect = [&](const auto& statements, const std::vector<std::string>& params) {
+      visit_statements(statements, [&](const V2Statement& s) {
+        if (s.kind == "v2_read" && s.target &&
+            std::find(params.begin(), params.end(), *s.target) == params.end())
+          add(*s.target, s.line);
+      });
     };
 
-    visit(program.body, visit);
+    collect(program.body, {});
     for (const V2Rule& rule : program.rules)
-      visit(rule.body, visit);
+      collect(rule.body, rule.params);
     program.state.insert(program.state.end(), implicit_fields.begin(), implicit_fields.end());
   }
 
@@ -2198,10 +2289,7 @@ private:
         parse_expected_mode(line, program);
         continue;
       }
-      if (std::regex_match(
-              line.text,
-              std::regex(
-                  R"(^[A-Za-z_][A-Za-z0-9_]*\s*:\s*group\s*\(\s*-?\d+\.\.-?\d+\s*\)\s*\{$)"))) {
+      if (ends_with(line.text, "{")) {
         auto group_fields = parse_state_group(program);
         fields.insert(fields.end(), group_fields.begin(), group_fields.end());
         continue;
@@ -2215,14 +2303,14 @@ private:
   std::vector<V2StateField> parse_state_group(V2Program& program) {
     const SourceLine header = next();
     static const std::regex group_regex(
-        R"(^([A-Za-z_][A-Za-z0-9_]*)\s*:\s*group\s*\(\s*(-?\d+)\.\.(-?\d+)\s*\)\s*\{$)");
+        R"(^([A-Za-z_][A-Za-z0-9_]*)\s*:\s*group\s*\(\s*([+-]?\w+)\s*\.\.\s*([+-]?\w+)\s*\)\s*\{$)");
     std::smatch match;
     if (!std::regex_match(header.text, match, group_regex)) {
       throw ParseError("State group must look like 'name: group(1..3) {'", header.line);
     }
     const std::string name = match[1].str();
-    const int min = std::stoi(match[2].str());
-    const int max = std::stoi(match[3].str());
+    const int min = integer_bound(match[2].str(), header.line);
+    const int max = integer_bound(match[3].str(), header.line);
     if (max < min)
       throw ParseError("Invalid state group range '" + match[2].str() + ".." + match[3].str() + "'",
                        header.line);
@@ -2252,7 +2340,7 @@ private:
 
   V2StateField parse_state_field(const SourceLine& line, V2Program& program) {
     static const std::regex field_regex(
-        R"(^([A-Za-z_][A-Za-z0-9_]*)\s*:\s*([A-Za-z_][A-Za-z0-9_]*)(?:\[\s*(-?\d+)\.\.(-?\d+)\s*\])?(?:\(([^)]*)\))?(.*)$)");
+        R"(^([A-Za-z_][A-Za-z0-9_]*)\s*:\s*([A-Za-z_][A-Za-z0-9_]*)(?:\[\s*([+-]?\w+)\s*\.\.\s*([+-]?\w+)\s*\])?(?:\(([^)]*)\))?(.*)$)");
     std::smatch match;
     if (!std::regex_match(line.text, match, field_regex)) {
       throw ParseError("State field must look like 'name: counter 0..9 = 0', 'name: packed[1..3] = "
@@ -2267,8 +2355,8 @@ private:
 
     V2StateField field{.name = match[1].str(), .type = type, .line = line.line};
     if (match[3].matched || match[4].matched) {
-      const int bank_min = std::stoi(match[3].str());
-      const int bank_max = std::stoi(match[4].str());
+      const int bank_min = integer_bound(match[3].str(), line.line);
+      const int bank_max = integer_bound(match[4].str(), line.line);
       if (bank_max < bank_min) {
         throw ParseError("Invalid indexed state range '" + match[3].str() + ".." + match[4].str() +
                              "'",
@@ -2298,7 +2386,7 @@ private:
       field.domain = arg_list.at(0);
     if (type == "coord_list") {
       field.domain = arg_list.at(0);
-      const int count = std::stoi(arg_list.at(1));
+      const int count = integer_bound(arg_list.at(1), line.line);
       if (count < 1)
         throw ParseError(
             "coord_list count must be a positive integer, got '" + arg_list.at(1) + "'", line.line);
@@ -2306,7 +2394,7 @@ private:
     }
 
     const std::string tail = trim(match[6].str());
-    static const std::regex tail_regex(R"(^(?:(-?\d+)\.\.(-?\d+))?(?:\s*=\s*(.+))?$)");
+    static const std::regex tail_regex(R"(^(?:([+-]?\w+)\s*\.\.\s*([+-]?\w+))?(?:\s*=\s*(.+))?$)");
     std::smatch tail_match;
     if (!std::regex_match(tail, tail_match, tail_regex)) {
       throw ParseError(
@@ -2320,8 +2408,10 @@ private:
       throw ParseError("State type '" + type + "' does not take a numeric range", line.line);
     }
     if (tail_match[1].matched) {
-      field.min = std::stoi(tail_match[1].str());
-      field.max = std::stoi(tail_match[2].str());
+      field.min = integer_bound(tail_match[1].str(), line.line);
+      field.max = integer_bound(tail_match[2].str(), line.line);
+      if (field.min > field.max)
+        throw ParseError("Counter range must be ascending", line.line);
     }
     if (tail_match[3].matched) {
       const std::string initial = trim(tail_match[3].str());
@@ -2347,16 +2437,19 @@ private:
 
   std::optional<V2Board> parse_board_declaration(const SourceLine& line) {
     static const std::regex board_regex(
-        R"(^board\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(\s*(-?\d+)\.\.(-?\d+)\s*,\s*(-?\d+)\.\.(-?\d+)\s*\)$)");
+        R"(^board\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(\s*([+-]?\w+)\s*\.\.\s*([+-]?\w+)\s*,\s*([+-]?\w+)\s*\.\.\s*([+-]?\w+)\s*\)$)");
     std::smatch match;
     if (!std::regex_match(line.text, match, board_regex))
       return std::nullopt;
-    const int x_min = std::stoi(match[2].str());
-    const int x_max = std::stoi(match[3].str());
-    const int y_min = std::stoi(match[4].str());
-    const int y_max = std::stoi(match[5].str());
+    const int x_min = integer_bound(match[2].str(), line.line);
+    const int x_max = integer_bound(match[3].str(), line.line);
+    const int y_min = integer_bound(match[4].str(), line.line);
+    const int y_max = integer_bound(match[5].str(), line.line);
     if (x_min > x_max || y_min > y_max)
       throw ParseError("Board ranges must be ascending", line.line);
+    if (static_cast<long long>(x_max) - x_min >= std::numeric_limits<int>::max() ||
+        static_cast<long long>(y_max) - y_min >= std::numeric_limits<int>::max())
+      throw ParseError("Board range is too large", line.line);
     return V2Board{
         .name = match[1].str(),
         .x_min = x_min,
@@ -2434,7 +2527,7 @@ private:
     }
     const SourceLine header = next();
     static const std::regex range(
-        R"(^for\s+([A-Za-z_][A-Za-z0-9_]*)\s+in\s+(.+?)(?:\s+step\s+([+-]?\d+))?\s*\{$)");
+        R"(^for\s+([A-Za-z_][A-Za-z0-9_]*)\s+in\s+(.+?)(?:\s+step\s+([+-]?\w+))?\s*\{$)");
     std::smatch match;
     if (!std::regex_match(header.text, match, range))
       throw ParseError("Expected 'for name in first..last [step integer] {'", header.line);
@@ -2446,12 +2539,10 @@ private:
     const auto& last = bounds.back();
     (void)parse_expression(first, header.line);
     const auto bound = parse_expression(last, header.line);
-    std::string step = match[3].matched ? match[3].str() : "1";
-    const bool descending = step.front() == '-';
-    const auto start = step.find_first_not_of("+-0");
-    if (start == std::string::npos)
+    const int step = match[3].matched ? integer_bound(match[3].str(), header.line) : 1;
+    const bool descending = step < 0;
+    if (step == 0)
       throw ParseError("The step of a for loop cannot be zero", header.line);
-    step.erase(0, start);
     statements.push_back(
         V2Statement{.kind = "v2_assign", .target = name, .expr = first, .line = header.line});
     V2Statement loop{
@@ -2462,7 +2553,7 @@ private:
         .line = header.line};
     V2Statement update{.kind = "v2_update",
                        .target = name,
-                       .expr = step,
+                       .expr = std::to_string(std::abs(step)),
                        .op = descending ? "-=" : "+=",
                        .line = header.line};
     // Keep a call in the test itself. It must run once on entry and once
@@ -2675,6 +2766,7 @@ private:
     statement.kind = "v2_match";
     statement.expr = trim(match[1].str());
     statement.line = line;
+    std::map<double, int> labels;
     while (!done()) {
       const SourceLine body_line = next();
       if (body_line.text == "}")
@@ -2696,8 +2788,22 @@ private:
           throw ParseError("Duplicate 'otherwise' in match", body_line.line);
         statement.otherwise = std::make_shared<V2Statement>(std::move(action));
       } else {
+        auto values = expand_match_case_values(left, body_line.line);
+        for (const auto& value : values) {
+          const auto literal =
+              core::fold_numeric_constant(parse_expression(value, body_line.line), constants_);
+          if (!literal)
+            continue;
+          if (const auto number = core::numeric_value_of_expression(*literal, constants_)) {
+            const auto [first, fresh] = labels.emplace(*number, body_line.line);
+            if (!fresh)
+              throw ParseError("Duplicate match value '" + value + "' (first used on line " +
+                                   std::to_string(first->second) + ")",
+                               body_line.line);
+          }
+        }
         statement.cases.push_back(V2MatchCase{
-            .values = expand_match_case_values(left, body_line.line),
+            .values = std::move(values),
             .action = std::make_shared<V2Statement>(std::move(action)),
             .line = body_line.line,
         });
@@ -2958,6 +3064,7 @@ private:
   }
 
   std::vector<SourceLine> lines_;
+  std::map<std::string, Expression> constants_;
   std::vector<bool> loop_transfers_;
   ParseOptions options_;
   std::size_t index_ = 0;

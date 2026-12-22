@@ -12,9 +12,9 @@ program Labyrinth777 {
     // The original register layout keeps the three coordinates separately:
     // R1 is the position in the visible row, R3 is the row number, and R5 is
     // the floor. There is no extra packed "current position" register.
-    floor: counter 1..7 = 4
-    row: counter 1..7 = 4
-    room: counter 1..7 = 4
+    floor: counter 1..SIDE = 4
+    row: counter 1..SIDE = 4
+    room: counter 1..SIDE = 4
 
     // The listing does not store a full labyrinth. It keeps a seed and
     // regenerates the visible row from floor/row coordinates, while the hidden
@@ -55,12 +55,12 @@ program Labyrinth777 {
   // The original routine at 81..86 keeps a one-step move inside 1..7.
   // Both coordinates stay put when the player tries to cross an edge.
   fn move_room(delta) {
-    room = min(max(room + delta, 1), 7)
+    room = min(max(room + delta, 1), SIDE)
     inspect_room()
   }
 
   fn move_row(delta) {
-    row = min(max(row + delta, 1), 7)
+    row = min(max(row + delta, 1), SIDE)
     inspect_room()
   }
 
@@ -73,7 +73,7 @@ program Labyrinth777 {
   }
 
   fn climb() {
-    if floor < 7 {
+    if floor < SIDE {
       floor++
     }
 

@@ -9,25 +9,30 @@ they do not occupy memory at the same time.
 
 [Jack Pot](jack-pot.mkpro) draws a digit with `random(0..9)` and
 [Sea Battle](sea-battle.mkpro) selects a square with `random(0..99)`.
-Both endpoints count. [Labyrinth777](labyrinth777.mkpro) uses two independent
+Both endpoints count. Sea Battle defines both axes with `board ocean(0..LAST, 0..LAST)`.
+[Labyrinth777](labyrinth777.mkpro) uses two independent
 calls to `random(1..SIDE)` in its setup program, one for each coordinate.
-The constant `SIDE = 7` costs no extra steps.
+The same `SIDE = 7` sets the bounds for all three coordinates and limits
+each move. It costs no extra steps.
 
 ## Arithmetic and comparisons
 
 - [Functions Demo](functions-demo.mkpro) squares a parameter with `n ^ 2`.
   The equivalent spelling `n ** 2` uses the same calculator instruction.
+  The example compiles with `--strict`. Its two inputs are declared in
+  `state` and each function declares its own parameters.
 - [Jack Pot](jack-pot.mkpro) tests whether the sum of three digits is divisible
   by five with `(digits[2] + digits[3] + digits[4]) % 5 == 0`.
 - [Nekromant](pending-optimizer/nekromant.mkpro) keeps the last three digits
   with `left %= 1000` after extracting the leading digit.
 - [Treasure Cave](cave-treasure.mkpro) decrements the first resource with
   `resources[1]--`.
-- [Guess the digit](zagaday-tsifru.mkpro) assigns `missed = player != prediction`.
-  The next line uses the result immediately, scoring +1 for a miss and −7 for
-  a correct prediction.
+- [Guess the digit](zagaday-tsifru.mkpro) uses `score += (player != prediction) * 8 - 7`,
+  scoring +1 for a miss and −7 for a correct prediction. In the correction
+  mask, `FULL_BITS * bit_and(player, ones) / ones` multiplies before dividing,
+  preserving the order of the calculator instructions.
 - [Labyrinth777](labyrinth777.mkpro) keeps the player inside the maze with
-  `min(max(room + delta, 1), 7)`. The compiler uses the original five-operation
+  `min(max(room + delta, 1), SIDE)`. The compiler uses the original five-operation
   correction because the move changes an integer coordinate by at most one.
 - [4x4 tic-tac-toe](tic-tac-toe-4x4.mkpro) uses `max0(score, best_score)` to
   preserve the MK-61 rule that zero wins. Both `max0` and `min0` return zero
