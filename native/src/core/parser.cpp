@@ -311,7 +311,7 @@ std::vector<SourceLine> normalize_source(const std::string& source) {
   return result;
 }
 
-std::vector<std::string> split_args(const std::string& text) {
+std::vector<std::string> split_top_level(const std::string& text, std::string_view separator) {
   std::vector<std::string> args;
   std::size_t start = 0;
   int depth = 0;
@@ -341,16 +341,20 @@ std::vector<std::string> split_args(const std::string& text) {
       ++bracket_depth;
     else if (ch == ']' && bracket_depth > 0)
       --bracket_depth;
-    else if (ch == ',' && depth == 0 && bracket_depth == 0) {
-      const std::string part = trim(text.substr(start, index - start));
-      if (!part.empty())
-        args.push_back(part);
+    else if (depth == 0 && bracket_depth == 0 &&
+             text.compare(index, separator.size(), separator) == 0) {
+      args.push_back(trim(text.substr(start, index - start)));
+      index += separator.size() - 1;
       start = index + 1;
     }
   }
-  const std::string part = trim(text.substr(start));
-  if (!part.empty())
-    args.push_back(part);
+  args.push_back(trim(text.substr(start)));
+  return args;
+}
+
+std::vector<std::string> split_args(const std::string& text) {
+  auto args = split_top_level(text, ",");
+  std::erase(args, "");
   return args;
 }
 
@@ -579,7 +583,7 @@ std::vector<std::string> tokenize_expression(const std::string& source, int line
              std::isdigit(static_cast<unsigned char>(source.at(index))) != 0) {
         ++index;
       }
-      if (index < source.size() && source.at(index) == '.') {
+      if (index < source.size() && source.at(index) == '.' && source.compare(index, 2, "..") != 0) {
         ++index;
         while (index < source.size() &&
                std::isdigit(static_cast<unsigned char>(source.at(index))) != 0) {
@@ -607,7 +611,8 @@ std::vector<std::string> tokenize_expression(const std::string& source, int line
     }
     if (index + 1 < source.size()) {
       const std::string two = source.substr(index, 2);
-      if (two == "==" || two == "!=" || two == "<=" || two == ">=" || two == "**") {
+      if (two == "==" || two == "!=" || two == "<=" || two == ">=" || two == "**" ||
+          two == "..") {
         tokens.push_back(two);
         index += 2;
         continue;
@@ -621,6 +626,46 @@ std::vector<std::string> tokenize_expression(const std::string& source, int line
     throw ParseError("Cannot tokenize expression near '" + source.substr(index) + "'", line);
   }
   return tokens;
+}
+
+std::string lower_ascii_text(std::string value);
+
+int random_bound(const Expression& bound, int line) {
+  const bool negative = bound.kind == "unary" && bound.op == "-";
+  const auto& literal = negative ? *bound.expr : bound;
+  const auto& raw = literal.raw;
+  int value = 0;
+  const auto end = raw.data() + raw.size();
+  const auto parsed = std::from_chars(raw.data(), end, value);
+  if (literal.kind != "number" || parsed.ec != std::errc{} || parsed.ptr != end ||
+      value > 99'999'999)
+    throw ParseError("random(first..last) requires integer literals of at most eight digits", line);
+  return negative ? -value : value;
+}
+
+Expression integer_random_draw(const Expression& first, const Expression& last, int line) {
+  const int low = random_bound(first, line);
+  const int high = random_bound(last, line);
+  if (low > high)
+    throw ParseError("random(first..last) requires first <= last", line);
+  const int width = high - low + 1;
+  if (width > 100'000'000)
+    throw ParseError("random(first..last) spans more than 100000000 integers", line);
+
+  // Use the existing int(random(...)) lowering in both programs. It avoids
+  // К [x], which can freeze the MK-61 RNG. Shift after truncating so that
+  // negative ranges work too. A singleton still consumes one draw.
+  Expression draw{.kind = "call", .callee = "random"};
+  if (width != 1)
+    draw.args.push_back(Expression{.kind = "number", .raw = std::to_string(width)});
+  Expression integer{.kind = "call", .callee = "int", .args = {std::move(draw)}};
+  if (low == 0)
+    return integer;
+  Expression offset{.kind = "number", .raw = std::to_string(low < 0 ? -low : low)};
+  return Expression{.kind = "binary",
+                    .op = low < 0 ? "-" : "+",
+                    .left = std::make_shared<Expression>(std::move(integer)),
+                    .right = std::make_shared<Expression>(std::move(offset))};
 }
 
 class ExpressionParser {
@@ -717,6 +762,13 @@ private:
         if (peek_optional() != ")") {
           do {
             expr.args.push_back(parse_additive());
+            if (peek_optional() == ".." && expr.args.size() == 1 &&
+                lower_ascii_text(token) == "random") {
+              (void)next();
+              const auto last = parse_additive();
+              expect(")");
+              return integer_random_draw(expr.args.front(), last, line_);
+            }
             if (peek_optional() != ",")
               break;
             (void)next();
@@ -1984,16 +2036,19 @@ private:
     }
     const SourceLine header = next();
     static const std::regex range(
-        R"(^for\s+([A-Za-z_][A-Za-z0-9_]*)\s+in\s+(.+?)\s*\.\.\s*(.+?)(?:\s+step\s+([+-]?\d+))?\s*\{$)");
+        R"(^for\s+([A-Za-z_][A-Za-z0-9_]*)\s+in\s+(.+?)(?:\s+step\s+([+-]?\d+))?\s*\{$)");
     std::smatch match;
     if (!std::regex_match(header.text, match, range))
       throw ParseError("Expected 'for name in first..last [step integer] {'", header.line);
     const std::string name = match[1].str();
-    const std::string first = trim(match[2].str());
-    const std::string last = trim(match[3].str());
+    const auto bounds = split_top_level(match[2].str(), "..");
+    if (bounds.size() != 2 || bounds.front().empty() || bounds.back().empty())
+      throw ParseError("Expected 'for name in first..last [step integer] {'", header.line);
+    const auto& first = bounds.front();
+    const auto& last = bounds.back();
     (void)parse_expression(first, header.line);
     const auto bound = parse_expression(last, header.line);
-    std::string step = match[4].matched ? match[4].str() : "1";
+    std::string step = match[3].matched ? match[3].str() : "1";
     const bool descending = step.front() == '-';
     const auto start = step.find_first_not_of("+-0");
     if (start == std::string::npos)

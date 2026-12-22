@@ -16,24 +16,24 @@
    12 |  01  | 1                       |
    13 |  00  | 0                       |
    14 |  40  | X→П 0                   | setup indexed pointer rows_row_1..rows_row_9
-   15 |  08  | 8                       |
-   16 |  3B  | К СЧ                    | random()
+   15 |  3B  | К СЧ                    | random()
+   16 |  09  | 9                       |
    17 |  09  | 9                       |
    18 |  09  | 9                       |
    19 |  09  | 9                       |
    20 |  09  | 9                       |
    21 |  09  | 9                       |
    22 |  09  | 9                       |
-   23 |  09  | 9                       |
-   24 |  12  | ×                       | expr *
-   25 |  0E  | В↑                      | random int keep scaled draw
-   26 |  35  | К {x}                   | random int fractional part
-   27 |  11  | −                       | random int floor
-   28 |  01  | 1                       |
-   29 |  10  | +                       | expr +
-   30 |  07  | 7                       |
-   31 |  15  | F 10ˣ                   | constant 10000000
-   32 |  13  | ÷                       | expr /
+   23 |  12  | ×                       | expr *
+   24 |  0E  | В↑                      | random int keep scaled draw
+   25 |  35  | К {x}                   | random int fractional part
+   26 |  11  | −                       | random int floor
+   27 |  01  | 1                       |
+   28 |  10  | +                       | expr +
+   29 |  07  | 7                       |
+   30 |  15  | F 10ˣ                   | constant 10000000
+   31 |  13  | ÷                       | expr /
+   32 |  08  | 8                       |
    33 |  10  | +                       | expr +
    34 |  08  | 8                       |
    35 |  0A  | .                       |

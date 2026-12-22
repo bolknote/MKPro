@@ -61,7 +61,7 @@ program JackPot {
         digit = 0
 
         while digit == 0 {
-          digit = int(random(0, 10))
+          digit = random(0..9)
         }
 
         digits[slot + 1] = digit

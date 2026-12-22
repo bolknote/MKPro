@@ -193,6 +193,7 @@ add_executable(mkpro_tests
   tests/logical_conditions_test.cpp
   tests/loop_control_test.cpp
   tests/expression_operators_test.cpp
+  tests/random_ranges_test.cpp
   tests/counted_loop_unroll_test.cpp
   tests/example_sizes_test.cpp
   tests/constant_folding_test.cpp
@@ -451,6 +452,7 @@ set(MKPRO_NATIVE_TEST_NAMES
   emulator_packed_bcd_partial_horner_preserves_threshold
   emulator_binary_call_shared_operand_matches_rom
   emulator_log_selector_premise_matches_typescript_contract
+  emulator_jack_pot_random_digits_keep_advancing
   emulator_labyrinth777_preserves_gameplay_contract
   emulator_tic_tac_toe_preserves_gameplay_contract
   emulator_mk61_execution_matches_typescript_contract
@@ -522,6 +524,8 @@ set(MKPRO_NATIVE_TEST_NAMES
   parser_loop_control
   parser_expression_operators
   emulator_expression_operators
+  parser_random_ranges
+  emulator_random_ranges
   emulator_condition_assignments
   emulator_for_ranges
   emulator_loop_transfers

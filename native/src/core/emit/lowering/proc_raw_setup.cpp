@@ -12,6 +12,7 @@
 #include "mkpro/core/state_banks.hpp"
 #include "mkpro/core/v2_const.hpp"
 #include "minmax.hpp"
+#include "random.hpp"
 #include "remainder.hpp"
 
 #include <algorithm>
@@ -60,6 +61,8 @@ std::string lower_ascii(std::string value) {
 
 std::string exact_setup_number_entry(const std::string& value);
 int setup_number_entry_cost(const std::string& value);
+void emit_setup_number_or_pow10(MachineEmitter& setup, const std::string& value,
+                                std::string comment);
 std::string js_number_string(double value);
 
 std::string trim_ascii(std::string value) {
@@ -685,7 +688,7 @@ void emit_expected_mode_setup_check(MachineEmitter& setup,
     setup.emit_number("7");
     setup.emit_op(0x16, "F e^x", "expected_mode(\"deg\") probe", std::nullopt, true);
   } else {
-    setup.emit_number(probe);
+    emit_setup_number_or_pow10(setup, probe, "expected_mode(\"" + expected_mode + "\") probe");
   }
   setup.emit_op(0x1d, "F cos", "expected_mode(\"" + expected_mode + "\") cosine",
                 std::nullopt, true);
@@ -1594,14 +1597,11 @@ int setup_operand_scratch(const std::vector<PreloadReport>& preloads,
   return -1;
 }
 
-enum class SetupBinaryKind { Ordinary, Remainder, HardwareMax };
-
 bool lower_setup_binary_operands(MachineEmitter& setup, const Expression& left,
                                   const Expression& right,
                                   const std::vector<PreloadReport>& preloads,
                                   const std::set<int>& reserved,
-                                  SetupBinaryKind kind = SetupBinaryKind::Ordinary) {
-  const bool remainder = kind == SetupBinaryKind::Remainder;
+                                  bool remainder = false) {
   const auto divisor = remainder ? numeric_value_of_expression(right, {}) : std::nullopt;
   if (divisor == 0.0)
     return false;
@@ -1612,9 +1612,8 @@ bool lower_setup_binary_operands(MachineEmitter& setup, const Expression& left,
     const auto lower_right = [&] {
       return lower_setup_expression_to_x(setup, right, preloads, reserved);
     };
-    if (kind == SetupBinaryKind::HardwareMax)
-      return lower_minmax_right(setup, lower_right);
-    return remainder ? emit_remainder(setup, divisor, lower_right) : lower_right();
+    return remainder ? emit_remainder(setup, divisor, lower_right)
+                     : lower_preserving_x_before_random(setup, lower_right);
   }
 
   const int scratch = setup_operand_scratch(preloads, reserved);
@@ -1664,7 +1663,7 @@ bool lower_setup_expression_to_x(MachineEmitter& setup, const Expression& expres
   if (expression.kind == "binary" && expression.left != nullptr && expression.right != nullptr) {
     if (expression.op == "%")
       return lower_setup_binary_operands(setup, *expression.left, *expression.right,
-                                          preloads, reserved, SetupBinaryKind::Remainder);
+                                          preloads, reserved, true);
     const std::optional<std::pair<int, std::string>> opcode = setup_binary_opcode(expression.op);
     if (!opcode.has_value())
       return false;
@@ -1687,9 +1686,7 @@ bool lower_setup_expression_to_x(MachineEmitter& setup, const Expression& expres
         setup_expression_contains_valid_random(expression.args.front())) {
       if (!lower_setup_expression_to_x(setup, expression.args.front(), preloads, reserved))
         return false;
-      setup.emit_op(0x0e, "В↑", "random int keep scaled draw", std::nullopt, true);
-      setup.emit_op(0x35, "К {x}", "random int fractional part", std::nullopt, true);
-      setup.emit_op(0x11, "-", "random int floor", std::nullopt, true);
+      emit_random_integer(setup, std::nullopt, true);
       return true;
     }
     if (callee == "min0" && expression.args.size() == 2U)
@@ -1730,9 +1727,7 @@ bool lower_setup_expression_to_x(MachineEmitter& setup, const Expression& expres
           !lower_setup_binary_operands(setup,
                                        expression.args.at(callee == "pow" ? 1 : 0),
                                        expression.args.at(callee == "pow" ? 0 : 1),
-                                       preloads, reserved, callee == "max0"
-                                                               ? SetupBinaryKind::HardwareMax
-                                                               : SetupBinaryKind::Ordinary)) {
+                                       preloads, reserved)) {
         return false;
       }
       setup.emit_op(opcode->first, opcode->second, callee + "()", std::nullopt, true);
@@ -1973,9 +1968,7 @@ void emit_random_board_coordinate_setup(MachineEmitter& setup, const V2Board& bo
     emit_setup_number_or_preload_or_pow10(setup, preloads, std::to_string(board.width),
                                           "constant " + std::to_string(board.width));
     setup.emit_op(0x12, "*", "expr *", std::nullopt, true);
-    setup.emit_op(0x0e, "В↑", "random int keep scaled draw", std::nullopt, true);
-    setup.emit_op(0x35, "К {x}", "random int fractional part", std::nullopt, true);
-    setup.emit_op(0x11, "-", "random int floor", std::nullopt, true);
+    emit_random_integer(setup, std::nullopt, true);
     emit_setup_integer_offset(setup, board.x_min);
     emit_setup_store(setup, register_name, "setup " + target_name);
     return;
@@ -1985,9 +1978,7 @@ void emit_random_board_coordinate_setup(MachineEmitter& setup, const V2Board& bo
     emit_setup_number_or_preload_or_pow10(setup, preloads, std::to_string(board.height),
                                           "constant " + std::to_string(board.height));
     setup.emit_op(0x12, "*", "expr *", std::nullopt, true);
-    setup.emit_op(0x0e, "В↑", "random int keep scaled draw", std::nullopt, true);
-    setup.emit_op(0x35, "К {x}", "random int fractional part", std::nullopt, true);
-    setup.emit_op(0x11, "-", "random int floor", std::nullopt, true);
+    emit_random_integer(setup, std::nullopt, true);
     emit_setup_integer_offset(setup, board.y_min);
     emit_setup_store(setup, register_name, "setup " + target_name);
     return;
@@ -1997,18 +1988,14 @@ void emit_random_board_coordinate_setup(MachineEmitter& setup, const V2Board& bo
   emit_setup_number_or_preload_or_pow10(setup, preloads, std::to_string(board.width),
                                         "constant " + std::to_string(board.width));
   setup.emit_op(0x12, "*", "expr *", std::nullopt, true);
-  setup.emit_op(0x0e, "В↑", "random int keep scaled draw", std::nullopt, true);
-  setup.emit_op(0x35, "К {x}", "random int fractional part", std::nullopt, true);
-  setup.emit_op(0x11, "-", "random int floor", std::nullopt, true);
+  emit_random_integer(setup, std::nullopt, true);
   emit_setup_integer_offset(setup, board.x_min);
   emit_setup_store(setup, register_name, "random coord x");
   setup.emit_op(0x3b, "К СЧ", "random()", std::nullopt, true);
   emit_setup_number_or_preload_or_pow10(setup, preloads, std::to_string(board.height),
                                         "constant " + std::to_string(board.height));
   setup.emit_op(0x12, "*", "expr *", std::nullopt, true);
-  setup.emit_op(0x0e, "В↑", "random int keep scaled draw", std::nullopt, true);
-  setup.emit_op(0x35, "К {x}", "random int fractional part", std::nullopt, true);
-  setup.emit_op(0x11, "-", "random int floor", std::nullopt, true);
+  emit_random_integer(setup, std::nullopt, true);
   emit_setup_integer_offset(setup, board.y_min);
   setup.emit_number("10");
   setup.emit_op(0x12, "*", "random coord y decade", std::nullopt, true);
@@ -2966,9 +2953,7 @@ SetupProgramReport build_setup(const std::map<std::string, const V2Board*>& boar
       setup.emit_op(0x3b, "К СЧ", "random()", std::nullopt, true);
       emit_setup_number_or_negated_preload(setup, preloads, "999");
       setup.emit_op(0x12, "*", "expr *", std::nullopt, true);
-      setup.emit_op(0x0e, "В↑", "random int keep scaled draw", std::nullopt, true);
-      setup.emit_op(0x35, "К {x}", "random int fractional part", std::nullopt, true);
-      setup.emit_op(0x11, "-", "random int floor", std::nullopt, true);
+      emit_random_integer(setup, std::nullopt, true);
       emit_setup_store(setup, preload.register_name, setup_store_comment(preload));
       continue;
     }

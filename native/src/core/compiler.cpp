@@ -18,6 +18,7 @@
 #include "mkpro/core/emit/lowering/display.hpp"
 #include "mkpro/core/emit/lowering/expr.hpp"
 #include "mkpro/core/emit/lowering/proc_raw_setup.hpp"
+#include "emit/lowering/random.hpp"
 #include "mkpro/core/emit/lowering_context.hpp"
 #include "mkpro/core/emit/lowering_helpers.hpp"
 #include "mkpro/core/int128.hpp"
@@ -14287,9 +14288,7 @@ bool lower_random_span_call_to_x(LoweringContext& context, int span, int base,
   context.emitter.emit_op(0x3b, "К СЧ", "random()", source_line);
   emit_number_or_preload(context, std::to_string(span), std::nullopt, source_line);
   context.emitter.emit_op(0x12, "*", "expr *", source_line);
-  context.emitter.emit_op(0x0e, "В↑", "random int keep scaled draw", source_line);
-  context.emitter.emit_op(0x35, "К {x}", "random int fractional part", source_line);
-  context.emitter.emit_op(0x11, "-", "random int floor", source_line);
+  core::emit::emit_random_integer(context.emitter, source_line);
   if (base != 0) {
     emit_number_or_preload(context, std::to_string(base), std::nullopt, source_line);
     context.emitter.emit_op(0x10, "+", "expr +", source_line);
@@ -24824,9 +24823,7 @@ bool lower_random_integer_call_to_x(LoweringContext& context, const Expression& 
   }
   if (!lower_expression_to_x(context, expression.args.front()))
     return false;
-  context.emitter.emit_op(0x0e, "В↑", "random int keep scaled draw");
-  context.emitter.emit_op(0x35, "К {x}", "random int fractional part");
-  context.emitter.emit_op(0x11, "-", "random int floor");
+  core::emit::emit_random_integer(context.emitter);
   context.emitter.current_x_variable.reset();
   context.emitter.current_x_aliases.clear();
   context.optimizations.push_back(OptimizationReport{
@@ -27127,16 +27124,19 @@ bool lower_condition_false_branch(LoweringContext& context, const V2Predicate& p
 
   const Expression left = parse_expression(left_text, source_line);
   const Expression right = parse_expression(right_text, source_line);
-  if (!lower_expression_to_x(context, left))
-    return false;
-  if (is_zero_expression(context, right)) {
-    context.emitter.emit_jump(branch_opcode, branch_mnemonic, false_label,
-                              branch_comment.value_or("false branch for " + op), source_line);
-    return true;
+  if (expression_contains_random_call(right)) {
+    // Reuse arithmetic operand preservation for К СЧ, including loop bounds.
+    if (!lower_binary_to_x(context, subtract_expression(left, right)))
+      return false;
+  } else {
+    if (!lower_expression_to_x(context, left))
+      return false;
+    if (!is_zero_expression(context, right)) {
+      if (!lower_expression_to_x(context, right))
+        return false;
+      context.emitter.emit_op(0x11, "-", "condition compare", source_line);
+    }
   }
-  if (!lower_expression_to_x(context, right))
-    return false;
-  context.emitter.emit_op(0x11, "-", "condition compare", source_line);
   context.emitter.emit_jump(branch_opcode, branch_mnemonic, false_label,
                             branch_comment.value_or("false branch for " + op), source_line);
   return true;
@@ -33239,14 +33239,23 @@ bool lower_update_statement(LoweringContext& context, const V2Statement& stateme
     const std::optional<Expression> mask =
         cell_mask_expression_for_collection(context, target_expression.name, item);
     auto lower_mask_update = [&]() -> bool {
-      if (!mask.has_value())
+      // Draw before recalling the set. Both bit operations commute after
+      // complementing a removal mask, so this saves the lift before К СЧ.
+      const bool draw_first = expression_contains_random_call(item) &&
+                              !context.stack_only_state_fields.contains(target_expression.name);
+      if (!draw_first && !lower_expression_to_x(context, target_expression))
         return false;
-      if (!lower_expression_to_x(context, identifier_expression(target_expression.name)))
-        return false;
-      if (!lower_expression_to_x(context, *mask))
+      const auto lower_mask = [&] {
+        return mask ? lower_expression_to_x(context, *mask)
+                    : lower_bit_mask_to_x(context, item, statement.line);
+      };
+      if (!(draw_first ? lower_mask()
+                       : core::emit::lower_preserving_x_before_random(context.emitter, lower_mask)))
         return false;
       if (*statement.op == "-=")
         context.emitter.emit_op(0x3a, "К ИНВ", "bit_not()", statement.line);
+      if (draw_first && !lower_expression_to_x(context, target_expression))
+        return false;
       context.emitter.emit_op(*statement.op == "+=" ? 0x38 : 0x37,
                               *statement.op == "+=" ? "К ∨" : "К ∧",
                               *statement.op == "+=" ? "bit_or()" : "bit_and()", statement.line);
@@ -33263,23 +33272,7 @@ bool lower_update_statement(LoweringContext& context, const V2Statement& stateme
     if (has_errors(context.diagnostics))
       return false;
 
-    if (mask.has_value()) {
-      if (!lower_mask_update())
-        return false;
-      return true;
-    }
-
-    if (!lower_expression_to_x(context, identifier_expression(target_expression.name)))
-      return false;
-    if (!lower_bit_mask_to_x(context, item, statement.line))
-      return false;
-    if (statement.op == "-=")
-      context.emitter.emit_op(0x3a, "К ИНВ", "bit_not()", statement.line);
-    context.emitter.emit_op(statement.op == "+=" ? 0x38 : 0x37,
-                            statement.op == "+=" ? "К ∨" : "К ∧",
-                            statement.op == "+=" ? "bit_or()" : "bit_and()", statement.line);
-    emit_store(context, target_expression.name, "set " + target_expression.name);
-    return true;
+    return lower_mask_update();
   }
 
   if (target_expression.kind == "indexed") {
@@ -33308,7 +33301,8 @@ bool lower_update_statement(LoweringContext& context, const V2Statement& stateme
         return false;
       }
     }
-    if (!lower_expression_to_x(context, expression))
+    if (!core::emit::lower_preserving_x_before_random(
+            context.emitter, [&] { return lower_expression_to_x(context, expression); }))
       return false;
     context.emitter.emit_op(opcode, mnemonic, "expr " + mnemonic, statement.line);
     context.emitter.current_x_variable.reset();

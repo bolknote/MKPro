@@ -1,29 +1,11 @@
 #pragma once
 
 #include "mkpro/core/emit/machine_emitter.hpp"
+#include "random.hpp"
 
 #include <functional>
 
 namespace mkpro::core::emit {
-
-// Unlike a digit or a recall, К СЧ overwrites X without pushing it to Y.
-// Check the first emitted instruction so int(random()) and scaled draws
-// also get the lift, without duplicating a preceding load or a seeded draw.
-template <typename LowerRight>
-bool lower_minmax_right(MachineEmitter& emitter, LowerRight lower_right) {
-  const auto start = emitter.items.size();
-  if (!lower_right())
-    return false;
-  if (start < emitter.items.size() && emitter.items[start].kind == MachineItemKind::Op &&
-      emitter.items[start].opcode == 0x3b) {
-    emitter.items.insert(emitter.items.begin() + static_cast<std::ptrdiff_t>(start),
-                         MachineItem{.opcode = 0x0e,
-                                     .mnemonic = "В↑",
-                                     .comment = "preserve min/max operand before random",
-                                     .roles = {"preserve-dependent-current-x"}});
-  }
-  return true;
-}
 
 // A literal zero needs just one comparison. No arithmetic on the kept value.
 inline void emit_minmax_zero(MachineEmitter& emitter, bool minimum) {
@@ -55,7 +37,8 @@ bool emit_minmax_selection(MachineEmitter& emitter, bool minimum, std::size_t st
   }
   if (!recall)
     recall = save_left();
-  if (!recall || !(isolate_right ? lower_right() : lower_minmax_right(emitter, lower_right)))
+  if (!recall || !(isolate_right ? lower_right()
+                                 : lower_preserving_x_before_random(emitter, lower_right)))
     return false;
   if (isolate_right) {
     recall();

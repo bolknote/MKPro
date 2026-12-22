@@ -1,55 +1,55 @@
 # Setup Listing
  Step | Code | Command                 | Comment
 ------+------+-------------------------+----------------
-   00 |  01  | 1                       |
-   01 |  00  | 0                       |
-   02 |  00  | 0                       |
-   03 |  1D  | F cos                   | expected_mode("rad") cosine
-   04 |  18  | F ln                    | expected_mode("rad") domain guard
-   05 |  09  | 9                       |
-   06 |  43  | X→П 3                   | setup R3
-   07 |  04  | 4                       |
-   08 |  42  | X→П 2                   | setup R2
-   09 |  46  | X→П 6                   | setup R6
-   10 |  45  | X→П 5                   | setup R5
-   11 |  00  | 0                       |
-   12 |  47  | X→П 7                   | setup R7
-   13 |  4A  | X→П a                   | setup Ra
-   14 |  01  | 1                       |
-   15 |  00  | 0                       |
-   16 |  4B  | X→П b                   | setup Rb
-   17 |  09  | 9                       |
-   18 |  0A  | .                       |
+   00 |  02  | 2                       |
+   01 |  15  | F 10ˣ                   | expected_mode("rad") probe
+   02 |  1D  | F cos                   | expected_mode("rad") cosine
+   03 |  18  | F ln                    | expected_mode("rad") domain guard
+   04 |  09  | 9                       |
+   05 |  43  | X→П 3                   | setup R3
+   06 |  04  | 4                       |
+   07 |  42  | X→П 2                   | setup R2
+   08 |  46  | X→П 6                   | setup R6
+   09 |  45  | X→П 5                   | setup R5
+   10 |  00  | 0                       |
+   11 |  47  | X→П 7                   | setup R7
+   12 |  4A  | X→П a                   | setup Ra
+   13 |  01  | 1                       |
+   14 |  00  | 0                       |
+   15 |  4B  | X→П b                   | setup Rb
+   16 |  09  | 9                       |
+   17 |  0A  | .                       |
+   18 |  05  | 5                       |
    19 |  05  | 5                       |
    20 |  05  | 5                       |
    21 |  05  | 5                       |
    22 |  05  | 5                       |
    23 |  05  | 5                       |
    24 |  05  | 5                       |
-   25 |  05  | 5                       |
-   26 |  4C  | X→П c                   | setup Rc
-   27 |  08  | 8                       |
-   28 |  07  | 7                       |
-   29 |  49  | X→П 9                   | setup R9
-   30 |  09  | 9                       |
-   31 |  03  | 3                       |
-   32 |  4D  | X→П d                   | setup Rd
+   25 |  4C  | X→П c                   | setup Rc
+   26 |  08  | 8                       |
+   27 |  07  | 7                       |
+   28 |  49  | X→П 9                   | setup R9
+   29 |  09  | 9                       |
+   30 |  03  | 3                       |
+   31 |  4D  | X→П d                   | setup Rd
+   32 |  07  | 7                       |
    33 |  07  | 7                       |
-   34 |  07  | 7                       |
-   35 |  4E  | X→П e                   | setup Re
-   36 |  3B  | К СЧ                    | random()
-   37 |  48  | X→П 8                   | setup seed
-   38 |  68  | П→X 8                   | recall seed
-   39 |  3B  | К СЧ                    | random()
-   40 |  07  | 7                       |
-   41 |  12  | ×                       | expr *
-   42 |  0E  | В↑                      | random int keep scaled draw
-   43 |  35  | К {x}                   | random int fractional part
-   44 |  11  | −                       | random int floor
-   45 |  01  | 1                       |
-   46 |  10  | +                       | expr +
-   47 |  1C  | F sin                   | sin()
-   48 |  13  | ÷                       | expr /
+   34 |  4E  | X→П e                   | setup Re
+   35 |  3B  | К СЧ                    | random()
+   36 |  48  | X→П 8                   | setup seed
+   37 |  68  | П→X 8                   | recall seed
+   38 |  3B  | К СЧ                    | random()
+   39 |  07  | 7                       |
+   40 |  12  | ×                       | expr *
+   41 |  0E  | В↑                      | random int keep scaled draw
+   42 |  35  | К {x}                   | random int fractional part
+   43 |  11  | −                       | random int floor
+   44 |  01  | 1                       |
+   45 |  10  | +                       | expr +
+   46 |  1C  | F sin                   | sin()
+   47 |  13  | ÷                       | expr /
+   48 |  0E  | В↑                      | preserve operand before random
    49 |  3B  | К СЧ                    | random()
    50 |  07  | 7                       |
    51 |  12  | ×                       | expr *
