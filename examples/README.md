@@ -19,8 +19,10 @@ each move. It costs no extra steps.
 
 - [Functions Demo](functions-demo.mkpro) squares a parameter with `n ^ 2`.
   The equivalent spelling `n ** 2` uses the same calculator instruction.
-  The example compiles with `--strict`. Its two inputs are declared in
-  `state` and each function declares its own parameters.
+  Try inputs 3 and 4 for a result of 25. Adding `x++` at the start of
+  `sum_of_squares(x, y)` would give 32 and leave the input field `x`
+  unchanged. The example compiles with
+  `--strict`, which also catches misspelled reads such as `halt(reslut)`.
 - [Jack Pot](jack-pot.mkpro) tests whether the sum of three digits is divisible
   by five with `(digits[2] + digits[3] + digits[4]) % 5 == 0`.
 - [Nekromant](pending-optimizer/nekromant.mkpro) keeps the last three digits
@@ -37,6 +39,28 @@ each move. It costs no extra steps.
 - [4x4 tic-tac-toe](tic-tac-toe-4x4.mkpro) uses `max0(score, best_score)` to
   preserve the MK-61 rule that zero wins. Both `max0` and `min0` return zero
   if either input is zero.
+
+## Scoring a move
+
+This example gives 8 points for a digit from 1 through 9 and another 2
+for beating the previous digit. The two bounds cover the whole interval
+because `digit` is an integer counter. Try 0, 5 and 6 for scores of 0, 8 and 10.
+
+```mkpro
+program Points {
+  state {
+    digit: counter 0..99
+    previous: counter 0..9 = 5
+    score: packed = 0
+  }
+  digit = read()
+  match digit {
+    1..9 => score = (digit > previous) * 2 + 8
+    otherwise => score = 0
+  }
+  halt(score)
+}
+```
 
 ## Logical conditions
 

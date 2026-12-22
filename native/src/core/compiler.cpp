@@ -64,6 +64,7 @@
 #include "mkpro/core/runtime_cost.hpp"
 #include "mkpro/core/rules.hpp"
 #include "mkpro/core/state_banks.hpp"
+#include "mkpro/core/statement_expressions.hpp"
 #include "mkpro/core/stack_value_equivalence.hpp"
 #include "mkpro/core/v2_const.hpp"
 
@@ -6575,95 +6576,96 @@ void hoist_common_branch_tails(V2Program& program, std::vector<OptimizationRepor
   }
 }
 
-std::vector<V2Statement> lower_small_case_match_statements(std::vector<V2Statement> statements,
-                                                           int& lowered);
-
-std::vector<V2Statement> lower_small_case_match_action(const V2StatementPtr& action, int& lowered,
-                                                       int line) {
-  (void)line;
-  if (action == nullptr)
-    return {};
-  if (action->kind == "v2_block")
-    return lower_small_case_match_statements(action->body, lowered);
-  return lower_small_case_match_statements({*action}, lowered);
-}
-
-void replace_match_action_with_lowered(V2StatementPtr& action, int& lowered, int line) {
-  if (action == nullptr)
-    return;
-  std::vector<V2Statement> body = lower_small_case_match_action(action, lowered, line);
-  action = std::make_shared<V2Statement>(statement_from_rewritten_vector(std::move(body), line));
-}
-
-std::vector<V2Statement> lower_small_case_match_statement(V2Statement statement, int& lowered) {
-  if (statement.kind == "v2_loop" || statement.kind == "v2_while" || statement.kind == "v2_block") {
-    statement.body = lower_small_case_match_statements(std::move(statement.body), lowered);
-    return {std::move(statement)};
+// A match range denotes a set of integers. Two bounds are equivalent only
+// when the selector is integral and may safely be read twice. Keep the usual
+// dispatch for computed selectors, fractional values and dynamic labels.
+std::optional<std::size_t> integer_interval_case(const V2Statement& statement,
+                                                 const V2Program& program) {
+  const auto selector =
+      std::find_if(program.state.begin(), program.state.end(), [&](const auto& field) {
+        return field.name == *statement.expr && field.type == "counter" && field.min && field.max;
+      });
+  if (selector == program.state.end())
+    return std::nullopt;
+  std::optional<std::size_t> interval;
+  for (std::size_t index = 0; index < statement.cases.size(); ++index) {
+    const auto& values = statement.cases[index].values;
+    bool contiguous = values.size() >= 3;
+    std::optional<int> last;
+    for (const auto& text : values) {
+      int value;
+      const auto end = text.data() + text.size();
+      const auto parsed = std::from_chars(text.data(), end, value);
+      if (parsed.ec != std::errc{} || parsed.ptr != end)
+        return std::nullopt;
+      if (last && *last + 1LL != value)
+        contiguous = false;
+      last = value;
+    }
+    if (contiguous && !interval)
+      interval = index;
   }
-  if (statement.kind == "v2_if") {
-    statement.then_body =
-        lower_small_case_match_statements(std::move(statement.then_body), lowered);
-    statement.else_body =
-        lower_small_case_match_statements(std::move(statement.else_body), lowered);
-    return {std::move(statement)};
-  }
-  if (statement.kind != "v2_match" || !statement.expr.has_value())
-    return {std::move(statement)};
-
-  for (V2MatchCase& match_case : statement.cases)
-    replace_match_action_with_lowered(match_case.action, lowered, match_case.line);
-  replace_match_action_with_lowered(statement.otherwise, lowered, statement.line);
-
-  std::vector<std::pair<std::string, V2MatchCase*>> rows;
-  for (V2MatchCase& match_case : statement.cases) {
-    for (const std::string& value : match_case.values)
-      rows.emplace_back(value, &match_case);
-  }
-  const bool single_value_per_case =
-      std::all_of(statement.cases.begin(), statement.cases.end(),
-                  [](const V2MatchCase& match_case) { return match_case.values.size() == 1U; });
-  const bool lowerable_small_match =
-      rows.size() == 1U && single_value_per_case &&
-      (statement.otherwise != nullptr || statement.cases.size() == 1U);
-  if (!lowerable_small_match)
-    return {std::move(statement)};
-
-  V2MatchCase& match_case = *rows.front().second;
-  V2Statement branch;
-  branch.kind = "v2_if";
-  branch.predicate = V2Predicate{
-      .kind = "v2_compare",
-      .left = *statement.expr,
-      .op = "==",
-      .right = rows.front().first,
-  };
-  branch.then_body = lower_small_case_match_action(match_case.action, lowered, match_case.line);
-  branch.line = statement.line;
-  if (statement.otherwise != nullptr) {
-    branch.has_else_body = true;
-    branch.else_body = lower_small_case_match_action(statement.otherwise, lowered, statement.line);
-  }
-  ++lowered;
-  return {std::move(branch)};
-}
-
-std::vector<V2Statement> lower_small_case_match_statements(std::vector<V2Statement> statements,
-                                                           int& lowered) {
-  std::vector<V2Statement> result;
-  for (V2Statement& statement : statements) {
-    std::vector<V2Statement> rewritten =
-        lower_small_case_match_statement(std::move(statement), lowered);
-    result.insert(result.end(), std::make_move_iterator(rewritten.begin()),
-                  std::make_move_iterator(rewritten.end()));
-  }
-  return result;
+  return interval;
 }
 
 void lower_small_case_matches(V2Program& program) {
-  int lowered = 0;
-  program.body = lower_small_case_match_statements(std::move(program.body), lowered);
-  for (V2Rule& rule : program.rules)
-    rule.body = lower_small_case_match_statements(std::move(rule.body), lowered);
+  const auto actions = [](V2StatementPtr action) -> std::vector<V2Statement> {
+    if (!action)
+      return {};
+    if (action->kind == "v2_block")
+      return action->body;
+    return {*action};
+  };
+  const auto lower = [&](V2Statement& s, const auto& self) -> void {
+    for (auto* body : {&s.body, &s.then_body, &s.else_body})
+      for (auto& child : *body)
+        self(child, self);
+    if (s.kind != "v2_match" || !s.expr)
+      return;
+    for (auto& branch : s.cases)
+      if (branch.action)
+        self(*branch.action, self);
+    if (s.otherwise)
+      self(*s.otherwise, self);
+
+    const auto predicate = [&](const std::string& op, const std::string& value) {
+      return V2Predicate{.kind = "v2_compare", .left = *s.expr, .op = op, .right = value};
+    };
+    V2Statement guard{.kind = "v2_if", .line = s.line};
+    if (s.cases.size() == 1 && s.cases.front().values.size() == 1) {
+      const auto& branch = s.cases.front();
+      guard.predicate = predicate("==", branch.values.front());
+      guard.then_body = actions(branch.action);
+    } else if (const auto interval = integer_interval_case(s, program)) {
+      const auto& branch = s.cases[*interval];
+      V2Statement test{.kind = "v2_condition", .op = "&&", .line = branch.line};
+      test.body.push_back(V2Statement{.kind = "v2_condition",
+                                      .predicate = predicate(">=", branch.values.front()),
+                                      .line = branch.line});
+      test.body.push_back(V2Statement{.kind = "v2_condition",
+                                      .predicate = predicate("<=", branch.values.back()),
+                                      .line = branch.line});
+      guard.kind = "v2_logical_if";
+      guard.body.push_back(std::move(test));
+      guard.then_body = actions(branch.action);
+      s.cases.erase(s.cases.begin() + static_cast<std::ptrdiff_t>(*interval));
+      if (!s.cases.empty()) {
+        self(s, self);
+        guard.else_body.push_back(std::move(s));
+      }
+    } else {
+      return;
+    }
+    if (guard.else_body.empty())
+      guard.else_body = actions(s.otherwise);
+    guard.has_else_body = !guard.else_body.empty();
+    s = std::move(guard);
+  };
+  for (auto& statement : program.body)
+    lower(statement, lower);
+  for (auto& rule : program.rules)
+    for (auto& statement : rule.body)
+      lower(statement, lower);
 }
 
 bool guarded_statement_list_terminates_statically(const V2Program& program,
@@ -21956,9 +21958,14 @@ bool statement_directly_consumes_current_x_identifier(LoweringContext& context,
       const bool right_current = expression_derives_current_x_identifier(right, target);
       if (left_current == right_current)
         return false;
-      if (left_current)
+      // Nonzero > and <= are compiled as right - left. Loading the
+      // right operand first would overwrite a left operand held only in X.
+      if (left_current) {
+        if ((op == ">" || op == "<=") && !is_zero_expression(context, right))
+          return false;
         return expression_preserves_previous_x_as_y_for_stack_analysis(right) &&
                !expression_contains_identifier(right, target);
+      }
       if (!expression_preserves_previous_x_as_y_for_stack_analysis(left) ||
           expression_contains_identifier(left, target))
         return false;
@@ -21998,7 +22005,10 @@ bool statement_directly_consumes_current_x_identifier(LoweringContext& context,
     if (statement.kind == "v2_assign" && statement.target.has_value() &&
         statement.expr.has_value()) {
       const Expression assignment_target = parse_expression(*statement.target, statement.line);
-      if (expression_contains_identifier(assignment_target, target))
+      // A computed store prepares its selector before evaluating the RHS.
+      // Its input must have a home even when it is a lifted call result.
+      if (assignment_target.kind == "indexed" ||
+          expression_contains_identifier(assignment_target, target))
         return false;
       const Expression expression = parse_expression(*statement.expr, statement.line);
       return expression_is_shared_bit_mask_current_x_consumer(context, expression, target) ||
@@ -39314,6 +39324,10 @@ std::set<std::string> declared_allocation_names(const V2Program& program) {
   }
   for (const V2Const& constant : program.consts)
     declared.insert(constant.name);
+  for (const auto& board : program.boards)
+    declared.insert(board.name);
+  for (const auto& world : program.worlds)
+    declared.insert(world.name);
   return declared;
 }
 
@@ -39359,15 +39373,19 @@ void warn_undeclared_allocation_statement(const V2Statement& statement,
                                           const std::set<std::string>& ignored_targets,
                                           std::set<std::string>& seen,
                                           std::vector<Diagnostic>& diagnostics) {
-  if ((statement.kind == "v2_assign" || statement.kind == "v2_update" ||
-       statement.kind == "v2_read") &&
-      statement.target.has_value()) {
+  if (strict) {
+    core::visit_statement_expressions(statement, [&](const std::string& text, int line) {
+      core::visit_variable_names(parse_expression(text, line), [&](const std::string& name) {
+        if (!declared.contains(name) && !ignored_targets.contains(name))
+          report_undeclared_allocation(name, true, seen, diagnostics);
+      });
+    });
+  } else if ((statement.kind == "v2_assign" || statement.kind == "v2_update") &&
+             statement.target.has_value()) {
     const std::optional<std::string> target =
         allocation_target_name(*statement.target, statement.line);
-    if (target.has_value() && !ignored_targets.contains(*target) && !declared.contains(*target) &&
-        (strict || statement.kind != "v2_read")) {
-      report_undeclared_allocation(*target, strict, seen, diagnostics);
-    }
+    if (target.has_value() && !ignored_targets.contains(*target) && !declared.contains(*target))
+      report_undeclared_allocation(*target, false, seen, diagnostics);
   }
 
   warn_undeclared_allocations_in_statements(statement.body, declared, strict, ignored_targets, seen,
@@ -43608,8 +43626,10 @@ bool lower_single_use_stack_temp(LoweringContext& context,
     return false;
   const V2Statement& temp = statements.at(start);
   const V2Statement& consumer = statements.at(start + 1U);
-  if (temp.kind != "v2_assign" || !temp.target.has_value() || !temp.expr.has_value() ||
-      consumer.kind != "v2_assign" || !consumer.target.has_value() || !consumer.expr.has_value()) {
+  // This path emits a direct register store. Indexed stores need their
+  // selector prepared by the dedicated indexed lowering.
+  if (temp.kind != "v2_assign" || !temp.expr || !scalar_assignment_target_name(temp) ||
+      consumer.kind != "v2_assign" || !consumer.expr || !scalar_assignment_target_name(consumer)) {
     return false;
   }
 
@@ -53103,6 +53123,14 @@ CompileResult compile_source_once(std::string source, const CompileOptions& requ
     result.implemented = false;
     return result;
   }
+  // Check source scopes before pruning branches or creating parameter storage.
+  if (options.strict) {
+    warn_undeclared_allocations(*ast.v2, true, {}, result.diagnostics);
+    if (has_errors(result.diagnostics)) {
+      result.implemented = false;
+      return result;
+    }
+  }
   (void)core::fold_top_level_constant_choices(*ast.v2);
   lower_small_case_matches(*ast.v2);
   core::detail::canonicalize_guarded_copies(*ast.v2, options.guarded_copy_order.value_or(0));
@@ -53113,10 +53141,6 @@ CompileResult compile_source_once(std::string source, const CompileOptions& requ
           ? synthesize_parametric_sibling_functions(*ast.v2)
           : std::nullopt;
   LoweringContext context;
-  // Parameter storage is synthesized by the compiler, after checking the
-  // declarations in the source scopes.
-  if (options.strict)
-    warn_undeclared_allocations(*ast.v2, true, {}, context.diagnostics);
   materialize_rule_param_state_fields(*ast.v2);
   context.program = &*ast.v2;
   context.feature_profile = optimizer_feature_profile_for_options(options);

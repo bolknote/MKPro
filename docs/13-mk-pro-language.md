@@ -113,10 +113,12 @@ allocates a register implicitly — but emits a warning, because on a machine
 with 15 registers a typo silently eats one. `name = read()` targets are
 promoted to scratch state fields without a warning. The `--strict` CLI flag
 (`strictAllocation` in the API) turns every implicit allocation into an error,
-including the silent `read()` promotion. A function header declares its own
-parameters. For example, `fn square(n) { return n ^ 2 }` needs no `n` field
-in `state`. [Functions Demo](../examples/functions-demo.mkpro) declares
-the inputs `x` and `y` and the result in `state`.
+including the silent `read()` promotion. This includes reads. If you declare
+only `score`, then `halt(socre)` reports the unknown name `socre` in strict mode.
+
+Field names must be unique across all `state` blocks in a program. Duplicate
+boards, functions and repeated parameters in one signature are errors.
+Different functions may use the same parameter name.
 
 State may declare `expected_mode("rad"|"deg"|"grd")` to emit a setup-time
 angle-mode check. Use `expected_mode_only(...)` when the source also promises
@@ -334,6 +336,15 @@ The group range is inclusive. All members in one group must use the same range.
 Nested groups are not supported, and a group member cannot also declare its own
 `[min..max]` index range.
 
+In `slots[next()] = n != 0`, the program calls `next()` once before testing
+the current value of `n`. If the right side changes the index, the result
+still goes to the originally selected slot.
+
+A compound assignment reads the old value before evaluating the right side.
+Suppose `n = 2` and `tick()` increments and returns `n`. Both `n += tick()`
+and `n = n + tick()` give `2 + 3 = 5`. The same rule applies to `-=`, `*=`,
+`/=`, `%=`, `^=` and `**=`.
+
 For a single indexed `packed` array, the bracket form is equivalent:
 
 ```mkpro
@@ -533,7 +544,11 @@ arithmetic and conditional forms. If a branch saves steps, it emits the
 same code as `if a > b { score += 8 }`. A test inside a more complex
 formula may need a temporary register.
 
-The same optimization applies to `score = score + (a > b) * 8`.
+The same optimization applies to `score = score + (a > b) * 8` and
+`score = (a > b) * 8 + score` when the test contains no function calls.
+For `bonus = (a > b) * 8 - 7`, the compiler can choose directly between
+`1` and `-7`. For `halt(score + (a > b) * 8)`, it can display `score + 8`
+or `score` without storing a flag in a separate register.
 With a negative factor, `score += (a > b) * -8` can subtract `8` directly.
 For `halt((a > b) * 8)` the compiler can stop with either `8` or `0`.
 The condition in `halt(8 * (a != 0 && a > b))` still short-circuits.
@@ -652,11 +667,11 @@ functions.
 
 ```mkpro
 fn square(n) {
-  return n * n
+  return n ^ 2
 }
 
-fn sum_of_squares(a, b) {
-  return square(a) + square(b)
+fn sum_of_squares(x, y) {
+  return square(x) + square(y)
 }
 
 loop {
@@ -666,6 +681,12 @@ loop {
   halt(result)
 }
 ```
+
+A parameter holds a local copy of its argument. In
+[Functions Demo](../examples/functions-demo.mkpro), the `x` and `y` parameters
+of `sum_of_squares` shadow the fields of the same names in `state`. With inputs
+3 and 4 the function returns 25. Adding `x++` before `return` would change
+the result to 32 and leave the field `x` at 3.
 
 Semantics and rules:
 
@@ -1304,6 +1325,10 @@ match key {
   otherwise => lives -= 1
 }
 ```
+
+  A `match` range lists integers. For `key: counter 0..99`, two bounds checks
+  suffice for `1..9`. A `packed` value of `1.5` skips this case. The program
+  evaluates the selector expression once.
 
   Blocks stay in the enclosing function's scope, so `return` inside a block
   case returns from the surrounding `fn`. Single-action cases and helper
