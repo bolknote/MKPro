@@ -2,6 +2,9 @@
 #include "mkpro/core/decade_product.hpp"
 #include "mkpro/core/callee_hole_boundary_normalization.hpp"
 #include "mkpro/core/detail/cell_provenance.hpp"
+#include "mkpro/core/detail/constrained_placement.hpp"
+#include "mkpro/core/detail/continuation_arm.hpp"
+#include "mkpro/core/detail/reloadable_integer_operand.hpp"
 #include "mkpro/core/joint_proof_input.hpp"
 #include "mkpro/core/opcodes.hpp"
 #include "mkpro/core/passes/selector_charge_literal_sinking.hpp"
@@ -93,28 +96,37 @@ std::vector<Thread> threads(const Code& v,const Index& ix,const AuthoritativePos
   }
   return out;
 }
-struct Digits{Id first,last;std::string value;};
-bool literal_proof(const Code& v,const AuthoritativePostLayoutControlFlow& f,
-    const std::vector<bool>& lift,Id first,Id last){
-  if(last<=first+1||last>=v.size()||!desc(v[last]))return false;
-  const int c=op(v,last);if(c<0x10||c>0x13)return false;
-  std::set<Id> roots;bool seen=false;
-  for(Id i=first;i<last;++i)if(!desc(v[i])||op(v,i)<0||op(v,i)>9)return false;
-  for(const auto& entry:f.external_entries)if(entry.entry.item_index>=first&&entry.entry.item_index<=last)return false;
-  for(Id s=0;s<f.execution_states.size();++s){
-    const auto& st=f.execution_states[s];Id i=st.item_index;
-    if(st.operand_item_index&&*st.operand_item_index>=first&&*st.operand_item_index<last)return false;
-    if(i==first&&!lift[s])return false;
-    for(auto e:f.execution_edges[s]){
-      Id k=f.execution_states[e.target_state].item_index;
-      if(k>first&&k<=last&&(i+1!=k||e.kind!=PostLayoutExecutionEdgeKind::Fallthrough))return false;
-      if(i>=first&&i<last&&(k!=i+1||e.kind!=PostLayoutExecutionEdgeKind::Fallthrough))return false;
-      if(i==last){seen=true;roots.insert(e.target_state);}
+// A direct recall and a fresh digit sequence both lift the stack once.
+// The binary consumer must see exactly those two operands on every edge;
+// the digit-entry shadow must be dead even on a matched return.
+bool closed_operand(const Code& v, const AuthoritativePostLayoutControlFlow& f,
+                    const std::vector<bool>& lift, Id first, Id last) {
+  if (!f.proved || first >= last || last >= v.size() || !desc(v[last]) ||
+      lift.size() != f.execution_states.size()) return false;
+  const int c = op(v, last);
+  if (c < 0x10 || c > 0x13) return false;
+  for (const auto& entry : f.external_entries)
+    if (entry.entry.item_index >= first && entry.entry.item_index <= last) return false;
+  std::set<Id> roots;
+  bool seen = false;
+  for (Id s = 0; s < f.execution_states.size(); ++s) {
+    const auto& st = f.execution_states[s];
+    const Id i = st.item_index;
+    if (st.operand_item_index && *st.operand_item_index >= first &&
+        *st.operand_item_index <= last) return false;
+    if (i == first) {
+      if (!lift[s]) return false;
+      seen = true;
+    }
+    if (i >= first && i < last && f.execution_edges[s].size() != 1) return false;
+    for (const auto& edge : f.execution_edges[s]) {
+      const auto k = f.execution_states[edge.target_state].item_index;
+      if (((k > first && k <= last) || (i >= first && i < last)) &&
+          (k != i + 1 || edge.kind != PostLayoutExecutionEdgeKind::Fallthrough)) return false;
+      if (i == last) roots.insert(edge.target_state);
     }
   }
-  // Both entry modes close at the arithmetic consumer; old X and all
-  // visible operands are equal. Do not infer equality of the digit shadow.
-  return seen&&clean_shadow(v,f,roots);
+  return seen && clean_shadow(v, f, roots);
 }
 struct Home{int r,origin;Id word;bool data;};
 std::map<int,Home> homes(const LayoutSearchArtifact& original,const Index& ix,
@@ -267,8 +279,7 @@ std::optional<LayoutSearchArtifact> contract_rental(
     const PostLayoutControlFlowOptions& ctrl, const CompileOptions& options) {
   const auto& code=base.items;
   const Index ix(code);
-  if(!ix.label.contains(success) || !ix.label.contains(bypass) ||
-     base.preloads[rental.word].value!="10")return {};
+  if(!ix.label.contains(success) || !ix.label.contains(bypass))return {};
   const Id join=ix.label.at(success), head=ix.label.at(bypass), suffix=next(code,head);
   Id gate=missing, read=missing, branch=missing;
   for(Id i=0;i<code.size();++i) {
@@ -295,12 +306,14 @@ std::optional<LayoutSearchArtifact> contract_rental(
       branch=i;
     }
   }
-  if(gate==missing || !desc(code[gate]) || read==missing || read<2 || read>=gate ||
-     join<=gate+1 || head<=gate+1 || suffix>=code.size() || branch==missing || branch>=gate ||
-     op(code,head)<0x60 || op(code,head)>0x6e || op(code,suffix)<0x60 || op(code,suffix)>0x6e)
-    return {};
-  const int landing=ix.pc[join]-1;
-  if(landing<1 || landing>99)return {};
+  if (gate==missing || !desc(code[gate]) || read==missing || branch==missing ||
+      head>=code.size() || join>=code.size() || head==gate+1 || join==gate+1) return {};
+  // Only entries beyond the removed operand slide. Earlier continuations
+  // keep their physical address and must not drop a command.
+  const bool slide = head > gate+1;
+  if (slide && suffix>=code.size()) return {};
+  const int landing=ix.pc[join] - (join>gate+1 ? 1 : 0);
+  if(landing<0 || landing>99)return {};
   for(const auto& it:code) {
     if(!it.indirect_flow_targets || role(it,"late-decimal-selector-consumer"))continue;
     auto label=target(it);
@@ -311,8 +324,7 @@ std::optional<LayoutSearchArtifact> contract_rental(
   if(!initial || !initial->proved)return {};
   for(const auto& st:initial->execution_states) {
     if(!has_noncanonical_post_layout_counter(st,ctrl.address_space_model))continue;
-    if(st.item_index>=gate || (st.operand_item_index && *st.operand_item_index>=gate) ||
-       (st.item_index>=read-2 && st.item_index<=read+2))return {};
+    if(st.item_index>=gate || (st.operand_item_index && *st.operand_item_index>=gate))return {};
   }
   for(const auto& it:code)if(it.formal_opcode &&
       formal_address_info(*it.formal_opcode,ctrl.address_space_model).actual>=ix.pc[gate])return {};
@@ -328,15 +340,33 @@ std::optional<LayoutSearchArtifact> contract_rental(
       NumericRangeInputPolicy::ValidatedOrdinaryDecimalInput :
       NumericRangeInputPolicy::ValidatedRegisterTransport;
   auto split=partition_signed_reads(code,*exact,base.preloads,policy,gate);
-  auto product=shift_decade_product(code,split ? *split : *exact,base.preloads,read-2,policy);
+  auto product=shift_decade_product_using(code,split ? *split : *exact,base.preloads,read,policy);
   if(!product)return {};
-  auto& v=*product;
-  const std::string shorter=bypass+"_one_recall";
-  if(ix.label.contains(shorter))return {};
-  v[branch].indirect_flow_targets=std::vector<IrTarget>{shorter};
+  const auto changed = [&](Id i) { return i >= product->first && i <= product->last; };
+  for (const auto& st : initial->execution_states) {
+    if (has_noncanonical_post_layout_counter(st,ctrl.address_space_model) &&
+        (changed(st.item_index) || (st.operand_item_index && changed(*st.operand_item_index))))
+      return {};
+  }
+  auto& v=product->items;
+  // The arithmetic rewrite is complete before asking which stack lanes
+  // survive on the branch. A loop may revisit the rewritten expression.
+  std::string shorter = bypass;
+  if (slide) {
+    auto rewritten = shared_post_layout_control_flow(v,ctrl);
+    if (!rewritten || !rewritten->proved) return {};
+    auto choices = shared_selector_consistent_execution_graph(
+        v,rewritten,20000,SelectorLiteralTransport::ProveStableBranches);
+    if (!choices || !choices->proved) return {};
+    auto paths = shared_post_layout_projected_flow(rewritten,choices);
+    if (!paths || !detail::can_bypass_stack_cell(v,*paths,branch,head)) return {};
+    shorter += "_skip_dead_stack_cell";
+    if(ix.label.contains(shorter))return {};
+    v[branch].indirect_flow_targets=std::vector<IrTarget>{shorter};
+    v.insert(v.begin()+static_cast<std::ptrdiff_t>(suffix),MachineItem::label(shorter));
+  }
   v[gate]=MachineItem::op(0xc0+rental.r,opcode_by_code(0xc0+rental.r).name);
   v[gate].indirect_flow_targets=std::vector<IrTarget>{success};
-  v.insert(v.begin()+static_cast<std::ptrdiff_t>(suffix),MachineItem::label(shorter));
   v.erase(v.begin()+static_cast<std::ptrdiff_t>(gate+1));
   const Index now(v);
   if(now.pc[now.label.at(shorter)]!=ix.pc[head] || now.pc[now.label.at(success)]!=landing)
@@ -362,10 +392,126 @@ std::optional<LayoutSearchArtifact> contract_rental(
   if(!selected || !selected->proved)return {};
   bound->optimizations.push_back({"decade-product-selector-rental",
       "Shifted a proved finite decimal power, reclaimed its scale register for an indirect "
-      "conditional and passed a dead recall on the null continuation."});
+      "conditional and preserved the continuation address, proving any skipped stack effect dead."});
   return bound;
 }
 } // namespace
+
+std::optional<detail::TerminalArm> detail::terminal_result_arm(const Code& code, Id entry) {
+  if (entry >= code.size()) return {};
+  Id start = entry;
+  while (start && code[start-1].kind == MachineItemKind::Label) --start;
+  if (!start) return {};
+  const bool after_jump = start >= 2 && code[start-1].kind == MachineItemKind::Address &&
+                          op(code, start-2) == 0x51;
+  if (!ends(code[start-1]) && !after_jump) return {};
+
+  for (Id i = entry; i < code.size(); ++i) {
+    const auto& cell = code[i];
+    if (cell.kind == MachineItemKind::Label) continue;
+    const int c = op(code,i);
+    if (c == 0x50 && cell.stop_disposition == StopDisposition::Terminal &&
+        !cell.manual_interaction && !cell.formal_opcode && !cell.hidden)
+      return TerminalArm{start,i};
+    // Total straight-line display operations only. In particular do not
+    // move a potentially resumable arithmetic error or a memory mutation.
+    if (!desc(cell) || cell.indirect_flow_targets || cell.indirect_memory_targets ||
+        cell.indirect_flow_formal_targets || !cell.semantic_call_origins.empty()) return {};
+    if ((c >= 0 && c <= 0x0b) || c == 0x0d || c == 0x0e || c == 0x14 ||
+        c == 0x32 || c == 0x54 || (c >= 0x60 && c <= 0x6e)) continue;
+    return {};
+  }
+  return {};
+}
+
+bool detail::can_bypass_stack_cell(const Code& code,
+    const AuthoritativePostLayoutControlFlow& flow, Id branch, Id entry) {
+  if (!flow.proved || branch >= code.size() || entry >= code.size() ||
+      !desc(code[entry]) || code[entry].indirect_flow_targets ||
+      code[entry].indirect_memory_targets || code[entry].indirect_flow_formal_targets ||
+      !code[entry].semantic_call_origins.empty()) return false;
+  const int c = op(code,entry);
+  StackValueEqualityState same{{false,false,false,false},false,true};
+  if (c == 0x54) same.stack_equal = {true,true,true,true};
+  else if (c == 0x14) same = {{false,false,true,true},false,false};
+  else if (c < 0x60 || c > 0x6e) return false;
+
+  const auto suffix = next(code,entry);
+  if (suffix >= code.size()) return false;
+  auto lift = analyze_post_layout_automatic_entry_lift_with_indirect_flow_facts(code,flow,200000);
+  if (!lift || lift->size() != flow.execution_states.size()) return false;
+  bool closed = true;
+  std::set<Id> roots;
+  for (Id s=0; s<flow.execution_states.size(); ++s) {
+    if (flow.execution_states[s].item_index != branch) continue;
+    for (const auto& edge : flow.execution_edges[s]) {
+      if (edge.kind != PostLayoutExecutionEdgeKind::DirectTarget &&
+          edge.kind != PostLayoutExecutionEdgeKind::IndirectTarget) continue;
+      const auto use = edge.target_state;
+      const auto& st = flow.execution_states[use];
+      if (st.item_index != entry || has_noncanonical_post_layout_counter(st,flow.address_space_model) ||
+          flow.execution_edges[use].size() != 1) return false;
+      const auto& fall = flow.execution_edges[use].front();
+      if (fall.kind != PostLayoutExecutionEdgeKind::Fallthrough ||
+          flow.execution_states[fall.target_state].item_index != suffix) return false;
+      closed = closed && (*lift)[use];
+      roots.insert(fall.target_state);
+    }
+  }
+  return !roots.empty() && prove_post_layout_stack_state_equality(
+      code,flow,{roots.begin(), roots.end()},same,
+      {.refine_runtime_selectors=false,.numeric_entry_closed=closed,
+       .transport_closed_entry_through_control=true,.use_indirect_store_entry_facts=true});
+}
+
+std::vector<detail::ReloadableIntegerOperand> detail::reloadable_integer_operands(
+    const Code& items, const AuthoritativePostLayoutControlFlow& flow) {
+  if (!flow.proved) return {};
+  const auto lift = analyze_post_layout_automatic_entry_lift_with_indirect_flow_facts(
+      items, flow, 200000);
+  if (!lift) return {};
+  std::vector<ReloadableIntegerOperand> result;
+  for (Id first = 0; first < items.size();) {
+    const auto digit = op(items, first);
+    if (digit < 0 || digit > 9) {
+      ++first;
+      continue;
+    }
+    // Never consider a suffix of a decimal run, even if its prefix was
+    // annotated or the full literal exceeds the eight-digit mantissa.
+    Id last = first;
+    bool plain = true;
+    while (last < items.size() && op(items, last) >= 0 && op(items, last) <= 9) {
+      plain = plain && desc(items[last]);
+      ++last;
+    }
+    if (plain && digit != 0 && last - first >= 2 && last - first <= 8 &&
+        closed_operand(items, flow, *lift, first, last)) {
+      std::string value;
+      for (Id i = first; i < last; ++i) value += static_cast<char>('0' + op(items, i));
+      result.push_back({first, last, std::move(value)});
+    }
+    first = last;
+  }
+  return result;
+}
+
+bool detail::prove_integer_reload_at(
+    const Code& items, const AuthoritativePostLayoutControlFlow& flow,
+    int pc, int reg, int consumer) {
+  if (!flow.proved || pc < 0 || reg < 0 || reg > 14) return false;
+  Id first = 0;
+  while (first < items.size()) {
+    if (items[first].kind != MachineItemKind::Label && pc-- == 0) break;
+    ++first;
+  }
+  if (op(items, first) != 0x60 + reg || !desc(items[first]) ||
+      op(items, first + 1) != consumer) return false;
+  const auto lift = analyze_post_layout_automatic_entry_lift_with_indirect_flow_facts(
+      items, flow, 200000);
+  return lift && closed_operand(items, flow, *lift, first, first + 1);
+}
+
 
 std::optional<LayoutSearchArtifact> schedule_reduction_payload(
     const LayoutSearchArtifact& original,const LayoutSearchArtifact& projected,const ReductionPayloadGuard& h,
@@ -396,10 +542,9 @@ std::optional<LayoutSearchArtifact> schedule_reduction_payload(
   if(!home.contains(freed)||areas.empty()||gate.opcode<0x97||gate.opcode>0x9e)return {};
   auto out_label=target(gate);if(!out_label||!ai.label.contains(*out_label))return {};
   const auto gate_i=map[h.exit_guard],z=ai.label.at(*out_label);if(z>=a.size())return {};
-  Id draw=z;while(draw>0&&a[draw-1].kind==MachineItemKind::Label)--draw;
-  if(draw==0||!ends(a[draw-1]))return {};
-  Id end=z;while(end<a.size()&&op(a,end)>=0&&op(a,end)<=9)++end;
-  if(end==z||end>=a.size()||op(a,end)!=0x50||a[end].stop_disposition!=StopDisposition::Terminal)return {};
+  const auto arm = detail::terminal_result_arm(a,z);
+  if (!arm) return {};
+  const auto [draw,end] = *arm;
   for(auto& e:f.external_entries)if(e.entry.item_index==h.exit_guard)return {};
   std::set<Id> gate_arms;
   for(Id s=0;s<f.execution_states.size();++s)if(f.execution_states[s].item_index==h.exit_guard)
@@ -428,13 +573,12 @@ std::optional<LayoutSearchArtifact> schedule_reduction_payload(
   std::sort(family.charge_targets.begin(),family.charge_targets.end());
   const auto source_cfg=shared_post_layout_control_flow(v,ctrl);
   if(!source_cfg||!passes::prove_deferred_selector_data_literal_layout(family,v,*source_cfg))return {};
-  const auto lift=analyze_post_layout_automatic_entry_lift_with_indirect_flow_facts(v,f,200000);if(!lift)return {};
-  std::vector<Digits> literals;
-  for(Id i=1;i<a.size();++i){if(op(a,i)<1||op(a,i)>9||op(a,i-1)<0x60||op(a,i-1)>0x6e)continue;
-    Id k=i;std::string value;while(k<a.size()&&op(a,k)>=0&&op(a,k)<=9){value+=static_cast<char>('0'+op(a,k));++k;}
-    if(value.size()>1&&value.size()<=8&&k<a.size()&&!opt.suppress_constant_preloads.contains(value)&&
-       rev[i]!=missing&&rev[k]!=missing&&rev[k]-rev[i]==k-i&&literal_proof(v,f,*lift,rev[i],rev[k]))
-      literals.push_back({i,k,std::move(value)});
+  std::vector<detail::ReloadableIntegerOperand> literals;
+  for (const auto& literal : detail::reloadable_integer_operands(v, f)) {
+    const Id first = map[literal.first], last = map[literal.last];
+    if (first == missing || last == missing || last - first != literal.last - literal.first ||
+        opt.suppress_constant_preloads.contains(literal.value)) continue;
+    literals.push_back({first, last, literal.value});
   }
   if(literals.empty())return {};
   std::set<Id> alias_cells;
@@ -446,21 +590,49 @@ std::optional<LayoutSearchArtifact> schedule_reduction_payload(
   const auto& protected_targets=proof.protected_runtime_charge_targets();
   if(!protected_targets)return {};
   for(const auto& [r,hp]:home){(void)r;if(!directs(original.preloads[hp.word],hp.origin,ctrl.address_space_model,hp.data))return {};}
+  // The proof belongs to the source artifact. A given home/PC pair is
+  // independent of chain order, the other colors, and the pooled literal.
+  // Cache failed transports too; never cache the final graph certificate.
+  std::map<std::pair<int,int>, std::optional<std::string>> rebound;
+  const auto binding = [&](const Home& hw, int address) -> const std::optional<std::string>& {
+    auto [slot, fresh] = rebound.try_emplace(std::pair{hw.r, address});
+    if (fresh) {
+      auto word = original.preloads[hw.word];
+      if (address != hw.origin) {
+        const auto value = proof.rebind_selector(word, hw.origin, address);
+        if (!value) return slot->second;
+        word.value = *value;
+      }
+      if (directs(word, address, ctrl.address_space_model, hw.data))
+        slot->second = word.value;
+    }
+    return slot->second;
+  };
+  const auto original_size = std::count_if(v.begin(), v.end(), [](const auto& cell) {
+    return cell.kind != MachineItemKind::Label;
+  });
   for(const auto& th:areas)for(const auto& lit:literals)for(const auto& [paid,hp]:home){
     if(paid==freed||hp.data||original.preloads[hp.word].retunable_natural_fractional_prefix||
        map[th.put]==missing||map[th.branch]==missing||map[th.successor]==missing)continue;
     // The donated home must be owned exclusively by stable address uses.
     std::vector<int> groups,available;
     for(auto& [reg,info]:home){(void)info;if(reg!=freed)groups.push_back(reg);if(reg!=paid)available.push_back(reg);}
-    if(groups.empty()||groups.size()>6||groups.size()!=available.size())continue;
+    if(groups.empty() || groups.size()!=available.size())continue;
     int gates=0;for(auto& it:a)if(it.indirect_flow_targets&&(it.opcode&15)==freed)++gates;
     if(gates!=1)continue;
     Code edited;std::map<Id,Id> retained;
+    Id reload = missing;
     for(Id i=0;i<a.size();++i){
       if(i>=draw&&i<=end)continue;
       if(i==map[th.put])edited.push_back(MachineItem::op(0x40+th.reg,opcode_by_code(0x40+th.reg).name));
       if(i==map[th.successor])edited.push_back(MachineItem::label(retry));
-      if(i>=lit.first&&i<lit.last){if(i==lit.first)edited.push_back(MachineItem::op(0x60+paid,opcode_by_code(0x60+paid).name));continue;}
+      if (i >= lit.first && i < lit.last) {
+        if (i == lit.first) {
+          reload = edited.size();
+          edited.push_back(MachineItem::op(0x60 + paid, opcode_by_code(0x60 + paid).name));
+        }
+        continue;
+      }
       auto it=a[i];
       if(i==map[th.branch])it.indirect_flow_targets=std::vector<IrTarget>{retry};
       if(i==gate_i){
@@ -472,8 +644,16 @@ std::optional<LayoutSearchArtifact> schedule_reduction_payload(
       if(rev[i]!=missing)retained.emplace(rev[i],edited.size());
       edited.push_back(std::move(it));
     }
-    auto chunks=chains(edited);if(chunks.size()<2||chunks.size()>8)continue;
-    std::vector<Id> order(chunks.size());std::iota(order.begin(),order.end(),Id{0});
+    if (reload == missing) continue;
+    const auto chunks = chains(edited);
+    if (chunks.size() < 2) continue;
+    std::vector<detail::PlacementWindow> windows;
+    int cells = 0;
+    for (const auto& chunk : chunks) {
+      windows.push_back({chunk.width});
+      cells += chunk.width;
+    }
+    if (cells >= original_size) continue;
     const Index before(edited);std::vector<Id> chunk_of(edited.size());
     for(Id n=0;n<chunks.size();++n)for(Id i=chunks[n].begin;i<chunks[n].end;++i)chunk_of[i]=n;
     std::map<Id,int> pins;
@@ -495,59 +675,95 @@ std::optional<LayoutSearchArtifact> schedule_reduction_payload(
         if(*name==retry)continue;
         valid=valid&&old.label.contains(*name)&&pin(before.label.at(*name),old.pc[old.label.at(*name)]);
       }
-    if(!valid)continue;
-    do{
-      std::vector<int> start(chunks.size());int size=0;
-      for(auto n:order){start[n]=size;size+=chunks[n].width;}
-      if(size>=static_cast<int>(std::count_if(v.begin(),v.end(),[](const auto& i){return i.kind!=MachineItemKind::Label;})))break;
-      auto at=[&](Id i){Id k=chunk_of[i];return start[k]+before.pc[i]-before.pc[chunks[k].begin];};
-      if(std::any_of(pins.begin(),pins.end(),[&](const auto& p){return at(p.first)!=p.second;}))continue;
-      const int seed=at(before.label.at(seed_label));
-      if(seed<domain.original||seed<domain.minimum||seed>domain.maximum)continue;
-      std::map<int,int> targets;
-      for(const auto& it:edited)if(it.indirect_flow_targets&&home.contains(it.opcode&15)){
-        auto t=target(it);if(!t||!before.label.contains(*t)){valid=false;break;}
-        const int addr=at(before.label.at(*t));auto [entry,added]=targets.emplace(it.opcode&15,addr);
-        if(!added&&entry->second!=addr){valid=false;break;}
+    if (!valid || !before.label.contains(seed_label)) continue;
+    const auto constrain = [&](Id item, int lo, int hi) {
+      if (item >= edited.size()) return false;
+      const auto n = chunk_of[item];
+      return windows[n].constrain(before.pc[item] - before.pc[chunks[n].begin], lo, hi);
+    };
+    // Preserve the entry chain, all external/dark pins, and the complete
+    // interval of admissible seed addresses before searching any orders.
+    const Id seed_item = before.label.at(seed_label);
+    valid = constrain(0, 0, 0) &&
+            constrain(seed_item, std::max(domain.minimum, domain.original), domain.maximum);
+    for (const auto& [item, pc] : pins)
+      valid = valid && constrain(item, pc, pc);
+    std::map<int,Id> targets;
+    for (const auto& it : edited) {
+      if (!valid || !it.indirect_flow_targets || !home.contains(it.opcode & 15)) continue;
+      const auto name = target(it);
+      if (!name || !before.label.contains(*name)) { valid = false; break; }
+      const Id dest = before.label.at(*name);
+      const auto [pos, fresh] = targets.emplace(it.opcode & 15, dest);
+      valid = (fresh || pos->second == dest) && constrain(dest, 0, 99);
+    }
+    if (!valid || std::any_of(groups.begin(), groups.end(),
+                              [&](int group) { return !targets.contains(group); })) continue;
+
+    // Covers the entire former eight-chain search (13,701 prefixes with
+    // the entry pinned), without rejecting larger constrained problems.
+    std::size_t remaining = 16384;
+    std::optional<LayoutSearchArtifact> winner;
+    detail::visit_chain_placements(windows, remaining, [&](const auto& order, const auto& start) {
+      const auto at = [&](Id i) {
+        const auto n = chunk_of[i];
+        return start[n] + before.pc[i] - before.pc[chunks[n].begin];
+      };
+      const int seed = at(seed_item);
+      std::vector<std::vector<bool>> allowed(groups.size(), std::vector<bool>(available.size()));
+      for (Id k = 0; k < groups.size(); ++k) {
+        const int address = at(targets.at(groups[k]));
+        for (Id dest = 0; dest < available.size(); ++dest)
+          allowed[k][dest] = binding(home.at(available[dest]), address).has_value();
       }
-      if(!valid)break;
-      auto assigned=available;
-      do{
-        auto words=original.preloads;words[hp.word].value=lit.value;
-        std::map<int,int> coloring;bool ok=true;
-        for(Id k=0;k<groups.size();++k){const auto& hw=home.at(assigned[k]);int g=groups[k];
-          if(!targets.contains(g)){ok=false;break;}
-          int addr=targets.at(g);if(addr<0||addr>99){ok=false;break;}
-          if(addr!=hw.origin){
-            auto word=proof.rebind_selector(original.preloads[hw.word],hw.origin,addr);
-            if(!word){ok=false;break;}words[hw.word].value=*word;
-          }
-          if(!directs(words[hw.word],addr,ctrl.address_space_model,hw.data)){ok=false;break;}
-          coloring.emplace(g,hw.r);
+      return detail::visit_home_assignments(allowed, [&](const auto& assigned) {
+        auto words = original.preloads;
+        words[hp.word].value = lit.value;
+        std::map<int,int> coloring;
+        for (Id k = 0; k < groups.size(); ++k) {
+          const auto& hw = home.at(available[assigned[k]]);
+          words[hw.word].value = *binding(hw, at(targets.at(groups[k])));
+          coloring.emplace(groups[k], hw.r);
         }
-        if(!ok)continue;
-        Code placed;placed.reserve(edited.size());
-        for(Id n:order)for(Id i=chunks[n].begin;i<chunks[n].end;++i){
-          auto it=edited[i];if(it.indirect_flow_targets&&coloring.contains(it.opcode&15)){
-            it.opcode=(it.opcode&0xf0)|coloring.at(it.opcode&15);it.mnemonic=opcode_by_code(it.opcode).name;}
-          if(role(it,sid))std::replace(it.roles.begin(),it.roles.end(),oldval,"selector-sunk-literal-value:"+std::to_string(seed));
+        Code placed;
+        placed.reserve(edited.size());
+        for (Id n : order) for (Id i = chunks[n].begin; i < chunks[n].end; ++i) {
+          auto it = edited[i];
+          if (it.indirect_flow_targets && coloring.contains(it.opcode & 15)) {
+            it.opcode = (it.opcode & 0xf0) | coloring.at(it.opcode & 15);
+            it.mnemonic = opcode_by_code(it.opcode).name;
+          }
+          if (role(it, sid))
+            std::replace(it.roles.begin(), it.roles.end(), oldval,
+                         "selector-sunk-literal-value:" + std::to_string(seed));
           placed.push_back(std::move(it));
         }
-        auto bound=rebind_layout_search_artifact({std::move(placed),std::move(words),projected.optimizations});
-        if(!bound||shared_helper_dual_mode_closure_rejection_reason(bound->items,ctrl.address_space_model))continue;
-        auto closed=shared_post_layout_control_flow(bound->items,ctrl);if(!closed||!closed->proved)continue;
-        auto delivered=family;delivered.literal_value=seed;
-        if(!passes::prove_deferred_selector_data_literal_layout(delivered,bound->items,*closed))continue;
-        auto selection=shared_selector_consistent_execution_graph(bound->items,closed,20000,SelectorLiteralTransport::ProveStableBranches);
-        if(!selection||!selection->proved)continue;
+        auto bound = rebind_layout_search_artifact(
+            {std::move(placed), std::move(words), projected.optimizations});
+        if (!bound || shared_helper_dual_mode_closure_rejection_reason(
+                          bound->items, ctrl.address_space_model)) return false;
+        auto closed = shared_post_layout_control_flow(bound->items, ctrl);
+        if (!closed || !closed->proved) return false;
+        auto delivered = family;
+        delivered.literal_value = seed;
+        if (!passes::prove_deferred_selector_data_literal_layout(delivered, bound->items, *closed))
+          return false;
+        auto selection = shared_selector_consistent_execution_graph(
+            bound->items, closed, 20000, SelectorLiteralTransport::ProveStableBranches);
+        if (!selection || !selection->proved) return false;
+        const auto final_flow = shared_post_layout_projected_flow(closed, selection);
+        if (!final_flow || !detail::prove_integer_reload_at(
+                bound->items, *final_flow, at(reload), paid, op(a, lit.last))) return false;
         bound->optimizations.push_back({"coupled-payload-guard-placement",
             "Threaded a branch-exclusive store, inverted its independent selection exit, recolored stable flow homes, "
             "pooled an exact decimal and placed complete fallthrough chains inside the certified reduction seed domain."});
-        if(contracted)
-          *contracted=contract_rental(*bound,hp,yes,retry,delivered,domain,ctrl,opt);
-        return bound;
-      }while(std::next_permutation(assigned.begin(),assigned.end()));
-    }while(std::next_permutation(order.begin()+1,order.end()));
+        if (contracted)
+          *contracted = contract_rental(*bound, hp, yes, retry, delivered, domain, ctrl, opt);
+        winner = std::move(bound);
+        return true;
+      });
+    });
+    if (winner) return winner;
   }
   return {};
 }

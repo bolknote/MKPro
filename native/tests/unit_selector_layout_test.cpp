@@ -2,6 +2,7 @@
 #include "mkpro/core/emit/lowering/proc_raw_setup.hpp"
 #include "mkpro/core/opcodes.hpp"
 #include "mkpro/core/unit_selector_layout.hpp"
+#include "mkpro/core/detail/constrained_placement.hpp"
 #include "mkpro/core/detail/straight_line_values.hpp"
 #include "mkpro/core/detail/guarded_copy_order.hpp"
 #include "mkpro/core/detail/guarded_selection.hpp"
@@ -1570,7 +1571,99 @@ void joint_selector_relocation() {
           "the address is also an observable operand of the sum");
 }
 
+void constrained_placements() {
+  using mkpro::core::detail::PlacementWindow;
+  using mkpro::core::detail::visit_chain_placements;
+  using mkpro::core::detail::visit_home_assignments;
+
+  // Independent reference for complete order, tie order, and offsets.
+  std::vector<PlacementWindow> small{{2}, {3}, {1}, {2}, {1}};
+  require(small[0].constrain(0, 0, 0) && small[1].constrain(1, 4, 7) &&
+          small[2].constrain(0, 3, 8), "valid chain constraints");
+  auto impossible = small[1];
+  require(!impossible.constrain(0, 0, 1), "inconsistent pins must not replace each other");
+  std::vector<std::vector<std::size_t>> reference, actual;
+  std::vector<std::size_t> permutation{0, 1, 2, 3, 4};
+  do {
+    int pc = 0;
+    bool ok = true;
+    for (auto block : permutation) {
+      if (block == 0 && pc != 0) ok = false;
+      if (block == 1 && (pc + 1 < 4 || pc + 1 > 7)) ok = false;
+      if (block == 2 && pc < 3) ok = false;
+      pc += small[block].width;
+    }
+    if (ok) reference.push_back(permutation);
+  } while (std::next_permutation(permutation.begin(), permutation.end()));
+  std::size_t effort = 256;
+  visit_chain_placements(small, effort, [&](const auto& order, const auto&) {
+    actual.push_back(order);
+    return false;
+  });
+  require(!reference.empty() && actual == reference, "lost or reordered feasible placements");
+
+  // Add seven independent samples, square the sum, then stop. Execute
+  // nine chains in a different order from their physical layout. Eight
+  // immutable address words, not the group numbers, select the edges.
+  std::vector<PlacementWindow> blocks{{2}, {3}, {3}, {3}, {3}, {3}, {3}, {2}, {1}};
+  const std::vector<std::size_t> order{0, 5, 7, 1, 4, 8, 6, 3, 2};
+  std::vector<int> destinations;
+  int end = 0;
+  for (auto block : order) {
+    const auto offset = blocks[block].width - 1;
+    require(blocks[block].constrain(offset, end + offset, end + offset), "pin interior cell");
+    if (block) destinations.push_back(end);
+    end += blocks[block].width;
+  }
+  std::vector<int> image;
+  const auto emit = [&](const auto& placed, const auto& start) {
+    require(placed == order, "pinned block changed position");
+    std::vector<std::vector<bool>> choices(8, std::vector<bool>(8));
+    for (std::size_t g = 0; g < 8; ++g)
+      for (std::size_t h = 0; h < 8; ++h)
+        choices[g][h] = start[g + 1] == destinations[h];
+    auto conflict = choices;
+    conflict[1] = conflict[0];
+    require(!visit_home_assignments(conflict, [](const auto&) { return true; }),
+            "two distinct flows cannot both use the same sole selector");
+    return visit_home_assignments(choices, [&](const auto& homes) {
+      for (const auto block : placed) {
+        if (block < 7) {
+          image.push_back(0x60 + static_cast<int>(block));
+          if (block != 0) image.push_back(0x10);
+        } else {
+          image.push_back(block == 7 ? 0x22 : 0x50);
+        }
+        if (block < 8) image.push_back(0x87 + static_cast<int>(homes[block]));
+      }
+      return true;
+    });
+  };
+  effort = blocks.size();
+  require(!visit_chain_placements(blocks, effort, emit) && image.empty(),
+          "a partial placement cannot be delivered");
+  effort = blocks.size() + 1;
+  require(visit_chain_placements(blocks, effort, emit) && static_cast<int>(image.size()) == end,
+          "fixed long layout should cost one prefix per block");
+  emulator::MK61 calc;
+  require(calc.load_program(image).diagnostics.empty(), "load indirect sample reduction");
+  for (int i = 0; i < 7; ++i) calc.set_register(std::to_string(i), std::to_string(i + 1));
+  for (std::size_t h = 0; h < destinations.size(); ++h)
+    calc.set_register(std::string(1, "789abcde"[h]), std::to_string(destinations[h]));
+  calc.press_sequence({"В/О", "С/П"});
+  require(calc.run_until_stable(1200, 6).stopped && calc.read_register("X") == "784,",
+          "ROM: selectors must visit every sample once before squaring");
+
+  // A feasible coloring can still fail a later CFG or stack proof.
+  std::size_t tried = 0;
+  require(visit_home_assignments({{true, true}, {true, true}}, [&](const auto& homes) {
+            ++tried;
+            return homes.front() == 1;
+          }) && tried == 2, "a rejected first matching must not hide a second one");
+}
+
 void exercise() {
+  constrained_placements();
   translated_fold_proofs();
   projected_argument_proofs();
   masked_update_proofs();

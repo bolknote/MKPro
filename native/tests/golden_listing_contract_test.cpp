@@ -282,8 +282,14 @@ void golden_listing_contract_matches_typescript_contract() {
     const auto options = example_options(source_path, base_options);
     const CompileResult result = compile_source(source, options);
 
-    require(result.implemented, "golden listing should compile example: " + name);
-    require(result.diagnostics.empty(), "golden listing example should not report diagnostics: " + name);
+    if (!result.implemented || !result.diagnostics.empty()) {
+      std::ostringstream failure;
+      failure << "golden listing should compile without diagnostics: " << name
+              << " (implemented=" << std::boolalpha << result.implemented << ")";
+      for (const auto& issue : result.diagnostics)
+        failure << "\n  " << issue.code << ": " << issue.message;
+      require(false, failure.str());
+    }
 
     // This oracle describes the entire setup sequence, including oversized
     // analysis artifacts. Hardware-byte export has its own capacity contract.

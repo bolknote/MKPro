@@ -30,6 +30,13 @@ std::size_t next(const Items& v, std::size_t i) {
   while (i < v.size() && v[i].kind == MachineItemKind::Label) ++i;
   return i;
 }
+// Ignore only unannotated no-ops when locating the arithmetic spine.
+// The proof below still walks each physical edge, including these cells.
+std::size_t next_value(const Items& v, std::size_t i) {
+  auto j = next(v, i);
+  while (j < v.size() && op(v, j) == 0x54 && clean(v[j])) j = next(v, j);
+  return j;
+}
 std::size_t fall_item(const Items& v, std::size_t i) {
   const auto after = next(v,i);
   return after < v.size() && v[after].kind == MachineItemKind::Address ? next(v,after) : after;
@@ -86,13 +93,18 @@ bool prove_row(const Items& v, const AuthoritativePostLayoutControlFlow& f,
     return it->second[0].range;
   };
   const auto only = [&](std::size_t s,std::size_t expected)->std::optional<std::size_t>{
-    if(f.execution_edges[s].size()!=1U) return std::nullopt;
-    auto e=f.execution_edges[s].front();
-    if(e.kind!=PostLayoutExecutionEdgeKind::Fallthrough || f.execution_states[e.target_state].item_index!=expected)
-      return std::nullopt;
-    return e.target_state;
+    while (f.execution_edges[s].size() == 1U) {
+      const auto& edge = f.execution_edges[s].front();
+      const auto item = f.execution_states[edge.target_state].item_index;
+      if (edge.kind != PostLayoutExecutionEdgeKind::Fallthrough ||
+          item != next(v, f.execution_states[s].item_index)) return std::nullopt;
+      if (item == expected) return edge.target_state;
+      if (op(v, item) != 0x54 || !clean(v[item])) return std::nullopt;
+      s = edge.target_state;
+    }
+    return std::nullopt;
   };
-  const auto max_item = next(v,h.key_read);
+  const auto max_item = next_value(v,h.key_read);
   bool found_update=false,found_exit=false;
   std::set<std::size_t> live;
   while(!todo.empty()){
@@ -185,23 +197,32 @@ bool prove_row(const Items& v, const AuthoritativePostLayoutControlFlow& f,
 std::vector<ReductionPayloadGuard> reduction_payload_guard_shapes(const Items& v) {
   std::vector<Guard> out;
   for(std::size_t a=0;a<v.size();++a){
-    const auto mx=next(v,a),w=next(v,mx),sub=next(v,w),cmp=next(v,sub);
+    const auto mx = next_value(v, a), w = next_value(v, mx);
+    const auto sub = next_value(v, w), cmp = next_value(v, sub);
     if(!direct_read(op(v,a)) || op(v,mx)!=0x36 || op(v,w)!=op(v,a)-0x20 ||
        op(v,sub)!=0x11 || !cond(op(v,cmp),0x5e,0xe0) || !clean(v[a])||!clean(v[w]))continue;
     int key=op(v,a)&15;
-    for(auto j=fall_item(v,cmp);j<v.size()&&direct_read(op(v,j));){
-      const auto d=next(v,j);
-      if(!direct_store(op(v,d)) || !clean(v[d]))break;
+    // The associated value may be computed rather than copied. Its
+    // producer is left intact; propose stores up to the first control
+    // boundary. Pending/Hot must still prove positivity and independence
+    // from both exchanged homes for every path and setup environment.
+    for (auto d = fall_item(v, cmp); d < v.size(); d = next(v, d)) {
+      const int code = op(v, d);
+      if (code < 0 || v[d].manual_interaction) break;
+      if (!direct_store(code)) {
+        if (code < 0x40 || direct_read(code) || (code == 0x54 && clean(v[d]))) continue;
+        break;
+      }
+      if (!clean(v[d])) break;
       int payload=op(v,d)&15;
       if(payload!=key)for(std::size_t g=0;g<v.size();++g){
-        const auto b=next(v,g),r=fall_item(v,b);
+        const auto b=next_value(v,g),r=fall_item(v,b);
         if(g==a||op(v,g)!=0x60+key || !cond(op(v,b),0x59,0x90) ||
            op(v,r)!=0x60+payload || !clean(v[r]) || (op(v,b)>=0x70&&
            ((op(v,b)&15)==key||(op(v,b)&15)==payload)) || (op(v,cmp)>=0x70&&
            ((op(v,cmp)&15)==key||(op(v,cmp)&15)==payload)))continue;
         out.push_back({a,w,sub,cmp,d,g,b,r,key,payload});
       }
-      j=next(v,d);
     }
   }
   return out;

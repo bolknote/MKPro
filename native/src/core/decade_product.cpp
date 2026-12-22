@@ -1,6 +1,7 @@
 #include "mkpro/core/decade_product.hpp"
 #include "mkpro/core/callee_hole_boundary_normalization.hpp"
 #include "mkpro/core/detail/cell_provenance.hpp"
+#include "mkpro/core/detail/stack_value_flow.hpp"
 #include "mkpro/core/opcodes.hpp"
 
 #include <algorithm>
@@ -181,15 +182,58 @@ struct Inputs {
     return out;
   }
 };
-} // namespace
 
-std::optional<Code> shift_decade_product(const Code& code, const Graph& g,
-    const std::vector<PreloadReport>& loads, Id first, NumericRangeInputPolicy policy) {
-  if(!g.proved || first>=code.size() || code.size()-first<5 ||
-     opcode(code,first)!=0x15 || opcode(code,first+1)<0x60 || opcode(code,first+1)>0x6e ||
-     opcode(code,first+2)<0x67 || opcode(code,first+2)>0x6e ||
-     opcode(code,first+3)!=0x13 || opcode(code,first+4)!=0x12)return {};
-  const int reg=opcode(code,first+2)&15;
+// The stack graph, not the order of the two recalls, identifies the
+// denominator. Do not commute the final multiply or reassociate a division:
+// both operands must reach exactly the rounded operations proved below.
+struct Product {
+  std::vector<Id> cells;
+  Id unit;
+  Id divisor;
+};
+
+std::optional<Product> product_at(const Code& code, Id first) {
+  using Flow = detail::StackValueFlow;
+  const int initial = opcode(code, first);
+  if (initial != 0x15 && (initial < 0x60 || initial > 0x6e)) return {};
+  Flow values;
+  std::vector<Id> cells;
+  std::array<Id, 2> recalls{};
+  for (Id i = first; i < code.size(); ++i) {
+    if (code[i].kind == MachineItemKind::Label) continue;
+    if (i != first && !ordinary_cell(code[i])) return {};
+    const int c = opcode(code, i);
+    if (c >= 0x60 && c <= 0x6e) {
+      if (values.reads().size() == recalls.size()) return {};
+      recalls[values.reads().size()] = i;
+    } else if (c != 0x15 && c != 0x13 && c != 0x12 && c != 0x14 && c != 0x54) {
+      return {};
+    }
+    cells.push_back(i);
+    if (!values.step(static_cast<int>(i), c) || values.operations() > 3) return {};
+    if (c != 0x12) continue;
+    if (values.reads().size() != recalls.size() || values.operations() != 3 ||
+        values.lanes()[1] != Flow::y) return {};
+    const auto* mul = values.definition(values.top());
+    if (!mul || !values.has_operands(mul->left, 0x15, Flow::x, Flow::x)) return {};
+    for (Id u : {Id{0}, Id{1}}) {
+      const auto& unit = values.reads()[u];
+      const auto& scale = values.reads()[1-u];
+      if (unit.reg != scale.reg &&
+          values.has_operands(mul->right, 0x13, unit.value, scale.value))
+        return Product{std::move(cells), recalls[u], recalls[1-u]};
+    }
+    return {};
+  }
+  return {};
+}
+
+std::optional<Code> rewrite_product(const Code& code, const Graph& g,
+    const std::vector<PreloadReport>& loads, const Product& product,
+    NumericRangeInputPolicy policy) {
+  const auto& cells = product.cells;
+  const Id first = cells.front(), last = cells.back();
+  const int reg = opcode(code, product.divisor) & 15;
   bool denominator=false;
   for(const auto& w:loads) {
     if(w.register_name.size()!=1 || register_index(w.register_name)!=reg)continue;
@@ -199,20 +243,21 @@ std::optional<Code> shift_decade_product(const Code& code, const Graph& g,
     denominator=true;
   }
   if(!denominator)return {};
+  static constexpr std::array<int,4> counters{0x5d,0x5b,0x58,0x5a};
   for(Id i=0;i<code.size();++i) {
     if(code[i].kind!=MachineItemKind::Op)continue;
     const int c=opcode(code,i);
-    if(c<0 || c==0x40+reg || (c>=0x70 && (c&15)==reg))return {};
+    if(c<0 || c==0x40+reg || (c>=0x70 && (c&15)==reg) ||
+       (reg<4 && c==counters[static_cast<Id>(reg)]))return {};
     if((c&0xf0)==0xb0) {
       auto row=g.indirect_memory_targets.find(i);
       if(row==g.indirect_memory_targets.end() ||
          std::find(row->second.begin(),row->second.end(),reg)!=row->second.end())return {};
     }
   }
-  for(Id i=first+1;i<=first+4;++i)if(!ordinary_cell(code[i]))return {};
   if(code[first].manual_interaction || code[first].formal_opcode || code[first].hidden)return {};
-  for(auto& e:g.external_entries)
-    if(e.entry.item_index>=first && e.entry.item_index<=first+4)return {};
+  for(const auto& e:g.external_entries)
+    if(e.entry.item_index>=first && e.entry.item_index<=last)return {};
   auto lift=analyze_post_layout_automatic_entry_lift_with_indirect_flow_facts(code,g,200000);
   if(!lift)return {};
   std::vector<Id> demand{first};
@@ -224,28 +269,30 @@ std::optional<Code> shift_decade_product(const Code& code, const Graph& g,
   for(Id s=0;s<g.execution_states.size();++s) {
     const auto& state=g.execution_states[s];
     if(state.operand_item_index && *state.operand_item_index>=first &&
-       *state.operand_item_index<=first+4)return {};
+       *state.operand_item_index<=last)return {};
     Id i=state.item_index;
-    if(i<first || i>first+4)continue;
+    if(i<first || i>last)continue;
     if(has_noncanonical_post_layout_counter(state,g.address_space_model))return {};
+    const auto site = std::lower_bound(cells.begin(), cells.end(), i);
+    if (site == cells.end() || *site != i) return {};
     if(i>first) {
       if(input.external[s] || input.incoming[s].empty())return {};
-      for(Id p:input.incoming[s])if(input.item(p)!=i-1)return {};
+      for(Id p:input.incoming[s])if(input.item(p)!=*(site-1))return {};
     }
     if(i==first) {
       if(!(*lift)[s])return {};
       auto values=input.before(s);
       if(!values || !std::all_of(values->begin(),values->end(),shift_exact))return {};
     }
-    if(i==first+1 && !input.unit(s))return {};
+    if(i==product.unit && !input.unit(s))return {};
     if(g.execution_edges[s].size()!=1U ||
        g.execution_edges[s].front().kind!=PostLayoutExecutionEdgeKind::Fallthrough)return {};
     Id after=g.execution_edges[s].front().target_state;
-    if(i==first+4)exits.insert(after);
-    else if(input.item(after)!=i+1)return {};
+    if(i==last)exits.insert(after);
+    else if(input.item(after)!=*(site+1))return {};
   }
-  // The old two pushes lose Z and T. The replacement can retain Z, and
-  // neither last-X nor the decimal shadow is interchangeable by assumption.
+  // Only X and Y were proved equal. A different evaluation order can
+  // change deep lanes, physical last-X and decimal entry independently.
   if(exits.empty() || !prove_post_layout_stack_state_equality(code,g,{exits.begin(),exits.end()},
        {{true,true,false,false},false,false},{.refine_runtime_selectors=false,
        .numeric_entry_closed=true,.transport_closed_entry_through_control=true,
@@ -255,9 +302,37 @@ std::optional<Code> shift_decade_product(const Code& code, const Graph& g,
   out[first].mnemonic=opcode_by_code(1).name;
   // Keep the entry provenance (including leaf and call-origin markers)
   // on the first physical command, not on the relocated power operation.
-  out[first+1]=MachineItem::op(0x11,opcode_by_code(0x11).name);
-  out[first+2]=MachineItem::op(0x15,opcode_by_code(0x15).name);
-  out[first+3]=code[first+1];
+  out[cells[1]]=MachineItem::op(0x11,opcode_by_code(0x11).name);
+  out[cells[2]]=MachineItem::op(0x15,opcode_by_code(0x15).name);
+  const int recall = opcode(code, product.unit);
+  out[cells[3]] = product.unit == first ? MachineItem::op(recall, opcode_by_code(recall).name)
+                                       : code[product.unit];
+  // Retain every physical counter and the original final multiply. Neutral
+  // stack transport no longer needed by the expression becomes a NOP.
+  for (Id k = 4; k + 1 < cells.size(); ++k)
+    out[cells[k]] = MachineItem::op(0x54, opcode_by_code(0x54).name);
   return out;
+}
+} // namespace
+
+std::optional<Code> shift_decade_product(const Code& code, const Graph& g,
+    const std::vector<PreloadReport>& loads, Id first, NumericRangeInputPolicy policy) {
+  if (!g.proved) return {};
+  const auto product = product_at(code, first);
+  if (!product) return {};
+  return rewrite_product(code, g, loads, *product, policy);
+}
+
+std::optional<DecadeProductShift> shift_decade_product_using(
+    const Code& code, const Graph& g, const std::vector<PreloadReport>& loads,
+    Id divisor_read, NumericRangeInputPolicy policy) {
+  if (!g.proved || divisor_read >= code.size()) return {};
+  for (Id first = 0; first <= divisor_read; ++first) {
+    const auto product = product_at(code, first);
+    if (!product || product->divisor != divisor_read) continue;
+    if (auto out = rewrite_product(code, g, loads, *product, policy))
+      return DecadeProductShift{std::move(*out), first, product->cells.back()};
+  }
+  return {};
 }
 } // namespace mkpro::core

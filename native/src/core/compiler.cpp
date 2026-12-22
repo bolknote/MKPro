@@ -41372,7 +41372,7 @@ bool lower_stack_argument_packed_score_inline(LoweringContext& context,
   });
   context.optimizations.push_back(OptimizationReport{
       .name = "packed-grid-primitive-lowering",
-      .detail = "Lowered packed_score() to reusable 4x4 grid/packed-line arithmetic.",
+      .detail = "Lowered packed_score() to shared packed-line arithmetic with an explicit score center.",
   });
   return true;
 }
