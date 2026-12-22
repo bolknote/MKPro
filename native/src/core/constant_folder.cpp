@@ -3,6 +3,7 @@
 #include "mkpro/core/expression_operators.hpp"
 #include "mkpro/core/int128.hpp"
 #include "mkpro/core/parser.hpp"
+#include "mkpro/core/rule_cfg.hpp"
 
 #include <algorithm>
 #include <iterator>
@@ -100,7 +101,7 @@ std::string expression_to_source(const Expression& expression) {
   if (expression.kind == "unary" && expression.expr != nullptr)
     return expression.op + wrap_expression_source(*expression.expr, 3);
   if (expression.kind == "binary" && expression.left != nullptr && expression.right != nullptr) {
-    const auto precedence = operand_precedence(expression.op, expression.right->op);
+    const auto precedence = operand_precedence(expression.op);
     return wrap_expression_source(*expression.left, precedence.left) + " " + expression.op + " " +
            wrap_expression_source(*expression.right, precedence.right);
   }
@@ -587,19 +588,21 @@ int estimate_binary_cost(const Expression& left, const Expression& right) {
   return estimate_expression_cost(left) + estimate_expression_cost(right) + 1;
 }
 
-bool expression_pure_for_folding(const Expression& expression) {
-  if (expression.kind == "call" && lower_ascii(expression.callee) == "random")
+bool can_reassociate(const Expression& expression) {
+  if (expression.kind == "call" &&
+      (lower_ascii(expression.callee) == "random" || lower_ascii(expression.callee) == "read"))
     return false;
-  if (expression.index != nullptr && !expression_pure_for_folding(*expression.index))
+  // A right child at the same precedence was explicitly grouped. Flattening
+  // it, even from a surrounding sum, can change calculator rounding.
+  if (expression.kind == "binary" && expression.right && expression.right->kind == "binary" &&
+      binary_operator_precedence(expression.op) == binary_operator_precedence(expression.right->op))
     return false;
-  if (expression.expr != nullptr && !expression_pure_for_folding(*expression.expr))
-    return false;
-  if (expression.left != nullptr && !expression_pure_for_folding(*expression.left))
-    return false;
-  if (expression.right != nullptr && !expression_pure_for_folding(*expression.right))
-    return false;
-  return std::all_of(expression.args.begin(), expression.args.end(),
-                     [](const Expression& arg) { return expression_pure_for_folding(arg); });
+  for (const auto* child :
+       {&expression.index, &expression.expr, &expression.left, &expression.right}) {
+    if (*child && !can_reassociate(**child))
+      return false;
+  }
+  return std::all_of(expression.args.begin(), expression.args.end(), can_reassociate);
 }
 
 bool expression_safe_to_drop(const Expression& expression) {
@@ -830,7 +833,7 @@ std::optional<LinearForm> scale_linear_form(const LinearForm& form, DecimalValue
 }
 
 std::optional<LinearForm> linearize_expression(const Expression& expression) {
-  if (!expression_pure_for_folding(expression))
+  if (!can_reassociate(expression))
     return std::nullopt;
   if (expression.kind == "string")
     return std::nullopt;
@@ -886,7 +889,7 @@ std::optional<LinearForm> linearize_expression(const Expression& expression) {
 }
 
 std::optional<Expression> fold_linear_expression(const Expression& expression) {
-  if (!expression_pure_for_folding(expression))
+  if (!can_reassociate(expression))
     return std::nullopt;
   std::optional<LinearForm> form = linearize_expression(expression);
   if (!form.has_value())
@@ -928,7 +931,7 @@ std::optional<Expression> build_signed_add_sub_expression(
 }
 
 std::optional<Expression> fold_signed_add_sub_expression(const Expression& expression) {
-  if (!expression_pure_for_folding(expression))
+  if (!can_reassociate(expression))
     return std::nullopt;
   std::vector<SignedExpressionTerm> terms;
   collect_signed_add_sub_terms(expression, false, terms);
@@ -1080,6 +1083,8 @@ class ConstantFolder {
         recognize_centered_packed_scores_(recognize_centered_packed_scores) {}
 
   ConstantFoldResult fold_program(V2Program& program) {
+    for (const auto& rule : program.rules)
+      functions_.insert(rule.name);
     for (V2StateField& field : program.state) {
       if (field.initial.has_value())
         fold_expression_text(*field.initial, field.line);
@@ -1109,6 +1114,7 @@ class ConstantFolder {
   ConstantFoldMode mode_ = ConstantFoldMode::Full;
   bool recognize_centered_packed_scores_ = false;
   bool evaluating_constant_ = false;
+  std::set<std::string> functions_;
   ConstantFoldResult result_;
 
   Expression folded(Expression expression) {
@@ -1196,10 +1202,14 @@ class ConstantFolder {
       return expression;
     }
     if (expression.kind == "call") {
-      if (const auto score = centered_packed_score(expression))
-        return *score;
+      if (!expression_calls_any(expression, functions_)) {
+        if (const auto score = centered_packed_score(expression))
+          return *score;
+      }
       for (Expression& arg : expression.args)
         arg = fold_expression(arg);
+      if (functions_.contains(expression.callee))
+        return expression;
       const std::string callee = lower_ascii(expression.callee);
       const bool decimal_power =
           callee == "pow10" ||
@@ -1225,13 +1235,12 @@ class ConstantFolder {
           return folded(number_expression("1"));
       }
       Expression right = fold_expression(*expression.right);
-      if (mode_ != ConstantFoldMode::Full) {
-        expression.left = std::make_shared<Expression>(std::move(left));
-        expression.right = std::make_shared<Expression>(std::move(right));
-        return expression;
+      // Algebraic simplifications must not merge two calls into one.
+      if (mode_ == ConstantFoldMode::Full &&
+          !expression_calls_any(left, functions_) && !expression_calls_any(right, functions_)) {
+        if (std::optional<Expression> folded_binary = fold_binary(expression.op, left, right))
+          return folded(*folded_binary);
       }
-      if (std::optional<Expression> folded_binary = fold_binary(expression.op, left, right))
-        return folded(*folded_binary);
       expression.left = std::make_shared<Expression>(std::move(left));
       expression.right = std::make_shared<Expression>(std::move(right));
       return expression;

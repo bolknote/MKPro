@@ -532,8 +532,7 @@ bool lower_binary_operand_above_x(ExpressionEmitApi& api, LoweringContext& conte
 std::optional<bool> lower_full_stack_binary(ExpressionEmitApi& api, LoweringContext& context,
                                             const Expression& first, const Expression& second,
                                             int opcode, const std::string& display) {
-  const bool clobbers = BuiltinStackEffects(&context.rules, context.isolate_pending_user_call_operands)
-                             .clobbers_pending_operands(second);
+  const bool clobbers = BuiltinStackEffects(&context).clobbers_pending_operands(second);
   if (!clobbers && (pure_numeric_stack_peak(second).value_or(0) < 4U ||
                     numeric_value_of_expression(second, context.constants).has_value()))
     return std::nullopt;
@@ -942,8 +941,7 @@ std::string expression_to_intent_text(const Expression& expression) {
   if (expression.kind == "unary")
     return "-" + (expression.expr == nullptr ? "" : wrap_expression_text(*expression.expr, 3));
   if (expression.kind == "binary") {
-    const auto precedence =
-        operand_precedence(expression.op, expression.right ? expression.right->op : "");
+    const auto precedence = operand_precedence(expression.op);
     return (expression.left ? wrap_expression_text(*expression.left, precedence.left) : "") +
            " " + expression.op + " " +
            (expression.right ? wrap_expression_text(*expression.right, precedence.right) : "");
@@ -1928,8 +1926,7 @@ std::optional<bool> lower_calculator_builtin_call_to_x(ExpressionEmitApi& api,
       if (!api.lower_expression_to_x(left))
         return false;
       const bool isolate =
-          BuiltinStackEffects(&context.rules, context.isolate_pending_user_call_operands)
-              .clobbers_pending_operands(right) ||
+          BuiltinStackEffects(&context).clobbers_pending_operands(right) ||
           pure_numeric_stack_peak(right).value_or(0) >= 4U;
       const auto save_left = [&]() -> std::function<void()> {
         const auto temporary = api.emitter.fresh_label("minmax_operand");

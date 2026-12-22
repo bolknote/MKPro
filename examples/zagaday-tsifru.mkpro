@@ -71,9 +71,9 @@ program ZagadayTsifru {
       correction = bit_and(
         bit_xor(
           bit_xor(history, weights[neuron_index]),
-          bit_and(player, ones) / ones * FULL_BITS
+          FULL_BITS * bit_and(player, ones) / ones
         ),
-        bit_and(bit_xor(player, prediction), ones) / ones * FULL_BITS
+        FULL_BITS * bit_and(bit_xor(player, prediction), ones) / ones
       )
       weights[neuron_index] = bit_xor(
         bit_and(correction, sin(correction)),

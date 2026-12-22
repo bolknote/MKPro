@@ -1,11 +1,12 @@
 #pragma once
 
 #include "mkpro/core/ast.hpp"
+#include "mkpro/core/emit/lowering_context.hpp"
 #include "mkpro/core/parser.hpp"
+#include "mkpro/core/state_banks.hpp"
 
 #include <algorithm>
 #include <cctype>
-#include <map>
 #include <set>
 #include <string>
 
@@ -16,12 +17,15 @@ namespace mkpro::core {
 // Propagate that ABI effect through expressions and user-function calls before
 // choosing stack-only evaluation. This is not a purity or reorderability test.
 class BuiltinStackEffects {
- public:
-  explicit BuiltinStackEffects(const std::map<std::string, const V2Rule*>* rules = nullptr,
-                               bool conservative_user_calls = false)
-      : rules_(rules), conservative_user_calls_(conservative_user_calls) {}
+public:
+  explicit BuiltinStackEffects(const LoweringContext* context = nullptr) : context_(context) {}
 
   bool clobbers_pending_operands(const Expression& expression, unsigned held = 0) {
+    // Computing an indirect address can leave the selector in Y after the
+    // recall. Keep caller operands out of the way until the value is in X.
+    if (expression.index && !numeric_index_value(*expression.index) &&
+        !direct_bank_selector(expression))
+      return true;
     if (expression.kind == "call") {
       std::string callee = expression.callee;
       std::transform(callee.begin(), callee.end(), callee.begin(),
@@ -54,21 +58,40 @@ class BuiltinStackEffects {
     return false;
   }
 
- private:
+private:
+  // If the source index already names the physical register, an indirect
+  // recall needs no arithmetic. The emitter also balances a plain selector
+  // copy out of a self-mutating register with F reverse.
+  bool direct_bank_selector(const Expression& expression) const {
+    if (!context_ || expression.index->kind != "identifier")
+      return false;
+    const auto bank =
+        context_->state_banks.find(bank_member_key(expression.base, expression.field));
+    if (bank == context_->state_banks.end() || !bank->second->bank)
+      return false;
+    const auto& field = *bank->second;
+    for (int i = field.bank->min; i <= field.bank->max; ++i) {
+      const auto reg = context_->register_index_by_name.find(state_bank_element_name(field, i));
+      if (reg == context_->register_index_by_name.end() || reg->second != i)
+        return false;
+    }
+    return true;
+  }
+
   bool expression_text_clobbers(const std::string& text, int line) {
     return !text.empty() && clobbers_pending_operands(parse_expression(text, line));
   }
 
   bool rule_clobbers(const std::string& name) {
-    if (rules_ == nullptr || !rules_->contains(name))
+    if (!context_ || !context_->rules.contains(name))
       return false;
     // Calls inside guarded expression regions cannot be lifted to statement
     // temporaries. Without a stack-preservation proof, isolate their operands.
-    if (conservative_user_calls_)
+    if (context_->isolate_pending_user_call_operands)
       return true;
     if (!visited_.insert(name).second)
       return false;
-    return statements_clobber(rules_->at(name)->body);
+    return statements_clobber(context_->rules.at(name)->body);
   }
 
   bool statements_clobber(const std::vector<V2Statement>& statements) {
@@ -109,8 +132,7 @@ class BuiltinStackEffects {
     return statement.otherwise != nullptr && statement_clobbers(*statement.otherwise);
   }
 
-  const std::map<std::string, const V2Rule*>* rules_;
-  bool conservative_user_calls_;
+  const LoweringContext* context_;
   std::set<std::string> visited_;
 };
 

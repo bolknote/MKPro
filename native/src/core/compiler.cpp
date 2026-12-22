@@ -564,6 +564,8 @@ std::optional<int> positive_power_of_ten_exponent(long long value) {
 
 std::optional<double> numeric_value_of_expression(const LoweringContext& context,
                                                   const Expression& expression) {
+  if (core::expression_calls_any(expression, context.rules))
+    return std::nullopt;
   return core::numeric_value_of_expression(expression, context.constants);
 }
 
@@ -22745,9 +22747,9 @@ bool lower_delayed_stack_carried_assignment_run(LoweringContext& context,
 }
 
 bool lower_if_statement(LoweringContext& context, const V2Statement& statement);
-std::optional<V2Statement> smaller_guarded_update(const LoweringContext& context,
-                                                  const V2Statement& statement,
-                                                  const Expression& update, bool keep_in_x);
+std::optional<V2Statement> smaller_guarded_value(const LoweringContext& context,
+                                                 const V2Statement& statement,
+                                                 const Expression& expression, bool keep_in_x);
 
 bool lower_stack_carried_update_expression_to_x(LoweringContext& context, const std::string& target,
                                                 Expression delta, const std::string& op,
@@ -22772,7 +22774,7 @@ bool lower_stack_carried_update_expression_to_x(LoweringContext& context, const 
     emit_recall(context, target);
     return true;
   }
-  if (const auto guard = smaller_guarded_update(context, statement, update_expression, true)) {
+  if (const auto guard = smaller_guarded_value(context, statement, update_expression, true)) {
     if (!lower_if_statement(context, *guard))
       return false;
     emit_recall(context, target);
@@ -33173,31 +33175,31 @@ void report_indexed_subtract_indirect_y_reuse(LoweringContext& context,
 // A numeric comparison can be cheaper as a branch than as a 0/1 multiplier.
 // Measure both in the current register/stack context. Only move a literal
 // into the branch: the other factor might otherwise have observable effects.
-std::optional<V2Statement> smaller_guarded_update(const LoweringContext& context,
-                                                  const V2Statement& statement,
-                                                  const Expression& update, bool keep_in_x) {
-  if (!update.right || (statement.op != "+=" && statement.op != "-="))
+std::optional<V2Statement> smaller_guarded_value(const LoweringContext& context,
+                                                 const V2Statement& statement,
+                                                 const Expression& expression, bool keep_in_x) {
+  const bool stop = statement.kind == "v2_stop";
+  if (!stop && (!expression.right || (statement.op != "+=" && statement.op != "-=")))
     return std::nullopt;
-  const Expression* test = update.right.get();
-  std::string amount = "1";
-  if (test->op == "*") {
-    const bool literal_first = test->left->kind == "number";
-    const auto& factor = literal_first ? test->left : test->right;
-    if (factor->kind != "number")
-      return std::nullopt;
-    amount = core::expression_source(*factor);
-    test = (literal_first ? test->right : test->left).get();
-  }
-  if (!is_comparison_operator(test->op) || !core::expression_is_call_free(*test))
+  auto [test, amount] = split_literal_product(stop ? expression : *expression.right);
+  if (!is_comparison_operator(test.op) || !core::expression_is_call_free(test))
     return std::nullopt;
   V2Statement guard{.kind = "v2_if",
                     .predicate = V2Predicate{.kind = "v2_compare",
-                                             .left = core::expression_source(*test->left),
-                                             .op = test->op,
-                                             .right = core::expression_source(*test->right)},
+                                             .left = core::expression_source(*test.left),
+                                             .op = test.op,
+                                             .right = core::expression_source(*test.right)},
                     .then_body = {statement},
                     .line = statement.line};
-  guard.then_body.front().expr = std::move(amount);
+  if (stop) {
+    guard.then_body.front().target = std::move(amount);
+    guard.else_body.push_back(statement);
+    guard.else_body.front().target = "0";
+    guard.has_else_body = true;
+  } else {
+    guard.then_body.front().expr = std::move(amount);
+    normalize_update_sign(guard.then_body.front());
+  }
   const auto cost = [&](bool branch) -> std::optional<std::ptrdiff_t> {
     LoweringContext probe = context;
     const auto start = static_cast<std::ptrdiff_t>(probe.emitter.items.size());
@@ -33207,9 +33209,11 @@ std::optional<V2Statement> smaller_guarded_update(const LoweringContext& context
       if (keep_in_x)
         emit_recall(probe, *statement.target);
     } else {
-      if (!lower_expression_to_x(probe, update))
+      if (!lower_expression_to_x(probe, expression))
         return std::nullopt;
-      if (!keep_in_x)
+      if (stop)
+        probe.emitter.emit_stop(StopDisposition::Terminal, "С/П", "halt", statement.line);
+      else if (!keep_in_x)
         emit_store(probe, *statement.target, "set " + *statement.target);
     }
     if (has_errors(probe.diagnostics))
@@ -33410,7 +33414,7 @@ bool lower_update_statement(LoweringContext& context, const V2Statement& stateme
     return true;
   }
   Expression update = binary_expression(std::move(target), *arithmetic_operator, std::move(delta));
-  if (const auto guard = smaller_guarded_update(context, statement, update, false))
+  if (const auto guard = smaller_guarded_value(context, statement, update, false))
     return lower_if_statement(context, *guard);
   if (!lower_expression_to_x(context, update))
     return false;
@@ -35306,6 +35310,8 @@ bool lower_statement(LoweringContext& context, const V2Statement& statement,
       const Expression expression = parse_expression(*statement.target, statement.line);
       if (expression.kind == "string")
         return lower_literal_terminal_stop(context, expression.text, statement.line);
+      if (const auto guard = smaller_guarded_value(context, statement, expression, false))
+        return lower_if_statement(context, *guard);
       if (!lower_expression_to_x(context, expression))
         return false;
       if (is_zero_expression(context, expression) && !context.emitter.items.empty() &&
@@ -39308,10 +39314,6 @@ std::set<std::string> declared_allocation_names(const V2Program& program) {
   }
   for (const V2Const& constant : program.consts)
     declared.insert(constant.name);
-  for (const V2Rule& rule : program.rules) {
-    for (const std::string& param : rule.params)
-      declared.insert(param);
-  }
   return declared;
 }
 
@@ -39407,9 +39409,12 @@ void warn_undeclared_allocations(const V2Program& program, bool strict,
   }
   warn_undeclared_allocations_in_statements(program.body, declared, strict, ignored_targets, seen,
                                             diagnostics);
-  for (const V2Rule& rule : program.rules)
-    warn_undeclared_allocations_in_statements(rule.body, declared, strict, ignored_targets, seen,
+  for (const V2Rule& rule : program.rules) {
+    auto local = declared;
+    local.insert(rule.params.begin(), rule.params.end());
+    warn_undeclared_allocations_in_statements(rule.body, local, strict, ignored_targets, seen,
                                               diagnostics);
+  }
 }
 
 void warn_show_halt_style_statements(const std::vector<V2Statement>& statements,
@@ -40247,7 +40252,8 @@ bool lower_repeated_assignment_value_run(LoweringContext& context,
       !context.register_index_by_name.contains(first_target.name))
     return false;
   const Expression first_expression = parse_expression(*first.expr, first.line);
-  if (!expression_pure_for_substitution(first_expression))
+  if (!expression_pure_for_substitution(first_expression) ||
+      core::expression_calls_any(first_expression, context.rules))
     return false;
 
   std::set<std::string> written_targets{first_target.name};
@@ -43594,22 +43600,6 @@ bool lower_stack_resident_temps(LoweringContext& context,
   return consumed > 0U;
 }
 
-bool expression_calls_user_rule(const LoweringContext& context, const Expression& expression) {
-  if (expression.kind == "call" && context.rules.contains(expression.callee))
-    return true;
-  if (expression.index != nullptr && expression_calls_user_rule(context, *expression.index))
-    return true;
-  if (expression.expr != nullptr && expression_calls_user_rule(context, *expression.expr))
-    return true;
-  if (expression.left != nullptr && expression_calls_user_rule(context, *expression.left))
-    return true;
-  if (expression.right != nullptr && expression_calls_user_rule(context, *expression.right))
-    return true;
-  return std::any_of(expression.args.begin(), expression.args.end(), [&](const Expression& arg) {
-    return expression_calls_user_rule(context, arg);
-  });
-}
-
 bool lower_single_use_stack_temp(LoweringContext& context,
                                  const std::vector<V2Statement>& statements, std::size_t start,
                                  std::size_t& consumed) {
@@ -43625,7 +43615,7 @@ bool lower_single_use_stack_temp(LoweringContext& context,
 
   const Expression temp_expression = parse_expression(*temp.expr, temp.line);
   if (!expression_pure_for_substitution(temp_expression) ||
-      expression_calls_user_rule(context, temp_expression) ||
+      core::expression_calls_any(temp_expression, context.rules) ||
       expression_contains_identifier(temp_expression, *temp.target)) {
     return false;
   }
@@ -53122,9 +53112,12 @@ CompileResult compile_source_once(std::string source, const CompileOptions& requ
       options.synthesize_parametric_siblings
           ? synthesize_parametric_sibling_functions(*ast.v2)
           : std::nullopt;
-  materialize_rule_param_state_fields(*ast.v2);
-
   LoweringContext context;
+  // Parameter storage is synthesized by the compiler, after checking the
+  // declarations in the source scopes.
+  if (options.strict)
+    warn_undeclared_allocations(*ast.v2, true, {}, context.diagnostics);
+  materialize_rule_param_state_fields(*ast.v2);
   context.program = &*ast.v2;
   context.feature_profile = optimizer_feature_profile_for_options(options);
   context.register_allocation_profile = options.optimizer_register_profile_override;
@@ -53217,10 +53210,6 @@ CompileResult compile_source_once(std::string source, const CompileOptions& requ
     context.suppress_constant_preloads.insert(normalize_number_key(value));
   for (const std::string& value : options.reserve_suppressed_constant_preload_slots)
     context.reserve_suppressed_constant_preload_slots.insert(normalize_number_key(value));
-  if (options.strict) {
-    const std::set<std::string> no_ignored_targets;
-    warn_undeclared_allocations(*ast.v2, true, no_ignored_targets, context.diagnostics);
-  }
   bool exact_decimal_series = false;
   try {
     trace_stage("ast-passes");

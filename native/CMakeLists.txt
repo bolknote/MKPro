@@ -193,6 +193,7 @@ add_executable(mkpro_tests
   tests/logical_conditions_test.cpp
   tests/loop_control_test.cpp
   tests/expression_operators_test.cpp
+  tests/language_semantics_test.cpp
   tests/random_ranges_test.cpp
   tests/counted_loop_unroll_test.cpp
   tests/example_sizes_test.cpp
@@ -525,6 +526,10 @@ set(MKPRO_NATIVE_TEST_NAMES
   parser_expression_operators
   emulator_expression_operators
   emulator_comparison_expressions
+  emulator_indexed_operand_order
+  emulator_expression_effects
+  compiler_compact_conditional_values
+  parser_named_ranges_and_match_cases
   parser_random_ranges
   emulator_random_ranges
   emulator_condition_assignments

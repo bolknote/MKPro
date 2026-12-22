@@ -3,11 +3,11 @@
 // including nested inside another function. Here `sum_of_squares` is composed
 // from the smaller `square` helper, and the working stack is kept intact
 // automatically when a call is nested inside a larger expression.
-
 program FunctionsDemo {
   state {
     expected_mode_only("grd")
-
+    x: packed
+    y: packed
     result: counter 0..99 = 0
   }
 

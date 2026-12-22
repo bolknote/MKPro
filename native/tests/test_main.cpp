@@ -175,6 +175,10 @@ void parser_loop_control();
 void parser_expression_operators();
 void emulator_expression_operators();
 void emulator_comparison_expressions();
+void emulator_indexed_operand_order();
+void emulator_expression_effects();
+void compiler_compact_conditional_values();
+void parser_named_ranges_and_match_cases();
 void parser_random_ranges();
 void emulator_random_ranges();
 void emulator_condition_assignments();
@@ -479,6 +483,10 @@ int main(int argc, char** argv) {
       MKPRO_TEST(parser_expression_operators),
       MKPRO_TEST(emulator_expression_operators),
       MKPRO_TEST(emulator_comparison_expressions),
+      MKPRO_TEST(emulator_indexed_operand_order),
+      MKPRO_TEST(emulator_expression_effects),
+      MKPRO_TEST(compiler_compact_conditional_values),
+      MKPRO_TEST(parser_named_ranges_and_match_cases),
       MKPRO_TEST(parser_random_ranges),
       MKPRO_TEST(emulator_random_ranges),
       MKPRO_TEST(emulator_condition_assignments),

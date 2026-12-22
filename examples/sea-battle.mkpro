@@ -4,8 +4,8 @@ reference anvarov_sea_battle
 // The player and the calculator start with the same ship count.
 
 program SeaBattle {
-  board ocean(0..9, 0..9)
-
+  const LAST = 9
+  board ocean(0..LAST, 0..LAST)
   state {
     expected_mode_only("grd")
 

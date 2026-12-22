@@ -113,8 +113,10 @@ allocates a register implicitly — but emits a warning, because on a machine
 with 15 registers a typo silently eats one. `name = read()` targets are
 promoted to scratch state fields without a warning. The `--strict` CLI flag
 (`strictAllocation` in the API) turns every implicit allocation into an error,
-including the silent `read()` promotion: strict programs must declare each
-variable explicitly.
+including the silent `read()` promotion. A function header declares its own
+parameters. For example, `fn square(n) { return n ^ 2 }` needs no `n` field
+in `state`. [Functions Demo](../examples/functions-demo.mkpro) declares
+the inputs `x` and `y` and the result in `state`.
 
 State may declare `expected_mode("rad"|"deg"|"grd")` to emit a setup-time
 angle-mode check. Use `expected_mode_only(...)` when the source also promises
@@ -242,6 +244,22 @@ Rules:
   used.
 - A `const` cannot reuse a `state` field name.
 
+An integer constant can supply either endpoint of a range in `board`,
+`counter`, an indexed bank, `group`, `random`, or a `match` case. It can
+also specify a `coord_list` count or a `for` step. A sign can precede
+the name, as in `-LIMIT..LIMIT`. To compute a bound, give the expression
+its own name.
+
+```mkpro
+const SIDE = 10
+const LAST = SIDE - 1
+board ocean(0..LAST, 0..LAST)
+state {
+  row: counter 0..LAST = 0
+  ships: packed[0..LAST] = 0
+}
+```
+
 The compiler inlines each `const` at its use sites before register allocation and
 constant folding, so the name never occupies a state register. The existing
 `preloaded-constant` pass still decides whether a repeated literal is cheaper
@@ -328,6 +346,10 @@ loop {
   halt(slots[2])
 }
 ```
+
+With `slots[1] = 3`, `slots[2] = 4`, and `i = 2`, both `10 + slots[i]`
+and `slots[i] + 10` give `14`. When a function supplies the index, both
+`slots[index()] = 5` and `slots[index()]++` call it exactly once.
 
 Indexed arrays can use a per-element initializer list when a published setup
 loads different constants into a contiguous register bank:
@@ -511,6 +533,11 @@ arithmetic and conditional forms. If a branch saves steps, it emits the
 same code as `if a > b { score += 8 }`. A test inside a more complex
 formula may need a temporary register.
 
+The same optimization applies to `score = score + (a > b) * 8`.
+With a negative factor, `score += (a > b) * -8` can subtract `8` directly.
+For `halt((a > b) * 8)` the compiler can stop with either `8` or `0`.
+The condition in `halt(8 * (a != 0 && a > b))` still short-circuits.
+
 Decimal comparisons in `const` use the same arithmetic as inline formulas.
 For example, `const OK = 0.1 + 0.2 == 0.3` gives `1`.
 
@@ -536,7 +563,9 @@ program Sum {
 ```
 
 The range in `for i in first..last` includes both endpoints. The default
-step is `1`. An explicit `step` takes a nonzero integer literal.
+step is `1`. An explicit `step` takes a nonzero integer literal or a named
+integer constant. With `const STRIDE = 2`, the loop
+`for i in 5..1 step -STRIDE` visits `5`, `3`, and `1`.
 
 | Header | Counter values in the body |
 | --- | --- |
@@ -657,11 +686,28 @@ Semantics and rules:
 - Calling a value-returning function as a plain statement is allowed; its result
   is simply discarded.
 
-Nested calls are handled automatically. Because `ПП` clobbers the whole
-X/Y/Z/T working stack, a call nested inside a larger expression (such as the
-`square(a)` operands above) is hoisted into a short-lived temporary before the
-surrounding expression is built, so a partially computed value is never
-destroyed. The optimizer reclaims those temporaries when it can.
+When functions change state, left-to-right evaluation matters. Starting
+with `n = 0`, the first call to `tick()` returns `1` and the second returns
+`2`. This program displays `12`. Replacing the last statement with
+`halt(10 * n + tick())` gives `1` because the compiler saves the value
+read from `n` before the call.
+
+```mkpro
+program Calls {
+  state { n: packed = 0 }
+  fn tick() {
+    n++
+    return n
+  }
+  halt(10 * tick() + tick())
+}
+```
+
+When a function shares a name with a builtin, explicit calls use the
+user definition for both literal and variable arguments. With
+`fn abs(x) { return 7 }`, both `abs(-3)` and `abs(n)` give `7`.
+User functions are unavailable in `const` expressions and `state`
+initializers. Assign the result of a call in the program body instead.
 
 ## Boards And Cell Sets
 
@@ -824,8 +870,11 @@ fn move_monster() {
 
 ## Formulas
 
-Parentheses override the following precedence rules, listed from highest to
-lowest.
+Parentheses control the order of operations, which matters for rounding
+on the MK-61. With `a` set to `1` and both `b` and `c` set to `1E12`,
+`a + (b - c)` gives `1`.
+In `a + b - c`, the first addition loses the unit and the result is `0`.
+The table lists operators from highest to lowest precedence.
 
 | Operators | Grouping | Example |
 |---|---|---|
@@ -984,7 +1033,7 @@ equivalence from the operand ranges. For two counters in `1..7`,
 For two counters in `0..7`, the shortcut is valid for `min` alone.
 
 In [labyrinth777](../examples/labyrinth777.mkpro) a move changes a coordinate
-in `1..7` by one cell. The expression `min(max(room + delta, 1), 7)` keeps
+in `1..7` by one cell. The expression `min(max(room + delta, 1), SIDE)` keeps
 the player in place at either edge. For an integer candidate in `0..8`, the
 compiler uses the compact correction from the
 [original MK-61 listing](../games/adventure/labyrinth777.txt#L81-L86).
@@ -1115,8 +1164,12 @@ procedure.
 
 ## Event Dispatch
 
-Use `match` when a tile or event code selects one of several actions. If a case
-needs several statements, put them in a function and call it from the case:
+Use `match` when a tile or event code selects one of several actions. Each
+numeric value may appear only once. With `const N = 3`, the cases `1..N`
+and `3..5` overlap. Repeating a value within a single case, as in
+`N, 2 + 1`, is also an error. The diagnostic identifies both the duplicate
+and the first occurrence. A range includes both endpoints and may contain
+up to 100 values.
 
 ```mkpro
 match tile {
