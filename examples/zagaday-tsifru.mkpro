@@ -18,6 +18,7 @@ program ZagadayTsifru {
     score: counter -999..999 = 0
     prediction: counter 0..7 = 0
     player: counter 0..7 = 0
+    missed: flag
 
     ones: counter 0..21 = 0
     remaining: counter 0..7 = 0
@@ -60,7 +61,8 @@ program ZagadayTsifru {
     player = entered(0, 7)
     show(prediction)
 
-    score += 8 * abs(sign(player - prediction)) - 7
+    missed = player != prediction
+    score = missed * 8 + score - 7
 
     // Form the correction mask for every neuron. A matching output bit makes
     // its mismatch mask zero. The final revision replaces К СЧ with a

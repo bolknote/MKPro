@@ -76,6 +76,9 @@ try {
     ['nested', '10 + (20 - (30 / random(0, 2, seed)))', 30 - 30 / draw],
     ['wrapper', '10 + sampled(seed)', 10 + draw],
     ['max', 'max(10, random(0, 2, seed))', 10],
+    ['min', 'min(10, random(0, 2, seed))', draw],
+    ['max0', 'max0(10, random(0, 2, seed))', 10],
+    ['min0', 'min0(10, random(0, 2, seed))', draw],
     ['pow', 'pow(random(0, 2, seed), 2)', draw * draw],
   ];
   for (const [name, expression, expected] of cases) {
@@ -97,6 +100,8 @@ try {
 
   for (const [name, initializer, expected] of [
     ['setup-draw', 'random(0, 2, 0.3141592)', draw],
+    ['setup-min', 'min(10, random(0, 2, 0.3141592))', draw],
+    ['setup-max', 'max(10, random(0, 2, 0.3141592))', 10],
     ['setup-nested', '10 + (20 - random(0, 2, 0.3141592))', 30 - draw],
   ]) {
     const result = compile(name, `program SeededSetup {

@@ -58,7 +58,7 @@ std::string lower_ascii(std::string value) {
 std::string expression_to_source(const Expression& expression);
 
 int expression_binary_precedence(const std::string& op) {
-  return op == "*" || op == "/" ? 2 : 1;
+  return op == "*" || op == "/" || op == "%" ? 2 : 1;
 }
 
 int expression_precedence(const Expression& expression) {
@@ -104,8 +104,11 @@ std::string expression_to_source(const Expression& expression) {
     return expression.op + wrap_expression_source(*expression.expr, 3);
   if (expression.kind == "binary" && expression.left != nullptr && expression.right != nullptr) {
     const int precedence = expression_binary_precedence(expression.op);
-    const int right_precedence =
-        precedence + (expression.op == "-" || expression.op == "/" ? 1 : 0);
+    const bool group_right = expression.op == "-" || expression.op == "/" ||
+                             expression.op == "%" ||
+                             (expression.op == "*" && expression.right &&
+                              expression.right->op == "%");
+    const int right_precedence = precedence + (group_right ? 1 : 0);
     return wrap_expression_source(*expression.left, precedence) + " " + expression.op + " " +
            wrap_expression_source(*expression.right, right_precedence);
   }
@@ -283,7 +286,9 @@ std::optional<DecimalValue> parse_decimal_literal(const std::string& raw) {
   return normalize_decimal(DecimalValue{.num = number, .scale = scale});
 }
 
-std::optional<DecimalValue> add_decimal(DecimalValue left, DecimalValue right) {
+template <typename Operation>
+std::optional<DecimalValue> combine_decimal(DecimalValue left, DecimalValue right,
+                                             Operation operation) {
   const int scale = std::max(left.scale, right.scale);
   const std::optional<Int128> left_multiplier = pow10_int(scale - left.scale);
   const std::optional<Int128> right_multiplier = pow10_int(scale - right.scale);
@@ -296,10 +301,14 @@ std::optional<DecimalValue> add_decimal(DecimalValue left, DecimalValue right) {
       !checked_mul(right.num, *right_multiplier, right_num)) {
     return std::nullopt;
   }
-  const Int128 result = left_num + right_num;
+  const Int128 result = operation(left_num, right_num);
   if (abs_int128(result) > kMaxDecimalMagnitude)
     return std::nullopt;
   return normalize_decimal(DecimalValue{.num = result, .scale = scale});
+}
+
+std::optional<DecimalValue> add_decimal(DecimalValue left, DecimalValue right) {
+  return combine_decimal(left, right, [](Int128 a, Int128 b) { return a + b; });
 }
 
 std::optional<DecimalValue> subtract_decimal(DecimalValue left, DecimalValue right) {
@@ -555,7 +564,7 @@ int estimate_call_cost(const Expression& expression) {
     if (expression.args.size() >= 2U && is_numeric_value(expression.args.at(0), 10))
       return estimate_expression_cost(expression.args.at(1)) + 1;
   }
-  if (name == "min" || name == "max" || name == "safe_min" || name == "safe_max" ||
+  if (name == "min" || name == "max" || name == "min0" || name == "max0" ||
       name == "bit_and" || name == "bit_or" || name == "bit_xor" || name == "pow") {
     return (expression.args.empty() ? 0 : estimate_expression_cost(expression.args.at(0))) +
            (expression.args.size() < 2U ? 0 : estimate_expression_cost(expression.args.at(1))) + 1;
@@ -609,7 +618,8 @@ bool expression_safe_to_drop(const Expression& expression) {
   if (expression.kind == "unary")
     return expression.expr != nullptr && expression_safe_to_drop(*expression.expr);
   if (expression.kind == "binary")
-    return expression.op != "/" && expression.left != nullptr && expression.right != nullptr &&
+    return expression.op != "/" && expression.op != "%" &&
+           expression.left != nullptr && expression.right != nullptr &&
            expression_safe_to_drop(*expression.left) && expression_safe_to_drop(*expression.right);
   return false;
 }
@@ -1044,19 +1054,19 @@ std::optional<Expression> fold_pure_constant_call(const std::string& callee,
     result = pow10_decimal(values.front());
   else if (name == "pow" && values.size() == 2U)
     result = pow_decimal_integer(values.at(0), values.at(1));
-  else if (name == "max" && values.size() == 2U)
+  else if (name == "max0" && values.size() == 2U)
     result = (is_decimal_zero(values.at(0)) || is_decimal_zero(values.at(1)))
                  ? decimal(0)
                  : (compare_decimal(values.at(0), values.at(1)) >= 0 ? values.at(0)
                                                                       : values.at(1));
-  else if (name == "min" && values.size() == 2U)
+  else if (name == "min0" && values.size() == 2U)
     result = (is_decimal_zero(values.at(0)) || is_decimal_zero(values.at(1)))
                  ? decimal(0)
                  : (compare_decimal(values.at(0), values.at(1)) <= 0 ? values.at(0)
                                                                       : values.at(1));
-  else if (name == "safe_max" && values.size() == 2U)
+  else if (name == "max" && values.size() == 2U)
     result = compare_decimal(values.at(0), values.at(1)) >= 0 ? values.at(0) : values.at(1);
-  else if (name == "safe_min" && values.size() == 2U)
+  else if (name == "min" && values.size() == 2U)
     result = compare_decimal(values.at(0), values.at(1)) <= 0 ? values.at(0) : values.at(1);
   else if (name == "bit_and" && values.size() == 2U)
     result = fold_bitwise(values.at(0), values.at(1), "and");
@@ -1307,6 +1317,8 @@ class ConstantFolder {
       result = multiply_decimal(*lhs, *rhs);
     else if (op == "/")
       result = divide_decimal(*lhs, *rhs);
+    else if (op == "%" && rhs->num != 0)
+      result = combine_decimal(*lhs, *rhs, [](Int128 a, Int128 b) { return a % b; });
     return result.has_value() ? decimal_number_expression(*result) : std::nullopt;
   }
 

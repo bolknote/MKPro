@@ -192,6 +192,7 @@ add_executable(mkpro_tests
   tests/compiler_test.cpp
   tests/logical_conditions_test.cpp
   tests/loop_control_test.cpp
+  tests/expression_operators_test.cpp
   tests/counted_loop_unroll_test.cpp
   tests/example_sizes_test.cpp
   tests/constant_folding_test.cpp
@@ -285,7 +286,7 @@ add_executable(mkpro_tests
   tests/lowering_helpers_test.cpp
   tests/machine_profile_test.cpp
   tests/match_blocks_test.cpp
-  tests/maxmin_zero_lint_test.cpp
+  tests/automatic_minmax_test.cpp
   tests/mk61_trig_test.cpp
   tests/opcodes_test.cpp
   tests/oracle_test.cpp
@@ -314,7 +315,7 @@ add_executable(mkpro_tests
   tests/register_coalesce_pass_test.cpp
   tests/register_aware_tail_test.cpp
   tests/rules_test.cpp
-  tests/safe_minmax_test.cpp
+  tests/minmax_test.cpp
   tests/segmented_bitplane_test.cpp
   tests/setup_program_test.cpp
   tests/terminal_report_tail_test.cpp
@@ -506,7 +507,7 @@ set(MKPRO_NATIVE_TEST_NAMES
   lowering_helpers_match_typescript_contract
   machine_profile_matches_typescript_contract
   match_blocks_match_typescript_contract
-  maxmin_zero_lint_matches_typescript_contract
+  automatic_minmax_lowering
   mk61_trig_matches_emulator_contract
   mk61_trig_calculate_matches_rom_values
   opcode_catalog_matches_typescript_contract
@@ -519,6 +520,9 @@ set(MKPRO_NATIVE_TEST_NAMES
   logical_condition_call_domains
   emulator_logical_conditions
   parser_loop_control
+  parser_expression_operators
+  emulator_expression_operators
+  emulator_condition_assignments
   emulator_for_ranges
   emulator_loop_transfers
   loop_transfer_call_domains
@@ -547,7 +551,7 @@ set(MKPRO_NATIVE_TEST_NAMES
   emulator_register_aware_tail_sharing_matches_original
   shared_call_tail_preserves_protected_occurrences
   rules_match_typescript_contract
-  safe_minmax_matches_typescript_contract
+  mathematical_and_hardware_minmax
   alternating_sign_toggle_arg_matches_literal_semantics
   callee_hole_helper_matches_direct_call_semantics
   selector_charge_literal_sinking_is_generic_and_proof_gated

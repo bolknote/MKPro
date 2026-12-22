@@ -143,6 +143,16 @@ std::optional<double> numeric_value_of_expression(
         return std::nullopt;
       return *left / *right;
     }
+    if (expression.op == "%") {
+      if (*right == 0.0)
+        return std::nullopt;
+      // Avoid fmod(0.3, 0.1) yielding almost 0.1 for a decimal multiple.
+      const double quotient = *left / *right;
+      if (std::abs(quotient - std::round(quotient)) <=
+          2 * std::numeric_limits<double>::epsilon() * std::abs(quotient))
+        return 0.0;
+      return std::fmod(*left, *right);
+    }
   }
   if (expression.kind == "call") {
     std::vector<double> args;
@@ -171,19 +181,19 @@ std::optional<double> numeric_value_of_expression(
       return std::pow(args.at(0), args.at(1));
     if (expression.callee == "abs" && args.size() == 1)
       return std::fabs(args.at(0));
-    if (expression.callee == "max" && args.size() == 2) {
+    if (expression.callee == "max0" && args.size() == 2) {
       if (args.at(0) == 0.0 || args.at(1) == 0.0)
         return 0.0;
       return std::max(args.at(0), args.at(1));
     }
-    if (expression.callee == "min" && args.size() == 2) {
+    if (expression.callee == "min0" && args.size() == 2) {
       if (args.at(0) == 0.0 || args.at(1) == 0.0)
         return 0.0;
       return std::min(args.at(0), args.at(1));
     }
-    if (expression.callee == "safe_max" && args.size() == 2)
+    if (expression.callee == "max" && args.size() == 2)
       return std::max(args.at(0), args.at(1));
-    if (expression.callee == "safe_min" && args.size() == 2)
+    if (expression.callee == "min" && args.size() == 2)
       return std::min(args.at(0), args.at(1));
   }
   return std::nullopt;

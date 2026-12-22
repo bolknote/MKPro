@@ -7,6 +7,8 @@
 #include <cctype>
 #include <fstream>
 #include <iterator>
+#include <map>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -76,13 +78,44 @@ struct Scenario {
   int next_row;
   int next_room;
   bool victory = false;
+  int row = 4;
 };
+
+// Isolate the original subroutine. On entry 81 doubles as a recall of R6
+// (the upper bound) and the target byte of the preceding loop instruction.
+void check_original_movement() {
+  std::ifstream listing("games/adventure/labyrinth777.txt");
+  require(static_cast<bool>(listing), "the original labyrinth777 listing should be readable");
+  const std::map<std::string, int> opcodes_by_name{
+      {"66", 0x66}, {"Кmax", 0x36}, {"FВx", 0x0f}, {"-", 0x11}, {"КЗН", 0x32}};
+  std::vector<int> code{0x60}; // Supply the candidate in X.
+  for (std::string line; std::getline(listing, line);) {
+    std::istringstream row(line);
+    std::string address, mnemonic;
+    if (!(row >> address >> mnemonic) || address < "81" || address > "86")
+      continue;
+    require(address == std::to_string(80 + code.size()), "unexpected movement cell " + address);
+    require(opcodes_by_name.contains(mnemonic), "unexpected movement command " + mnemonic);
+    code.push_back(opcodes_by_name.at(mnemonic));
+  }
+  require(code.size() == 7U, "expected the six movement cells at 81..86");
+  code.push_back(0x50); // Stop instead of returning to the main loop.
+  for (int candidate = 0; candidate <= 8; ++candidate) {
+    emulator::MK61 calculator;
+    require(calculator.load_program(code).diagnostics.empty(), "movement oracle should load");
+    calculator.set_register("0", std::to_string(candidate));
+    calculator.set_register("6", "7");
+    start(calculator, "labyrinth movement oracle");
+    require(calculator.read_register("X") == std::to_string(std::clamp(candidate, 1, 7)) + ",",
+            "original labyrinth777 keeps one-step moves within 1..7");
+  }
+}
 
 void check_scenario(const CompileResult& compiled, const Scenario& scenario,
                     const std::string& mode) {
   const std::string context = "labyrinth777 " + mode + " " + scenario.name;
   constexpr int floor = 4;
-  constexpr int row = 4;
+  const int row = scenario.row;
   const std::string seed = "0.1234567";
   const RowFacts before = row_facts(seed, floor, row, scenario.room);
   const int energy = scenario.energy + 1 - before.digit;
@@ -142,6 +175,12 @@ void check_scenario(const CompileResult& compiled, const Scenario& scenario,
   calculator.press("С/П");
   require(calculator.run_until_stable(10000, 6).stopped,
           context + " inspection continuation should stop");
+  if (energy + 1 - after.digit < 0) {
+    require(calculator.program_counter() != prompt_pc &&
+                calculator.display_text() == std::to_string(energy + 1 - after.digit) + ",",
+            context + " a second exit cost can drain the remaining energy");
+    return;
+  }
   require(calculator.program_counter() == prompt_pc &&
               calculator.display_text() == row_display(next_row, after.packed) &&
               read("energy") == std::to_string(energy + 1 - after.digit) + "," &&
@@ -154,6 +193,7 @@ void check_scenario(const CompileResult& compiled, const Scenario& scenario,
 } // namespace
 
 void emulator_labyrinth777_preserves_gameplay_contract() {
+  check_original_movement();
   std::ifstream input("examples/labyrinth777.mkpro");
   require(static_cast<bool>(input), "labyrinth777 source should be readable");
   const std::string source((std::istreambuf_iterator<char>(input)),
@@ -163,6 +203,10 @@ void emulator_labyrinth777_preserves_gameplay_contract() {
       {"left", 4, 4, 4, 4, 3},
       {"next-row", 4, 4, 8, 5, 4},
       {"previous-row", 4, 4, 2, 3, 4},
+      {"left-edge", 1, 9, 4, 4, 1},
+      {"right-edge", 7, 9, 6, 4, 7},
+      {"first-row", 4, 9, 2, 1, 4, false, 1},
+      {"last-row", 4, 9, 8, 7, 4, false, 7},
       {"inspect", 4, 4, 1, 4, 4},
       {"no-jumper", 4, 4, 5, 4, 4},
       {"zero-energy-is-not-defeat", 1, 7, 6, 4, 2},
@@ -176,6 +220,11 @@ void emulator_labyrinth777_preserves_gameplay_contract() {
     require(compiled.implemented && compiled.diagnostics.empty() &&
                 compiled.steps.size() <= 105U && compiled.setup_program.has_value(),
             "labyrinth777 should compile and initialize within stock MK-61 memory");
+    require(std::count_if(compiled.optimizations.begin(), compiled.optimizations.end(),
+                          [](const OptimizationReport& opt) {
+                            return opt.name == "one-step-integer-clamp";
+                          }) == 2,
+            "both inlined sign parameters should admit the compact correction");
     for (const Scenario& scenario : scenarios)
       check_scenario(compiled, scenario, fast ? "fast" : "normal");
   }

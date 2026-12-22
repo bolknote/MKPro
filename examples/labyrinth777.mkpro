@@ -52,6 +52,8 @@ program Labyrinth777 {
     }
   }
 
+  // The original routine at 81..86 keeps a one-step move inside 1..7.
+  // Both coordinates stay put when the player tries to cross an edge.
   fn move_room(delta) {
     room = min(max(room + delta, 1), 7)
     inspect_room()

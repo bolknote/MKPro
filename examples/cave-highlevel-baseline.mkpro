@@ -63,7 +63,7 @@ program CaveHighlevelBaseline {
   }
 
   fn decode_move() {
-    if frac(command / 5) == 0 {
+    if command % 5 == 0 {
       go(sign(command))
     }
     else {

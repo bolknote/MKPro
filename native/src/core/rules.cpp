@@ -188,7 +188,7 @@ int estimate_call_cost(const Expression& expression) {
     if (expression.args.size() >= 2U && numeric_literal_is_value(expression.args.at(0), 10))
       return estimate_expression_cost_impl(expression.args.at(1)) + 1;
   }
-  if (name == "min" || name == "max" || name == "safe_min" || name == "safe_max" ||
+  if (name == "min" || name == "max" || name == "min0" || name == "max0" ||
       name == "bit_and" || name == "bit_or" || name == "bit_xor" || name == "pow") {
     return (expression.args.empty() ? 0 : estimate_expression_cost_impl(expression.args.at(0))) +
            (expression.args.size() < 2U ? 0 : estimate_expression_cost_impl(expression.args.at(1))) +

@@ -158,7 +158,7 @@ void liveness_analysis_matches_typescript_contract();
 void lowering_helpers_match_typescript_contract();
 void machine_profile_matches_typescript_contract();
 void match_blocks_match_typescript_contract();
-void maxmin_zero_lint_matches_typescript_contract();
+void automatic_minmax_lowering();
 void mk61_trig_matches_emulator_contract();
 void mk61_trig_calculate_matches_rom_values();
 void opcode_catalog_matches_typescript_contract();
@@ -172,6 +172,9 @@ void parser_logical_conditions();
 void logical_condition_call_domains();
 void emulator_logical_conditions();
 void parser_loop_control();
+void parser_expression_operators();
+void emulator_expression_operators();
+void emulator_condition_assignments();
 void emulator_for_ranges();
 void emulator_loop_transfers();
 void loop_transfer_call_domains();
@@ -201,7 +204,7 @@ void register_aware_tail_sharing_preserves_web_contracts();
 void emulator_register_aware_tail_sharing_matches_original();
 void shared_call_tail_preserves_protected_occurrences();
 void rules_match_typescript_contract();
-void safe_minmax_matches_typescript_contract();
+void mathematical_and_hardware_minmax();
 void alternating_sign_toggle_arg_matches_literal_semantics();
 void callee_hole_helper_matches_direct_call_semantics();
 void selector_charge_literal_sinking_is_generic_and_proof_gated();
@@ -456,7 +459,7 @@ int main(int argc, char** argv) {
       MKPRO_TEST(lowering_helpers_match_typescript_contract),
       MKPRO_TEST(machine_profile_matches_typescript_contract),
       MKPRO_TEST(match_blocks_match_typescript_contract),
-      MKPRO_TEST(maxmin_zero_lint_matches_typescript_contract),
+      MKPRO_TEST(automatic_minmax_lowering),
       MKPRO_TEST(mk61_trig_matches_emulator_contract),
       MKPRO_TEST(mk61_trig_calculate_matches_rom_values),
       MKPRO_TEST(opcode_catalog_matches_typescript_contract),
@@ -470,6 +473,9 @@ int main(int argc, char** argv) {
       MKPRO_TEST(logical_condition_call_domains),
       MKPRO_TEST(emulator_logical_conditions),
       MKPRO_TEST(parser_loop_control),
+      MKPRO_TEST(parser_expression_operators),
+      MKPRO_TEST(emulator_expression_operators),
+      MKPRO_TEST(emulator_condition_assignments),
       MKPRO_TEST(emulator_for_ranges),
       MKPRO_TEST(emulator_loop_transfers),
       MKPRO_TEST(loop_transfer_call_domains),
@@ -499,7 +505,7 @@ int main(int argc, char** argv) {
       MKPRO_TEST(emulator_register_aware_tail_sharing_matches_original),
       MKPRO_TEST(shared_call_tail_preserves_protected_occurrences),
       MKPRO_TEST(rules_match_typescript_contract),
-      MKPRO_TEST(safe_minmax_matches_typescript_contract),
+      MKPRO_TEST(mathematical_and_hardware_minmax),
       MKPRO_TEST(alternating_sign_toggle_arg_matches_literal_semantics),
       MKPRO_TEST(callee_hole_helper_matches_direct_call_semantics),
       MKPRO_TEST(selector_charge_literal_sinking_is_generic_and_proof_gated),

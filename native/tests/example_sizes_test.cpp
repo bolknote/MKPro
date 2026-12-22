@@ -232,7 +232,7 @@ void example_sizes_match_typescript_baselines() {
       {"giants-country", 103}, // Preserve the same indirect-counter value contract.
       {"human", 27},
       {"jack-pot", 94},
-      {"labyrinth777", 105},
+      {"labyrinth777", 102},
       {"lunar", 43},
       {"minesweeper-9x7", 76},
       {"minesweeper-9x9", 76},

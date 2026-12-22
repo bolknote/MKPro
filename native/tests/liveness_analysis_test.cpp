@@ -367,7 +367,7 @@ void liveness_analysis_matches_typescript_contract() {
         remember()
         guard = -1
         while remaining >= 1 {
-          guard = max(value, guard)
+          guard = max0(value, guard)
           if value == guard {
             saved = value * 2
           }

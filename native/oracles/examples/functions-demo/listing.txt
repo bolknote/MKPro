@@ -19,9 +19,9 @@
    03 |  46  | X→П 6                   | read y
    04 |  65  | П→X 5                   | recall x
    05 |  66  | П→X 6                   | recall y
-   06 |  22  | F x²                    | current-X value square
+   06 |  22  | F x²                    | current-X value sqr
    07 |  14  | X↔Y                     | stack-resident value pipeline
-   08 |  22  | F x²                    | current-X value square
+   08 |  22  | F x²                    | current-X value sqr
    09 |  10  | +                       | expr +
    10 |  50  | С/П                     | halt
    11 |  87  | К БП 7                  | loop back; preloaded R7=B2 indirect-target=0 indirect flow

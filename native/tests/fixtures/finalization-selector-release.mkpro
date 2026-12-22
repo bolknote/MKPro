@@ -69,7 +69,7 @@ program SelectorReleaseRegression {
       while x >= 1 {
         unless bit_and(occupied, cell_mask(x, y)) {
           candidate_score()
-          best_score = max(score, best_score)
+          best_score = max0(score, best_score)
           if score == best_score {
             slot = x
             best_y = y

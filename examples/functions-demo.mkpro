@@ -12,7 +12,7 @@ program FunctionsDemo {
   }
 
   fn square(n) {
-    return n * n
+    return n ^ 2
   }
 
   fn sum_of_squares(a, b) {

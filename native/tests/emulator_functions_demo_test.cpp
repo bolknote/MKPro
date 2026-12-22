@@ -43,8 +43,8 @@ void emulator_functions_demo_inlined_calls_preserve_results() {
   const CompileResult compiled = compile_source(source);
   require(compiled.implemented && compiled.diagnostics.empty(),
           "optimized functions-demo source should compile without diagnostics");
-  require(compiled.steps.size() == 13U,
-          "fully inlined sum_of_squares should keep functions-demo at 13 cells");
+  require(compiled.steps.size() <= 12U,
+          "fully inlined sum_of_squares should fit functions-demo in 12 cells");
 
   emulator::MK61 calculator({.angle_mode = "grad"});
   const emulator::ProgramLoadResult loaded =
