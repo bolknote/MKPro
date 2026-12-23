@@ -12,7 +12,7 @@ program FunctionsDemo {
   }
 
   fn square(n) {
-    return n ^ 2
+    return sqr(n) // Same single MK-61 operation as n ^ 2 or n * n.
   }
 
   fn sum_of_squares(x, y) { // These parameters are local copies of the inputs.

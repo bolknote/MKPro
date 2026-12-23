@@ -1906,22 +1906,25 @@ class ValueExpressions {
       if (core::expression_calls_any(e, observable_calls_))
         continue;
       const auto bounds = core::integer_bounds(e, constants, fields);
-      if (item.width) {
-        const auto literal = core::fold_numeric_constant(e, constants);
-        if (literal) {
-          const auto number = core::numeric_value_of_expression(*literal, constants);
-          if (number && (*number < 0 || std::trunc(*number) != *number ||
-                         *number >= std::pow(10, *item.width)))
-            throw ParseError("Display value '" + item.name + "' does not fit in " +
-                                 std::to_string(*item.width) + " unsigned digits",
-                             item.line);
-        }
+      // The packer shifts the preceding fields by a power of ten and adds
+      // this field. Even an implicit width requires unsigned integer digits.
+      if (const auto literal = core::fold_numeric_constant(e, constants)) {
+        const auto number = core::numeric_value_of_expression(*literal, constants);
+        if (number && (*number < 0 || std::trunc(*number) != *number))
+          throw ParseError("Display value '" + item.name + "' must be a nonnegative integer",
+                           item.line);
+        if (number && item.width && *number >= std::pow(10, *item.width))
+          throw ParseError("Display value '" + item.name + "' does not fit in " +
+                               std::to_string(*item.width) + " unsigned digits",
+                           item.line);
       }
       if (!bounds)
         continue;
       const auto magnitude = std::max(std::abs(bounds->first), std::abs(bounds->second));
       const int digits = static_cast<int>(std::to_string(magnitude).size());
-      if (item.width && (digits > *item.width || bounds->first < 0))
+      if (bounds->first < 0)
+        throw ParseError("Display field '" + item.name + "' can be negative", item.line);
+      if (item.width && digits > *item.width)
         throw ParseError("Display field '" + item.name + "' can exceed its width of " +
                              std::to_string(*item.width) + " digits",
                          item.line);

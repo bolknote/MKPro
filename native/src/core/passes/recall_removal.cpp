@@ -28,8 +28,12 @@ const std::vector<IrOp>& RecallRemovalEngine::ops() const {
   return ops_;
 }
 
-std::set<int>& RecallRemovalEngine::removed() {
-  return removed_;
+void RecallRemovalEngine::remove(int index, const RecallRemovalStackSchedulerPlan& plan) {
+  // A callee may follow the caller in layout order. Keep any lift we
+  // relied on when deleting a recall at the return site.
+  if (plan.stack_lift_already_supplied && plan.stack_lift_producer_index)
+    required_lifts_.insert(*plan.stack_lift_producer_index);
+  removed_.insert(index);
 }
 
 const std::set<int>& RecallRemovalEngine::removed() const {
@@ -61,7 +65,8 @@ const DirectReturnAnalysisContext& RecallRemovalEngine::direct_return_context() 
 
 std::optional<RecallRemovalStackSchedulerPlan>
 RecallRemovalEngine::plan(int recall_index, const RecallRemovalPlanOverrides& overrides) const {
-  if (!selector_writeback_liveness_.dead_after(recall_index))
+  if (required_lifts_.contains(recall_index) ||
+      !selector_writeback_liveness_.dead_after(recall_index))
     return std::nullopt;
   const DirectReturnAnalysisContext& context = direct_return_context();
   RecallRemovalStackSchedulerOptions options;

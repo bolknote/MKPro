@@ -549,20 +549,53 @@ void emit_current_x_unary_steps(LoweringContext& context,
   }
 }
 
-// A binary call still needs the old X as its first operand when the
-// second operand is derived from that same value. Unary current-X reuse
-// alone does not perform the stack lift that an ordinary recall would.
+// A digit after В↑ overwrites X instead of lifting it. If memory is
+// current, a recall costs the same cell and leaves numeric entry closed.
+// Stack-only parameters need a second lift only before a numeric literal.
+void preserve_dependent_operand(ExpressionEmitApi& api, LoweringContext& context,
+                                const std::string& name) {
+  auto& emitter = api.emitter;
+  if (context.current_x_memory_aliases.contains(name) &&
+      !context.stack_only_state_fields.contains(name) && !context.deferred_values.contains(name)) {
+    emitter.current_x_variable.reset();
+    emitter.current_x_aliases.clear();
+    api.emit_recall(name);
+  } else {
+    emitter.emit_op(0x0e, "В↑", "preserve current-X operand");
+    emitter.machine_entry_open = true;
+    emitter.current_x_variable = name;
+    emitter.current_x_aliases = {name};
+  }
+  emitter.items.back().roles.push_back("preserve-dependent-current-x");
+}
+
+// A binary call needs the old X as its first operand. A compound right
+// operand can reuse X just like a unary chain, e.g. max(a, a - 1).
 bool lower_binary_operand_above_x(ExpressionEmitApi& api, LoweringContext& context,
                                   const Expression& expression) {
   const auto chain = peel_current_x_unary_chain(expression);
-  if (!chain.has_value() || chain->terminal == nullptr || chain->terminal->kind != "identifier" ||
-      !current_x_holds_name(api, chain->terminal->name))
-    return api.lower_expression_to_x(expression);
+  if (chain && chain->terminal && chain->terminal->kind == "identifier" &&
+      current_x_holds_name(api, chain->terminal->name)) {
+    api.emitter.emit_op(0x0e, "В↑", "preserve shared binary operand");
+    context.current_y_variable.reset();
+    emit_current_x_unary_steps(context, chain->steps, "shared binary operand transform");
+    return true;
+  }
 
-  api.emitter.emit_op(0x0e, "В↑", "preserve shared binary operand");
-  context.current_y_variable.reset();
-  emit_current_x_unary_steps(context, chain->steps, "shared binary operand transform");
-  return true;
+  // Saving the first operand in a temporary changes its primary name.
+  // Find the actual dependency before a recall resets the alias set.
+  auto dependency = api.emitter.current_x_variable;
+  if (!dependency || !api.expression_contains_identifier(expression, *dependency)) {
+    const auto& aliases = api.emitter.current_x_aliases;
+    const auto alias = std::find_if(aliases.begin(), aliases.end(), [&](const auto& name) {
+      return api.expression_contains_identifier(expression, name);
+    });
+    if (alias == aliases.end())
+      return api.lower_expression_to_x(expression);
+    dependency = *alias;
+  }
+  preserve_dependent_operand(api, context, *dependency);
+  return api.lower_expression_to_x(expression);
 }
 
 std::optional<bool> lower_full_stack_binary(ExpressionEmitApi& api, LoweringContext& context,
@@ -1384,26 +1417,6 @@ std::optional<bool> lower_basic_expression_to_x(ExpressionEmitApi& api, Lowering
   return std::nullopt;
 }
 
-// A digit after В↑ overwrites X instead of lifting it. If memory is
-// current, a recall costs the same cell and leaves numeric entry closed.
-// Stack-only parameters need a second lift only before a numeric literal.
-static void preserve_dependent_operand(ExpressionEmitApi& api, LoweringContext& context,
-                                       const std::string& name) {
-  auto& emitter = api.emitter;
-  if (context.current_x_memory_aliases.contains(name) &&
-      !context.stack_only_state_fields.contains(name) && !context.deferred_values.contains(name)) {
-    emitter.current_x_variable.reset();
-    emitter.current_x_aliases.clear();
-    api.emit_recall(name);
-  } else {
-    emitter.emit_op(0x0e, "В↑", "preserve current-X operand");
-    emitter.machine_entry_open = true;
-    emitter.current_x_variable = name;
-    emitter.current_x_aliases = {name};
-  }
-  emitter.items.back().roles.push_back("preserve-dependent-current-x");
-}
-
 bool lower_binary_expression_to_x(ExpressionEmitApi& api, LoweringContext& context,
                                   const Expression& expression, bool allow_constant_fold) {
   if (allow_constant_fold) {
@@ -1980,21 +1993,33 @@ std::optional<bool> lower_calculator_builtin_call_to_x(ExpressionEmitApi& api,
       const bool isolate =
           BuiltinStackEffects(&context).clobbers_pending_operands(right) ||
           pure_numeric_stack_peak(right).value_or(0) >= 4U;
+      const bool stable = expression_is_reorder_safe(right);
       const auto save_left = [&]() -> std::function<void()> {
-        const auto temporary = api.emitter.fresh_label("minmax_operand");
-        if (!api.ensure_hidden_register(temporary))
-          return {};
-        api.emit_store(temporary, "preserve min/max operand");
-        return [&, temporary] {
+        // After a read or a store the left operand can already be in X
+        // and in memory. Reuse its register instead of reserving a copy.
+        std::string saved = left.name;
+        if (!stable || left.kind != "identifier" ||
+            !context.current_x_memory_aliases.contains(saved) ||
+            context.stack_only_state_fields.contains(saved) ||
+            context.deferred_values.contains(saved)) {
+          saved = api.emitter.fresh_label("minmax_operand");
+          if (!api.ensure_hidden_register(saved))
+            return {};
+          api.emit_store(saved, "preserve min/max operand");
+        }
+        return [&, saved] {
           api.emitter.current_x_variable.reset();
           api.emitter.current_x_aliases.clear();
-          api.emit_recall(temporary);
+          api.emit_recall(saved);
         };
       };
-      if (!emit_minmax_selection(api.emitter, callee == "min", start,
-                                 expression_is_reorder_safe(right), isolate,
-                                 [&] { return lower_binary_operand_above_x(api, context, right); },
-                                 save_left))
+      if (!emit_minmax_selection(
+              api.emitter, callee == "min", start, stable, isolate,
+              [&] {
+                return isolate ? api.lower_expression_to_x(right)
+                               : lower_binary_operand_above_x(api, context, right);
+              },
+              save_left))
         return false;
     }
     api.emitter.current_x_variable.reset();

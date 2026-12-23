@@ -125,6 +125,24 @@ void mathematical_and_hardware_minmax() {
     return compile_source("program Compare {\n  state {\n    a: packed\n    b: packed\n  }\n"
                           "  halt(" + text + ")\n}\n", options);
   };
+  for (const bool search : {false, true}) {
+    options.disable_candidate_search = !search;
+    for (const auto& [expr, expected] :
+         std::map<std::string, int>{{"max(a, a - 1)", 6},
+                                    {"max(a - 1, a)", 6},
+                                    {"min(a, a / 2)", 3},
+                                    {"min(a / 2, a)", 3},
+                                    {"max(a, a / 2)", 6},
+                                    {"max0(a, a - 1)", 6},
+                                    {"min(a, a % 4)", 2},
+                                    {"max(a, abs(a - 1))", 6},
+                                    {"max(a, a - 1) == max(a, a - 1)", 1}}) {
+      require_rom_integer(expression(expr), {{"a", 6}}, expected, expr);
+    }
+    require_rom_integer(expression("min(a, a + 1)"), {{"a", -2}}, -2,
+                        "negative dependent argument");
+  }
+  options.disable_candidate_search = true;
   require_rom_integer(expression("max(a, b)"), {{"a", 1}, {"b", -1000000000}}, 1,
                       "max preserves a small positive operand");
   require_rom_integer(expression("min(a, b)"), {{"a", -1}, {"b", 1000000000}}, -1,

@@ -3,6 +3,7 @@
 #include "control_flow_test_support.hpp"
 
 #include <algorithm>
+#include <initializer_list>
 
 namespace mkpro::tests {
 using control_flow::check_display;
@@ -48,6 +49,43 @@ void emulator_expression_effects() {
                 "repeated assignments must call the function twice");
   check_display(calls("halt(10 * n + tick())"), {}, 1, "read state before a call changes it");
   check_display(calls("halt(10 * n + (tick() != 0))"), {}, 1, "read before comparison");
+  {
+    const auto input = compile_probe("program Input {\nstate { a: packed }\n"
+                                     "a = read()\nhalt(max(a, a - 1))\n}");
+    emulator::MK61 calc;
+    for (const auto& preload : input.preloads)
+      calc.set_register(preload.register_name, preload.value);
+    run_listing(calc, input.steps, "read a shared operand");
+    calc.press("6");
+    calc.press("С/П");
+    require(calc.run_until_stable(1000, 6).stopped && calc.display_text() == "6,",
+            "max must preserve a shared operand after read()");
+  }
+  // The left operand is the same value that tick() is about to store.
+  // Sharing the arithmetic may not discard either the value or the store.
+  for (const auto& [op, result] :
+       std::map<std::string, int>{{"+", 6}, {"-", 0}, {"*", 9}, {"/", 1}, {"%", 0}, {"==", 1}}) {
+    const auto source = "program Effect {\nstate { n: packed = 2 }\n"
+                        "fn tick() {\nn++\nreturn n\n}\npause((n + 1) " +
+                        op + " tick())\nhalt(n)\n}";
+    for (const bool search : {true, false}) {
+      CompileOptions options;
+      options.strict = true;
+      options.disable_candidate_search = !search;
+      options.stack_resident_temps = !search;
+      const auto program = compile_source(source, options);
+      require(program.implemented && program.diagnostics.empty(), "compile tick with " + op);
+      emulator::MK61 calc;
+      for (const auto& preload : program.preloads)
+        calc.set_register(preload.register_name, preload.value);
+      run_listing(calc, program.steps, "effectful operand " + op);
+      require(calc.display_text() == std::to_string(result) + ",",
+              "left operand and return value must both survive " + op);
+      calc.press("С/П");
+      require(calc.run_until_stable(1000, 6).stopped && calc.display_text() == "3,",
+              "the caller must see the increment after " + op);
+    }
+  }
   for (const auto& [action, expected] : std::map<std::string, int>{
            {"= 5", 5}, {"= 1 < 2", 1}, {"++", 5}, {"+= 1", 5}, {"%= 3", 1}}) {
     const auto write = compile_probe("program Write {\nstate {\nslots: packed[0..1] = [3,4]\n"
@@ -598,6 +636,44 @@ void emulator_display_field_order() {
 }
 
 void compiler_bounded_values() {
+  const auto formula = [](const std::string& expr) {
+    return compile_probe("program Range {\nstate { a: counter 0..99 = 6 }\nhalt(" + expr + ")\n}");
+  };
+  const auto same_codes = [&](const std::string& expected,
+                              std::initializer_list<std::string> expressions) {
+    const auto compact = formula(expected);
+    for (const auto& expr : expressions) {
+      const auto test = formula(expr);
+      require(test.steps.size() == 2 && test.steps.size() == compact.steps.size() &&
+                  std::equal(test.steps.begin(), test.steps.end(), compact.steps.begin(),
+                             [](const auto& x, const auto& y) { return x.opcode == y.opcode; }),
+              "expected the same codes for " + expr + " and " + expected);
+    }
+  };
+  same_codes("a", {"min(a,99)", "max(a,0)", "min(99,a)", "max(0,a)", "int(a)", "abs(a)"});
+  same_codes("0", {"frac(a)", "a != a", "a > 99", "0 > a", "99 < a"});
+  same_codes("1", {"a == a", "a <= 99", "a >= 0"});
+  const auto below = formula("a < 99");
+  const auto clamp = formula("min(a, 98)");
+  for (const int input : {0, 98, 99}) {
+    check_display(below, {{"a", input}}, input < 99, "strict comparison at the upper bound");
+    check_display(clamp, {{"a", input}}, std::min(input, 98), "partial clamp");
+  }
+  for (const std::string dividend : {"a", "int(a)"}) {
+    const auto wrapped = compile_probe("program Wrap {\nstate { a: counter 0..9 = 8 }\n"
+                                       "a = frac(" +
+                                       dividend +
+                                       " / 4) * 4\n"
+                                       "if a <= 0 { a += 4 }\nhalt(a)\n}");
+    require(std::none_of(wrapped.steps.begin(), wrapped.steps.end(),
+                         [](const auto& step) { return step.opcode == 0x34; }),
+            "wrapping a counter must not reintroduce an integer conversion");
+    for (int input = 0; input <= 9; ++input)
+      check_display(wrapped, {{"a", input}}, (input + 3) % 4 + 1, "one-based counter");
+  }
+  check_display(compile_probe("program Shadow {\nstate { a: counter 0..99 = 1 }\n"
+                              "fn f(a) { return max(a, 0) }\nhalt(f(-4))\n}"),
+                {}, 0, "a parameter does not inherit the shadowed counter range");
   for (const std::string body :
        {"state { x: counter 0..9 = 1.5 }", "state { x: counter 0..4 = 9 }",
         "state { x: counter -2..2 = -3 }", "state { x: flag = 2 }",

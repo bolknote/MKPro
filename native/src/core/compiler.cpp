@@ -1403,7 +1403,8 @@ bool numeric_expression_is(const Expression& expression, double value) {
 }
 
 std::optional<int> match_positive_modulo_expression(const Expression& expression,
-                                                    const std::string& param) {
+                                                    const std::string& param,
+                                                    bool integer_input = false) {
   if (expression.kind != "binary" || expression.op != "*" || expression.left == nullptr ||
       expression.right == nullptr) {
     return std::nullopt;
@@ -1430,6 +1431,10 @@ std::optional<int> match_positive_modulo_expression(const Expression& expression
     return std::nullopt;
   }
   const Expression& int_call = *divided.left;
+  // The range folder removes int(counter) before this pattern runs.
+  // An untyped function parameter still needs the explicit truncation.
+  if (integer_input && identifier_expression_is(int_call, param))
+    return width;
   if (int_call.kind != "call" || lower_ascii(int_call.callee) != "int" ||
       int_call.args.size() != 1 || !identifier_expression_is(int_call.args.front(), param)) {
     return std::nullopt;
@@ -28144,19 +28149,22 @@ std::optional<std::string> arithmetic_operator_for_update(const std::string& op)
   return std::nullopt;
 }
 
-Expression one_based_modulo_expression(const std::string& target, int width) {
+Expression one_based_modulo_expression(const std::string& target, int width, bool integer_input) {
   const std::string width_text = std::to_string(width);
-  Expression shifted = add_expression(int_expression(identifier_expression(target)),
-                                      number_expression(std::to_string(width - 1)));
+  Expression input = identifier_expression(target);
+  if (!integer_input)
+    input = int_expression(std::move(input));
+  Expression shifted =
+      add_expression(std::move(input), number_expression(std::to_string(width - 1)));
   Expression scaled = multiply_expression(
       frac_expression(divide_expression(std::move(shifted), number_expression(width_text))),
       number_expression(width_text));
   return add_expression(std::move(scaled), number_expression("1"));
 }
 
-std::optional<int> match_one_based_modulo_normalization(LoweringContext& context,
-                                                        const V2Statement& assign,
-                                                        const V2Statement& branch) {
+std::optional<std::pair<int, Expression>>
+match_one_based_modulo_normalization(LoweringContext& context, const V2Statement& assign,
+                                     const V2Statement& branch) {
   if (assign.kind != "v2_assign" || !assign.target.has_value() || !assign.expr.has_value() ||
       branch.kind != "v2_if" || !branch.predicate.has_value() || branch.has_else_body ||
       !branch.else_body.empty() || branch.then_body.size() != 1U) {
@@ -28172,8 +28180,12 @@ std::optional<int> match_one_based_modulo_normalization(LoweringContext& context
   if (!identifier_expression_is(left, target) || !is_zero_expression(context, right))
     return std::nullopt;
 
+  const V2StateField* field = state_field_named(context, target);
+  if (field != nullptr && field->min.value_or(std::numeric_limits<int>::min()) < 0)
+    return std::nullopt;
+  const bool integer_input = field != nullptr && field->type == "counter";
   const Expression assign_expression = parse_expression(*assign.expr, assign.line);
-  const std::optional<int> width = match_positive_modulo_expression(assign_expression, target);
+  const auto width = match_positive_modulo_expression(assign_expression, target, integer_input);
   if (!width.has_value() || *width <= 1)
     return std::nullopt;
 
@@ -28181,11 +28193,7 @@ std::optional<int> match_one_based_modulo_normalization(LoweringContext& context
   if (!delta.has_value() || std::fabs(*delta - static_cast<double>(*width)) >= 1e-12)
     return std::nullopt;
 
-  const V2StateField* field = state_field_named(context, target);
-  if (field != nullptr && field->min.value_or(std::numeric_limits<int>::min()) < 0)
-    return std::nullopt;
-
-  const Expression normalized = one_based_modulo_expression(target, *width);
+  Expression normalized = one_based_modulo_expression(target, *width, integer_input);
   const int lowered_cost = guarded_estimate_expression_cost(normalized) + 1;
   const int ordinary_cost = guarded_estimate_expression_cost(assign_expression) + 1 +
                             guarded_condition_compile_cost(predicate, branch.line) +
@@ -28195,22 +28203,22 @@ std::optional<int> match_one_based_modulo_normalization(LoweringContext& context
   if (lowered_cost >= ordinary_cost)
     return std::nullopt;
 
-  return width;
+  return std::pair{*width, std::move(normalized)};
 }
 
 bool lower_one_based_modulo_normalization(LoweringContext& context, const V2Statement& assign,
                                           const V2Statement& branch) {
-  const std::optional<int> width = match_one_based_modulo_normalization(context, assign, branch);
-  if (!width.has_value())
+  const auto match = match_one_based_modulo_normalization(context, assign, branch);
+  if (!match)
     return false;
 
-  const Expression normalized = one_based_modulo_expression(*assign.target, *width);
+  const auto& [width, normalized] = *match;
   if (!lower_expression_to_x(context, normalized))
     return false;
   emit_store(context, *assign.target, "one-based modulo normalize " + *assign.target);
   context.optimizations.push_back(OptimizationReport{
       .name = "one-based-modulo-normalization",
-      .detail = "Folded " + *assign.target + " modulo-" + std::to_string(*width) +
+      .detail = "Folded " + *assign.target + " modulo-" + std::to_string(width) +
                 " zero-fix branch into one branchless normalization expression.",
   });
   return true;
@@ -44202,6 +44210,14 @@ bool lower_stack_resident_temps(LoweringContext& context,
   temp_names.reserve(site->temps.size());
   for (const core::emit::StackResidentTempSegment& segment : site->temps) {
     if (!segment.assign.target.has_value() || !segment.assign.expr.has_value())
+      return false;
+    // A local last use (notably return n) says nothing about a caller's
+    // next read of n. Apply the same escape check as for a single X value
+    // before omitting any of the stores in this group.
+    if (!materialize_for_register_abi &&
+        !context.stack_only_state_fields.contains(*segment.assign.target) &&
+        !stack_carried_assignment_future_safe(context, statements, start, site->consumer_index,
+                                              *segment.assign.target, segment.assign.line, true))
       return false;
     temp_names.push_back(*segment.assign.target);
   }
