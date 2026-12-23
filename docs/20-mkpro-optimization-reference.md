@@ -757,7 +757,15 @@ the same generalized lowering strategy.
   downstream stack consumers.
 - `flow-x-reuse` — avoids recalls when all CFG predecessors already carry the same register value in X, or the same concrete decimal value proved through X2 register-memory/preload metadata, with the same X2-sync and downstream stack-lift guards.
 - `branch-target-x-reuse` — avoids the first recall in a branch target when the source branch still preserves that value in X, or the target-entry value proof shows the same decimal/structural shape is already visible, and the target has no other entry, including counted-loop targets for non-counter registers and labels separated by `С/П`. X2-sensitive target checks use the source branch's projected jump-edge value state, so the pass does not lose a unique-entry proof to unrelated global target joins, unless that recall supplies the target-side X2 sync or a stack lift that reaches a downstream consumer through direct call returns and no kept branch-path producer already supplied the same value in `Y`.
-- `constant-folding` — precomputes constant parts before code generation.
+- `constant-folding` removes standalone arithmetic identities (`0 +`, `1 *`).
+  A trailing digit of a longer literal or exponent is not a new operand.
+  The pass also skips unknown and stack-lift-inhibiting entry contexts.
+- `selector-preserving-shared-calls` compares the ordinary layout with an
+  outlined layout that prefers free R4..R6 for direct data recalls. This
+  leaves stable selectors available for repeated indirect calls. Explicit
+  assignments and fractional selectors keep their original policy. Generated
+  neighbor offsets compete for preloads by magnitude and frequency, just like
+  source literals. The final listing, not the number of preloads, decides.
 - `cse-display-block` — merges identical display logic blocks.
 - `jump-thread` — rewires jump chains into one direct jump path.
 - `conditional-branch-trampoline` — retargets a conditional through a later identical conditional with the same destination when a size-rescue layout candidate enables it, exposing middle-entry addresses for selector packing without changing the final branch target.
@@ -2422,7 +2430,11 @@ Display rewrites are separated into strategy selection + body lowering.
   adapter.
 - `packed-digit-permutation-fusion` — replaces a complete width-3..8 decimal
   reversal assembled from `digit_at()` terms with one `F L0..L3` extraction
-  loop. A dedicated logical counter is fixed to the required register class and
+  loop. For width `w`, the accumulator and fractional tail fit together when
+  `2*w - 1 <= 8`. The loop then truncates the source, adds the scaled tail
+  to the accumulator, and shifts both with a single multiplication. Wider
+  reversals truncate each digit before addition to prevent a rounded carry.
+  A dedicated logical counter is fixed to the required register class and
   remains subject to normal liveness/interference proofs; incomplete,
   duplicated, mixed-source, or nonconstant mappings retain ordinary lowering.
 - `subroutine-part-shared-tail` — computes one shared pure operand once and

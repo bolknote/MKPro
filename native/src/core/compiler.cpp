@@ -7759,11 +7759,20 @@ void bind_register(LoweringContext& context, const std::string& name, int index)
       register_from_text(core::register_name_for_index(index, context.feature_profile));
 }
 
-std::optional<int> available_constant_register_index(const LoweringContext& context) {
+std::optional<int> available_constant_register_index(const LoweringContext& context,
+                                                     bool preserve_selectors = false) {
   std::set<int> used;
   for (const auto& [unused_name, index] : context.register_index_by_name) {
     (void)unused_name;
     used.insert(index);
+  }
+  // Direct recalls do not auto-index. Use the non-counter, auto-increment
+  // bank for data first so that shared callees can keep stable selectors.
+  if (preserve_selectors) {
+    for (int index = 6; index >= 4; --index) {
+      if (!used.contains(index))
+        return index;
+    }
   }
   return core::pick_constant_register_index(used, context.allocation_profile());
 }
@@ -13646,22 +13655,43 @@ bool lower_packed_digit_permutation_to_x(LoweringContext& context,
   emit_store(context, counter, "packed digit permutation counter");
   emit_number_or_preload(context, "0", "packed digit permutation accumulator", line);
   context.emitter.emit_label(loop, {.hidden = true});
-  emit_recall(context, match->source);
-  emit_recall(context, counter);
-  context.emitter.emit_op(0x0b, "/-/", "packed digit source exponent", line);
-  emit_number_or_preload(context, std::to_string(match->width + 1),
-                         "packed digit source exponent bias", line);
-  context.emitter.emit_op(0x10, "+", "packed digit source exponent", line);
-  context.emitter.emit_op(0x15, "F 10^x", "packed digit divisor", line);
-  context.emitter.emit_op(0x13, "/", "packed digit scaled source", line);
+  // At step k the accumulator contains k-1 digits. Truncating the source
+  // before scaling bounds the fractional part by k decimal places, even
+  // for non-integral inputs. Both terms have the same sign. Only fuse
+  // trunc((acc + tail) * 10) when the sum fits the MK-61 mantissa exactly:
+  // a rounded carry at width 5 can turn 99999 into 100000.
+  constexpr int mantissa_digits = 8;
+  const bool exact_append = 2 * match->width - 1 <= mantissa_digits;
+  const std::string bias = std::to_string(match->width + 1);
+  if (exact_append) {
+    // Scale by 10^(-k) without keeping the source below both operands.
+    emit_recall(context, counter);
+    emit_number_or_preload(context, bias, "packed digit source exponent bias", line);
+    context.emitter.emit_op(0x11, "-", "packed digit source exponent", line);
+    context.emitter.emit_op(0x15, "F 10^x", "packed digit scale factor", line);
+    emit_recall(context, match->source);
+    context.emitter.emit_op(0x34, "К [x]", "packed digit integral source", line);
+    context.emitter.emit_op(0x12, "*", "packed digit scaled source", line);
+  } else {
+    emit_recall(context, match->source);
+    emit_number_or_preload(context, bias, "packed digit source exponent bias", line);
+    emit_recall(context, counter);
+    context.emitter.emit_op(0x11, "-", "packed digit source exponent", line);
+    context.emitter.emit_op(0x15, "F 10^x", "packed digit divisor", line);
+    context.emitter.emit_op(0x13, "/", "packed digit scaled source", line);
+  }
   context.emitter.emit_op(0x35, "К {x}", "packed digit fractional tail", line);
+  if (exact_append)
+    context.emitter.emit_op(0x10, "+", "packed digit exact append", line);
   emit_number_or_preload(context, "10", "packed digit scale", line);
   context.emitter.emit_op(0x12, "*", "packed digit scale", line);
   context.emitter.emit_op(0x34, "К [x]", "packed digit integer", line);
-  context.emitter.emit_op(0x14, "X↔Y", "packed digit accumulator", line);
-  emit_number_or_preload(context, "10", "packed digit accumulator scale", line);
-  context.emitter.emit_op(0x12, "*", "packed digit accumulator scale", line);
-  context.emitter.emit_op(0x10, "+", "packed digit append", line);
+  if (!exact_append) {
+    context.emitter.emit_op(0x14, "X↔Y", "packed digit accumulator", line);
+    emit_number_or_preload(context, "10", "packed digit accumulator scale", line);
+    context.emitter.emit_op(0x12, "*", "packed digit accumulator scale", line);
+    context.emitter.emit_op(0x10, "+", "packed digit append", line);
+  }
   context.emitter.emit_jump(fl_counter->first, fl_counter->second, loop,
                             "packed digit permutation loop", line);
   mark_last_emitted_loop_logical_register(context, counter);
@@ -14681,10 +14711,33 @@ void collect_preload_number_literals_from_predicate(const std::optional<V2Predic
                                             packed_score_center);
 }
 
+// Share the displacement set between preload planning and both lowerings.
+const std::vector<int>& spatial_neighbor_offsets(const V2Board* board) {
+  static const std::vector<int> horizontal{-1, 1};
+  static const std::vector<int> vertical{-10, 10};
+  static const std::vector<int> adjacent{-11, -10, -9, -1, 1, 9, 10, 11};
+  if (board != nullptr && board->height == 1)
+    return horizontal;
+  if (board != nullptr && board->width == 1)
+    return vertical;
+  return adjacent;
+}
+
 template <typename ValueSet>
-void collect_domain_random_preload_literals(const LoweringContext& context,
+void collect_domain_number_preload_literals(const LoweringContext& context,
                                             const Expression& expression, ValueSet& values,
                                             std::map<std::string, int>& occurrences) {
+  if (expression.kind == "call" && lower_ascii(expression.callee) == "neighbor_count" &&
+      expression.args.size() == 2U) {
+    const auto* board = board_for_cells_mask(context, expression.args.front());
+    // offset_expression uses a positive magnitude and a separate +/- op.
+    // These literals are missing from the source AST. Let them compete
+    // with explicit constants for the registers available to this layout.
+    for (const int offset : spatial_neighbor_offsets(board)) {
+      collect_preload_number_literals(number_expression(std::to_string(std::abs(offset))),
+                                      values, occurrences);
+    }
+  }
   if (expression.kind == "call" && lower_ascii(expression.callee) == "random" &&
       expression.args.size() == 1U && expression.args.front().kind == "identifier") {
     const std::string& domain = expression.args.front().name;
@@ -14715,92 +14768,92 @@ void collect_domain_random_preload_literals(const LoweringContext& context,
   }
 
   if (expression.index != nullptr)
-    collect_domain_random_preload_literals(context, *expression.index, values, occurrences);
+    collect_domain_number_preload_literals(context, *expression.index, values, occurrences);
   if (expression.expr != nullptr)
-    collect_domain_random_preload_literals(context, *expression.expr, values, occurrences);
+    collect_domain_number_preload_literals(context, *expression.expr, values, occurrences);
   if (expression.left != nullptr)
-    collect_domain_random_preload_literals(context, *expression.left, values, occurrences);
+    collect_domain_number_preload_literals(context, *expression.left, values, occurrences);
   if (expression.right != nullptr)
-    collect_domain_random_preload_literals(context, *expression.right, values, occurrences);
+    collect_domain_number_preload_literals(context, *expression.right, values, occurrences);
   for (const Expression& arg : expression.args)
-    collect_domain_random_preload_literals(context, arg, values, occurrences);
+    collect_domain_number_preload_literals(context, arg, values, occurrences);
 }
 
 template <typename ValueSet>
-void collect_domain_random_preload_literals_from_text(const LoweringContext& context,
+void collect_domain_number_preload_literals_from_text(const LoweringContext& context,
                                                       const std::optional<std::string>& text,
                                                       int source_line, ValueSet& values,
                                                       std::map<std::string, int>& occurrences) {
   if (!text.has_value() || trim_ascii(*text).empty())
     return;
   try {
-    collect_domain_random_preload_literals(context, parse_expression(*text, source_line), values,
+    collect_domain_number_preload_literals(context, parse_expression(*text, source_line), values,
                                            occurrences);
   } catch (const std::exception&) {
   }
 }
 
 template <typename ValueSet>
-void collect_domain_random_preload_literals_from_predicate(
+void collect_domain_number_preload_literals_from_predicate(
     const LoweringContext& context, const std::optional<V2Predicate>& predicate, int source_line,
     ValueSet& values, std::map<std::string, int>& occurrences) {
   if (!predicate.has_value())
     return;
-  collect_domain_random_preload_literals_from_text(context, predicate->left, source_line, values,
+  collect_domain_number_preload_literals_from_text(context, predicate->left, source_line, values,
                                                    occurrences);
-  collect_domain_random_preload_literals_from_text(context, predicate->right, source_line, values,
+  collect_domain_number_preload_literals_from_text(context, predicate->right, source_line, values,
                                                    occurrences);
 }
 
 template <typename ValueSet>
-void collect_domain_random_preload_literals_from_display_items(
+void collect_domain_number_preload_literals_from_display_items(
     const LoweringContext& context, const std::vector<DisplayItem>& items, ValueSet& values,
     std::map<std::string, int>& occurrences) {
   for (const DisplayItem& item : items) {
     if (item.expr.has_value())
-      collect_domain_random_preload_literals(context, *item.expr, values, occurrences);
+      collect_domain_number_preload_literals(context, *item.expr, values, occurrences);
   }
 }
 
 template <typename ValueSet>
-void collect_domain_random_preload_literals_from_statements(
+void collect_domain_number_preload_literals_from_statements(
     const LoweringContext& context, const std::vector<V2Statement>& statements, ValueSet& values,
     std::map<std::string, int>& occurrences) {
   for (const V2Statement& statement : statements) {
-    collect_domain_random_preload_literals_from_text(context, statement.expr, statement.line,
+    collect_domain_number_preload_literals_from_text(context, statement.expr, statement.line,
                                                      values, occurrences);
-    collect_domain_random_preload_literals_from_text(context, statement.target, statement.line,
+    collect_domain_number_preload_literals_from_text(context, statement.target, statement.line,
                                                      values, occurrences);
-    collect_domain_random_preload_literals_from_predicate(context, statement.predicate,
+    collect_domain_number_preload_literals_from_predicate(context, statement.predicate,
                                                           statement.line, values, occurrences);
     if (statement.items.has_value())
-      collect_domain_random_preload_literals_from_display_items(context, *statement.items, values,
+      collect_domain_number_preload_literals_from_display_items(context, *statement.items, values,
                                                                 occurrences);
     for (const V2RawInput& input : statement.inputs)
-      collect_domain_random_preload_literals_from_text(context, input.expr, input.line, values,
+      collect_domain_number_preload_literals_from_text(context, input.expr, input.line, values,
                                                        occurrences);
     for (const std::string& arg : statement.args)
-      collect_domain_random_preload_literals_from_text(context, arg, statement.line, values,
+      collect_domain_number_preload_literals_from_text(context, arg, statement.line, values,
                                                        occurrences);
     for (const V2MatchCase& match_case : statement.cases) {
       for (const std::string& value : match_case.values) {
-        collect_domain_random_preload_literals_from_text(context, value, match_case.line, values,
+        collect_domain_number_preload_literals_from_text(context, value, match_case.line, values,
                                                          occurrences);
       }
       if (match_case.action != nullptr) {
-        collect_domain_random_preload_literals_from_statements(context, {*match_case.action},
+        collect_domain_number_preload_literals_from_statements(context, {*match_case.action},
                                                                values, occurrences);
       }
     }
     if (statement.otherwise != nullptr) {
-      collect_domain_random_preload_literals_from_statements(context, {*statement.otherwise},
+      collect_domain_number_preload_literals_from_statements(context, {*statement.otherwise},
                                                              values, occurrences);
     }
-    collect_domain_random_preload_literals_from_statements(context, statement.body, values,
+    collect_domain_number_preload_literals_from_statements(context, statement.body, values,
                                                            occurrences);
-    collect_domain_random_preload_literals_from_statements(context, statement.then_body, values,
+    collect_domain_number_preload_literals_from_statements(context, statement.then_body, values,
                                                            occurrences);
-    collect_domain_random_preload_literals_from_statements(context, statement.else_body, values,
+    collect_domain_number_preload_literals_from_statements(context, statement.else_body, values,
                                                            occurrences);
   }
 }
@@ -15512,7 +15565,7 @@ std::vector<std::string> collect_preload_constant_values(const LoweringContext& 
     collect_display_scale_preload_values_from_statements(program, rule.body, values);
 
   for (const V2StateField& field : program.state) {
-    collect_domain_random_preload_literals_from_text(context, field.initial, field.line, values,
+    collect_domain_number_preload_literals_from_text(context, field.initial, field.line, values,
                                                      occurrences);
   }
 
@@ -15534,7 +15587,7 @@ std::vector<std::string> collect_preload_constant_values(const LoweringContext& 
 
   collect_preload_number_literals_from_statements(program.body, values, occurrences,
                                                   context.packed_score_center);
-  collect_domain_random_preload_literals_from_statements(context, program.body, values,
+  collect_domain_number_preload_literals_from_statements(context, program.body, values,
                                                          occurrences);
   collect_derived_preload_number_literals_from_statements(context, program.body, values,
                                                           occurrences);
@@ -15543,7 +15596,7 @@ std::vector<std::string> collect_preload_constant_values(const LoweringContext& 
   for (const V2Rule& rule : program.rules) {
     collect_preload_number_literals_from_statements(rule.body, values, occurrences,
                                                     context.packed_score_center);
-    collect_domain_random_preload_literals_from_statements(context, rule.body, values,
+    collect_domain_number_preload_literals_from_statements(context, rule.body, values,
                                                            occurrences);
     collect_derived_preload_number_literals_from_statements(context, rule.body, values,
                                                             occurrences);
@@ -15601,10 +15654,11 @@ std::vector<std::string> collect_preload_constant_values(const LoweringContext& 
   return ranked;
 }
 
-bool reserve_preloaded_number(LoweringContext& context, const std::string& value);
+bool reserve_preloaded_number(LoweringContext& context, const std::string& value,
+                              bool preserve_selectors = false);
 
 void plan_general_constant_preloads(LoweringContext& context, const V2Program& program,
-                                    bool startup_aware,
+                                    bool startup_aware, bool preserve_selectors,
                                     const std::vector<std::string>& forced_fractional_values = {}) {
   std::vector<std::string> values =
       unique_normalized_fractional_selector_values(forced_fractional_values);
@@ -15636,7 +15690,8 @@ void plan_general_constant_preloads(LoweringContext& context, const V2Program& p
         selector.has_value()
             ? fractional_selector_preload_value(normalize_number_key(value), selector->target)
             : std::nullopt;
-    (void)reserve_preloaded_number(context, selector_value.value_or(value));
+    (void)reserve_preloaded_number(context, selector_value.value_or(value),
+                                   preserve_selectors && !selector_value.has_value());
   }
 }
 
@@ -15717,7 +15772,8 @@ void remember_preloaded_number(LoweringContext& context, const std::string& key,
   context.preloaded_numbers[key] = name;
 }
 
-bool reserve_preloaded_number(LoweringContext& context, const std::string& value) {
+bool reserve_preloaded_number(LoweringContext& context, const std::string& value,
+                              bool preserve_selectors) {
   const std::string key = normalize_preload_key(value);
   if (context.preloaded_numbers.contains(key))
     return true;
@@ -15731,7 +15787,7 @@ bool reserve_preloaded_number(LoweringContext& context, const std::string& value
   if (context.suppress_constant_preloads.contains(key))
     return false;
 
-  const std::optional<int> index = available_constant_register_index(context);
+  const std::optional<int> index = available_constant_register_index(context, preserve_selectors);
   if (!index.has_value())
     return false;
 
@@ -15889,16 +15945,8 @@ Expression spatial_count_expression(LoweringContext& context, const std::string&
   const V2Board* board = board_for_cells_mask(context, mask);
 
   if (name == "neighbor_count") {
-    std::vector<int> offsets;
-    if (board != nullptr && board->height == 1) {
-      offsets = {-1, 1};
-    } else if (board != nullptr && board->width == 1) {
-      offsets = {-10, 10};
-    } else {
-      offsets = {-11, -10, -9, -1, 1, 9, 10, 11};
-    }
     std::vector<Expression> hits;
-    for (int offset : offsets) {
+    for (int offset : spatial_neighbor_offsets(board)) {
       hits.push_back(spatial_hit_expression(
           mask, spatial_bit_index_expression_for_board(board, offset_expression(cell, offset))));
     }
@@ -16612,16 +16660,7 @@ bool lower_spatial_neighbor_count_loop_to_x(LoweringContext& context,
   if (!ensure_hidden_register(context, total))
     return false;
 
-  std::vector<int> offsets;
-  if (board->height == 1) {
-    offsets = {-1, 1};
-  } else if (board->width == 1) {
-    offsets = {-10, 10};
-  } else {
-    offsets = {-11, -10, -9, -1, 1, 9, 10, 11};
-  }
-  if (offsets.empty())
-    return false;
+  const auto& offsets = spatial_neighbor_offsets(board);
 
   for (std::size_t index = 0; index < offsets.size(); ++index) {
     const Expression hit_index =
@@ -18531,7 +18570,7 @@ bool lower_literal_display_body(LoweringContext& context, const std::string& dis
     return true;
   if (const std::optional<FirstSpliceDisplayLiteralProgram> first_splice =
           preferred_first_splice_display_literal_program(literal)) {
-    const std::string scratch = core::emit::first_splice_display_scratch_name(line);
+    const std::string scratch = core::emit::first_splice_display_scratch_name();
     if (!ensure_hidden_register(context, scratch))
       return false;
     auto display_api = display_emit_api(context);
@@ -53576,8 +53615,10 @@ CompileResult compile_source_once(std::string source, const CompileOptions& requ
           }
         }
         trace_stage("metadata-plan-constant-preloads");
-        plan_general_constant_preloads(context, *ast.v2, options.startup_aware_constant_preloads,
-                                       options.force_fractional_constant_selector_preloads);
+        plan_general_constant_preloads(
+            context, *ast.v2, options.startup_aware_constant_preloads,
+            options.general_constant_preloads && options.preloaded_indirect_flow,
+            options.force_fractional_constant_selector_preloads);
         trace_stage("metadata-plan-spatial-preloads");
         plan_spatial_line_count_preloads(context, *ast.v2);
         trace_stage("metadata-near-any");
@@ -76603,6 +76644,21 @@ CompileResult compile_source_for_optimizer_profile(
     add_configured_candidate(std::move(candidate_options), std::move(name), std::move(detail),
                              gate);
   };
+  // Outlining and allocating data separately can leave every shared call
+  // direct. Keep the original placement in competition with this joint one.
+  if (best.implemented && !best.preloads.empty() &&
+      std::count_if(best.items.begin(), best.items.end(), [](const MachineItem& item) {
+        return item.kind == MachineItemKind::Op && item.opcode == 0x53;
+      }) >= 2) {
+    add_candidate(
+        [](CompileOptions& candidate) {
+          candidate.shared_straight_line_call_bodies = true;
+          candidate.general_constant_preloads = true;
+          candidate.preloaded_indirect_flow = true;
+        },
+        "selector-preserving-shared-calls",
+        "Placed ordinary data outside stable selectors when outlining shared calls.");
+  }
   std::vector<std::vector<std::string>> bounded_decimal_tuple_variants =
       discover_bounded_decimal_tuple_variant_names(source);
   if (!bounded_decimal_tuple_variants.empty() && best.implemented) {
@@ -78640,7 +78696,12 @@ CompileResult compile_source_for_optimizer_profile(
     bool used_standard_rf_overflow_probe = false;
     try {
       probe = cached_compile_source_once(probe_options);
-      if (!probe.implemented && has_register_allocation_failure(probe.diagnostics)) {
+      const bool oversized_stack_entry =
+          base_options.stack_ssa_function_entries && probe.implemented &&
+          probe.steps.size() > static_cast<std::size_t>(
+              official_program_step_limit(address_space_model_for_options(base_options)));
+      if (oversized_stack_entry ||
+          (!probe.implemented && has_register_allocation_failure(probe.diagnostics))) {
         CompileOptions logical_probe_options = base_options;
         logical_probe_options.analysis = true;
         logical_probe_options.collect_logical_register_allocation = true;
@@ -78766,6 +78827,18 @@ CompileResult compile_source_for_optimizer_profile(
     });
   };
   add_reclaim_candidate(options);
+  // Stack argument lowering changes live ranges before allocation. Competing
+  // only with its first-fit layout can reject a shorter calling convention
+  // or leave no register for a shared preload. Replay complete stack-SSA
+  // candidates, including their own optional forwarding choices.
+  std::vector<CompileOptions> stack_reclaims;
+  for (const auto& candidate : candidates) {
+    if (candidate.options.stack_ssa_function_entries &&
+        candidate.options.forced_logical_register_assignments.empty())
+      stack_reclaims.push_back(candidate.options);
+  }
+  for (const auto& base : stack_reclaims)
+    add_reclaim_candidate(base);
   {
     CompileOptions general_preload_base = options;
     general_preload_base.general_constant_preloads = true;

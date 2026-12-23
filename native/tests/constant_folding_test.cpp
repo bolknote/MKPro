@@ -76,6 +76,32 @@ StackObservation observe_stack_program(const std::vector<int>& opcodes) {
 } // namespace
 
 void constant_folding_matches_typescript_contract() {
+  for (const int preceding : {0x00, 0x07, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e}) {
+    for (const bool multiply : {false, true}) {
+      const auto result = run_constant_folding(
+          {plain(preceding, "prefix"), plain(multiply ? 1 : 0, multiply ? "1" : "0"),
+           plain(multiply ? 0x12 : 0x10, multiply ? "*" : "+"), stop()});
+      require(result.applied == 0 && result.ops.size() == 4U,
+              "an entry continuation is not an independent identity operand");
+    }
+  }
+  for (const auto& code : {std::vector<int>{7, 0, 0, 0, 0x10},
+                           std::vector<int>{2, 1, 0x12}}) {
+    std::vector<IrOp> input;
+    for (int opcode : code)
+      input.push_back(plain(opcode, std::to_string(opcode)));
+    input.push_back(stop());
+    const auto folded = run_constant_folding(input);
+    std::vector<int> before = code;
+    before.push_back(0x50);
+    std::vector<int> after;
+    for (const auto& op : folded.ops)
+      after.push_back(op.opcode);
+    const auto expected = observe_stack_program(before);
+    const auto actual = observe_stack_program(after);
+    require(expected.stopped && actual.stopped && expected.values == actual.values,
+            "folding a multi-digit operand changed the ROM stack");
+  }
   {
     const core::passes::PassResult result =
         run_constant_folding({plain(0x00, "0"), plain(0x10, "+"), stop()});

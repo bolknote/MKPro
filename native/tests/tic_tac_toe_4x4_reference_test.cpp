@@ -922,13 +922,14 @@ std::string response_contract_ui(const std::string& source) {
                        first_input - loop - std::string("  loop {").size());
 }
 
-std::string response_contract_constants(const std::string& source) {
+std::string response_contract_declarations(const std::string& source) {
   const auto program = source.find("program ");
   const auto start = source.find('{', program);
-  const auto grid = source.find("  grid:", start);
-  require(start != std::string::npos && grid != std::string::npos,
-          "the fixture must use the game constants declared before its grid");
-  return source.substr(start + 1U, grid - start - 1U);
+  const auto board = source.find("board grid(", start);
+  const auto state = source.find("state {", start);
+  require(start != std::string::npos && state != std::string::npos && board < state,
+          "the fixture needs the game constants and board before its state block");
+  return source.substr(start + 1U, state - start - 1U);
 }
 
 emulator::MK61 compile_response_contract(const std::string& source,
@@ -940,8 +941,7 @@ emulator::MK61 compile_response_contract(const std::string& source,
     fields += bank;
   }
   std::string fixture =
-      "program ResponseContract {\n" + response_contract_constants(source) +
-      "  board grid(1..4, 1..4)\n"
+      "program ResponseContract {\n" + response_contract_declarations(source) +
       "  state {\n"
       "    expected_mode_only(\"deg\")\n"
       "    lines: packed[4..7] = [" + fields + "]\n"
@@ -1126,8 +1126,7 @@ program MixedCenters {
         require(original.program_counter() == "04", "reference score must return through the UI");
 
         const std::string fixture =
-            "program ScoreContract {\n" + response_contract_constants(source) +
-            "  board grid(1..4, 1..4)\n"
+            "program ScoreContract {\n" + response_contract_declarations(source) +
             "  state {\n"
             "    expected_mode_only(\"deg\")\n"
             "    lines: packed[4..7] = [" + fields + "]\n"
@@ -1237,8 +1236,7 @@ void tic_tac_toe_4x4_source_moves_match_original_listing() {
     run_to_stop(original, "original move selection");
 
     const std::string fixture =
-        "program MoveContract {\n" + response_contract_constants(source) +
-        "  board grid(1..4, 1..4)\n"
+        "program MoveContract {\n" + response_contract_declarations(source) +
         "  state {\n"
         "    expected_mode_only(\"deg\")\n"
         "    lines: packed[4..7] = [" + fields + "]\n"

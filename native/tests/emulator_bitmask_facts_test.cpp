@@ -335,6 +335,35 @@ void emulator_bitmask_facts_match_typescript_contract() {
   const CompileResult membership = compile_probe_source(kMembershipProgram);
   const CompileResult clear = compile_probe_source(kClearProgram);
   const CompileResult neighbor = compile_probe_source(kNeighborProgram);
+  const CompileResult plane = compile_probe_source(R"mkpro(program Adjacent {
+  board field(1..7, 0..2)
+  state {
+    marks: cells(field)
+    probe: coord(field)
+    count: counter 0..8 = 0
+  }
+  loop {
+    probe = read()
+    count = neighbor_count(marks, probe)
+    halt(count)
+  }
+})mkpro");
+  // Exercise the generated two-digit displacements, not just the one-row
+  // special case. With probe 12, bit 22 is the +10 neighbor, not bit 1.
+  const auto count_at = [&](const std::string& mask, int expected) {
+    CompileResult image = plane;
+    PreloadReport marks;
+    marks.register_name = image.registers.at("marks");
+    marks.value = mask;
+    image.preloads.push_back(std::move(marks));
+    require_probe(image, {12}, expected, "two-dimensional neighbors for mask " + mask);
+  };
+  count_at("8.000004", 1);  // 22
+  count_at("8.000008", 1);  // 23
+  count_at("8.4", 1);       // 2
+  count_at("8.2", 1);       // 1, counted only once
+  count_at("8.0001", 0);    // 12 itself
+
 
   require_probe(membership, {3, 7, 3}, 1,
                 "bit_set then bit_has for first inserted cell");

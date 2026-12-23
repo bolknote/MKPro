@@ -4295,6 +4295,51 @@ program PackedDigitPermutation {
                       }),
           "packed digit permutation fusion should use a physical F L0..L3 counter");
 
+  const auto check_decimal_reversal = [](int width, const std::string& input,
+                                         const std::string& expected) {
+    std::string terms;
+    for (int digit = 1; digit <= width; ++digit) {
+      if (!terms.empty())
+        terms += " + ";
+      terms += "digit_at(value, " + std::to_string(digit) + ")";
+      if (digit < width)
+        terms += " * 1" + std::string(static_cast<std::size_t>(width - digit), '0');
+    }
+    CompileOptions opts;
+    opts.disable_candidate_search = true;
+    const auto image = compile_source(
+        "program Reverse {\n  state {\n    value: packed = 0\n  }\n  loop {\n"
+        "    value = read()\n    halt(" + terms + ")\n  }\n}\n", opts);
+    require(image.implemented && image.diagnostics.empty() &&
+                has_optimization(image, "packed-digit-permutation-fusion"),
+            "decimal reversal must compile to a counted loop");
+    emulator::MK61 machine;
+    const auto load = [&](const std::vector<ResolvedStep>& steps) {
+      std::vector<int> codes;
+      for (const auto& step : steps)
+        codes.push_back(step.opcode);
+      require(machine.load_program(codes).diagnostics.empty(), "decimal reversal image truncated");
+      machine.press_sequence({"В/О", "С/П"});
+      require(machine.run_until_stable(3000, 8).stopped, "decimal reversal did not stop");
+    };
+    if (image.setup_program) {
+      load(image.setup_program->steps);
+    } else {
+      for (const auto& preload : image.preloads)
+        machine.set_register(preload.register_name, preload.value);
+    }
+    load(image.steps);
+    machine.input_number(input, true);
+    machine.press("С/П");
+    require(machine.run_until_stable(3000, 8).stopped &&
+                machine.display_text() == expected + ",",
+            "wrong reversal of " + input + ": " + machine.display_text());
+  };
+  check_decimal_reversal(3, "103", "301");
+  check_decimal_reversal(4, "1200.5", "21");
+  check_decimal_reversal(4, "9999", "9999");
+  check_decimal_reversal(5, "99999", "99999");
+
   CompileOptions packed_digit_logical_options;
   packed_digit_logical_options.disable_candidate_search = true;
   packed_digit_logical_options.collect_logical_register_allocation = true;

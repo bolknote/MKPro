@@ -15,7 +15,8 @@ program Nekromant {
   loop {
     spawn()
     render()
-    work = read()
+    // С/П после ввода заклинания уже продолжает остановку в render().
+    work = entered()
 
     if work == 0 {
       left = strike(left, 1)
@@ -32,10 +33,10 @@ program Nekromant {
 
     advance()
     if work != 0 {
-      pause(-850)
+      pause("--")
       lives--
       if lives <= 0 {
-        halt(-850)
+        halt("--")
       }
     }
 
@@ -80,15 +81,15 @@ program Nekromant {
   }
 
   fn render() {
+    // К ИНВ оставляет первую цифру служебной. Восемь разрядов до
+    // инверсии: 1, три цифры слева, 7 (игрок), три цифры справа.
+    // Сначала собираем поле, чтобы в Y при остановке остались минуты.
+    scratch = bit_not(
+      (digit_at(left, 1) * 100 +
+       digit_at(left, 2) * 10 +
+       digit_at(left, 3)) * 10000 +
+      10007000 + right)
     preview(minutes)
-    pause(
-      lives,
-      ".",
-      bit_not(
-        (digit_at(left, 1) * 100 +
-         digit_at(left, 2) * 10 +
-         digit_at(left, 3)) * 10000 +
-        7000 +
-        right))
+    pause(lives, ".", scratch)
   }
 }

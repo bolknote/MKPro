@@ -36,6 +36,23 @@ std::optional<std::string> alu_opcode(const IrOp& op) {
   return std::nullopt;
 }
 
+// A trailing digit is not necessarily a standalone operand. Labels,
+// calls and manual input also leave the entry state unknown here.
+bool standalone_operand(const std::vector<IrOp>& prefix) {
+  if (prefix.size() == 1U)
+    return true;
+  if (prefix.size() < 2U)
+    return false;
+  const IrOp& before = prefix.at(prefix.size() - 2U);
+  if (has_rewrite_barrier(before))
+    return false;
+  if (before.kind == IrKind::Recall || before.kind == IrKind::Store)
+    return true;
+  // 00..0C include decimal entry, sign and exponent; Cx and B-up
+  // also inhibit the stack lift required by an arithmetic identity.
+  return before.kind == IrKind::Plain && before.opcode > 0x0e;
+}
+
 bool is_identity_plus(const IrOp& op, const IrOp* previous) {
   if (previous == nullptr)
     return false;
@@ -186,9 +203,9 @@ PassResult constant_folding(const std::vector<IrOp>& ops, const PassContext& con
 
   for (const IrOp& op : ops) {
     const IrOp* previous = result.empty() ? nullptr : &result.back();
-    if ((is_identity_plus(op, previous) || is_identity_mul(op, previous)) && previous != nullptr &&
-        previous->kind == IrKind::Plain && !previous->meta.raw && op.kind == IrKind::Plain &&
-        !op.meta.raw) {
+    if ((is_identity_plus(op, previous) || is_identity_mul(op, previous)) &&
+        standalone_operand(result) && !has_rewrite_barrier(result.back()) &&
+        !has_rewrite_barrier(op)) {
       result.pop_back();
       ++applied;
       continue;

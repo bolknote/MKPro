@@ -1,183 +1,204 @@
 # Setup Listing
  Step | Code | Command                 | Comment
 ------+------+-------------------------+----------------
-   00 |  00  | 0                       |
-   01 |  44  | X→П 4                   | setup R4
-   02 |  46  | X→П 6                   | setup R6
-   03 |  47  | X→П 7                   | setup R7
-   04 |  03  | 3                       |
-   05 |  42  | X→П 2                   | setup R2
-   06 |  02  | 2                       |
-   07 |  05  | 5                       |
-   08 |  43  | X→П 3                   | setup R3
-   09 |  01  | 1                       |
-   10 |  00  | 0                       |
-   11 |  4D  | X→П d                   | setup Rd
-   12 |  01  | 1                       |
-   13 |  00  | 0                       |
-   14 |  00  | 0                       |
-   15 |  00  | 0                       |
-   16 |  4E  | X→П e                   | setup Re
-   17 |  01  | 1                       |
-   18 |  00  | 0                       |
-   19 |  00  | 0                       |
+   00 |  03  | 3                       |
+   01 |  42  | X→П 2                   | setup R2
+   02 |  02  | 2                       |
+   03 |  05  | 5                       |
+   04 |  43  | X→П 3                   | setup R3
+   05 |  00  | 0                       |
+   06 |  45  | X→П 5                   | setup R5
+   07 |  41  | X→П 1                   | setup R1
+   08 |  40  | X→П 0                   | setup R0
+   09 |  44  | X→П 4                   | setup R4
+   10 |  01  | 1                       |
+   11 |  00  | 0                       |
+   12 |  4D  | X→П d                   | setup Rd
+   13 |  03  | 3                       |
+   14 |  15  | F 10ˣ                   | setup constant 1000
+   15 |  4E  | X→П e                   | setup Re
+   16 |  04  | 4                       |
+   17 |  15  | F 10ˣ                   | setup constant 10000
+   18 |  4B  | X→П b                   | setup Rb
+   19 |  01  | 1                       |
    20 |  00  | 0                       |
    21 |  00  | 0                       |
-   22 |  4B  | X→П b                   | setup Rb
-   23 |  08  | 8                       |
-   24 |  05  | 5                       |
+   22 |  00  | 0                       |
+   23 |  07  | 7                       |
+   24 |  00  | 0                       |
    25 |  00  | 0                       |
-   26 |  0B  | /-/                     | negative number
+   26 |  00  | 0                       |
    27 |  4C  | X→П c                   | setup Rc
    28 |  01  | 1                       |
    29 |  05  | 5                       |
-   30 |  48  | X→П 8                   | setup R8
-   31 |  01  | 1                       |
-   32 |  09  | 9                       |
-   33 |  49  | X→П 9                   | setup R9
-   34 |  08  | 8                       |
-   35 |  01  | 1                       |
-   36 |  4A  | X→П a                   | setup Ra
-   37 |  3B  | К СЧ                    | random()
-   38 |  45  | X→П 5                   | setup random_state
-   39 |  50  | С/П                     | setup complete
+   30 |  3A  | К ИНВ                   | setup R9 body
+   31 |  49  | X→П 9                   | setup R9 body scratch
+   32 |  35  | К {x}                   | setup R9 first digit from body
+   33 |  69  | П→X 9                   | setup R9 body scratch
+   34 |  14  | ↔                       | display sign-digit first-cell splice
+   35 |  54  | К НОП                   | display sign-digit first-cell splice
+   36 |  0C  | ВП                      | display sign-digit first-cell splice
+   37 |  0C  | ВП                      | setup R9 exponent
+   38 |  01  | 1                       | setup R9 exponent
+   39 |  49  | X→П 9                   | setup R9
+   40 |  01  | 1                       |
+   41 |  02  | 2                       |
+   42 |  00  | 0                       |
+   43 |  0E  | В↑                      | setup R7 body split
+   44 |  09  | 9                       |
+   45 |  08  | 8                       |
+   46 |  03  | 3                       |
+   47 |  39  | К ⊕                     | setup R7 body
+   48 |  0E  | В↑                      | setup R7 keep body
+   49 |  0E  | В↑                      | setup R7 keep body
+   50 |  35  | К {x}                   | setup R7 selector digits
+   51 |  47  | X→П 7                   | setup R7 selector fraction
+   52 |  0C  | ВП                      | setup R7 exponent
+   53 |  02  | 2                       | setup R7 exponent
+   54 |  47  | X→П 7                   | setup R7
+   55 |  00  | 0                       |
+   56 |  48  | X→П 8                   | setup R8
+   57 |  01  | 1                       |
+   58 |  05  | 5                       |
+   59 |  4A  | X→П a                   | setup Ra
+   60 |  3B  | К СЧ                    | random()
+   61 |  46  | X→П 6                   | setup random_state
+   62 |  50  | С/П                     | setup complete
 
 # Main Listing
- Step | Code     | Command                 | Comment
-------+----------+-------------------------+----------------
-   00 | 02       | 2                       |
-   01 | 53       | ПП                      | call function draw stack entry
-   02 | @117     | @117                    | call function draw stack entry; logical address; requires final physical layout
-   03 | 05       | 5                       |
-   04 | 53       | ПП                      | call function draw stack entry
-   05 | @117     | @117                    | call function draw stack entry; logical address; requires final physical layout
-   06 | 14       | X↔Y                     | expose stack-carried guard
-   07 | 5E       | F x=0                   | false branch for ==
-   08 | 28       | 28                      |
-   09 | 14       | X↔Y                     | expose branch-carried payload
-   10 | 64       | П→X 4                   | recall left
-   11 | 10       | +                       | branch-carried payload update
-   12 | 44       | X→П 4                   | set left
-   13 | 51       | БП                      | branch-carried payload end
-   14 | 32       | 32                      |
-   15 | 40       | X→П 0                   | stack-ssa guarded spill param group
-   16 | 5E       | F x=0                   | stack-ssa guard false branch
-   17 | @127     | @127                    | stack-ssa guard false branch; logical address; requires final physical layout
-   18 | 52       | В/О                     | stack-ssa guarded return value
-   19 | 6D       | П→X d                   | preload const 10
-   20 | 12       | ×                       | expr *
-   21 | 6E       | П→X e                   | preload const 1000
-   22 | 13       | ÷                       | divmod quotient
-   23 | 0E       | В↑                      | preserve divmod quotient
-   24 | 35       | К {x}                   | divmod fractional remainder
-   25 | 6E       | П→X e                   | preload const 1000
-   26 | 12       | ×                       | divmod remainder
-   27 | 52       | В/О                     | shared straight-line helper return
-   28 | 14       | X↔Y                     | expose branch-carried payload
-   29 | 66       | П→X 6                   | recall right
-   30 | 10       | +                       | branch-carried payload update
-   31 | 46       | X→П 6                   | set right
-   32 | 63       | П→X 3                   | recall minutes
-   33 | 03       | 3                       | packed digit permutation width
-   34 | 40       | X→П 0                   | packed digit permutation counter
-   35 | 00       | 0                       | packed digit permutation accumulator
-   36 | 64       | П→X 4                   | recall left
-   37 | 60       | П→X 0                   | recall __packed_digit_permutation_counter
-   38 | 0B       | /-/                     | packed digit source exponent
-   39 | 0E       | В↑                      | separate adjacent number entry
-   40 | 04       | 4                       | packed digit source exponent bias
-   41 | 10       | +                       | packed digit source exponent
-   42 | 15       | F 10ˣ                   | packed digit divisor
-   43 | 13       | ÷                       | packed digit scaled source
-   44 | 35       | К {x}                   | packed digit fractional tail
-   45 | 6D       | П→X d                   | packed digit scale
-   46 | 12       | ×                       | packed digit scale
-   47 | 34       | К [x]                   | packed digit integer
-   48 | 14       | X↔Y                     | packed digit accumulator
-   49 | 6D       | П→X d                   | packed digit accumulator scale
-   50 | 12       | ×                       | packed digit accumulator scale
-   51 | 10       | +                       | packed digit append
-   52 | 5D       | F L0                    | packed digit permutation loop
-   53 | 36       | 36                      | packed digit permutation loop
-   54 | 6B       | П→X b                   | preload const 10000
-   55 | 12       | ×                       | expr *
-   56 | 07 00 00 | 700                     |
-   59 | 66       | П→X 6                   | recall right
-   60 | 10       | +                       | expr +
-   61 | 3A       | К ИНВ                   | bit_not()
-   62 | 62       | П→X 2                   | display __inline_show_84_0 floor
-   63 | 14       | ↔                       | display packed row expression merge
-   64 | 0E       | В↑                      | display packed row expression copy
-   65 | 25       | F reverse               | display packed row expression rotate
-   66 | 53       | ПП                      | proc call return suffix gadget
-   67 | @134     | @134                    | return suffix gadget target; logical address; requires final physical layout
-   68 | 50       | С/П                     | show __inline_show_84_0
-   69 | 50       | С/П                     | read work
-   70 | EA       | К x=0 a                 | false branch for ==; preloaded Ra=81 indirect-target=81 shifted-forward indirect flow
-   71 | 01       | 1                       |
-   72 | 64       | П→X 4                   | recall left
-   73 | A8       | К ПП 8                  | call function strike stack entry; preloaded R8=15 indirect-target=15 indirect flow
-   74 | 44       | X→П 4                   | set left
-   75 | 01       | 1                       |
-   76 | 66       | П→X 6                   | recall right
-   77 | A8       | К ПП 8                  | call function strike stack entry; preloaded R8=15 indirect-target=15 indirect flow
-   78 | 46       | X→П 6                   | set right
-   79 | 51       | БП                      | if end
-   80 | 93       | 93                      | if end
-   81 | 5C       | F x<0                   | false branch for <
-   82 | 89       | 89                      | false branch for <
-   83 | 02       | 2                       |
-   84 | 64       | П→X 4                   | recall left
-   85 | A8       | К ПП 8                  | call function strike stack entry; preloaded R8=15 indirect-target=15 indirect flow
-   86 | 44       | X→П 4                   | set left
-   87 | 51       | БП                      | if end
-   88 | 93       | 93                      | if end
-   89 | 02       | 2                       |
-   90 | 66       | П→X 6                   | recall right
-   91 | A8       | К ПП 8                  | call function strike stack entry; preloaded R8=15 indirect-target=15 indirect flow
-   92 | 46       | X→П 6                   | set right
-   93 | 64       | П→X 4                   | recall left
-   94 | A9       | К ПП 9                  | shared straight-line helper; preloaded R9=19 indirect-target=19 indirect flow
-   95 | 44       | X→П 4                   | set divmod remainder left
-   96 | 25       | F reverse               | restore divmod quotient
-   97 | 34       | К [x]                   | divmod integer quotient
-   98 | 66       | П→X 6                   | recall right
-   99 | A9       | К ПП 9                  | shared straight-line helper; preloaded R9=19 indirect-target=19 indirect flow
-   A0 | 46       | X→П 6                   | set divmod remainder right
-   A1 | 25       | F reverse               | restore divmod quotient
-   A2 | 34       | К [x]                   | divmod integer quotient
-   A3 | 10       | +                       | sum divmod quotients
-   A4 | 57       | F x≠0                   | false branch for !=
-  >69 | @112     | @112                    | false branch for !=; logical address; requires final physical layout
-  >6A | 6C       | П→X c                   | preload const -850
-  >6B | 50       | С/П                     | pause
-  >6C | 58       | F L2                    | decrement/test lives
-  >6D | @112     | @112                    | decrement/test lives; logical address; requires final physical layout
-  >6E | 6C       | П→X c                   | preload const -850
-  >6F | 50       | С/П                     | halt
-  >70 | 5A       | F L3                    | decrement/test minutes
-  >71 | @116     | @116                    | decrement/test minutes; logical address; requires final physical layout
-  >72 | 6E       | П→X e                   | preload const 1000
-  >73 | 50       | С/П                     | halt
-  >74 | 87       | К БП 7                  | loop back; preloaded R7=B2 indirect-target=0 indirect flow
-  >75 | 07       | 7                       |
-  >76 | 65       | П→X 5                   | recall random_state
-  >77 | 12       | ×                       | expr *
-  >78 | 20       | F π                     | pi()
-  >79 | 10       | +                       | expr +
-  >7A | 35       | К {x}                   | frac()
-  >7B | 45       | X→П 5                   | set random_state
-  >7C | 12       | ×                       | expr *
-  >7D | 34       | К [x]                   | stack-resident int
-  >7E | 52       | В/О                     | stack-through parameter return
-  >7F | 01       | 1                       | packed leading digit extraction anchor
-  >80 | 53       | ПП                      | proc call return suffix gadget
-  >81 | @134     | @134                    | return suffix gadget target; logical address; requires final physical layout
-  >82 | 14       | ↔                       | stack-SSA expose deferred packed digit operand
-  >83 | 11       | −                       | stack-SSA packed digit expression
-  >84 | 31       | К |x|                   | stack-SSA packed digit result
-  >85 | 60       | П→X 0                   | recall group
-  >86 | 14       | ↔                       | packed leading digit update swap
-  >87 | 25       | F reverse               | packed leading digit update expose
-  >88 | 0C       | ВП                      | packed leading digit update splice
-  >89 | 52       | В/О                     | stack-ssa guarded return value
+ Step | Code | Command                 | Comment
+------+------+-------------------------+----------------
+   00 | 02   | 2                       |
+   01 | A7   | К ПП 7                  | call function draw stack entry; preloaded R7=A3 indirect-target=103 shifted-forward indirect flow
+   02 | 40   | X→П 0                   | set work
+   03 | 05   | 5                       |
+   04 | A7   | К ПП 7                  | call function draw stack entry; preloaded R7=A3 indirect-target=103 shifted-forward indirect flow
+   05 | 44   | X→П 4                   | set scratch
+   06 | 60   | П→X 0                   | recall work
+   07 | 5E   | F x=0                   | false branch for ==
+   08 | 19   | 19                      |
+   09 | 65   | П→X 5                   | recall left
+   10 | 64   | П→X 4                   | recall scratch
+   11 | 10   | +                       | expr +
+   12 | 45   | X→П 5                   | set left
+   13 | 51   | БП                      | if end
+   14 | 23   | 23                      | if end
+   15 | 44   | X→П 4                   | stack-ssa guarded spill param group
+   16 | 5E   | F x=0                   | stack-ssa guard false branch
+   17 | @113 | @113                    | stack-ssa guard false branch; logical address; requires final physical layout
+   18 | 52   | В/О                     | stack-ssa guarded return value
+   19 | 61   | П→X 1                   | recall right
+   20 | 64   | П→X 4                   | recall scratch
+   21 | 10   | +                       | expr +
+   22 | 41   | X→П 1                   | set right
+   23 | 03   | 3                       | packed digit permutation width
+   24 | 40   | X→П 0                   | packed digit permutation counter
+   25 | 00   | 0                       | packed digit permutation accumulator
+   26 | 60   | П→X 0                   | recall __packed_digit_permutation_counter
+   27 | 04   | 4                       | packed digit source exponent bias
+   28 | 11   | −                       | packed digit source exponent
+   29 | 15   | F 10ˣ                   | packed digit scale factor
+   30 | 65   | П→X 5                   | recall left
+   31 | 34   | К [x]                   | packed digit integral source
+   32 | 12   | ×                       | packed digit scaled source
+   33 | 35   | К {x}                   | packed digit fractional tail
+   34 | 10   | +                       | packed digit exact append
+   35 | 6D   | П→X d                   | packed digit scale
+   36 | 12   | ×                       | packed digit scale
+   37 | 34   | К [x]                   | packed digit integer
+   38 | 5D   | F L0                    | packed digit permutation loop
+   39 | 26   | 26                      | packed digit permutation loop
+   40 | 6B   | П→X b                   | preload const 10000
+   41 | 12   | ×                       | expr *
+   42 | 6C   | П→X c                   | preload const 10007000
+   43 | 10   | +                       | expr +
+   44 | 61   | П→X 1                   | recall right
+   45 | 10   | +                       | expr +
+   46 | 3A   | К ИНВ                   | bit_not()
+   47 | 44   | X→П 4                   | set scratch
+   48 | 63   | П→X 3                   | recall minutes
+   49 | 62   | П→X 2                   | display __inline_show_93_1 floor
+   50 | 53   | ПП                      | proc call return suffix gadget
+   51 | @120 | @120                    | return suffix gadget target; logical address; requires final physical layout
+   52 | 50   | С/П                     | show __inline_show_93_1
+   53 | 5E   | F x=0                   | false branch for ==
+   54 | 65   | 65                      | false branch for ==
+   55 | 01   | 1                       |
+   56 | 65   | П→X 5                   | recall left
+   57 | AA   | К ПП a                  | call function strike stack entry; preloaded Ra=15 indirect-target=15 indirect flow
+   58 | 45   | X→П 5                   | set left
+   59 | 01   | 1                       |
+   60 | 61   | П→X 1                   | recall right
+   61 | AA   | К ПП a                  | call function strike stack entry; preloaded Ra=15 indirect-target=15 indirect flow
+   62 | 41   | X→П 1                   | set right
+   63 | 51   | БП                      | if end
+   64 | 77   | 77                      | if end
+   65 | 5C   | F x<0                   | false branch for <
+   66 | 73   | 73                      | false branch for <
+   67 | 02   | 2                       |
+   68 | 65   | П→X 5                   | recall left
+   69 | AA   | К ПП a                  | call function strike stack entry; preloaded Ra=15 indirect-target=15 indirect flow
+   70 | 45   | X→П 5                   | set left
+   71 | 51   | БП                      | if end
+   72 | 77   | 77                      | if end
+   73 | 02   | 2                       |
+   74 | 61   | П→X 1                   | recall right
+   75 | AA   | К ПП a                  | call function strike stack entry; preloaded Ra=15 indirect-target=15 indirect flow
+   76 | 41   | X→П 1                   | set right
+   77 | 65   | П→X 5                   | recall left
+   78 | 53   | ПП                      | shared straight-line helper
+   79 | @125 | @125                    | shared straight-line helper; logical address; requires final physical layout
+   80 | 45   | X→П 5                   | set divmod remainder left
+   81 | 25   | F reverse               | restore divmod quotient
+   82 | 34   | К [x]                   | divmod integer quotient
+   83 | 61   | П→X 1                   | recall right
+   84 | 53   | ПП                      | shared straight-line helper
+   85 | @125 | @125                    | shared straight-line helper; logical address; requires final physical layout
+   86 | 41   | X→П 1                   | set divmod remainder right
+   87 | 25   | F reverse               | restore divmod quotient
+   88 | 34   | К [x]                   | divmod integer quotient
+   89 | 10   | +                       | sum divmod quotients
+   90 | 57   | F x≠0                   | false branch for !=
+   91 | 98   | 98                      | false branch for !=
+   92 | 69   | П→X 9                   | display __inline_show_36_0 literal
+   93 | 50   | С/П                     | show __inline_show_36_0
+   94 | 58   | F L2                    | decrement/test lives
+   95 | 98   | 98                      | decrement/test lives
+   96 | 69   | П→X 9                   | display __halt_literal_39 literal
+   97 | 50   | С/П                     | show __halt_literal_39
+   98 | 5A   | F L3                    | decrement/test minutes
+   99 | A2   | A2                      | decrement/test minutes
+   A0 | 6E   | П→X e                   | preload const 1000
+   A1 | 50   | С/П                     | halt
+   A2 | 88   | К БП 8                  | loop back; preloaded R8=B2 indirect-target=0 indirect flow
+   A3 | 07   | 7                       |
+   A4 | 66   | П→X 6                   | recall random_state
+  >69 | 12   | ×                       | expr *
+  >6A | 20   | F π                     | pi()
+  >6B | 10   | +                       | expr +
+  >6C | 35   | К {x}                   | frac()
+  >6D | 46   | X→П 6                   | set random_state
+  >6E | 12   | ×                       | expr *
+  >6F | 34   | К [x]                   | stack-resident int
+  >70 | 52   | В/О                     | stack-through parameter return
+  >71 | 01   | 1                       | packed leading digit extraction anchor
+  >72 | 14   | ↔                       | packed leading digit extraction swap
+  >73 | 25   | F reverse               | packed leading digit extraction expose
+  >74 | 0C   | ВП                      | packed leading digit extraction splice
+  >75 | 14   | ↔                       | stack-SSA expose deferred packed digit operand
+  >76 | 11   | −                       | stack-SSA packed digit expression
+  >77 | 31   | К |x|                   | stack-SSA packed digit result
+  >78 | 64   | П→X 4                   | recall group
+  >79 | 14   | ↔                       | packed leading digit update swap
+  >7A | 25   | F reverse               | packed leading digit update expose
+  >7B | 0C   | ВП                      | packed leading digit update splice
+  >7C | 52   | В/О                     | stack-ssa guarded return value
+  >7D | 6D   | П→X d                   | preload const 10
+  >7E | 12   | ×                       | expr *
+  >7F | 6E   | П→X e                   | preload const 1000
+  >80 | 13   | ÷                       | divmod quotient
+  >81 | 0E   | В↑                      | preserve divmod quotient
+  >82 | 35   | К {x}                   | divmod fractional remainder
+  >83 | 6E   | П→X e                   | preload const 1000
+  >84 | 12   | ×                       | divmod remainder
+  >85 | 52   | В/О                     | shared straight-line helper return

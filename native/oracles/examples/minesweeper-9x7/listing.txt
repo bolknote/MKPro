@@ -7,108 +7,114 @@
    03 |  18  | F ln                    | expected_mode("grd") domain guard
    04 |  00  | 0                       |
    05 |  41  | X→П 1                   | setup R1
-   06 |  01  | 1                       |
-   07 |  4C  | X→П c                   | setup Rc
-   08 |  02  | 2                       |
-   09 |  4B  | X→П b                   | setup Rb
-   10 |  04  | 4                       |
-   11 |  4A  | X→П a                   | setup Ra
-   12 |  08  | 8                       |
-   13 |  49  | X→П 9                   | setup R9
-   14 |  00  | 0                       |
-   15 |  0A  | .                       |
-   16 |  05  | 5                       |
-   17 |  4D  | X→П d                   | setup Rd
-   18 |  04  | 4                       |
-   19 |  03  | 3                       |
-   20 |  47  | X→П 7                   | setup R7
-   21 |  06  | 6                       |
-   22 |  07  | 7                       |
-   23 |  48  | X→П 8                   | setup R8
-   24 |  3B  | К СЧ                    | random()
-   25 |  09  | 9                       |
-   26 |  09  | 9                       |
-   27 |  09  | 9                       |
-   28 |  12  | ×                       | expr *
-   29 |  0E  | В↑                      | random int keep scaled draw
-   30 |  35  | К {x}                   | random int fractional part
-   31 |  11  | −                       | random int floor
-   32 |  42  | X→П 2                   | setup mines
-   33 |  50  | С/П                     | setup complete
+   06 |  49  | X→П 9                   | setup R9
+   07 |  01  | 1                       |
+   08 |  4D  | X→П d                   | setup Rd
+   09 |  02  | 2                       |
+   10 |  4C  | X→П c                   | setup Rc
+   11 |  04  | 4                       |
+   12 |  4B  | X→П b                   | setup Rb
+   13 |  08  | 8                       |
+   14 |  4A  | X→П a                   | setup Ra
+   15 |  01  | 1                       |
+   16 |  00  | 0                       |
+   17 |  44  | X→П 4                   | setup R4
+   18 |  01  | 1                       |
+   19 |  01  | 1                       |
+   20 |  45  | X→П 5                   | setup R5
+   21 |  00  | 0                       |
+   22 |  0A  | .                       |
+   23 |  05  | 5                       |
+   24 |  46  | X→П 6                   | setup R6
+   25 |  06  | 6                       |
+   26 |  07  | 7                       |
+   27 |  47  | X→П 7                   | setup R7
+   28 |  04  | 4                       |
+   29 |  03  | 3                       |
+   30 |  48  | X→П 8                   | setup R8
+   31 |  3B  | К СЧ                    | random()
+   32 |  09  | 9                       |
+   33 |  09  | 9                       |
+   34 |  09  | 9                       |
+   35 |  12  | ×                       | expr *
+   36 |  0E  | В↑                      | random int keep scaled draw
+   37 |  35  | К {x}                   | random int fractional part
+   38 |  11  | −                       | random int floor
+   39 |  42  | X→П 2                   | setup mines
+   40 |  50  | С/П                     | setup complete
 
 # Main Listing
- Step | Code  | Command                 | Comment
-------+-------+-------------------------+----------------
-   00 | 50    | С/П                     | read probe
-   01 | 43    | X→П 3                   | read probe
-   02 | A7    | К ПП 7                  | spatial hit mines; preloaded R7=43 indirect-target=43 shifted-forward indirect flow
-   03 | 57    | F x≠0                   | false branch for !=
-   04 | 06    | 06                      | false branch for !=
-   05 | 29    | К ÷                     | halt literal ЕГГ0Г
-   06 | 63    | П→X 3                   | recall probe
-   07 | 01 01 | 11                      |
-   09 | 11    | −                       | expr -
-   10 | A7    | К ПП 7                  | spatial hit mines; preloaded R7=43 indirect-target=43 shifted-forward indirect flow
-   11 | 4E    | X→П e                   | neighbor_count total
-   12 | 63    | П→X 3                   | recall probe
-   13 | 01 00 | 10                      |
-   15 | 11    | −                       | expr -
-   16 | A8    | К ПП 8                  | shared straight-line helper; preloaded R8=67 indirect-target=67 shifted-forward indirect flow
-   17 | 63    | П→X 3                   | recall probe
-   18 | 09    | 9                       |
-   19 | 11    | −                       | expr -
-   20 | 53    | ПП                      | shared straight-line helper
-   21 | 72    | 72                      | shared straight-line helper
-   22 | 11    | −                       | expr -
-   23 | 53    | ПП                      | shared straight-line helper
-   24 | 72    | 72                      | shared straight-line helper
-   25 | 10    | +                       | expr +
-   26 | A8    | К ПП 8                  | shared straight-line helper; preloaded R8=67 indirect-target=67 shifted-forward indirect flow
-   27 | 63    | П→X 3                   | recall probe
-   28 | 09    | 9                       |
-   29 | 10    | +                       | expr +
-   30 | 53    | ПП                      | shared straight-line helper
-   31 | 72    | 72                      | shared straight-line helper
-   32 | A8    | К ПП 8                  | shared straight-line helper; preloaded R8=67 indirect-target=67 shifted-forward indirect flow
-   33 | 63    | П→X 3                   | recall probe
-   34 | 01 01 | 11                      |
-   36 | 10    | +                       | expr +
-   37 | A7    | К ПП 7                  | spatial hit mines; preloaded R7=43 indirect-target=43 shifted-forward indirect flow
-   38 | 6E    | П→X e                   | neighbor_count total
-   39 | 10    | +                       | neighbor_count add hit
-   40 | 50    | С/П                     | show __inline_show_40_0
-   41 | 51    | БП                      | loop back
-   42 | 00    | 00                      | loop back
-   43 | 6A    | П→X a                   | preload stack const 4
-   44 | 13    | ÷                       | bit mask quotient
-   45 | 40    | X→П 0                   | bit mask quotient
-   46 | 35    | К {x}                   | bit mask remainder fraction
-   47 | 04    | 4                       |
-   48 | 12    | ×                       | bit mask remainder scale
-   49 | 6B    | П→X b                   | preload stack const 2
-   50 | 24    | F xʸ                    | bit mask power
-   51 | 6D    | П→X d                   | preload const 0.5
-   52 | 10    | +                       | bit mask round bias
-   53 | 34    | К [x]                   | bit mask round
-   54 | 60    | П→X 0                   | bit mask quotient
-   55 | 34    | К [x]                   | bit mask digit index
-   56 | 6C    | П→X c                   | preload stack const 1
-   57 | 10    | +                       | bit mask decade index
-   58 | 15    | F 10ˣ                   | bit mask decade
-   59 | 13    | ÷                       | bit mask fractional place
-   60 | 69    | П→X 9                   | preload stack const 8
-   61 | 10    | +                       | bit mask anchor
-   62 | 62    | П→X 2                   | spatial hit mask
-   63 | 37    | К ∧                     | spatial hit test
-   64 | 35    | К {x}                   | spatial hit membership fraction
-   65 | 32    | К ЗН                    | spatial hit to count
-   66 | 52    | В/О                     | spatial hit return
-   67 | A7    | К ПП 7                  | spatial hit mines; preloaded R7=43 indirect-target=43 shifted-forward indirect flow
-   68 | 6E    | П→X e                   | neighbor_count total
-   69 | 10    | +                       | neighbor_count add hit
-   70 | 4E    | X→П e                   | neighbor_count total
-   71 | 52    | В/О                     | shared straight-line helper return
-   72 | A8    | К ПП 8                  | shared straight-line helper; preloaded R8=67 indirect-target=67 shifted-forward indirect flow
-   73 | 63    | П→X 3                   | recall probe
-   74 | 01    | 1                       | shared straight-line helper body
-   75 | 52    | В/О                     | shared straight-line helper return
+ Step | Code | Command                 | Comment
+------+------+-------------------------+----------------
+   00 |  50  | С/П                     | read probe
+   01 |  43  | X→П 3                   | read probe
+   02 |  A8  | К ПП 8                  | spatial hit mines; preloaded R8=43 indirect-target=43 shifted-forward indirect flow
+   03 |  57  | F x≠0                   | false branch for !=
+   04 |  06  | 06                      | false branch for !=
+   05 |  29  | К ÷                     | halt literal ЕГГ0Г
+   06 |  63  | П→X 3                   | recall probe
+   07 |  65  | П→X 5                   | preload const 11
+   08 |  11  | −                       | expr -
+   09 |  A8  | К ПП 8                  | spatial hit mines; preloaded R8=43 indirect-target=43 shifted-forward indirect flow
+   10 |  4E  | X→П e                   | neighbor_count total
+   11 |  63  | П→X 3                   | recall probe
+   12 |  64  | П→X 4                   | preload const 10
+   13 |  11  | −                       | expr -
+   14 |  A7  | К ПП 7                  | shared straight-line helper; preloaded R7=67 indirect-target=67 shifted-forward indirect flow
+   15 |  63  | П→X 3                   | recall probe
+   16 |  09  | 9                       |
+   17 |  11  | −                       | expr -
+   18 |  A7  | К ПП 7                  | shared straight-line helper; preloaded R7=67 indirect-target=67 shifted-forward indirect flow
+   19 |  63  | П→X 3                   | recall probe
+   20 |  01  | 1                       |
+   21 |  11  | −                       | expr -
+   22 |  A7  | К ПП 7                  | shared straight-line helper; preloaded R7=67 indirect-target=67 shifted-forward indirect flow
+   23 |  63  | П→X 3                   | recall probe
+   24 |  01  | 1                       |
+   25 |  10  | +                       | expr +
+   26 |  A7  | К ПП 7                  | shared straight-line helper; preloaded R7=67 indirect-target=67 shifted-forward indirect flow
+   27 |  63  | П→X 3                   | recall probe
+   28 |  09  | 9                       |
+   29 |  10  | +                       | expr +
+   30 |  A7  | К ПП 7                  | shared straight-line helper; preloaded R7=67 indirect-target=67 shifted-forward indirect flow
+   31 |  63  | П→X 3                   | recall probe
+   32 |  64  | П→X 4                   | preload const 10
+   33 |  10  | +                       | expr +
+   34 |  A7  | К ПП 7                  | shared straight-line helper; preloaded R7=67 indirect-target=67 shifted-forward indirect flow
+   35 |  63  | П→X 3                   | recall probe
+   36 |  65  | П→X 5                   | preload const 11
+   37 |  10  | +                       | expr +
+   38 |  A8  | К ПП 8                  | spatial hit mines; preloaded R8=43 indirect-target=43 shifted-forward indirect flow
+   39 |  6E  | П→X e                   | neighbor_count total
+   40 |  10  | +                       | neighbor_count add hit
+   41 |  50  | С/П                     | show __inline_show_40_0
+   42 |  89  | К БП 9                  | loop back; preloaded R9=B2 indirect-target=0 indirect flow
+   43 |  6B  | П→X b                   | preload stack const 4
+   44 |  13  | ÷                       | bit mask quotient
+   45 |  40  | X→П 0                   | bit mask quotient
+   46 |  35  | К {x}                   | bit mask remainder fraction
+   47 |  04  | 4                       |
+   48 |  12  | ×                       | bit mask remainder scale
+   49 |  6C  | П→X c                   | preload stack const 2
+   50 |  24  | F xʸ                    | bit mask power
+   51 |  66  | П→X 6                   | preload const 0.5
+   52 |  10  | +                       | bit mask round bias
+   53 |  34  | К [x]                   | bit mask round
+   54 |  60  | П→X 0                   | bit mask quotient
+   55 |  34  | К [x]                   | bit mask digit index
+   56 |  6D  | П→X d                   | preload stack const 1
+   57 |  10  | +                       | bit mask decade index
+   58 |  15  | F 10ˣ                   | bit mask decade
+   59 |  13  | ÷                       | bit mask fractional place
+   60 |  6A  | П→X a                   | preload stack const 8
+   61 |  10  | +                       | bit mask anchor
+   62 |  62  | П→X 2                   | spatial hit mask
+   63 |  37  | К ∧                     | spatial hit test
+   64 |  35  | К {x}                   | spatial hit membership fraction
+   65 |  32  | К ЗН                    | spatial hit to count
+   66 |  52  | В/О                     | spatial hit return
+   67 |  A8  | К ПП 8                  | spatial hit mines; preloaded R8=43 indirect-target=43 shifted-forward indirect flow
+   68 |  6E  | П→X e                   | neighbor_count total
+   69 |  10  | +                       | neighbor_count add hit
+   70 |  4E  | X→П e                   | neighbor_count total
+   71 |  52  | В/О                     | shared straight-line helper return

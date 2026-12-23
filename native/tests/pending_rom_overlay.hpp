@@ -25,7 +25,7 @@ class PendingRomOverlay {
   std::map<int,int> worker_pc_;
   std::set<int> internal_gates_;
   std::map<int,int> gate_to_entry_;
-  int terminal_ = -1;
+  std::set<int> visible_stops_;
   bool active_=false;
   static void must(bool b,const char* s){if(!b)throw std::runtime_error(s);}
   static int pc(const std::string& p){
@@ -50,7 +50,7 @@ class PendingRomOverlay {
     std::set<int> resident, exits, internal, entries;
     std::map<int, int> gate, location;
     std::map<int, int> main_operands, worker_operands;
-    int terminal = -1;
+    std::set<int> stops;
     int split = -1;
   };
 
@@ -68,9 +68,10 @@ class PendingRomOverlay {
         if (from.operand_item_index && addresses.at(*from.operand_item_index) < cut)
           p.resident.insert(addresses.at(*from.operand_item_index));
         if (item.opcode == 0x50) {
-          if (item.stop_disposition != StopDisposition::Terminal || from.address < cut ||
-              (p.terminal >= 0 && p.terminal != from.address)) return false;
-          p.terminal = from.address;
+          if (from.address < cut ||
+              (item.stop_disposition != StopDisposition::Terminal &&
+               item.stop_disposition != StopDisposition::Resumable)) return false;
+          p.stops.insert(from.address);
         }
       }
       for (const auto& e : flow.execution_edges[s]) {
@@ -87,6 +88,16 @@ class PendingRomOverlay {
           } else {
             if (to.address < cut || e.kind == Edge::Return) return false;
             p.entries.insert(to.address);
+            // The caller ran on the main page. The ROM has already pushed
+            // its physical continuation, even when that continuation is the
+            // first relocated instruction. Reserve its slot on the worker
+            // exactly as for an indirect entry; never patch a return frame.
+            const bool call = item.opcode == 0x53 ||
+                              (item.opcode >= 0xa0 && item.opcode <= 0xae);
+            if (call && from.address + (item.opcode == 0x53 ? 2 : 1) == cut) {
+              if (cut > 99) return false;
+              p.internal.insert(cut);
+            }
           }
         }
         if (to.address < cut) continue;
@@ -96,7 +107,10 @@ class PendingRomOverlay {
           // A placed, ordinary indirect PC also carries a formal byte.
           // It must name this exact gate on both the source model and
           // the stock ROM. Side aliases of the same fetch are not gates.
-          if (to.address >= limit - 1 || to.address > 99 ||
+          // The ROM enters a gate with its original byte, not via a
+          // keyboard BP. The relocated destination still needs a two-digit
+          // PC (checked by pack), and the stop must leave a readable PC.
+          if (to.address >= limit - 1 ||
               e.indirect_formal_opcode != to.formal_opcode ||
               core::has_noncanonical_post_layout_counter(to, flow.address_space_model) ||
               core::has_noncanonical_post_layout_counter(to, AddressSpaceModel::Standard))
@@ -114,7 +128,7 @@ class PendingRomOverlay {
         }
       }
     }
-    if (p.entries.empty() || (p.exits.empty() && p.terminal < 0)) return false;
+    if (p.entries.empty() || (p.exits.empty() && p.stops.empty())) return false;
     for (int target : p.exits)
       if (p.resident.contains(target)) return false;
     std::map<int, int> gates;
@@ -252,7 +266,7 @@ class PendingRomOverlay {
         for (int pc = run.from; pc < run.end; ++pc) {
           const int slot = start + pc - run.from;
           if ((slot > 99 && (p.entries.contains(pc) || p.internal.contains(pc))) ||
-              (slot == limit - 1 && pc == p.terminal)) fits = false;
+              (slot == limit - 1 && p.stops.contains(pc))) fits = false;
         }
         if (fits) break;
       }
@@ -364,7 +378,8 @@ public:
         worker_pc_ = std::move(p.location);
         internal_gates_ = std::move(p.internal);
         outgoing_ = std::move(p.exits);
-        terminal_ = p.terminal;
+        for (int stop : p.stops)
+          visible_stops_.insert(worker_pc_.at(stop));
         for (const auto& entry : gate_to_entry_) main_.at(static_cast<std::size_t>(entry.first)) = 0x50;
         for (int gate : internal_gates_) worker_.at(static_cast<std::size_t>(gate)) = 0x50;
         for (int gate : outgoing_) worker_.at(static_cast<std::size_t>(gate)) = 0x50;
@@ -387,7 +402,10 @@ public:
         go(m,worker_pc_.at(stop));
       }else if(active_&&outgoing_.contains(stop)){
         must(m.load_program(main_).diagnostics.empty(),"main page truncated");active_=false;go(m,stop);
-      }else {must(!active_ || (terminal_>=0 && stop==worker_pc_.at(terminal_)), "unexpected halt inside worker");return;}
+      } else {
+        must(!active_ || visible_stops_.contains(stop), "unexpected halt inside worker");
+        return;
+      }
     }
     throw std::runtime_error("ROM page transfer budget exhausted");
   }

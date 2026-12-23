@@ -15,7 +15,7 @@ with a raw listing: the goal is to make the high-level source fit.
 
 | File | Current | Target | Gap | Status |
 | --- | ---: | ---: | ---: | --- |
-| `nekromant.mkpro` | 138 | 105 | +33 | pending optimizer; +3 after correctness fixes |
+| `nekromant.mkpro` | 134 | 105 | +29 | pending optimizer; ROM comparison uses a paged test loader |
 | `podvodnaya-lodka-lazarev.mkpro` | 245 | 105 | +140 | pending optimizer, continuous symbolic display |
 
 The `Current` number is the local `--analysis` size. Strict `mk-pro compile`

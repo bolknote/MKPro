@@ -2,6 +2,7 @@
 #include "mkpro/core/opcodes.hpp"
 #include "mkpro/emulator/mk61.hpp"
 
+#include "pending_rom_overlay.hpp"
 #include "test_support.hpp"
 
 #include <algorithm>
@@ -141,15 +142,11 @@ void run_to_stop(emulator::MK61& calc, std::string_view context) {
 }
 
 void preload_reference_game(emulator::MK61& calc) {
-  emulator::MK61 setup;
-  const emulator::ProgramLoadResult setup_loaded =
-      setup.load_program({0x05, 0x05, 0x3a, 0x35, 0x0c,
-                          0x01, 0x34, 0x44, 0x50});
-  require(setup_loaded.diagnostics.empty(),
-          "Nekromant R4 setup sequence should load");
-  setup.press_sequence({"В/О", "С/П"});
-  run_to_stop(setup, "Nekromant R4 setup sequence");
-  calc.set_register("4", setup.read_register("4"));
+  // This is a keyboard recipe. An in-program VP restores X2 here,
+  // producing 850 instead of the single hexadecimal digit A.
+  calc.press_sequence({"5", "5", "К", "Сx", "К", "8", "ВП", "1", "К", "7", "хП", "4"});
+  require(compact(calc.read_register("4")) == "-.",
+          "the multiplier must be a single hexadecimal A");
   calc.set_register("5", "0.2");
   calc.set_register("6", "25");
   calc.set_register("7", "74");
@@ -197,9 +194,8 @@ void emulator_nekromant_reference_and_source_contract() {
   require(contact.program_counter() == "68",
           "a monster reaching the player should stop at the contact marker");
   const std::string contact_display = compact(contact.display_text());
-  require(contact_display == "-850.",
-          "contact should expose the emulator's exact dark-display encoding "
-          "of the documented --. marker");
+  require(contact_display == "--.",
+          "contact should show the sign and hexadecimal A of the original marker");
   contact.press("С/П");
   run_to_stop(contact, "Nekromant amulet resume");
   require(register_integer(contact, "2") == 2 &&
@@ -230,7 +226,6 @@ void emulator_nekromant_reference_and_source_contract() {
   CompileOptions options;
   options.analysis = true;
   options.budget = 999;
-  options.disable_candidate_search = true;
   const CompileResult compiled = compile_source(text, options);
   std::string errors;
   for (const Diagnostic& diagnostic : compiled.diagnostics) {
@@ -255,6 +250,78 @@ void emulator_nekromant_reference_and_source_contract() {
                        item.stop_disposition == StopDisposition::Resumable;
               }),
           "the high-level source should preserve resumable game prompts");
+
+  require(compiled.setup_program.has_value(), "the compiled game needs its setup program");
+  std::vector<int> setup_codes;
+  for (const ResolvedStep& step : compiled.setup_program->steps)
+    setup_codes.push_back(step.opcode);
+
+  for (bool final_minute : {false, true}) {
+    emulator::MK61 original = boot_reference(reference);
+    emulator::MK61 port;
+    require(port.load_program(setup_codes).diagnostics.empty(), "Nekromant setup truncated");
+    port.press_sequence({"В/О", "С/П"});
+    run_to_stop(port, "compiled setup");
+    const auto& regs = compiled.registers;
+    port.set_register(regs.at("random_state"), "0.2");
+    PendingRomOverlay pages(compiled);
+    pages.install(port);
+    port.press_sequence({"В/О", "С/П"});
+    pages.until_visible(port);
+    const auto compare = [&](std::string_view where) {
+      // Spaces denote actual empty cells. Do not compact the two screens.
+      require(original.display_text() == port.display_text(),
+              std::string(where) + ": expected [" + original.display_text() +
+                  "], got [" + port.display_text() + "]");
+      if (original.program_counter() == "47") {
+        require(compact(port.read_register("Y")) == compact(original.read_register("Y")),
+                std::string(where) + ": wrong minute in Y");
+      }
+      require(compact(port.read_register(regs.at("random_state"))) ==
+                  compact(original.read_register("5")),
+              std::string(where) + ": different RNG state");
+    };
+    const auto resume = [&](const std::string& spell) {
+      if (!spell.empty()) {
+        original.input_number(spell, true);
+        port.input_number(spell, true);
+      }
+      original.press("С/П");
+      port.press("С/П");
+      run_to_stop(original, "original turn");
+      pages.until_visible(port);
+      compare(spell.empty() ? "resume" : "spell " + spell);
+    };
+    compare("first prompt");
+    if (final_minute) {
+      original.set_register("1", "1");
+      port.set_register(regs.at("minutes"), "1");
+      resume("1");
+      require(compact(port.display_text()) == "1000.", "final minute reward");
+      continue;
+    }
+
+    int contacts = 0;
+    for (const char* command : {"1", "0", "-1", "0", "0", "1", "-2", "0"}) {
+      resume(command);
+      if (original.program_counter() == "68") {
+        require(compact(port.display_text()) == "--.", "contact marker");
+        ++contacts;
+        resume("");
+      }
+      require(original.program_counter() == "47", "one prompt per turn");
+    }
+    require(contacts == 2, "the trace must spend both amulets");
+    // The reference stores fractions, the high-level port stores integers.
+    original.set_register("0", "0.4");
+    original.set_register("a", "0.4");
+    port.set_register(regs.at("left"), "400");
+    port.set_register(regs.at("right"), "400");
+    resume("0");
+    require(compact(port.display_text()) == "--.", "third contact");
+    resume("");
+    require(compact(port.display_text()) == "--.", "defeat must not start another turn");
+  }
 }
 
 } // namespace mkpro::tests

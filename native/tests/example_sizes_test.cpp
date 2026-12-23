@@ -234,8 +234,8 @@ void example_sizes_match_typescript_baselines() {
       {"jack-pot", 94},
       {"labyrinth777", 102},
       {"lunar", 43},
-      {"minesweeper-9x7", 76},
-      {"minesweeper-9x9", 76},
+      {"minesweeper-9x7", 72},
+      {"minesweeper-9x9", 72},
       {"raja-yoga", 85},
       {"rambo-iii", 103},
       {"river-battle", 90},
@@ -254,7 +254,7 @@ void example_sizes_match_typescript_baselines() {
     OutputFormat output = OutputFormat::Listing;
   };
   const std::map<std::string, PendingSizeBaseline> PENDING_BASELINE{
-      {"nekromant", {.cells = 138}},
+      {"nekromant", {.cells = 134}},
       {"podvodnaya-lodka-lazarev", {.cells = 245}},
   };
 

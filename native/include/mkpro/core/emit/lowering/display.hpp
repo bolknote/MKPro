@@ -32,7 +32,7 @@ std::vector<std::string> display_template_mask_scratch_names_for_program(
     const V2Program& program);
 std::vector<std::string> display_constant_preload_values_for_program(
     const LoweringContext& context, const V2Program& program);
-std::string first_splice_display_scratch_name(int source_line);
+std::string first_splice_display_scratch_name();
 std::optional<std::string> collapse_literal_only_display(const std::vector<DisplayItem>& items);
 bool emit_display_literal_program_to_x(MachineEmitter& emitter,
                                        const DisplayLiteralProgram& program, int source_line,

@@ -813,7 +813,7 @@ void collect_display_scratch_register_names(const V2Statement& statement,
   if (statement.kind == "v2_show" && statement.items.has_value()) {
     const std::optional<std::string> literal = literal_only_display_text(*statement.items);
     if (literal.has_value() && literal_needs_first_splice_scratch(*literal))
-      names.push_back(first_splice_display_scratch_name(statement.line));
+      names.push_back(first_splice_display_scratch_name());
   }
   for (const V2Statement& child : statement.body)
     collect_display_scratch_register_names(child, names);
@@ -911,8 +911,11 @@ void collect_display_constant_preload_values(const LoweringContext& context,
 
 } // namespace
 
-std::string first_splice_display_scratch_name(int source_line) {
-  return "__display_first_" + std::to_string(source_line);
+std::string first_splice_display_scratch_name() {
+  // Literal rendering is straight-line: every splice writes its temporary
+  // before reading it, without a call or stop in between. Its value is
+  // dead before the next display, even along a different control-flow path.
+  return "__display_first_scratch";
 }
 
 bool items_match_formatted_coord_report_shape(const std::vector<DisplayItem>& items) {
