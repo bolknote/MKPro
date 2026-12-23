@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cmath>
+#include <memory>
 
 namespace mkpro::core {
 
@@ -49,6 +50,39 @@ static const V2StateField* declared_field(const Expression& e, const BoundedFiel
     }
   }
   return nullptr;
+}
+
+static IntegerBounds square_bounds(IntegerBounds a) {
+  const auto [low, high] = std::minmax({a.first * a.first, a.second * a.second});
+  return {a.first <= 0 && a.second >= 0 ? 0 : low, high};
+}
+
+// Evaluate the endpoints in decimal arithmetic. Binary floating point
+// would give the wrong truncation for e.g. int(100 * 0.29).
+static std::optional<IntegerBounds>
+truncated_product(IntegerBounds range, const Expression& factor,
+                  const std::map<std::string, Expression>& constants) {
+  const auto scale = fold_numeric_constant(factor, constants);
+  if (!scale)
+    return std::nullopt;
+  const auto at = [&](long long value) -> std::optional<long long> {
+    const Expression product{
+        .kind = "binary",
+        .op = "*",
+        .left = std::make_shared<Expression>(number_expression(std::to_string(value))),
+        .right = std::make_shared<Expression>(*scale)};
+    const auto exact = fold_numeric_constant(product, constants);
+    if (!exact)
+      return std::nullopt;
+    const auto n = numeric_value_of_expression(*exact, constants);
+    if (!n || !std::isfinite(*n) || std::abs(*n) > 1e9)
+      return std::nullopt;
+    return static_cast<long long>(*n);
+  };
+  const auto low = at(range.first), high = at(range.second);
+  if (!low || !high)
+    return std::nullopt;
+  return std::minmax({*low, *high});
 }
 
 std::optional<IntegerBounds> integer_bounds(const Expression& e,
@@ -96,6 +130,25 @@ std::optional<IntegerBounds> integer_bounds(const Expression& e,
     std::transform(name.begin(), name.end(), name.begin(),
                    [](unsigned char ch) { return std::tolower(ch); });
     const auto& arg = e.args.front();
+    // The parser represents random(lo..hi) as int(random(width)) + lo.
+    // A one-element range still draws once, as int(random()) + lo.
+    if (name == "int" && arg.kind == "call" && arg.callee == "random") {
+      if (arg.args.empty())
+        return IntegerBounds{0, 0};
+      if (arg.args.size() == 1) {
+        const auto width = bounds(arg.args.front());
+        if (width && width->first > 0 && width->second <= 100000000)
+          return IntegerBounds{0, width->second - 1};
+      }
+    }
+    if (name == "int" && arg.kind == "binary" && arg.op == "*" && arg.left && arg.right) {
+      if (const auto a = bounds(*arg.left))
+        if (const auto result = truncated_product(*a, *arg.right, constants))
+          return result;
+      if (const auto b = bounds(*arg.right))
+        if (const auto result = truncated_product(*b, *arg.left, constants))
+          return result;
+    }
     if (name == "int" && arg.kind == "binary" && arg.op == "/" && arg.left && arg.right) {
       auto a = bounds(*arg.left), b = bounds(*arg.right);
       if (a && b && b->first == b->second && b->first != 0)
@@ -106,6 +159,12 @@ std::optional<IntegerBounds> integer_bounds(const Expression& e,
       return std::nullopt;
     if (name == "int")
       return a;
+    if (name == "sqr")
+      return square_bounds(*a);
+    if (name == "sign") {
+      const auto sign = [](long long v) { return (v > 0) - (v < 0); };
+      return IntegerBounds{sign(a->first), sign(a->second)};
+    }
     if (name == "abs") {
       const auto [low, high] = std::minmax({std::abs(a->first), std::abs(a->second)});
       return IntegerBounds{a->first <= 0 && a->second >= 0 ? 0 : low, high};
@@ -114,10 +173,22 @@ std::optional<IntegerBounds> integer_bounds(const Expression& e,
       const auto b = bounds(e.args[1]);
       if (!b)
         return std::nullopt;
-      if (name == "min")
-        return IntegerBounds{std::min(a->first, b->first), std::min(a->second, b->second)};
-      if (name == "max")
-        return IntegerBounds{std::max(a->first, b->first), std::max(a->second, b->second)};
+      if (name == "min" || name == "max" || name == "min0" || name == "max0") {
+        const bool minimum = name == "min" || name == "min0";
+        const auto select = [minimum](long long x, long long y) {
+          return minimum ? std::min(x, y) : std::max(x, y);
+        };
+        IntegerBounds result{select(a->first, b->first), select(a->second, b->second)};
+        if (name == "min0" || name == "max0") {
+          if (*a == IntegerBounds{0, 0} || *b == IntegerBounds{0, 0})
+            return IntegerBounds{0, 0};
+          if ((a->first <= 0 && a->second >= 0) || (b->first <= 0 && b->second >= 0)) {
+            result.first = std::min(result.first, 0LL);
+            result.second = std::max(result.second, 0LL);
+          }
+        }
+        return result;
+      }
       if (name == "pow") {
         // A runtime exponent can still use F x^y even when its declared
         // interval is a singleton. Only the integer chain guarantees digits.
@@ -125,6 +196,8 @@ std::optional<IntegerBounds> integer_bounds(const Expression& e,
             emit::integer_power_exponent(numeric_value_of_expression(e.args[1], constants));
         if (!n || *n < 0)
           return std::nullopt;
+        if (*n == 2)
+          return square_bounds(*a);
         long long low = 1, high = 1;
         for (int i = 0; i < *n; ++i) {
           low *= a->first;
@@ -151,11 +224,39 @@ std::optional<IntegerBounds> integer_bounds(const Expression& e,
       return IntegerBounds{0, 0};
     return IntegerBounds{a->first - b->second, a->second - b->first};
   }
+  if (e.op == "*" && e.left->kind == "identifier" && e.right->kind == "identifier" &&
+      e.left->name == e.right->name)
+    return square_bounds(*a);
   if (e.op == "*")
     return std::minmax(
         {a->first * b->first, a->first * b->second, a->second * b->first, a->second * b->second});
-  if (e.op == "/" && b->first == b->second && std::abs(b->first) == 1)
-    return std::minmax({a->first / b->first, a->second / b->first});
+  if (e.op == "/" && b->first == b->second && b->first != 0) {
+    const auto divisor = b->first;
+    const auto& numerator = *e.left;
+    const auto multiple = [&](const Expression& factor) {
+      const auto f = bounds(factor);
+      return f && f->first == f->second && f->first % divisor == 0;
+    };
+    // Both endpoints can divide evenly while an interior value does not.
+    // Check the numerator's structure and the eight-digit mantissa.
+    const auto exact = [&] {
+      if (std::abs(divisor) == 1)
+        return true;
+      if (a->first < -99999999 || a->second > 99999999)
+        return false;
+      if (a->first == a->second)
+        return a->first % divisor == 0;
+      if (numerator.kind != "binary" || !numerator.left || !numerator.right)
+        return false;
+      if (numerator.op == "*")
+        return multiple(*numerator.left) || multiple(*numerator.right);
+      return numerator.op == "+" && std::abs(divisor) == 2 &&
+             numerator.left->kind == "identifier" && numerator.right->kind == "identifier" &&
+             numerator.left->name == numerator.right->name;
+    };
+    if (exact())
+      return std::minmax({a->first / divisor, a->second / divisor});
+  }
   if (e.op == "%" && (b->first > 0 || b->second < 0)) {
     const auto limit = std::max(std::abs(b->first), std::abs(b->second)) - 1;
     if (std::max(std::abs(a->first), std::abs(a->second)) <

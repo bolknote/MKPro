@@ -64,7 +64,20 @@ void emulator_display_formats() {
   check_screen("pause(a,b/1)\nhalt(7)", "102,", 2, true);
   check_screen("preview(a,abs(b))\npause()\nhalt(7)", "120,", 20, true);
   check_screen("halt(a,b-b+3:01)", "13,");
-  check_screen("halt(a,b^2)", "10400,");
+  for (const std::string field : {"b^2", "b*b", "pow(b,2)", "sqr(b)"})
+    check_screen("halt(a," + field + ")", "10400,");
+  for (const std::string field :
+       {"b*2/2", "(b+b)/2", "b*10/10", "min0(b,99)", "max0(10,b)", "sign(b)*20", "random(20..20)"})
+    check_screen("pause(a," + field + ")\nhalt(7)", "120,", 20, true);
+  for (const std::string field : {"int(b/2)", "int(b*0.5)", "int(0.5*b)"})
+    check_screen("halt(a," + field + ")", "110,");
+  check_screen("preview(a,sqr(b))\npause()\nhalt(7)", "10004,", 2, true);
+  check_screen("halt(a,sqr(b))", "19801,", 99);
+  check_screen("halt(a,int(b*0.5))", "149,", 99);
+  check_screen("halt(a,max0(b,10))", "100,", 0);
+  check_screen("halt(a,min0(b,0))", "10,", 99);
+  check_screen("halt(-1)", "-1,");
+  check_screen("halt(2.5)", "2,5");
   check_screen("halt(a,b:3)", "1  2,", 2);
   check_screen("halt(a,b:3)", "1  0,", 0);
   check_screen("halt(a,\"-\",b:3)", "1-  2,", 2);
@@ -133,11 +146,27 @@ void compiler_display_contract() {
                           [](const auto& step) { return step.opcode == 0x50; }) == 1,
             std::string(preview) + " must not stop");
   }
-  for (const auto& body :
-       {"halt(a,b:01)", "pause(a:04,b:05)", "pause(b:003)", "halt(a:0)", "halt(b:)",
-        "pause(a:02,\"-\",b:02)", "halt(a:02,\".\",b:02)", "preview(\"ЕГГОГ\")", "halt(a,b:09)",
-        "pause(\"01-02\")", "preview(123:02)", "halt(at(1,2))",
-        "preview(frame(\"--------\",0,at(1)))"}) {
+  for (const auto& body : {"halt(a,b:01)",
+                           "pause(a:04,b:05)",
+                           "pause(b:003)",
+                           "halt(a:0)",
+                           "halt(b:)",
+                           "pause(a:02,\"-\",b:02)",
+                           "halt(a:02,\".\",b:02)",
+                           "preview(\"ЕГГОГ\")",
+                           "halt(a,b:09)",
+                           "pause(a,-1)",
+                           "halt(a,2.5)",
+                           "preview(a,-b)",
+                           "pause(a,random(20..20):01)",
+                           "pause(a,random(10..99):01)",
+                           "pause(a,sqr(b):02)",
+                           "halt(a,b^2:02)",
+                           "preview(a,b*b:02)",
+                           "pause(\"01-02\")",
+                           "preview(123:02)",
+                           "halt(at(1,2))",
+                           "preview(frame(\"--------\",0,at(1)))"}) {
     const auto test = compile(body);
     require(!test.implemented && !test.diagnostics.empty(),
             std::string(body) + " must be rejected");

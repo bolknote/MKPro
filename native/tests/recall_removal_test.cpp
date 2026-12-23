@@ -48,7 +48,7 @@ core::passes::PassResult run_simple_recall_removal(const std::vector<IrOp>& ops)
           const std::optional<core::passes::RecallRemovalStackSchedulerPlan> plan =
               engine.plan(static_cast<int>(index));
           if (plan.has_value() && plan->removable)
-            engine.removed().insert(static_cast<int>(index));
+            engine.remove(static_cast<int>(index), *plan);
         }
       });
 }

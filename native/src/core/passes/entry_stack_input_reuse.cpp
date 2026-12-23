@@ -954,7 +954,7 @@ PassResult entry_stack_input_reuse(const std::vector<IrOp>& ops, const PassConte
               engine.plan(static_cast<int>(index), overrides);
           if (!removal_plan.has_value() || !removal_plan->removable)
             continue;
-          engine.removed().insert(static_cast<int>(index));
+          engine.remove(static_cast<int>(index), *removal_plan);
         }
       });
 }

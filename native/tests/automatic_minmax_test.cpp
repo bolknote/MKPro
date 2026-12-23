@@ -43,13 +43,22 @@ void automatic_minmax_lowering() {
     require((codes(math) == codes(hardware)) == equivalent, message + " choice of codes");
   };
   for (const std::string name : {"min", "max"}) {
-    check(name, "counter -9..-1", "counter 1..7", true);
+    // For ordered ranges the selected value is known even if the endpoints
+    // touch. A single recall is cheaper than loading both for К max.
+    const auto ordered = [&](const std::string& a, const std::string& b, bool a_first) {
+      const auto math = codes(lower(name + "(a, b)", a, b));
+      const auto expected = lower((name == "min") == a_first ? "a" : "b", a, b);
+      require(math.size() == 2 && math == codes(expected), name + " selects a known operand");
+    };
+    ordered("counter -9..-1", "counter 1..7", true);
+    ordered("counter 0..9", "counter -9..-1", false);
+    ordered("counter 1..7", "flag", false);
     check(name, "counter 1..9", "counter 2..8", true);
     check(name, "packed", "packed", false);
     check(name, "counter -9..0", "counter -7..0", name == "max");
     check(name, "counter 0..9", "counter 0..7", name == "min");
-    check(name, "counter 0..9", "counter -9..-1", name == "max");
-    check(name, "counter 1..7", "flag", name == "min");
+    check(name, "counter -2..9", "counter -9..-1", name == "max");
+    check(name, "counter 0..7", "flag", name == "min");
     const auto draw = codes(lower(name + "(random(), 5)", "packed", "packed"));
     require(std::count(draw.begin(), draw.end(), 0x3b) == 1, name + " evaluates random once");
   }

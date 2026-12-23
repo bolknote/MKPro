@@ -186,7 +186,7 @@ PassResult flow_x_reuse(const std::vector<IrOp>& ops, const PassContext& context
           const bool value_proves_in_x = removal_plan->analysis.value_proof.has_value() &&
                                          removal_plan->analysis.value_proof->in_x;
           if (cfg_already_in_x || value_proves_in_x)
-            engine.removed().insert(static_cast<int>(index));
+            engine.remove(static_cast<int>(index), *removal_plan);
         }
       });
 }

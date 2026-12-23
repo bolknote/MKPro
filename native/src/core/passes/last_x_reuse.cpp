@@ -95,7 +95,7 @@ PassResult last_x_reuse(const std::vector<IrOp>& ops, const PassContext& context
                   removal_plan->analysis.value_proof->in_x;
               if ((direct_in_x || value_proves_in_x) && removal_plan.has_value() &&
                   removal_plan->removable) {
-                engine.removed().insert(index);
+                engine.remove(index, *removal_plan);
                 continue;
               }
             }

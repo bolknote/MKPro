@@ -29,7 +29,7 @@ public:
   explicit RecallRemovalEngine(const std::vector<IrOp>& ops);
 
   const std::vector<IrOp>& ops() const;
-  std::set<int>& removed();
+  void remove(int index, const RecallRemovalStackSchedulerPlan& plan);
   const std::set<int>& removed() const;
 
   std::optional<RegisterValueSet> x2_register_state(int index) const;
@@ -42,6 +42,7 @@ private:
   const std::vector<IrOp>& ops_;
   IndirectSelectorWritebackLiveness selector_writeback_liveness_;
   std::set<int> removed_;
+  std::set<int> required_lifts_;
   mutable std::optional<std::vector<std::optional<RegisterValueSet>>> x2_register_states_;
   mutable std::optional<std::vector<std::optional<X2ValueDataflowState>>> x2_value_states_;
   mutable std::optional<DirectReturnAnalysisContext> direct_return_context_;

@@ -124,6 +124,21 @@ Keep `%` for large numbers. The MK-61 has eight mantissa digits, so
 the compiler can safely use that shorter test. [Jack Pot](jack-pot.mkpro)
 only needs to test sums from 0 through 27.
 
+Both arguments can use the same value. The pause shows `6` and the final
+screen shows `3`. Entering `6` through `a = read()` works the same way.
+
+```mkpro
+program Limits {
+  state { a: packed = 6 }
+  pause(max(a, a - 1))
+  halt(min(a, a / 2))
+}
+```
+
+With `a: counter 0..99`, the compiler can replace `min(a, 99)` and
+`max(a, 0)` with `a`. It also knows that `a <= 99` is true. Use `packed`
+for unrestricted input and clamp it before assigning it to a counter.
+
 ## Scoring a move
 
 This example gives 8 points for an integer from 1 through 15 except 10
@@ -187,6 +202,21 @@ program Pair {
 }
 ```
 
+The two factors below are both `3`. The pause shows `9`, then the final
+screen shows `3` because `tick()` increments `n` exactly once.
+
+```mkpro
+program CountOnce {
+  state { n: packed = 2 }
+  fn tick() {
+    n++
+    return n
+  }
+  pause((n + 1) * tick())
+  halt(n)
+}
+```
+
 ## Display fields
 
 `pause`, `preview` and `halt` use the same fields. The two pauses here show
@@ -220,6 +250,26 @@ program Width {
   halt(a, b:2)
 }
 ```
+
+The square can reach `9801`, so it gets four places. The next two fields
+need two places each. The screens read `10400`, `120` and `110`.
+Even a draw with only one possible result advances the generator.
+
+```mkpro
+program Ranges {
+  state {
+    a: counter 1..9 = 1
+    b: counter 0..99 = 20
+  }
+  pause(a, sqr(b))
+  pause(a, random(20..20))
+  halt(a, int(0.5 * b))
+}
+```
+
+Use nonnegative integers for combined fields. The compiler rejects
+`pause(a, -1)`, `pause(a, 2.5)` and `pause(a, sqr(b):02)` here.
+A single value such as `pause(2.5)` or `halt(-1)` needs no formatting.
 
 This program prepares `1-20` and continues immediately. The pause shows
 `1,20`. Press `С/П` to see the three digits of the quoted string.

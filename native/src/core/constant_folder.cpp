@@ -2,6 +2,7 @@
 
 #include "mkpro/core/expression_operators.hpp"
 #include "mkpro/core/int128.hpp"
+#include "mkpro/core/integer_bounds.hpp"
 #include "mkpro/core/parser.hpp"
 #include "mkpro/core/rule_cfg.hpp"
 
@@ -1089,6 +1090,10 @@ class ConstantFolder {
   ConstantFoldResult fold_program(V2Program& program) {
     for (const auto& rule : program.rules)
       functions_.insert(rule.name);
+    for (const auto& field : program.state)
+      if (!field.bank &&
+          (field.type == "counter" || field.type == "flag" || field.type == "packed"))
+        fields_.emplace(field.name, &field);
     for (V2StateField& field : program.state) {
       if (field.initial.has_value())
         fold_expression_text(*field.initial, field.line);
@@ -1119,11 +1124,67 @@ class ConstantFolder {
   bool recognize_centered_packed_scores_ = false;
   bool evaluating_constant_ = false;
   std::set<std::string> functions_;
+  BoundedFields fields_;
   ConstantFoldResult result_;
 
   Expression folded(Expression expression) {
     ++result_.applied;
     return expression;
+  }
+
+  // Only discard literal or declared scalar reads. Calls (including
+  // singleton random ranges), indexed reads and partial operations can
+  // have observable effects even if their result has a known range.
+  std::optional<IntegerBounds> scalar_bounds(const Expression& e) const {
+    if (fields_.empty() ||
+        (e.kind != "number" && (e.kind != "identifier" || !fields_.contains(e.name))))
+      return std::nullopt;
+    return integer_bounds(e, constants_, fields_);
+  }
+
+  std::optional<Expression> fold_bounded_call(const std::string& name,
+                                              const std::vector<Expression>& args) const {
+    if (args.size() == 1 && (name == "abs" || name == "int" || name == "frac")) {
+      const auto a = scalar_bounds(args[0]);
+      if (a && args[0].kind == "identifier") {
+        if (name == "frac")
+          return number_expression("0");
+        if (name == "int" || a->first >= 0)
+          return args[0];
+      }
+    }
+    if (args.size() != 2 || (name != "min" && name != "max"))
+      return std::nullopt;
+    const auto a = scalar_bounds(args[0]), b = scalar_bounds(args[1]);
+    if (!a || !b)
+      return std::nullopt;
+    if (a->second <= b->first)
+      return args[name == "min" ? 0U : 1U];
+    if (b->second <= a->first)
+      return args[name == "min" ? 1U : 0U];
+    return std::nullopt;
+  }
+
+  std::optional<Expression> fold_bounded_comparison(const std::string& op, const Expression& left,
+                                                    const Expression& right) const {
+    const auto truth = [](bool value) { return number_expression(value ? "1" : "0"); };
+    if (left.kind == "identifier" && right.kind == "identifier" && left.name == right.name &&
+        fields_.contains(left.name))
+      return truth(comparison_holds(op, 0));
+    const auto a = scalar_bounds(left), b = scalar_bounds(right);
+    if (!a || !b)
+      return std::nullopt;
+    if (a->second < b->first)
+      return truth(comparison_holds(op, -1));
+    if (b->second < a->first)
+      return truth(comparison_holds(op, 1));
+    // The intervals overlap. Equality is possible, and any other
+    // possible ordering must agree with it for the result to be fixed.
+    const bool equal = comparison_holds(op, 0);
+    if ((a->first < b->second && comparison_holds(op, -1) != equal) ||
+        (a->second > b->first && comparison_holds(op, 1) != equal))
+      return std::nullopt;
+    return truth(equal);
   }
 
   std::optional<Expression> centered_packed_score(const Expression& expression) {
@@ -1228,6 +1289,9 @@ class ConstantFolder {
         result_.grd_angle_assumptions += grd_assumptions;
         return folded(*constant);
       }
+      if (mode_ == ConstantFoldMode::Full && !fields_.empty())
+        if (auto simplified = fold_bounded_call(callee, expression.args))
+          return folded(*simplified);
       return expression;
     }
     if (expression.kind == "binary" && expression.left != nullptr && expression.right != nullptr) {
@@ -1259,6 +1323,8 @@ class ConstantFolder {
                     estimate_expression_cost(*numeric) <= estimate_binary_cost(left, right))) {
       return numeric;
     }
+    if (is_comparison_operator(op))
+      return fold_bounded_comparison(op, left, right);
 
     if (op == "+") {
       if (is_numeric_value(left, 0))

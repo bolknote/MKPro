@@ -3873,10 +3873,11 @@ std::optional<int> x2_previous_stack_lift_and_x2_sync_producer_index(
   return std::nullopt;
 }
 
-enum class X2ReturnStackLiftSyncState {
-  Invalid,
-  Transparent,
-  Producer,
+// Keep the index of the actual lift, including through nested calls. A
+// call instruction survives when a redundant recall in its body is removed.
+struct X2ReturnStackLiftSyncState {
+  bool valid = false;
+  std::optional<int> producer;
 };
 
 X2ReturnStackLiftSyncState x2_known_return_call_stack_lift_and_x2_sync_state(
@@ -3888,7 +3889,7 @@ X2ReturnStackLiftSyncState x2_linear_return_range_stack_lift_and_x2_sync_state(
     const std::vector<IrOp>& ops, int target_index,
     const DirectReturnAnalysisContext& context,
     std::map<int, X2ReturnStackLiftSyncState>& memo, std::set<int>& active) {
-  bool saw_producer = false;
+  std::optional<int> producer;
   const int start_index = ops.at(static_cast<std::size_t>(target_index)).kind == IrKind::Label
                               ? target_index + 1
                               : target_index;
@@ -3896,39 +3897,38 @@ X2ReturnStackLiftSyncState x2_linear_return_range_stack_lift_and_x2_sync_state(
     const IrOp& op = ops.at(static_cast<std::size_t>(index));
     if (op.kind == IrKind::Label) {
       if (context.label_entries.contains(index))
-        return X2ReturnStackLiftSyncState::Invalid;
+        return {};
       continue;
     }
     if (has_rewrite_barrier(op) || is_display_focus_sensitive(op))
-      return X2ReturnStackLiftSyncState::Invalid;
+      return {};
     if (op.kind == IrKind::Return) {
-      return saw_producer ? X2ReturnStackLiftSyncState::Producer
-                          : X2ReturnStackLiftSyncState::Transparent;
+      return {.valid = true, .producer = producer};
     }
     if (is_known_return_call_op(op)) {
       const X2ReturnStackLiftSyncState nested =
           x2_known_return_call_stack_lift_and_x2_sync_state(ops, op, context, memo, active);
-      if (nested == X2ReturnStackLiftSyncState::Invalid)
-        return X2ReturnStackLiftSyncState::Invalid;
-      if (nested == X2ReturnStackLiftSyncState::Producer) {
-        if (saw_producer)
-          return X2ReturnStackLiftSyncState::Invalid;
-        saw_producer = true;
+      if (!nested.valid)
+        return {};
+      if (nested.producer) {
+        if (producer)
+          return {};
+        producer = nested.producer;
       }
       continue;
     }
     if (x2_is_stack_lift_and_x2_sync_producer(op)) {
-      if (saw_producer)
-        return X2ReturnStackLiftSyncState::Invalid;
-      saw_producer = true;
+      if (producer)
+        return {};
+      producer = index;
       continue;
     }
-    const bool transparent = saw_producer ? x2_is_stack_x_and_x2_preserving_linear_op(op)
-                                          : x2_is_strict_stack_preserving_linear_op(op);
+    const bool transparent = producer ? x2_is_stack_x_and_x2_preserving_linear_op(op)
+                                      : x2_is_strict_stack_preserving_linear_op(op);
     if (!transparent)
-      return X2ReturnStackLiftSyncState::Invalid;
+      return {};
   }
-  return X2ReturnStackLiftSyncState::Invalid;
+  return {};
 }
 
 X2ReturnStackLiftSyncState x2_known_return_call_stack_lift_and_x2_sync_state(
@@ -3937,12 +3937,12 @@ X2ReturnStackLiftSyncState x2_known_return_call_stack_lift_and_x2_sync_state(
     std::map<int, X2ReturnStackLiftSyncState>& memo, std::set<int>& active) {
   const std::optional<int> target_index = known_return_call_target_index(call, context);
   if (!target_index.has_value())
-    return X2ReturnStackLiftSyncState::Invalid;
+    return {};
   const auto cached = memo.find(*target_index);
   if (cached != memo.end())
     return cached->second;
   if (active.contains(*target_index))
-    return X2ReturnStackLiftSyncState::Invalid;
+    return {};
 
   active.insert(*target_index);
   const X2ReturnStackLiftSyncState state =
@@ -3953,14 +3953,17 @@ X2ReturnStackLiftSyncState x2_known_return_call_stack_lift_and_x2_sync_state(
   return state;
 }
 
-bool x2_known_return_call_reaches_stack_lift_and_x2_sync(
-    const std::vector<IrOp>& ops, const IrOp& call,
-    const DirectReturnAnalysisContext& context) {
+std::optional<int> x2_return_stack_lift_producer(const std::vector<IrOp>& ops, const IrOp& call,
+                                                 const DirectReturnAnalysisContext& context) {
   std::map<int, X2ReturnStackLiftSyncState> memo;
   std::set<int> active;
-  return x2_known_return_call_stack_lift_and_x2_sync_state(ops, call, context, memo,
-                                                           active) ==
-         X2ReturnStackLiftSyncState::Producer;
+  return x2_known_return_call_stack_lift_and_x2_sync_state(ops, call, context, memo, active)
+      .producer;
+}
+
+bool x2_known_return_call_reaches_stack_lift_and_x2_sync(
+    const std::vector<IrOp>& ops, const IrOp& call, const DirectReturnAnalysisContext& context) {
+  return x2_return_stack_lift_producer(ops, call, context).has_value();
 }
 
 bool x2_is_backward_duplicate_y_stack_gap_op(const std::vector<IrOp>& ops,
@@ -3992,9 +3995,10 @@ std::optional<int> x2_previous_stack_lift_duplicate_y_stack_producer_index(
     const IrOp& op = ops.at(static_cast<std::size_t>(index));
     if (x2_is_stack_lift_and_x2_sync_producer(op))
       return index;
-    if (is_known_return_call_op(op) &&
-        x2_known_return_call_reaches_stack_lift_and_x2_sync(ops, op, context))
-      return index;
+    if (is_known_return_call_op(op)) {
+      if (const auto producer = x2_return_stack_lift_producer(ops, op, context))
+        return producer;
+    }
     if (!x2_is_backward_duplicate_y_stack_gap_op(ops, op, index, context))
       return std::nullopt;
   }

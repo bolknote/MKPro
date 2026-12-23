@@ -104,7 +104,7 @@ PassResult store_recall_peephole(const std::vector<IrOp>& ops, const PassContext
               removal_plan->analysis.value_proof->in_x;
           if ((*stored_register == *recalled_register || value_proves_in_x) &&
               removal_plan.has_value() && removal_plan->removable) {
-            engine.removed().insert(static_cast<int>(index + 1U));
+            engine.remove(static_cast<int>(index + 1U), *removal_plan);
           }
         }
       });

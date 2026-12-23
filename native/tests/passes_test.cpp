@@ -1706,6 +1706,23 @@ void pass_pipeline_matches_initial_typescript_contract() {
             "flow-x-reuse removed a function parameter recall whose stack lift feeds +");
   }
 
+  for (const bool hoisted : {false, true}) {
+    // Both recalls load the same number. Only one can be removed: the
+    // multiplication after the call still needs two copies on the stack.
+    const std::vector<IrOp> callee{label("tick"), recall("0"), store("1"), ret()};
+    std::vector<IrOp> ops{label("main"),   plain(0x01), recall("1"), plain(0x10), store("0"),
+                          call_to("tick"), recall("0"), plain(0x12), stop("halt")};
+    ops.insert(hoisted ? ops.begin() : ops.end(), callee.begin(), callee.end());
+    if (hoisted)
+      ops.insert(ops.begin(), jump_to("main"));
+    const auto result = run_flow_x_reuse(ops);
+    require(std::count_if(result.ops.begin(), result.ops.end(),
+                          [](const IrOp& op) {
+                            return op.kind == IrKind::Recall && op.register_name == "0";
+                          }) == 1,
+            "a call and its return site must share exactly one stack lift");
+  }
+
   {
     const core::passes::PassResult result = run_flow_x_reuse(
         {label("loop"), plain(0x02), store("1"), call_to("inc"), stop("halt"), jump_to("loop"),

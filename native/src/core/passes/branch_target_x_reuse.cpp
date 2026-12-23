@@ -351,7 +351,7 @@ PassResult branch_target_x_reuse(const std::vector<IrOp>& ops, const PassContext
           if (!removal_plan.has_value() || !removal_plan->removable)
             continue;
 
-          engine.removed().insert(target_recall->index);
+          engine.remove(target_recall->index, *removal_plan);
         }
       });
 }
