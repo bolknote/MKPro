@@ -63,7 +63,7 @@ program CaveHighlevelBaseline {
   }
 
   fn decode_move() {
-    if command % 5 == 0 {
+    if frac(command / 5) == 0 { // Single-digit movement keys ±5. F pi was handled earlier.
       go(sign(command))
     }
     else {

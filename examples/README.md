@@ -98,6 +98,32 @@ program Slots {
   preserve the MK-61 rule that zero wins. Both `max0` and `min0` return zero
   if either input is zero.
 
+### Reusing an operand
+
+This program pauses at `4`, then `0`, then `1`. The two sides of each
+comparison can use the same variable. The final screen reads `16`.
+The compiler computes the fourth power with two squares, which also
+work for negative bases.
+
+```mkpro
+program Arithmetic {
+  state {
+    n: packed = 6
+    base: packed = -2
+    serial: packed = 99999999
+  }
+  pause(n - n / 3)
+  pause(n == n + 1)
+  pause(serial % 2)
+  halt(base ^ 4)
+}
+```
+
+Keep `%` for large numbers. The MK-61 has eight mantissa digits, so
+`frac(serial / 2)` loses the half in this example. For a small counter
+the compiler can safely use that shorter test. [Jack Pot](jack-pot.mkpro)
+only needs to test sums from 0 through 27.
+
 ## Scoring a move
 
 This example gives 8 points for an integer from 1 through 15 except 10
@@ -176,6 +202,22 @@ program Fields {
   pause(a, b:3)
   pause(a, b:03)
   halt("L", a:02, "-", b:02)
+}
+```
+
+The next three screens all show `120`. The remainder is at most 99,
+and the range of `b` guarantees two digits. A space mask would have
+nothing to paint, so `:2` and `:02` cost the same here.
+
+```mkpro
+program Width {
+  state {
+    a: counter 1..9 = 1
+    b: counter 10..99 = 20
+  }
+  pause(a, abs(b))
+  pause(a, b % 1000:02)
+  halt(a, b:2)
 }
 ```
 
@@ -284,7 +326,7 @@ compiled size minus reference size. A dash means no measured reference.
 | [raja-yoga.mkpro](raja-yoga.mkpro) | 85 | 98 | -13 |
 | [rambo-iii.mkpro](rambo-iii.mkpro) | 103 | - | - |
 | [river-battle.mkpro](river-battle.mkpro) | 90 | - | - |
-| [sea-battle.mkpro](sea-battle.mkpro) | 67 | 102 | -35 |
+| [sea-battle.mkpro](sea-battle.mkpro) | 66 | 102 | -36 |
 | [teleport.mkpro](teleport.mkpro) | 96 | 105 | -9 |
 | [tic-tac-toe.mkpro](tic-tac-toe.mkpro) | 105 | - | - |
 | [tic-tac-toe-4x4.mkpro](tic-tac-toe-4x4.mkpro) | 105 | 105 | 0 |

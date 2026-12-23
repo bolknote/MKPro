@@ -148,6 +148,7 @@ add_library(mkpro_core STATIC
   src/core/super_dark_layout.cpp
   src/core/terminal_report_tail.cpp
   src/core/terminal_cyclic_layout.cpp
+  src/core/integer_bounds.cpp
   src/core/v2_const.cpp
   src/oracle.cpp
   src/stub_compiler.cpp
@@ -527,6 +528,7 @@ set(MKPRO_NATIVE_TEST_NAMES
   parser_loop_control
   parser_expression_operators
   emulator_expression_operators
+  emulator_dependent_arithmetic
   emulator_comparison_expressions
   emulator_indexed_operand_order
   emulator_expression_effects

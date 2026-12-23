@@ -1,6 +1,7 @@
 #include "mkpro/core/parser.hpp"
 #include "mkpro/core/constant_folder.hpp"
 #include "mkpro/core/expression_operators.hpp"
+#include "mkpro/core/integer_bounds.hpp"
 #include "mkpro/core/rule_cfg.hpp"
 #include "mkpro/core/state_banks.hpp"
 #include "mkpro/core/statement_expressions.hpp"
@@ -1895,54 +1896,17 @@ class ValueExpressions {
 
   // Resolve widths while expressions still refer to declared fields. After
   // lifting a call or folding b+0, a temporary can look like an untyped digit.
-  using DisplayBounds = std::pair<long long, long long>;
-  std::optional<DisplayBounds>
-  display_bounds(const Expression& e, const std::map<std::string, Expression>& constants) const {
-    if (e.kind == "number" || e.kind == "identifier") {
-      if (const auto n = core::numeric_value_of_expression(e, constants);
-          n && std::isfinite(*n) && std::trunc(*n) == *n && std::abs(*n) <= 1e9) {
-        const auto v = static_cast<long long>(*n);
-        return DisplayBounds{v, v};
-      }
-    }
-    if (e.kind == "identifier" || e.kind == "indexed") {
-      const auto key = e.kind == "identifier" ? e.name : core::bank_member_key(e.base, e.field);
-      for (const auto& field : program_.state) {
-        if (core::state_bank_key(field) != key)
-          continue;
-        if (field.type == "flag")
-          return DisplayBounds{0, 1};
-        if (field.min && field.max)
-          return DisplayBounds{*field.min, *field.max};
-      }
-    }
-    if (e.kind == "binary" && e.left && e.right) {
-      auto a = display_bounds(*e.left, constants);
-      auto b = display_bounds(*e.right, constants);
-      if (!a || !b || a->first < -1000000000 || a->second > 1000000000 || b->first < -1000000000 ||
-          b->second > 1000000000)
-        return std::nullopt;
-      if (e.op == "+")
-        return DisplayBounds{a->first + b->first, a->second + b->second};
-      if (e.op == "-")
-        return DisplayBounds{a->first - b->second, a->second - b->first};
-      if (e.op == "*")
-        return std::minmax({a->first * b->first, a->first * b->second, a->second * b->first,
-                            a->second * b->second});
-      if (e.op == "%" && a->first >= 0 && b->first > 0)
-        return DisplayBounds{0, b->second - 1};
-    }
-    return std::nullopt;
-  }
-
   void resolve_display_fields(std::vector<DisplayItem>& items,
-                              const std::map<std::string, Expression>& constants) {
+                              const std::map<std::string, Expression>& constants,
+                              const core::BoundedFields& fields) {
     for (auto& item : items) {
       if (item.kind != "source" || (!item.width && items.size() == 1))
         continue;
       const auto e = item.expr ? *item.expr : Expression{.kind = "identifier", .name = item.name};
-      auto bounds = display_bounds(e, constants);
-      if (item.width && !core::expression_calls_any(e, observable_calls_)) {
+      if (core::expression_calls_any(e, observable_calls_))
+        continue;
+      const auto bounds = core::integer_bounds(e, constants, fields);
+      if (item.width) {
         const auto literal = core::fold_numeric_constant(e, constants);
         if (literal) {
           const auto number = core::numeric_value_of_expression(*literal, constants);
@@ -1961,6 +1925,11 @@ class ValueExpressions {
         throw ParseError("Display field '" + item.name + "' can exceed its width of " +
                              std::to_string(*item.width) + " digits",
                          item.line);
+      // When every value fills the field both paddings print exactly the
+      // same digits. Select the numeric path before reserving mask registers.
+      if (&item != &items.front() && item.pad == "space" && item.width &&
+          bounds->first >= static_cast<long long>(std::pow(10, *item.width - 1)))
+        item.pad = "zero";
       if (!item.width && digits > 1 && (item.expr || constants.contains(item.name)))
         item.width = digits;
       if (items.size() == 1 && item.width && bounds->first == bounds->second &&
@@ -2313,7 +2282,7 @@ public:
     const auto check_assignments = [&](Statements& body) {
       visit_statements(body, [&](V2Statement& s) {
         if (s.items)
-          resolve_display_fields(*s.items, constants);
+          resolve_display_fields(*s.items, constants, bounded);
         if (s.kind != "v2_assign" || !s.target || !s.expr)
           return;
         auto key = *s.target;

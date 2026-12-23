@@ -1,11 +1,14 @@
 #pragma once
 
 #include "mkpro/core/ast.hpp"
+#include "mkpro/core/emit/integer_power.hpp"
 #include "mkpro/core/emit/lowering_context.hpp"
 #include "mkpro/core/parser.hpp"
 #include "mkpro/core/state_banks.hpp"
+#include "mkpro/core/v2_const.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <cctype>
 #include <set>
 #include <string>
@@ -39,9 +42,21 @@ public:
           (callee == "random" && (expression.args.size() == 3U || held >= 2U)) ||
           rule_clobbers(expression.callee))
         return true;
-      if (callee == "pow" && expression.args.size() == 2U)
-        return clobbers_pending_operands(expression.args[1], held) ||
-               clobbers_pending_operands(expression.args[0], held + 1U);
+      if (callee == "pow" && expression.args.size() == 2U) {
+        // F x^y leaves the exponent in Y, unlike a multiplication. A
+        // specialized chain consumes its copies and leaves a single value.
+        const auto& base = expression.args[0];
+        const auto& exponent = expression.args[1];
+        const auto n = emit::integer_power_exponent(
+            context_ ? numeric_value_of_expression(exponent, context_->constants)
+                     : numeric_value_of_expression(exponent, {}));
+        if (!n)
+          return !context_ || numeric_value_of_expression(base, context_->constants) != 10 ||
+                 clobbers_pending_operands(exponent, held);
+        const int factors = std::popcount(static_cast<unsigned>(std::abs(*n)));
+        const unsigned extra = *n == 0 ? 1U : static_cast<unsigned>(factors - 1);
+        return held + extra >= 3U || clobbers_pending_operands(base, held);
+      }
     }
     for (const ExpressionPtr* child : {&expression.index, &expression.expr, &expression.left}) {
       if (*child != nullptr && clobbers_pending_operands(**child, held))

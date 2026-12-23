@@ -6042,7 +6042,7 @@ program RemainderLowering {
   const CompileResult remainder_zero_test = compile_source(R"mkpro(
 program RemainderZeroTest {
   state {
-    value: packed = 25
+    value: counter 0..99 = 25
   }
   loop {
     if value - 5 * int(value / 5) == 0 {
