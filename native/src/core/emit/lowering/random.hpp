@@ -1,8 +1,13 @@
 #pragma once
 
 #include "mkpro/core/emit/machine_emitter.hpp"
+#include "mkpro/core/emit/lowering_context.hpp"
 
 namespace mkpro::core::emit {
+
+void collect_random_origins(LoweringContext& context, const V2Program& program);
+bool random_operand(const LoweringContext& context, const Expression& expression);
+bool random_setup_operand(const Expression& expression, const std::vector<PreloadReport>& preloads);
 
 // MK-61 hardware bug: using К [x] (0x34) to truncate a К СЧ draw can
 // trap the RNG in a short cycle (e.g. 3, 1, 4, 3, 1, 4... on a die).
@@ -12,6 +17,16 @@ inline void emit_random_integer(MachineEmitter& emitter, std::optional<int> line
   emitter.emit_op(0x0e, "В↑", "random int keep scaled draw", line, raw);
   emitter.emit_op(0x35, "К {x}", "random int fractional part", line, raw);
   emitter.emit_op(0x11, "-", "random int floor", line, raw);
+}
+
+// Fast paths that already have the operand in X bypass normal call lowering.
+inline void emit_unary_transform(LoweringContext& context, const Expression& operand, int opcode,
+                                 const std::string& mnemonic, const std::string& comment,
+                                 std::optional<int> line = std::nullopt) {
+  if (opcode == 0x34 && random_operand(context, operand))
+    emit_random_integer(context.emitter, line);
+  else
+    context.emitter.emit_op(opcode, mnemonic, comment, line);
 }
 
 // Unlike a digit or a recall, К СЧ overwrites X without pushing it to Y.

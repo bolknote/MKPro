@@ -39,8 +39,7 @@ Corrections can invalidate a formerly smaller artifact.
   distinguishes a fresh digit after a recall from an Enter-suppressed lift.
 - The target remains 105 cells for a standard MK-61. The MK61S expanded model
   has 112 cells, a separate capacity rather than extra standard storage; 141
-  fits neither profile. The current Nekromant size is 138 cells; its exact
-  native baseline and the table above now agree.
+  fits neither profile. Nekromant currently uses 134 cells.
 
 - Atomic finalization now bounds rebindable companion targets during component
   placement instead of rejecting an unencodable chosen order afterward.

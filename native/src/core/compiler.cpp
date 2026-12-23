@@ -6597,6 +6597,7 @@ void hoist_common_branch_tails(V2Program& program, std::vector<OptimizationRepor
 struct IntegerIntervalCase {
   std::size_t index;
   bool check_fraction;
+  std::vector<std::pair<int, int>> ranges;
 };
 
 // Reread only scalar storage. A range denotes a set of integers, so for
@@ -6613,20 +6614,30 @@ std::optional<IntegerIntervalCase> integer_interval_case(const V2Statement& stat
   std::optional<IntegerIntervalCase> interval;
   for (std::size_t index = 0; index < statement.cases.size(); ++index) {
     const auto& values = statement.cases[index].values;
-    bool contiguous = values.size() >= 3;
-    std::optional<int> last;
+    std::vector<int> labels;
     for (const auto& text : values) {
       int value;
       const auto end = text.data() + text.size();
       const auto parsed = std::from_chars(text.data(), end, value);
       if (parsed.ec != std::errc{} || parsed.ptr != end)
         return std::nullopt;
-      if (last && *last + 1LL != value)
-        contiguous = false;
-      last = value;
+      labels.push_back(value);
     }
-    if (contiguous && !interval)
-      interval = IntegerIntervalCase{index, selector->type == "packed"};
+    // Keep checking the other cases for dynamic labels before moving this
+    // test ahead of them. Literal labels are disjoint by construction.
+    if (interval || labels.size() < 3)
+      continue;
+    std::sort(labels.begin(), labels.end());
+    std::vector<std::pair<int, int>> ranges;
+    for (const int value : labels) {
+      if (ranges.empty() || ranges.back().second + 1LL != value)
+        ranges.emplace_back(value, value);
+      else
+        ranges.back().second = value;
+    }
+    if (std::any_of(ranges.begin(), ranges.end(),
+                    [](const auto& range) { return range.first + 2LL <= range.second; }))
+      interval = IntegerIntervalCase{index, selector->type == "packed", std::move(ranges)};
   }
   return interval;
 }
@@ -6661,14 +6672,40 @@ void lower_small_case_matches(V2Program& program) {
       guard.then_body = actions(branch.action);
     } else if (const auto interval = integer_interval_case(s, program)) {
       const auto& branch = s.cases[interval->index];
-      V2Statement test{.kind = "v2_condition", .op = "&&", .line = branch.line};
-      test.body.push_back(V2Statement{.kind = "v2_condition",
-                                      .predicate = predicate(">=", branch.values.front()),
-                                      .line = branch.line});
-      test.body.push_back(V2Statement{.kind = "v2_condition",
-                                      .predicate = predicate("<=", branch.values.back()),
-                                      .line = branch.line});
+      const auto compare = [&](const std::string& op, int value) {
+        return V2Statement{.kind = "v2_condition",
+                           .predicate = predicate(op, std::to_string(value)),
+                           .line = branch.line};
+      };
+      V2Statement test{.kind = "v2_condition", .op = "||", .line = branch.line};
+      const auto& ranges = interval->ranges;
+      for (std::size_t i = 0; i < ranges.size(); ++i) {
+        const int low = ranges[i].first;
+        // A single missing integer costs one != instead of two more bounds.
+        V2Statement range{.kind = "v2_condition", .op = "&&", .line = branch.line};
+        while (i + 1 < ranges.size() && ranges[i].second + 2LL == ranges[i + 1].first) {
+          range.body.push_back(compare("!=", ranges[i].second + 1));
+          ++i;
+        }
+        const int high = ranges[i].second;
+        if (low == high) {
+          test.body.push_back(compare("==", low));
+        } else {
+          range.body.push_back(compare(">=", low));
+          range.body.push_back(compare("<=", high));
+          test.body.push_back(std::move(range));
+        }
+      }
+      if (test.body.size() == 1) {
+        auto only = std::move(test.body.front());
+        test = std::move(only);
+      }
       if (interval->check_fraction) {
+        if (test.op != "&&") {
+          V2Statement bounds{.kind = "v2_condition", .op = "&&", .line = branch.line};
+          bounds.body.push_back(std::move(test));
+          test = std::move(bounds);
+        }
         auto integral = predicate("==", "0");
         integral.left += " % 1";
         test.body.push_back(V2Statement{
@@ -12969,19 +13006,17 @@ std::optional<std::string> constant_indexed_state_element(LoweringContext& conte
   }
   const V2StateField& field = *bank_it->second;
   const std::optional<double> value = numeric_value_of_expression(context, *expression.index);
-  if (!value.has_value() || std::fabs(*value - std::round(*value)) >= 1e-12) {
+  if (!value)
     return std::nullopt;
-  }
-  const int index = static_cast<int>(round_to_long_long(*value));
-  if (index < field.bank->min || index > field.bank->max) {
-    context.diagnostics.push_back(
-        diagnostic(DiagnosticSeverity::Error, "native-unsupported",
-                   "Index " + std::to_string(index) + " is outside state bank '" + key + "'"));
+  if (std::trunc(*value) != *value || *value < field.bank->min || *value > field.bank->max) {
+    context.diagnostics.push_back(diagnostic(
+        DiagnosticSeverity::Error, "native-unsupported",
+        "Index for '" + key + "' must be an integer in " + std::to_string(field.bank->min) + ".." +
+            std::to_string(field.bank->max) + " at line " + std::to_string(source_line)));
     return std::nullopt;
   }
   ++context.constant_indexed_state_resolutions;
-  (void)source_line;
-  return state_bank_element_name(field, index);
+  return state_bank_element_name(field, static_cast<int>(*value));
 }
 
 const V2StateField* indexed_state_field(LoweringContext& context, const Expression& expression) {
@@ -20583,8 +20618,9 @@ bool compile_x_param_first_expression(LoweringContext& context, const Expression
       return false;
     if (!compile_x_param_first_expression(context, *transform->arg, param, line))
       return false;
-    context.emitter.emit_op(transform->opcode, transform->mnemonic,
-                            "x-param " + transform->comment_name + "()", line);
+    core::emit::emit_unary_transform(context, *transform->arg, transform->opcode,
+                                     transform->mnemonic,
+                                     "x-param " + transform->comment_name + "()", line);
     return true;
   }
   return false;
@@ -20711,13 +20747,21 @@ bool lower_inline_param_rule_call(LoweringContext& context, const V2Rule& rule,
 
 bool compile_x_param_return_decay_body(LoweringContext& context, const XParamReturnDecay& decay) {
   context.emitter.emit_op(0x0e, "В↑", "x-param decay keep base", decay.line);
+  // The final subtraction needs a second copy of the input below the product.
+  // A register recall lifts the stack but supplies only the multiplier.
+  context.emitter.items.back().roles.push_back("preserve-dependent-current-x");
   if (!lower_expression_to_x(context, decay.factor))
     return false;
   context.emitter.emit_op(0x12, "*", "x-param decay scale", decay.line);
   if (!lower_expression_to_x(context, decay.divisor))
     return false;
   context.emitter.emit_op(0x13, "/", "x-param decay divide", decay.line);
-  context.emitter.emit_op(0x34, "К [x]", "x-param decay int", decay.line);
+  if (context.random_values.contains(decay.param) ||
+      core::emit::random_operand(context, decay.factor) ||
+      core::emit::random_operand(context, decay.divisor))
+    core::emit::emit_random_integer(context.emitter, decay.line);
+  else
+    context.emitter.emit_op(0x34, "К [x]", "x-param decay int", decay.line);
   context.emitter.emit_op(0x11, "-", "x-param decay subtract", decay.line);
   return true;
 }
@@ -24146,8 +24190,8 @@ bool lower_expression_preserving_previous_x_as_y(LoweringContext& context,
       return false;
     if (!lower_expression_preserving_previous_x_as_y(context, *transform->arg, line))
       return false;
-    context.emitter.emit_op(transform->opcode, transform->mnemonic,
-                            transform->comment_name + "()", line);
+    core::emit::emit_unary_transform(context, *transform->arg, transform->opcode,
+                                     transform->mnemonic, transform->comment_name + "()", line);
     return true;
   }
   return false;
@@ -24338,26 +24382,6 @@ bool lower_random_call_to_x(LoweringContext& context, const Expression& expressi
       .detail = "Lowered random(max) as random() * max.",
   });
   return true;
-}
-
-bool expression_contains_valid_random(const Expression& expression) {
-  if (expression.kind == "number" || expression.kind == "string" || expression.kind == "identifier")
-    return false;
-  if (expression.kind == "indexed")
-    return expression.index != nullptr && expression_contains_valid_random(*expression.index);
-  if (expression.kind == "unary")
-    return expression.expr != nullptr && expression_contains_valid_random(*expression.expr);
-  if (expression.kind == "binary") {
-    return (expression.left != nullptr && expression_contains_valid_random(*expression.left)) ||
-           (expression.right != nullptr && expression_contains_valid_random(*expression.right));
-  }
-  if (expression.kind == "call") {
-    if (lower_ascii(expression.callee) == "random" && expression.args.size() <= 3)
-      return true;
-    return std::any_of(expression.args.begin(), expression.args.end(),
-                       [](const Expression& arg) { return expression_contains_valid_random(arg); });
-  }
-  return false;
 }
 
 bool expression_contains_random_call(const Expression& expression) {
@@ -24941,7 +24965,7 @@ ExpressionHelperStackEntryRequest& ensure_expression_helper_stack_entry(
 
 bool lower_random_integer_call_to_x(LoweringContext& context, const Expression& expression) {
   if (lower_ascii(expression.callee) != "int" || expression.args.size() != 1 ||
-      !expression_contains_valid_random(expression.args.front())) {
+      !core::emit::random_operand(context, expression.args.front())) {
     return false;
   }
   if (!lower_expression_to_x(context, expression.args.front()))
@@ -26492,15 +26516,13 @@ std::optional<Expression> near_any_simple_stack_load(LoweringContext& context,
     return std::nullopt;
   const V2StateField& field = *bank_it->second;
   const std::optional<double> value = numeric_value_of_expression(context, *expression.index);
-  if (!value.has_value() || std::fabs(*value - std::round(*value)) >= 1e-12)
-    return std::nullopt;
-  const int index = static_cast<int>(round_to_long_long(*value));
-  if (index < field.bank->min || index > field.bank->max)
+  if (!value || std::trunc(*value) != *value || *value < field.bank->min ||
+      *value > field.bank->max)
     return std::nullopt;
   if (report_resolution)
     ++context.constant_indexed_state_resolutions;
   (void)source_line;
-  return identifier_expression(state_bank_element_name(field, index));
+  return identifier_expression(state_bank_element_name(field, static_cast<int>(*value)));
 }
 
 std::optional<TrigNearRuleMatch> match_trig_near_rule(const V2Rule& rule) {
@@ -28163,7 +28185,8 @@ bool lower_int_frac_shared_tail(LoweringContext& context, const V2Statement& fir
   if (!lower_expression_to_x(context, first_call->arg))
     return false;
   context.emitter.emit_op(0x0e, "В↑", "duplicate operand for shared int/frac tail", first.line);
-  context.emitter.emit_op(0x34, "К [x]", "int()", int_statement.line);
+  core::emit::emit_unary_transform(context, first_call->arg, 0x34, "К [x]", "int()",
+                                   int_statement.line);
   clear_current_x_facts(context);
   emit_store(context, *int_statement.target, "set " + *int_statement.target);
   context.emitter.emit_op(0x14, "X↔Y", "restore saved operand for frac()", frac_statement.line);
@@ -29252,7 +29275,19 @@ Expression inline_naming_update_expression(const V2Statement& statement) {
   return add_expression(target, delta);
 }
 
+bool is_unit_feedback_update(const V2Statement& statement) {
+  if (statement.kind != "v2_assign" || !statement.target || !statement.expr ||
+      statement.expr->find("random") == std::string::npos)
+    return false;
+  const Expression expr = parse_expression(*statement.expr, statement.line);
+  return expr.kind == "call" && expr.callee == "random" && expr.args.size() == 3 &&
+         is_numeric_literal_value(expr.args[0], 0) && is_numeric_literal_value(expr.args[1], 1) &&
+         expression_is_identifier_named(expr.args[2], *statement.target);
+}
+
 int inline_naming_statement_cost(const LoweringContext& context, const V2Statement& statement) {
+  if (is_unit_feedback_update(statement))
+    return 4; // Recall seed, В↑, К СЧ, store new seed.
   if (statement.kind == "v2_update" && statement.target.has_value() && statement.expr.has_value()) {
     try {
       const Expression target = parse_expression(*statement.target, statement.line);
@@ -39408,16 +39443,19 @@ void unroll_counted_loops(V2Program& program, std::vector<OptimizationReport>& o
   });
 }
 
-std::set<std::string> declared_allocation_names(const V2Program& program) {
+std::set<std::string> declared_allocation_names(const V2Program& program, bool strict) {
   std::set<std::string> declared;
   for (const V2StateField& field : program.state) {
-    declared.insert(field.name);
     if (field.bank.has_value()) {
       declared.insert(field.bank->name);
-      declared.insert(core::state_bank_key(field));
+      // Warnings run after constant indices have been lowered to storage names.
+      if (!strict) {
+        const auto elements = storage_names_for_state_field(field);
+        declared.insert(elements.begin(), elements.end());
+      }
+    } else {
+      declared.insert(field.name);
     }
-    const std::vector<std::string> storage_names = storage_names_for_state_field(field);
-    declared.insert(storage_names.begin(), storage_names.end());
   }
   for (const V2Const& constant : program.consts)
     declared.insert(constant.name);
@@ -39452,9 +39490,11 @@ void warn_undeclared_allocations_in_statements(const std::vector<V2Statement>& s
 void report_undeclared_allocation(const std::string& target, bool strict,
                                   std::set<std::string>& seen,
                                   std::vector<Diagnostic>& diagnostics) {
-  if (target.starts_with("__") || seen.contains(target))
+  // Strict checking runs on source bindings. By the time non-strict warnings
+  // run, display and call lowering may have introduced scratch assignments.
+  if ((!strict && (target.starts_with("__mkpro_") || target.starts_with("__display_expr_"))) ||
+      !seen.insert(target).second)
     return;
-  seen.insert(target);
   diagnostics.push_back(
       diagnostic(strict ? DiagnosticSeverity::Error : DiagnosticSeverity::Warning,
                  strict ? "strict-allocation" : "implicit-allocation",
@@ -39514,7 +39554,7 @@ void warn_undeclared_allocations_in_statements(const std::vector<V2Statement>& s
 void warn_undeclared_allocations(const V2Program& program, bool strict,
                                  const std::set<std::string>& ignored_targets,
                                  std::vector<Diagnostic>& diagnostics) {
-  const std::set<std::string> declared = declared_allocation_names(program);
+  const std::set<std::string> declared = declared_allocation_names(program, strict);
   std::set<std::string> seen;
   if (strict) {
     for (const V2StateField& field : program.state) {
@@ -40426,37 +40466,24 @@ bool lower_repeated_assignment_value_run(LoweringContext& context,
   return true;
 }
 
-std::optional<std::string> random_update_proc_target(LoweringContext& context,
-                                                     const std::string& name) {
-  const auto rule_it = context.rules.find(name);
-  if (rule_it == context.rules.end() || rule_it->second == nullptr ||
-      rule_it->second->body.size() != 1U) {
-    return std::nullopt;
-  }
-  const V2Statement& statement = rule_it->second->body.front();
-  if (statement.kind != "v2_assign" || !statement.target.has_value() ||
-      !statement.expr.has_value()) {
-    return std::nullopt;
-  }
-  const Expression expression = parse_expression(*statement.expr, statement.line);
-  if (expression.kind != "call" || lower_ascii(expression.callee) != "random" ||
-      !expression.args.empty()) {
-    return std::nullopt;
-  }
-  return *statement.target;
-}
-
 std::optional<std::string> random_update_target(LoweringContext& context,
-                                                const V2Statement& statement) {
-  if (statement.kind == "v2_invoke" && statement.name.has_value() && statement.args.empty())
-    return random_update_proc_target(context, *statement.name);
+                                                const V2Statement& update) {
+  const V2Rule* rule = nullptr;
+  if (update.kind == "v2_invoke" && update.name && update.args.empty()) {
+    const auto it = context.rules.find(*update.name);
+    if (it == context.rules.end() || !it->second || it->second->body.size() != 1)
+      return std::nullopt;
+    rule = it->second;
+  }
+  const auto& statement = rule ? rule->body.front() : update;
   if (statement.kind != "v2_assign" || !statement.target.has_value() || !statement.expr.has_value())
     return std::nullopt;
   const Expression expression = parse_expression(*statement.expr, statement.line);
-  if (expression.kind != "call" || lower_ascii(expression.callee) != "random" ||
-      !expression.args.empty()) {
+  if (expression.kind != "call" || lower_ascii(expression.callee) != "random")
     return std::nullopt;
-  }
+  // Only an unscaled update leaves the original seed in Y and the new draw in X.
+  if (!expression.args.empty() && !is_unit_feedback_update(statement))
+    return std::nullopt;
   return *statement.target;
 }
 
@@ -40476,7 +40503,14 @@ match_prior_random_seed_update(LoweringContext& context, const V2Statement& prev
 }
 
 void emit_prior_random_seed_update(LoweringContext& context, const std::string& seed,
-                                   int recall_line, int update_line) {
+                                   const V2Statement& update) {
+  if (update.kind == "v2_invoke" && update.name &&
+      !context.inline_statement_rules.contains(*update.name) &&
+      is_unit_feedback_update(context.rules.at(*update.name)->body.front())) {
+    compile_block_call(context, *update.name, update.line);
+    return;
+  }
+  const int update_line = update.line;
   emit_recall(context, seed);
   if (!context.emitter.items.empty())
     context.emitter.items.back().comment = "prior random " + seed;
@@ -40484,7 +40518,6 @@ void emit_prior_random_seed_update(LoweringContext& context, const std::string& 
   context.emitter.emit_op(0x3b, "К СЧ", "random()", update_line);
   clear_current_x_facts(context);
   emit_store(context, seed, "set " + seed);
-  (void)recall_line;
 }
 
 void additive_terms(const Expression& expression, std::vector<Expression>& terms) {
@@ -40592,7 +40625,8 @@ bool lower_expression_with_prior_random_prefix(LoweringContext& context,
     if (!lower_expression_with_prior_random_prefix(context, expression.args.front(), previous, seed,
                                                    line))
       return false;
-    context.emitter.emit_op(0x34, "К [x]", "int()", line);
+    core::emit::emit_unary_transform(context, expression.args.front(), 0x34, "К [x]", "int()",
+                                     line);
     clear_current_x_facts(context);
     return true;
   }
@@ -40602,8 +40636,8 @@ bool lower_expression_with_prior_random_prefix(LoweringContext& context,
 
 bool lower_expression_from_prior_random(LoweringContext& context, const Expression& expression,
                                         const std::string& previous, const std::string& seed,
-                                        int recall_line, int update_line, int line) {
-  emit_prior_random_seed_update(context, seed, recall_line, update_line);
+                                        const V2Statement& update, int line) {
+  emit_prior_random_seed_update(context, seed, update);
   return lower_expression_with_prior_random_prefix(context, expression, previous, seed, line);
 }
 
@@ -40632,8 +40666,8 @@ bool lower_prior_random_stack_reuse_run(LoweringContext& context,
     return false;
   if (!expression_can_use_prior_random_prefix(consumer_expression, temp, seed))
     return false;
-  if (!lower_expression_from_prior_random(context, consumer_expression, temp, seed, previous.line,
-                                          random_update.line, consumer.line))
+  if (!lower_expression_from_prior_random(context, consumer_expression, temp, seed, random_update,
+                                          consumer.line))
     return false;
   emit_store(context, *consumer.target, "set " + *consumer.target);
   context.optimizations.push_back(OptimizationReport{
@@ -40686,7 +40720,7 @@ bool lower_prior_random_branch_stack_reuse_run(LoweringContext& context,
                                                 branch.line))
     return false;
 
-  emit_prior_random_seed_update(context, seed, previous.line, random_update.line);
+  emit_prior_random_seed_update(context, seed, random_update);
   context.emitter.emit_op(0x11, "-", "prior random compare", branch.line);
 
   const std::string false_label = context.emitter.fresh_label("prior_random_false");
@@ -40886,7 +40920,7 @@ bool lower_prior_random_fractional_decrement_run(LoweringContext& context,
     return false;
   }
   context.emitter.emit_op(0x35, "К {x}", "fractional decrement amount frac", previous.line);
-  emit_prior_random_seed_update(context, seed, previous.line, random_update.line);
+  emit_prior_random_seed_update(context, seed, random_update);
   context.emitter.emit_op(0x10, "+", "prior random + random()", consumer.line);
   emit_number_or_preload(context, "1");
   context.emitter.emit_op(0x10, "+", "prior random additive term", consumer.line);
@@ -40901,7 +40935,8 @@ bool lower_prior_random_fractional_decrement_run(LoweringContext& context,
     return false;
   context.emitter.emit_op(0x13, "/", "fractional decrement amount ratio", consumer.line);
   context.emitter.emit_op(0x13, "/", "fractional decrement scaled step", consumer.line);
-  context.emitter.emit_op(0x34, "К [x]", "fractional decrement int step", consumer.line);
+  core::emit::emit_unary_transform(context, identifier_expression(seed), 0x34, "К [x]",
+                                   "fractional decrement int step", consumer.line);
   emit_number_or_preload(context, plan->scale);
   context.emitter.emit_op(0x13, "/", "fractional decrement scale", consumer.line);
   context.emitter.emit_op(0x11, "-", "fractional decrement remaining amount", guarded.line);
@@ -41167,8 +41202,9 @@ bool lower_current_x_value_transform_expression(LoweringContext& context,
         !lower_current_x_value_transform_expression(context, *transform->arg, param, line)) {
       return false;
     }
-    context.emitter.emit_op(transform->opcode, transform->mnemonic,
-                            "current-X value " + transform->comment_name, line);
+    core::emit::emit_unary_transform(context, *transform->arg, transform->opcode,
+                                     transform->mnemonic,
+                                     "current-X value " + transform->comment_name, line);
     clear_current_x_facts(context);
     return true;
   }
@@ -41810,8 +41846,9 @@ bool lower_stack_resident_expression_to_x(LoweringContext& context, const Expres
     if (!lower_stack_resident_expression_to_x(context, *transform->arg, temps, line,
                                               temps_materialized))
       return false;
-    context.emitter.emit_op(transform->opcode, transform->mnemonic,
-                            "stack-resident " + transform->comment_name, line);
+    core::emit::emit_unary_transform(context, *transform->arg, transform->opcode,
+                                     transform->mnemonic,
+                                     "stack-resident " + transform->comment_name, line);
     clear_current_x_facts(context);
     return true;
   }
@@ -42194,8 +42231,9 @@ bool lower_indexed_stack_temp_expression_to_x(
     if (!lower_indexed_stack_temp_expression_to_x(context, *transform->arg, temp, indexed_target,
                                                   prepared_selector, line))
       return false;
-    context.emitter.emit_op(transform->opcode, transform->mnemonic,
-                            "stack temp " + transform->comment_name, line);
+    core::emit::emit_unary_transform(context, *transform->arg, transform->opcode,
+                                     transform->mnemonic, "stack temp " + transform->comment_name,
+                                     line);
     clear_current_x_facts(context);
     return true;
   }
@@ -53559,6 +53597,8 @@ CompileResult compile_source_once(std::string source, const CompileOptions& requ
         trace_stage("metadata-registers-preloads");
         trace_stage("metadata-index-program");
         index_program_metadata(context, *ast.v2);
+        if (lower_ascii(source).find("random") != std::string::npos)
+          core::emit::collect_random_origins(context, *ast.v2);
         if (source_has_entered) {
           analyze_manual_interaction_protocols(context, *ast.v2);
           result.interaction_protocols = context.interaction_protocols;
@@ -77974,6 +78014,16 @@ CompileResult compile_source_for_optimizer_profile(
     add_candidate(
         [](CompileOptions& candidate_options) {
           candidate_options.domain_error_guards = true;
+          candidate_options.setup_only_counted_loop_init = true;
+          candidate_options.show_read_guarded_transfer = true;
+          candidate_options.stack_resident_temps = true;
+        },
+        "guarded-transfer-stack-temps",
+        "Kept both the guarded transfer and temporary values on the stack to free a call register",
+        CandidateGate::SizeRescue);
+    add_candidate(
+        [](CompileOptions& candidate_options) {
+          candidate_options.domain_error_guards = true;
           candidate_options.unroll_counted_loops = true;
           candidate_options.setup_only_counted_loop_init = true;
           candidate_options.show_read_guarded_transfer = true;
@@ -79360,6 +79410,12 @@ CompileResult compile_source_for_optimizer_profile(
       });
       add_demote_base([](CompileOptions& base_options) {
         base_options.domain_error_guards = true;
+        base_options.setup_only_counted_loop_init = true;
+        base_options.show_read_guarded_transfer = true;
+        base_options.stack_resident_temps = true;
+      });
+      add_demote_base([](CompileOptions& base_options) {
+        base_options.domain_error_guards = true;
         base_options.unroll_counted_loops = true;
         base_options.order_procs_by_call_count = true;
       });
@@ -79509,6 +79565,7 @@ CompileResult compile_source_for_optimizer_profile(
       CompileOptions options;
     };
     std::vector<BoundedDemotionBase> bounded_bases;
+    std::optional<BoundedDemotionBase> guarded_stack_base;
     std::set<std::string> bounded_base_keys;
     for (const CandidateSpec& candidate : candidates) {
       if (!candidate.options.domain_error_guards)
@@ -79527,6 +79584,11 @@ CompileResult compile_source_for_optimizer_profile(
             .cells = ordinary.steps.size(),
             .options = candidate.options,
         });
+        if (candidate.options.show_read_guarded_transfer &&
+            candidate.options.stack_resident_temps &&
+            std::any_of(ordinary.optimizations.begin(), ordinary.optimizations.end(),
+                        [](const auto& opt) { return opt.name == "show-read-guarded-transfer"; }))
+          guarded_stack_base = bounded_bases.back();
       } catch (const std::exception&) {
       }
     }
@@ -79541,6 +79603,13 @@ CompileResult compile_source_for_optimizer_profile(
     constexpr std::size_t kBoundedDomainDemotionBases = 4;
     if (bounded_bases.size() > kBoundedDomainDemotionBases)
       bounded_bases.resize(kBoundedDomainDemotionBases);
+    // Eliminating the last use of a temporary can pay off only after constant
+    // demotion makes room for all the frequently called subroutines.
+    if (guarded_stack_base &&
+        std::none_of(bounded_bases.begin(), bounded_bases.end(), [](const auto& base) {
+          return base.options.show_read_guarded_transfer && base.options.stack_resident_temps;
+        }))
+      bounded_bases.push_back(*guarded_stack_base);
     for (const BoundedDemotionBase& base : bounded_bases) {
       CompileOptions chain_options = base.options;
       std::set<std::string> suppressed = chain_options.suppress_constant_preloads;

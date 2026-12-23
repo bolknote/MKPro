@@ -15,9 +15,8 @@ program Dungeon {
     plan: packed = 42134124
 
     score: counter 0..99 = 0
-    mistakes: counter 0..3 = 0
-
-    wall: counter 0..9 = 0
+    // Count down so the calculator can decrement and test in one instruction.
+    lives: counter 0..3 = 3
   }
 
   // Dungeon is a corridor, not an open board: left/right change the position,
@@ -74,15 +73,14 @@ program Dungeon {
       bump()
     }
 
-    wall = cell_at(dungeon, pos)
-    if height == wall {
+    if height == cell_at(dungeon, pos) {
       bump()
     }
   }
 
   fn bump() {
-    mistakes++
-    if mistakes >= 3 {
+    lives--
+    if lives <= 0 {
       lost()
     }
   }

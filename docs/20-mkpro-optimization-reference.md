@@ -911,7 +911,7 @@ pipeline phase.
 
 These transformations run on source constructs before machine lowering:
 
-- `constant-indexed-state-resolution` — if array/field index is known at compile time, substitutes the exact cell address directly.
+- `constant-indexed-state-resolution` substitutes a direct register access for an array or group element with a known index. The index must be integral and within the declared bounds. A scalar such as `slots_1` has its own register even when the program also uses `slots[1]`.
 - `affine-indexed-selector-reuse` — if an affine dynamic index such as `physical - 3` already evaluates to the physical register number for a contiguous bank member, uses that variable as the MK-61 indirect selector instead of allocating and filling a separate selector.
 - `indirect-memory-alias-selector` — chooses the cheapest proved indexed-bank selector offset using the MK-61 two-digit indirect-memory register table, so values such as `17..19` or proved negative aliases can directly select bank registers and avoid a scratch selector or a larger arithmetic offset.
 - `fractional-indirect-addressing` — if `bank[int(selector)]` targets a physically aligned contiguous bank and `selector` is already in `R7..Re`, uses that register directly as the indirect-memory selector. This relies on MK-61 indirect memory addressing ignoring the fractional tail, so packed coordinates can select by their integer part without an explicit `К [x]`. When the lowering proves that exact `int(selector)` form, it marks the indirect op so later IR passes may also reuse the selector register's post-indirect integer-part side effect.
@@ -958,7 +958,14 @@ These transformations run on source constructs before machine lowering:
 - `assign-zero-fallback-store` — defers the register store for `x = expr; unless x { x = fallback }` until after the zero fallback. The branch tests the just-computed X value, emits the fallback only on the zero path, and performs one shared `X→П`.
 - `prior-random-branch-stack-reuse` — for `old = random_state; random_state = random(); if old - random_state < 0 ...`, keeps the old random in Y while storing the new random, then branches on the subtraction without spilling `old`.
 - `prior-random-fractional-decrement` — recognizes guarded fractional decrements of the form `old=random_state; random_state=random(); step=int((old+random_state+1)*factor*amount/divisor)/scale; if frac(amount)-step <= 0 trap else amount -= step`. It keeps `frac(amount)` and the old random on the stack, and reuses a just-stored amount in X when the source flow leaves one there.
-- All three prior-random idioms (`prior-random-stack-reuse`, `prior-random-branch-stack-reuse`, `prior-random-fractional-decrement`) share one recognizer preamble (`matchPriorRandomSeedUpdate`) and one kept-in-Y head (`emitPriorRandomSeedUpdate`): they match `old = seed; seed = random()` — written inline or as a call to a one-statement random proc, which is inlined — and emit `recall seed; В↑; К СЧ; store seed` so the previous value stays parked in Y for the following stack-direct consumer. They differ only in how that consumer (a pure expression, a `<` branch, or a guarded fractional decrement) reads Y and the new X. `show-read-guarded-transfer` emits its negative-balance trap through the shared `emitDomainTrapOnX` tail (the same `F √` self-trap used by the store-then-domain-trap fusions).
+- All three optimizations for a previous draw recognize `old = seed` followed by
+  `seed = random()` or `seed = random(0, 1, seed)`. The emitted sequence
+  recalls the seed, executes `В↑` and `К СЧ`, then stores the draw. This
+  leaves the old value in Y and the new value in X. A one-statement helper
+  that supplies its seed explicitly can share the sequence across call sites.
+  Scaling a draw changes the stack, so this shortcut requires unit scale.
+- `show-read-guarded-transfer` uses the same `F √` trap for a negative balance
+  as the other store and domain check combinations.
 - `decrement-zero-domain-guard` — when a unit decrement is followed by a terminal `x == 0` error guard and no compact `F Lx` counter opcode is available, stores the decremented value and uses `F 1/x` as the zero trap.
 - `startup-aware-constant-preloads` — tries a variant that leaves setup-expensive synthesized constants inline, such as decimal powers built with `F 10^x`, when that lowers estimated startup+program cost without increasing the main program size.
 - `intent-read-lowering` — inlines direct `read()`-driven arguments when they are used to initialize x-param stake/sin procs and related intent states.
@@ -1280,6 +1287,9 @@ candidate set, its deterministic ordering, size costs, or any proof gate.
 - `show-read-guarded-transfer` — candidate that tries stack-resident read/decrement/increment guarded update fusion.
 - `show-read-guarded-transfer-unroll` — combines stack read/decrement/increment guarding with counted-loop unrolling.
 - `show-read-guarded-transfer-setup-counted-loop` — combines read/decrement/increment guarded transfer with setup-only counted-loop initializers.
+- `guarded-transfer-stack-temps` combines that candidate with stack storage
+  for temporary values. When this frees a register, the optimizer can use
+  it for a subroutine address and shorten repeated calls.
 - `show-read-guarded-transfer-unroll-setup-counted-loop` — combines guarded read/decrement/increment transfer with counted-loop unrolling and setup-only counted-loop initializers.
 - `call-count-proc-layout` — procedure reordering by descending call count.
 - `size-asc-proc-layout` — procedure reordering from smallest to largest.
@@ -1477,7 +1487,9 @@ candidate set, its deterministic ordering, size costs, or any proof gate.
 - `x-param-proc-call` — passes parameters through X with fewer instructions;
   identifier arguments already proved live in X are forwarded without an extra
   recall.
-- `x-param-return-decay` — prepares a return path through X for safe reuse afterward.
+- `x-param-return-decay` receives `value` in X and computes
+  `value - int(value * factor / divisor)`. The initial `В↑` preserves
+  the value for the final subtraction, even when a register supplies the factor.
 - `x-param-return-decay-call` — applies the same X-return pattern at call sites.
 - `x-param-stack-stop-risk-read` — compiles a single-argument x-param helper proc shaped as `pause(param); return wrap*( param (op) g(read()) )` so it consumes its argument from X and returns through direct `В/О`, reusing the same generalized stack-stop fusion prepared by `show-read-stack-stop-risk-lowering` (any X-transform intrinsic, binary op, single-digit constant, and outer wrap chain — not only `int(param * (1 + sin(read())))`).
 - `x-param-stack-stop-risk-call` — compiles a one-argument call into the matched stake/sin helper procedure by passing its argument in X, based on a strict two-statement body shape (`pause` of the argument source, then `return int(arg * (1 + sin(read())))` in equivalent forms).
@@ -1795,8 +1807,13 @@ Display rewrites are separated into strategy selection + body lowering.
 ## 10) Random and numeric helpers
 
 - `random-range-lowering` — shortens random value generation within a range into shorter microcode.
-- `int-random-range-lowering` — returns only integer result without extra fractional post-processing.
-- `prior-random-stack-reuse` — when source keeps a previous seed, updates the same seed with `random()`, and consumes both previous and current values in a pure expression, keeps the previous value on the stack instead of storing and recalling it.
+- `int-random-range-lowering` uses `x - frac(x)` to truncate a random draw.
+  Using `К [x]` here can trap the MK-61 generator in a short cycle. The
+  compiler follows draws through stores and calls. Other values still use
+  `К [x]`. The [language reference](13-mk-pro-language.md) describes the
+  exception for programs that always feed the full previous draw back into Y.
+- `prior-random-stack-reuse` keeps the previous draw on the stack when
+  a pure expression needs both draws.
 - `random-cell-helper` — extracts shared random-cell handling into one helper.
 - `random-cell-helper-call` — calls the extracted helper instead of repeating logic.
 - `coord-list-scaled-read` — in random coordinate paths, reduces table-unfold cost.

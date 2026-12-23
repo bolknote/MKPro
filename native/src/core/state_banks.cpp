@@ -4,6 +4,7 @@
 #include <cctype>
 #include <cmath>
 #include <cstdlib>
+#include <limits>
 
 namespace mkpro::core {
 
@@ -33,7 +34,9 @@ std::string state_bank_key(const V2StateField& field) {
 }
 
 std::string state_bank_element_name(const V2StateField& field, int index) {
-  return field.name + "_" + std::to_string(index);
+  const auto& prefix =
+      field.bank && !field.bank->storage_prefix.empty() ? field.bank->storage_prefix : field.name;
+  return prefix + "_" + std::to_string(index);
 }
 
 std::optional<int> numeric_index_value(const Expression& expression) {
@@ -45,14 +48,15 @@ std::optional<int> numeric_index_value(const Expression& expression) {
     const double value = std::strtod(raw.c_str(), &end);
     if (end == raw.c_str() || *end != '\0' || !std::isfinite(value))
       return std::nullopt;
-    const double rounded = std::round(value);
-    if (std::fabs(value - rounded) >= 1e-12)
+    if (std::trunc(value) != value || value < std::numeric_limits<int>::min() ||
+        value > std::numeric_limits<int>::max())
       return std::nullopt;
-    return static_cast<int>(rounded);
+    return static_cast<int>(value);
   }
   if (expression.kind == "unary" && expression.op == "-" && expression.expr != nullptr) {
     const std::optional<int> value = numeric_index_value(*expression.expr);
-    return value.has_value() ? std::optional<int>{-*value} : std::nullopt;
+    if (value && *value != std::numeric_limits<int>::min())
+      return -*value;
   }
   return std::nullopt;
 }

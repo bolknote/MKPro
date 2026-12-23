@@ -15,6 +15,43 @@ calls to `random(1..SIDE)` in its setup program, one for each coordinate.
 The same `SIDE = 7` sets the bounds for all three coordinates and limits
 each move. It costs no extra steps.
 
+In the next example the draw goes through a function and a variable.
+The compiler still protects the generator from the MK-61 `К [x]` bug.
+From a cold start the first five rolls are 4, 6, 9, 1 and 8.
+
+```mkpro
+program Roll {
+  state { x: packed }
+  fn draw() { return random(9) }
+  loop {
+    x = draw()
+    pause(int(x) + 1)
+  }
+}
+```
+
+[Rambo III](rambo-iii.mkpro) feeds each full draw back into Y with
+`random_state = random(0, 1, random_state)`, following steps 92–95 of
+the original listing. [Dungeon](dungeon.mkpro) stores a random corridor
+plan. It counts down from three lives and ends on the third mistake.
+
+## Array indices
+
+The following program displays 74. Writing to the scalar `slots_1`
+leaves the first array element intact. Replacing `slots[1]` with
+`slots[3 / 2]` gives a compile error. For a variable index, check the
+bounds and the fractional part before accessing the array.
+
+```mkpro
+program Slots {
+  state {
+    slots: packed[1..3] = [4, 5, 6]
+    slots_1: packed = 7
+  }
+  halt(10 * slots_1 + slots[1])
+}
+```
+
 ## Arithmetic and comparisons
 
 - [Functions Demo](functions-demo.mkpro) squares a parameter with `n ^ 2`.
@@ -22,7 +59,8 @@ each move. It costs no extra steps.
   Try inputs 3 and 4 for a result of 25. Adding `x++` at the start of
   `sum_of_squares(x, y)` would give 32 and leave the input field `x`
   unchanged. The example compiles with
-  `--strict`, which also catches misspelled reads such as `halt(reslut)`.
+  `--strict`, which also catches undeclared reads such as `halt(reslut)`
+  and `halt(__result)`.
 - [Jack Pot](jack-pot.mkpro) tests whether the sum of three digits is divisible
   by five with `(digits[2] + digits[3] + digits[4]) % 5 == 0`.
 - [Nekromant](pending-optimizer/nekromant.mkpro) keeps the last three digits
@@ -42,21 +80,21 @@ each move. It costs no extra steps.
 
 ## Scoring a move
 
-This example gives 8 points for a digit from 1 through 9 and another 2
-for beating the previous digit. The input is `packed` so players can
-enter fractions. The range checks both bounds and the fractional part.
-Try 0, 5, 5.5 and 6 for scores of 0, 8, 0 and 10.
+This example gives 8 points for an integer from 1 through 15 except 10
+and another 2 for beating the previous move. Both ranges share a single
+fractional part check because the input is `packed`.
+Try 0, 5, 5.5, 6, 10 and 11 for scores of 0, 8, 0, 10, 0 and 10.
 
 ```mkpro
 program Points {
   state {
-    digit: packed
-    previous: counter 0..9 = 5
+    move: packed
+    previous: counter 0..15 = 5
     score: packed = 0
   }
-  digit = read()
-  match digit {
-    1..9 => score = (digit > previous) * 2 + 8
+  move = read()
+  match move {
+    1..9, 11..15 => score = (move > previous) * 2 + 8
     otherwise => score = 0
   }
   halt(score)
@@ -67,6 +105,8 @@ program Points {
 
 The first field keeps the original digit. The second field uses the
 result of `tick()` and occupies two places, so the display reads `102`.
+`finish` takes exactly two arguments and halts without returning a value.
+Both `finish(n)` and `halt(finish(n, n))` are compile errors.
 
 ```mkpro
 program Pair {
@@ -153,8 +193,8 @@ compiled size minus reference size. A dash means no measured reference.
 | [jack-pot.mkpro](jack-pot.mkpro) | 94 | - | - |
 | [labyrinth777.mkpro](labyrinth777.mkpro) | 102 | 105 | -3 |
 | [lunar.mkpro](lunar.mkpro) | 43 | - | - |
-| [minesweeper-9x7.mkpro](minesweeper-9x7.mkpro) | 76 | - | - |
-| [minesweeper-9x9.mkpro](minesweeper-9x9.mkpro) | 76 | 97 | -21 |
+| [minesweeper-9x7.mkpro](minesweeper-9x7.mkpro) | 72 | - | - |
+| [minesweeper-9x9.mkpro](minesweeper-9x9.mkpro) | 72 | 97 | -25 |
 | [raja-yoga.mkpro](raja-yoga.mkpro) | 85 | 98 | -13 |
 | [rambo-iii.mkpro](rambo-iii.mkpro) | 103 | - | - |
 | [river-battle.mkpro](river-battle.mkpro) | 90 | - | - |

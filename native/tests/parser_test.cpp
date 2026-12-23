@@ -150,7 +150,7 @@ program Demo {
     preview(score + 1)
     key = read()
     match key {
-      1..3 => inc()
+      1..3 => inc(key)
       otherwise => halt("8.-0", score)
     }
   }

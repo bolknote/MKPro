@@ -4,6 +4,24 @@
 
 namespace mkpro::core {
 
+void visit_statements(auto& statements, const auto& visit) {
+  const auto walk = [&](auto& statement, const auto& self) -> void {
+    visit(statement);
+    for (auto* body : {&statement.body, &statement.then_body, &statement.else_body}) {
+      for (auto& child : *body)
+        self(child, self);
+    }
+    for (auto& branch : statement.cases) {
+      if (branch.action)
+        self(*branch.action, self);
+    }
+    if (statement.otherwise)
+      self(*statement.otherwise, self);
+  };
+  for (auto& statement : statements)
+    walk(statement, walk);
+}
+
 // Visit just the current statement. Callers handle child scopes and control flow.
 // Callers rewriting display text must also refresh the cached expression.
 void visit_statement_expressions(auto& s, const auto& visit) {

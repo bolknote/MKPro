@@ -58,6 +58,7 @@ add_library(mkpro_core STATIC
   src/core/emit/lowering_helpers.cpp
   src/core/emit/machine_emitter.cpp
   src/core/emit/lowering/proc_raw_setup.cpp
+  src/core/emit/lowering/random.cpp
   src/core/emit/stack_residency_analysis.cpp
   src/core/formal_address.cpp
   src/core/resolved_address.cpp
@@ -533,6 +534,9 @@ set(MKPRO_NATIVE_TEST_NAMES
   emulator_assignment_consumers
   emulator_update_evaluation_order
   compiler_declaration_scopes
+  compiler_source_validation
+  emulator_disjoint_ranges
+  emulator_random_origins
   compiler_compact_score_and_ranges
   emulator_observable_calls
   emulator_statement_parameters
