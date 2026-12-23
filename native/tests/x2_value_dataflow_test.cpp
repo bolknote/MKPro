@@ -439,6 +439,27 @@ void x2_value_dataflow_matches_typescript_contract() {
     return *s;
   };
 
+  // Cx inhibits digit lift. A store re-enables it even though X is
+  // still zero. At a join the old Y must be valid on both paths.
+  {
+    X2ValueDataflowState before;
+    before.y = Set{"decimal:2:normalized"};
+    const auto cleared = edge_transfer(before, plain(0x0d, "Cx"), X2DataflowEdgeKind::Normal,
+                                       false, 0);
+    const auto stored = edge_transfer(cleared, store("1"), X2DataflowEdgeKind::Normal, false, 1);
+    const auto add_one = [&](const X2ValueDataflowState& state) {
+      auto digit = edge_transfer(state, plain(1, "1"), X2DataflowEdgeKind::Normal, false, 2);
+      auto sum = edge_transfer(digit, plain(0x10, "+"), X2DataflowEdgeKind::Normal, false, 3);
+      return has(req(sum, "clear sum").x, "decimal:3:normalized");
+    };
+    const auto& clear_state = req(cleared, "clear");
+    const auto& store_state = req(stored, "store after clear");
+    truthy(add_one(clear_state), "digit after Cx retains Y");
+    truthy(!add_one(store_state), "digit after store cannot retain the old Y");
+    truthy(!add_one(P::join_x2_value_dataflow_states(cleared, store_state, false)),
+           "digit lift after mixed Cx paths");
+  }
+
   // x2 value dataflow preserves direct Y shape through structural ВП sources
   {
     X2ValueDataflowState before;

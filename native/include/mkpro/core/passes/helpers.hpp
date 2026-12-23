@@ -87,6 +87,8 @@ struct X2RegisterEdgeState {
 struct X2EntryState {
   enum class Kind { Closed, Open, Exponent, Unknown };
   Kind kind = Kind::Closed;
+  // Cx leaves entry closed but the next digit replaces X without a lift.
+  bool after_clear = false;
   RegisterValueSet raw;
   RegisterValueSet mantissa;
   RegisterValueSet exponent;

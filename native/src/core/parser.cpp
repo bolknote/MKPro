@@ -1822,6 +1822,14 @@ class ValueExpressions {
 
   void value(Expression& e, Statements& before, int line) {
     if (logical(e)) {
+      // Fold a constant test before it acquires a flag and a branch.
+      // At this stage calls still need validation and ordering.
+      if (core::expression_is_call_free(e)) {
+        if (auto literal = core::fold_numeric_constant(e, {})) {
+          e = std::move(*literal);
+          return;
+        }
+      }
       auto test = conditional_statement(condition(std::move(e), line), false, false);
       const auto name = temporary("flag", line);
       test.then_body.push_back(assign(name, "1", line));
@@ -1880,8 +1888,9 @@ class ValueExpressions {
       return;
     auto expression = parse_expression(text, line);
     const auto start = before.size();
+    const bool had_test = contains_test(expression);
     value(expression, before, line);
-    if (start != before.size())
+    if (had_test || start != before.size())
       text = core::expression_source(expression);
   }
 
@@ -2211,8 +2220,9 @@ class ValueExpressions {
       for (const auto& arg : s.args)
         args.push_back(parse_expression(arg, s.line));
       const auto start = before.size();
+      const bool had_test = std::any_of(args.begin(), args.end(), contains_test);
       arguments(args, before, s.line);
-      if (before.size() != start)
+      if (had_test || before.size() != start)
         for (std::size_t i = 0; i < args.size(); ++i)
           s.args[i] = core::expression_source(args[i]);
     }

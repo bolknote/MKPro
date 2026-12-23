@@ -106,6 +106,21 @@ RunTrace run_with_input(const std::string& source, const std::vector<std::string
 } // namespace
 
 void emulator_number_entry_concat_matches_typescript_contract() {
+  // Start with X=1, Y=9 so an obsolete Y cannot accidentally give the
+  // right answer. Enter and Cx inhibit lift. Exchange and pi re-enable it.
+  const auto sum_after_digit = [](int opcode) {
+    emulator::MK61 calc;
+    const std::vector<int> codes{9, 0x0e, 1, opcode, 2, 0x10, 0x50};
+    require(calc.load_program(codes).diagnostics.empty(), "digit lift probe should load");
+    calc.press_sequence({"В/О", "С/П"});
+    require(calc.run_until_stable(2000, 6).stopped, "digit lift probe should stop");
+    return compact(calc.display_text());
+  };
+  require(sum_after_digit(0x14) == "11,", "exchange must lift 9 above the old Y");
+  require(sum_after_digit(0x20) == "5,1415926", "the digit after pi must lift pi into Y");
+  require(sum_after_digit(0x0d) == "11,", "Cx must retain 9 in Y");
+  require(sum_after_digit(0x0e) == "3,", "Enter must leave the duplicate in Y");
+
   // S/P does not finish manual numeric entry: without the otherwise dead
   // input store, the program's 5 is appended to the user's 6, producing 65.
   // Cover the generic show/read fusion, not a particular game's dispatch.

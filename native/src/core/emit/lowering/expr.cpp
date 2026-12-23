@@ -64,6 +64,18 @@ std::optional<unsigned> pure_numeric_stack_peak(const Expression& e) {
     first = e.left.get();
     second = e.right.get();
   } else if (e.kind == "call") {
+    // sum() is lowered as a left fold. Each argument after the first
+    // shares X/Y/Z/T with one running total, even inside another sum.
+    if (e.callee == "sum") {
+      unsigned peak = 1;
+      for (std::size_t i = 0; i < e.args.size(); ++i) {
+        const auto arg = pure_numeric_stack_peak(e.args[i]);
+        if (!arg)
+          return std::nullopt;
+        peak = std::max(peak, *arg + (i == 0 ? 0U : 1U));
+      }
+      return std::min(4U, peak);
+    }
     if (e.args.size() == 1 &&
         (e.callee == "int" || e.callee == "frac" || e.callee == "pow10" || e.callee == "sqr" ||
          e.callee == "abs" || e.callee == "sign" || e.callee == "inv"))
@@ -200,7 +212,7 @@ bool expression_is_reorder_safe(const Expression& expression) {
       "inv",        "lg",         "ln",         "max",        "min",
       "near_any",   "packed_digit", "pi",       "pow",        "pow10",
       "max0",       "min0",       "sign",       "sin",        "sqr",
-      "sqrt",       "tg",
+      "sqrt",       "sum",        "tg",
   };
   if (!pure_builtins.contains(lower_ascii(expression.callee)))
     return false;
@@ -624,7 +636,7 @@ std::optional<bool> lower_full_stack_binary(ExpressionEmitApi& api, LoweringCont
     return lower_isolated_binary(api, context, first, second, opcode, display);
   if (!api.lower_expression_to_x(second) || !lower_binary_operand_above_x(api, context, first))
     return false;
-  if (!clobbers || (opcode != 0x10 && opcode != 0x12))
+  if (opcode != 0x10 && opcode != 0x12)
     api.emitter.emit_op(0x14, "<->", "restore operands after full-stack expression");
   api.emitter.emit_op(opcode, display, "expression " + display);
   api.emitter.current_x_variable.reset();

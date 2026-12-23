@@ -777,9 +777,17 @@ std::optional<PassResult> share_entry(const Model& m,const EntrySharing& p,
   while(names.contains(entry)) entry+="_";
   std::vector<IrOp> out;
   std::vector<std::optional<Id>> retained(ops.size());
+  // Keep the new call target inside the callee. Otherwise removing a
+  // redundant prologue store leaves an unowned label and dead-procedure
+  // elimination can discard the return that its callers still need.
+  const bool extend_procedure = !p.existing && ops[insert].procedure_boundary == "start";
   for(Id i=0;i<ops.size();++i) {
     if(i==insert) {
       out.push_back(IrOp{.kind=IrKind::Label,.name=entry});
+      if (extend_procedure) {
+        out.back().procedure_boundary = "start";
+        out.back().procedure_name = ops[i].procedure_name.value_or(ops[i].name);
+      }
       if(!p.existing) {
         const Id t=p.transfers.front();
         out.insert(out.end(),ops.begin()+static_cast<std::ptrdiff_t>(t-p.length),
@@ -795,6 +803,10 @@ std::optional<PassResult> share_entry(const Model& m,const EntrySharing& p,
     } else {
       retained[i]=out.size();
       out.push_back(ops[i]);
+      if (i == insert && extend_procedure) {
+        out.back().procedure_boundary.reset();
+        out.back().procedure_name.reset();
+      }
     }
   }
   // A preload may encode a target even if this proof never reads its value.

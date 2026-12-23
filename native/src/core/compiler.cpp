@@ -101,6 +101,9 @@
 
 namespace mkpro {
 
+static CompileResult compile_source_for_layout(const std::string& source,
+                                               const CompileOptions& options);
+
 // Kept behind an immutable shared pointer so result copies and compile-cache
 // hits preserve the same proof root. A checkpoint never owns another frontier.
 struct OptimizerLayoutContinuation {
@@ -12862,7 +12865,9 @@ void emit_number_or_preload(LoweringContext& context, const std::string& value,
         ++context.proved_retunable_natural_fractional_use_counts[key];
     }
   }
-  if (key == "0" && emit_zero(context, comment, source_line))
+  // Cx clears X in place. During number entry that would destroy the
+  // preceding operand, so enter a separate zero through emit_number.
+  if (key == "0" && !context.emitter.machine_entry_open && emit_zero(context, comment, source_line))
     return;
   const std::optional<FractionalConstantSelectorPlan> selector =
       fractional_constant_selector_for_value(context, key);
@@ -27170,7 +27175,9 @@ bool lower_condition_difference(LoweringContext& context, const Expression& left
     context.emitter.emit_op(0x11, "-", "condition compare", source_line);
     return true;
   }
-  return lower_binary_to_x(context, subtract_expression(left, right));
+  // Subtraction can simplify to a unary negation (0 - expr) or a single
+  // operand. Dispatch the simplified tree by its actual kind.
+  return lower_expression_to_x(context, subtract_expression(left, right));
 }
 
 bool lower_condition_false_branch(LoweringContext& context, const V2Predicate& predicate,
@@ -53462,9 +53469,14 @@ inline_single_use_procedures(std::vector<MachineItem> items) {
       const auto last = std::find_if(body.rbegin(), body.rend(), is_command);
       const auto next = std::find_if(result.items.begin() + static_cast<std::ptrdiff_t>(*call_op + 2U),
                                      result.items.end(), is_command);
-      if (last != body.rend() && numeric_entry(*last) && next != result.items.end() &&
-          numeric_entry(*next) && next->opcode <= 0x0a)
-        body.insert(last.base(), separator());
+      if (next != result.items.end() && numeric_entry(*next) && next->opcode <= 0x0a) {
+        if (last != body.rend() && numeric_entry(*last))
+          body.insert(last.base(), separator());
+        else if (last == body.rend() && predecessor && numeric_entry(*predecessor))
+          // A procedure returning its argument can become an empty body.
+          // Inlining it still removes the separator between two caller literals.
+          body.push_back(separator());
+      }
 
       std::vector<MachineItem> rewritten;
       rewritten.reserve(result.items.size() + body.size() - (end - start + 1U) - 2U);
@@ -77206,7 +77218,7 @@ CompileResult compile_source_for_optimizer_profile(
       // artifact back into the ordinary outer probes makes derived candidates
       // depend on enumeration order.  The two completed searches are compared
       // only after the outer winner has received its own final layout pass.
-      completed_return_stack_fallback = compile_source(source, fallback_options);
+      completed_return_stack_fallback = compile_source_for_layout(source, fallback_options);
       completed_return_stack_fallback_options = fallback_options;
     } catch (const std::exception&) {
     }
@@ -83293,7 +83305,8 @@ CompileResult explicit_lowering_root_for_testing(
       lower_ascii(source).find("entered") != std::string::npos, false, false);
 }
 
-CompileResult compile_source(std::string source, const CompileOptions& requested_options) {
+static CompileResult compile_source_for_layout(const std::string& source,
+                                               const CompileOptions& requested_options) {
   const CompileOptions options = apply_source_feature_profile_hint(source, requested_options);
   if(auto cached=read_completed_compile_result_cache(source,options))return *cached;
   if (!options.guarded_copy_order && !options.disable_candidate_search) {
@@ -83312,7 +83325,7 @@ CompileResult compile_source(std::string source, const CompileOptions& requested
       core::detail::order_guarded_exchanges(exchanges);
       auto fixed = options;
       fixed.guarded_copy_order = 0;
-      auto winner = compile_source(source, fixed);
+      auto winner = compile_source_for_layout(source, fixed);
       // Replay the winning lowering policy, not its physical assignment. Each
       // alternative runs allocation, emission, and final placement from scratch.
       // Keep the fully optimized incumbent, even if a local cost is smaller.
@@ -83408,7 +83421,7 @@ CompileResult compile_source(std::string source, const CompileOptions& requested
     // independently completed winner, then price the new atomic late edges.
     auto ordinary_options = options;
     ordinary_options.ordinary_decimal_keyboard_input = false;
-    CompileResult result = compile_source(source, ordinary_options);
+    CompileResult result = compile_source_for_layout(source, ordinary_options);
     if (std::getenv("MKPRO_NATIVE_TRACE_COPY_TRANSPORT"))
       std::cerr << "[ordinary-incumbent] unrestricted=" << result.steps.size() << '\n';
     CompileOptions lowering_options = result.layout_search_continuation &&
@@ -83460,7 +83473,7 @@ CompileResult compile_source(std::string source, const CompileOptions& requested
       // recursively compiled as a stock root through this entry point.
       if (apply_source_feature_profile_hint(source, stock_options).feature_profile ==
           FeatureProfile::Standard) {
-        const auto stock = compile_source(source, stock_options);
+        const auto stock = compile_source_for_layout(source, stock_options);
         std::string reason;
         std::string predecessor_reason;
         const CompileResult* predecessor = nullptr;
@@ -83575,7 +83588,7 @@ CompileResult compile_source(std::string source, const CompileOptions& requested
         result.steps.size() > static_cast<std::size_t>(
             feature_profile_program_step_limit(options.feature_profile))) {
       if (const auto request = core::defer_retained_payload_preview(source)) {
-        auto provisional = compile_source(request->projected_source, placement_options);
+        auto provisional = compile_source_for_layout(request->projected_source, placement_options);
         if (provisional.implemented && provisional.layout_search_continuation &&
             provisional.layout_search_continuation->completed_options) {
           const auto owner = *provisional.layout_search_continuation->completed_options;
@@ -83664,18 +83677,6 @@ CompileResult compile_source(std::string source, const CompileOptions& requested
         refresh_rejection_dependent_reports(result, options);
       }
     }
-    // Do not publish a planning-only overrun as an executable program.
-    if (!options.analysis && result.implemented) {
-      const auto limit = options.budget && *options.budget > 0
-          ? static_cast<std::size_t>(*options.budget)
-          : program_step_limit_size_for_options(options);
-      if (result.steps.size() > limit) {
-        result.implemented = false;
-        result.diagnostics.push_back(diagnostic(DiagnosticSeverity::Error, "BUDGET_EXCEEDED",
-            "Final program needs " + std::to_string(result.steps.size()) +
-            " cells; budget is " + std::to_string(limit) + "."));
-      }
-    }
     write_completed_compile_result_cache(source, options, result);
     return result;
   }
@@ -83688,7 +83689,7 @@ CompileResult compile_source(std::string source, const CompileOptions& requested
       !has_explicit_lowering_variant(options)) {
     auto bounded_options = options;
     bounded_options.fast_candidate_search = true;
-    bounded_incumbent = compile_source(source, bounded_options);
+    bounded_incumbent = compile_source_for_layout(source, bounded_options);
   }
   const auto completed=[&](CompileResult result){
     if (bounded_incumbent && bounded_incumbent->implemented &&
@@ -83948,6 +83949,24 @@ CompileResult compile_source(std::string source, const CompileOptions& requested
   result = close_expanded_selector_vacancies(source, std::move(result), options);
   result.runtime_cost = runtime_cost_for_result(result);
   return completed(std::move(result));
+}
+
+CompileResult compile_source(std::string source, const CompileOptions& options) {
+  // An intermediate layout may still shrink. Enforce the caller's budget
+  // once, after all profile searches, including a cached winning layout.
+  auto result = compile_source_for_layout(source, options);
+  if (!options.analysis && result.implemented) {
+    const auto limit = options.budget && *options.budget > 0
+        ? static_cast<std::size_t>(*options.budget)
+        : static_cast<std::size_t>(feature_profile_program_step_limit(result.feature_profile));
+    if (result.steps.size() > limit) {
+      result.implemented = false;
+      result.diagnostics.push_back(diagnostic(DiagnosticSeverity::Error, "BUDGET_EXCEEDED",
+          "Final program needs " + std::to_string(result.steps.size()) +
+          " cells; budget is " + std::to_string(limit) + "."));
+    }
+  }
+  return result;
 }
 
 } // namespace mkpro
