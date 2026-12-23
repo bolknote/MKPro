@@ -135,6 +135,8 @@ void expression_helpers_match_typescript_contract();
 void expression_helper_size_report_counts_entry_y_materialization_coverage();
 void expression_helper_size_report_tracks_selected_stack_carried_pow10_index();
 void expression_lowering_helpers_match_typescript_contract();
+void language_expression_regressions_match_rom();
+void compiler_enforces_final_cell_budget();
 void flow_structure_passes_match_typescript_contract();
 void flow_x_reuse_matches_typescript_contract();
 void formal_address_matches_typescript_contract();
@@ -459,6 +461,8 @@ int main(int argc, char** argv) {
       MKPRO_TEST(expression_helper_size_report_counts_entry_y_materialization_coverage),
       MKPRO_TEST(expression_helper_size_report_tracks_selected_stack_carried_pow10_index),
       MKPRO_TEST(expression_lowering_helpers_match_typescript_contract),
+      MKPRO_TEST(language_expression_regressions_match_rom),
+      MKPRO_TEST(compiler_enforces_final_cell_budget),
       MKPRO_TEST(flow_structure_passes_match_typescript_contract),
       MKPRO_TEST(flow_x_reuse_matches_typescript_contract),
       MKPRO_TEST(formal_address_matches_typescript_contract),

@@ -217,6 +217,13 @@ PassResult stack_lift_recall_forwarding(const std::vector<IrOp>& ops,
         !recall.meta.roles.empty() || !in_states[index].has_value() ||
         !in_states[index]->contains(recall.register_name))
       continue;
+    // Enter duplicates X, but inhibits the next digit's stack lift.
+    // A recall followed by a literal must retain both copies below it.
+    std::size_t next = index + 1;
+    while (next < ops.size() && ops[next].kind == IrKind::Label)
+      ++next;
+    if (next < ops.size() && ops[next].kind == IrKind::Plain && ops[next].opcode <= 0x0a)
+      continue;
     const auto plan = engine.plan(static_cast<int>(index));
     if (!plan.has_value() || !plan->analysis.exposes_stack_lift ||
         plan->analysis.exposes_x2_restore)

@@ -68,8 +68,9 @@ RecallRemovalEngine::plan(int recall_index, const RecallRemovalPlanOverrides& ov
   if (required_lifts_.contains(recall_index) ||
       !selector_writeback_liveness_.dead_after(recall_index))
     return std::nullopt;
-  // A recall also terminates number entry. Even a proven duplicate in X
-  // cannot disappear between two literals (1, recall, 1 would enter 11).
+  // A recall also terminates number entry and re-enables stack lift
+  // after Enter. Removing it before a digit can merge literals or turn
+  // the next push into an overwrite of the preceding operand.
   const auto neighbor = [&](int direction) -> const IrOp* {
     for (int i = recall_index + direction; i >= 0 && i < static_cast<int>(ops_.size());
          i += direction) {
@@ -80,7 +81,7 @@ RecallRemovalEngine::plan(int recall_index, const RecallRemovalPlanOverrides& ov
     return nullptr;
   };
   if (const auto* before = neighbor(-1);
-      before && before->kind == IrKind::Plain && before->opcode <= 0x0c) {
+      before && before->kind == IrKind::Plain && (before->opcode <= 0x0c || before->opcode == 0x0e)) {
     if (const auto* after = neighbor(1);
         after && after->kind == IrKind::Plain && after->opcode <= 0x0a)
       return std::nullopt;

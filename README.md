@@ -192,6 +192,9 @@ Sanitizer presets `asan-ubsan` and `tsan` are also available. The native test
 suite covers the parser, the opcode catalog, V2 lowering, IR passes, example
 program reports, and emulator-equivalence facts.
 
+For a reproducible check of generated MK-Pro programs against the JavaScript
+ROM emulator, run the [language fuzzer](./tests/emulator/README.md#mk-pro-language-fuzzer).
+
 ## Status
 
 - `match` lowers to a `dispatch`: the discriminant is evaluated once and the

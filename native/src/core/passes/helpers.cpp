@@ -1000,14 +1000,26 @@ bool stack_difference_can_reach_consumer(
   const int direct_numeric_limit = numeric_target_must_be_before_index.value_or(start);
   const std::optional<int> indirect_numeric_limit = numeric_target_must_be_before_index;
 
-  std::function<bool(int, StackDifferenceDepth, std::vector<int>)> visit =
-      [&](int visit_start, StackDifferenceDepth depth_value,
-          std::vector<int> return_stack) -> bool {
+  const auto enables_digit_lift = [](const IrOp& op) {
+    return op.kind == IrKind::Recall || op.kind == IrKind::Store ||
+           op.kind == IrKind::IndirectRecall || op.kind == IrKind::IndirectStore ||
+           (op.kind == IrKind::Plain && op.opcode > 0x0e);
+  };
+  // Every recursive visit follows an executed transfer. Both outcomes
+  // of a branch close number entry and re-enable lift, even after Enter.
+  // Labels alone do neither, so track this along the actual path.
+  std::function<bool(int, StackDifferenceDepth, std::vector<int>, bool)> scan;
+  const auto visit = [&](int next, StackDifferenceDepth depth, std::vector<int> stack) {
+    return scan(next, depth, std::move(stack), true);
+  };
+  scan = [&](int visit_start, StackDifferenceDepth depth_value, std::vector<int> return_stack,
+             bool digit_lifts) -> bool {
     std::optional<StackDifferenceDepth> depth = depth_value;
     for (int index = visit_start; index < static_cast<int>(ops.size()); ++index) {
       if (!depth.has_value())
         return false;
-      std::string key = std::to_string(index) + ":" + std::to_string(*depth) + ":";
+      std::string key = std::to_string(index) + ":" + std::to_string(*depth) +
+                        (digit_lifts ? ":lift:" : ":entry:");
       for (const int value : return_stack)
         key += std::to_string(value) + ",";
       if (visited.contains(key))
@@ -1015,9 +1027,30 @@ bool stack_difference_can_reach_consumer(
       visited.insert(std::move(key));
 
       const IrOp& op = ops.at(static_cast<std::size_t>(index));
-      if (has_rewrite_barrier(op))
+      if (has_rewrite_barrier(op)) {
+        // A protected sequence (for example a live display frame) stays
+        // intact. Only dismiss a difference if the sequence itself pushes
+        // it out of T before any command can observe it.
+        for (auto i = static_cast<std::size_t>(index); i < ops.size(); ++i) {
+          const auto& fixed = ops[i];
+          if (!fixed.meta.raw || fixed.meta.manual_interaction || !fixed.meta.roles.empty())
+            break;
+          if (fixed.kind == IrKind::Recall ||
+              (fixed.kind == IrKind::Plain && fixed.opcode <= 9 && digit_lifts)) {
+            depth = shift_difference(*depth);
+            if (!depth)
+              return false;
+          } else if (fixed.kind != IrKind::Store) {
+            break;
+          }
+          digit_lifts = enables_digit_lift(fixed);
+        }
         return true;
+      }
 
+      const bool starts_number = digit_lifts && op.kind == IrKind::Plain && op.opcode <= 9;
+      if (op.kind != IrKind::Label && op.kind != IrKind::OrphanAddress)
+        digit_lifts = enables_digit_lift(op);
       switch (op.kind) {
       case IrKind::Label:
       case IrKind::Store:
@@ -1033,6 +1066,13 @@ bool stack_difference_can_reach_consumer(
         if (effect.stack_effect == StackEffect::Unknown || effect.stack_exposes)
           return true;
         if (effect.stack_effect == StackEffect::Barrier) {
+          // Number entry does not erase Y/Z/T. A fresh digit pushes once,
+          // subsequent digits and a digit after Enter overwrite X.
+          if (op.opcode <= 0x0c) {
+            if (starts_number)
+              depth = shift_difference(*depth);
+            break;
+          }
           if (*depth == 1)
             return false;
           break;
@@ -1148,7 +1188,8 @@ bool stack_difference_can_reach_consumer(
     return false;
   };
 
-  return visit(start, initial_depth, {});
+  return scan(start, initial_depth, {},
+              start > 0 && enables_digit_lift(ops[static_cast<std::size_t>(start - 1)]));
 }
 
 bool is_context_sensitive_x2_restore(const IrOp& op) {
@@ -11528,12 +11569,10 @@ X2ValueDataflowState transfer_decimal_digit_x2_value_state(const X2ValueDataflow
   const X2ValueSet* yp = input.y.has_value() ? &*input.y : nullptr;
   const X2ShapeSet* ysp = input.yShape.has_value() ? &*input.yShape : nullptr;
   const X2ShapeSet* ydp = input.yDirectShape.has_value() ? &*input.yDirectShape : nullptr;
-  // Starting a number after a register recall lifts X into Y. An alias
-  // can also survive Enter, so keep only facts valid in both cases.
-  // Otherwise 1, R0, 2, / can be mistaken for 1/2.
-  if (input.entry.kind == X2EntryState::Kind::Closed &&
-      std::any_of(input.x.begin(), input.x.end(),
-                  [](const auto& value) { return value.starts_with(kRegValuePrefix); })) {
+  // A fresh digit can lift any result into Y, including an arithmetic
+  // expression with no remaining register alias. Cx inhibits that lift.
+  // Enter already copies X into Y, so common facts survive in both cases.
+  if (input.entry.kind == X2EntryState::Kind::Closed && !input.entry.after_clear) {
     if (yp && *yp != input.x)
       yp = nullptr;
     if (ysp && *ysp != input.xShape)
@@ -11928,7 +11967,7 @@ X2ValueDataflowState transfer_plain_x2_value_state(const X2ValueDataflowState& i
         .x2Shape = X2ShapeSet{decimal_mantissa_shape_fact("0")},
         .xDirectShape = X2ShapeSet{},
         .yDirectShape = clone_optional_shape_set(ydp),
-        .entry = closed_x2_entry_state(),
+        .entry = X2EntryState{.kind = X2EntryState::Kind::Closed, .after_clear = true},
         .vpContext = none_x2_vp_context_state(),
         .structuralEntry = none_x2_structural_entry_state(),
         .structuralVpContext = none_x2_structural_entry_state(),
@@ -12432,9 +12471,11 @@ X2EntryState tx_unknown_x2_entry_state() {
 X2EntryState tx_join_x2_entry_states(const X2EntryState& current, const X2EntryState& incoming) {
   if (current.kind == X2EntryState::Kind::Unknown || incoming.kind == X2EntryState::Kind::Unknown)
     return tx_unknown_x2_entry_state();
-  if (current.kind == X2EntryState::Kind::Closed || incoming.kind == X2EntryState::Kind::Closed ||
-      current.kind != incoming.kind)
-    return current.kind == incoming.kind ? closed_x2_entry_state() : tx_unknown_x2_entry_state();
+  if (current.kind != incoming.kind)
+    return tx_unknown_x2_entry_state();
+  if (current.kind == X2EntryState::Kind::Closed)
+    return X2EntryState{.kind = X2EntryState::Kind::Closed,
+                        .after_clear = current.after_clear && incoming.after_clear};
   if (current.kind == X2EntryState::Kind::Exponent && incoming.kind == X2EntryState::Kind::Exponent) {
     const X2EntryState left = x2_entry_state_from_exponent_parts(&current.mantissa, &current.exponent);
     const X2EntryState right = x2_entry_state_from_exponent_parts(&incoming.mantissa, &incoming.exponent);
@@ -12499,7 +12540,7 @@ X2StructuralEntryState tx_join_x2_structural_entry_states(const X2StructuralEntr
 }
 
 bool tx_same_x2_entry_state(const X2EntryState& left, const X2EntryState& right) {
-  if (left.kind != right.kind)
+  if (left.kind != right.kind || left.after_clear != right.after_clear)
     return false;
   if (left.kind == X2EntryState::Kind::Exponent && right.kind == X2EntryState::Kind::Exponent)
     return tx_same_string_set(left.mantissa, right.mantissa) &&

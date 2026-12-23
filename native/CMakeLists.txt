@@ -245,6 +245,7 @@ add_executable(mkpro_tests
   tests/emulator_interprocedural_equivalence_test.cpp
   tests/emulator_zagaday_tsifru_test.cpp
   tests/emulator_shared_binary_operand_test.cpp
+  tests/language_fuzz_regression_test.cpp
   tests/emulator_log_selector_premise_test.cpp
   tests/emulator_mk61_test.cpp
   tests/emulator_nekromant_test.cpp
@@ -493,6 +494,8 @@ set(MKPRO_NATIVE_TEST_NAMES
   expression_helper_size_report_counts_entry_y_materialization_coverage
   expression_helper_size_report_tracks_selected_stack_carried_pow10_index
   expression_lowering_helpers_match_typescript_contract
+  language_expression_regressions_match_rom
+  compiler_enforces_final_cell_budget
   flow_structure_passes_match_typescript_contract
   flow_x_reuse_matches_typescript_contract
   formal_address_matches_typescript_contract

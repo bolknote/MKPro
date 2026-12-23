@@ -39,6 +39,58 @@ The wrapper exposes calculator-style operations:
 - `runFrames(n)` / `runUntilStable()` - advance the microcode clock.
 - `displayText()` / `displayCells()` - inspect the display without any DOM.
 
+## MK-Pro language fuzzer
+
+Run this optional check from the repository root with Node.js.
+The first command tests the generator, reference evaluator and emulator driver
+without a compiler. The remaining commands build the CLI and check 1000 programs.
+
+```sh
+node --test tests/emulator/mkpro-fuzz.test.cjs
+cmake --preset release && cmake --build --preset release --target mkpro-native
+node tests/emulator/mkpro-fuzz.cjs --seed 61 --count 1000 --jobs 4
+```
+
+The generator builds small expression trees and bounded `for` loops. A separate
+JavaScript evaluator computes the expected integer displays from those trees.
+It models truncating division, signed remainder, comparisons, short circuits,
+left-to-right calls, updates, `break` and `continue`. A generated `tick()` increments
+`n` and returns its new value. Programs with `pause` also show `n` or the loop
+index after resuming. This checks side effects even when the first value is correct.
+The generator avoids approximate math, zero divisors and random input.
+
+Each program compiles with `--strict` both normally and with
+`--disable-candidate-search`. Each result runs on a fresh MK-61 emulator with its
+own setup program or preloaded registers. Use `--compiler PATH` or `MKPRO_NATIVE`
+to select a particular build. Run `--help` for the other options.
+
+The seed and zero-based case index determine the program independently of
+worker count. To replay case 385 and try to simplify the failing expression, run
+
+```sh
+node tests/emulator/mkpro-fuzz.cjs --seed 61 --start 385 --count 1 --shrink
+```
+
+On failure the runner prints a new directory under `build/language-fuzz/`
+(override with `--out DIR`). It saves the source, a JSON report for each case
+and a run summary. The reports include the expected displays and each mode's
+actual displays, opcodes and preloads or compiler diagnostics. When possible,
+`--shrink` also saves a smaller `.reduced.mkpro` with the same expected call
+count and failing display position, first diagnostic or size overrun in each mode.
+Keep the original source for regression tests because simplification can change
+the cause.
+
+The runner checks that successful builds fit the MK-61's 105 cells. Use
+`--budget N` to request and verify a smaller limit. A compiler rejection with
+`BUDGET_EXCEEDED` is a skipped case (`budget`). A successful build above the
+limit is a failure (`overrun`) and never runs on a truncated program.
+
+The final JSON line counts outcomes separately for each mode and counts each
+failing case once. Exit status 1 means a failure or no passing cases in at
+least one mode. Invalid options and missing executables return 2.
+
+## Other emulator checks
+
 Smoke run:
 
 ```sh

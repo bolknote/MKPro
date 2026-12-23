@@ -1,4 +1,5 @@
 #include "mkpro/core/emit/lowering_helpers.hpp"
+#include "mkpro/core/emit/lowering/expr.hpp"
 #include "mkpro/core/expression_operators.hpp"
 #include "lowering/remainder.hpp"
 
@@ -735,9 +736,23 @@ Expression comparison_value_expression(const Expression& comparison, const Lower
   Expression difference = test_zero ? left : binary_expression(left, "-", right);
   if (op == "==" || op == "!=") {
     const auto in_x = [&](const Expression& operand) {
-      return context && operand.kind == "identifier" &&
-             (context->emitter.current_x_variable == operand.name ||
-              context->emitter.current_x_aliases.contains(operand.name));
+      if (!context)
+        return false;
+      // Unary transforms consume their operand in place. Keep the same
+      // evaluation order as for a bare stack-resident call result.
+      const auto* input = &operand;
+      while (true) {
+        if (input->kind == "unary" && input->expr)
+          input = input->expr.get();
+        else if (input->kind == "call" && input->args.size() == 1 &&
+                 !context->rules.contains(input->callee) && x_transform_unary_opcode(input->callee))
+          input = &input->args.front();
+        else
+          break;
+      }
+      return input->kind == "identifier" &&
+             (context->emitter.current_x_variable == input->name ||
+              context->emitter.current_x_aliases.contains(input->name));
     };
     // Equality is symmetric. Consume a live call result before entering
     // any constants, since a stack-only temporary has no register to recall.
