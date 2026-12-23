@@ -2,6 +2,8 @@
 #include "mkpro/core/callee_hole_boundary_normalization.hpp"
 #include "mkpro/core/guarded_tuple_witness.hpp"
 #include "mkpro/core/detail/guarded_copy_order.hpp"
+#include "mkpro/core/detail/decimal_envelopes.hpp"
+#include "mkpro/core/detail/payload_index_maps.hpp"
 #include "mkpro/core/passes/selector_charge_literal_sinking.hpp"
 #include "mkpro/core/compiler.hpp"
 #include "mkpro/core/finalization_direct_flow.hpp"
@@ -13686,6 +13688,8 @@ void mark_last_emitted_loop_logical_register(LoweringContext& context,
       logical_register;
 }
 
+std::map<std::string, int> decimal_digit_bounds(const LoweringContext& context);
+
 bool lower_packed_digit_permutation_to_x(LoweringContext& context,
                                          const Expression& expression) {
   const std::optional<PackedDigitPermutationMatch> match =
@@ -13727,7 +13731,14 @@ bool lower_packed_digit_permutation_to_x(LoweringContext& context,
     context.emitter.emit_op(0x11, "-", "packed digit source exponent", line);
     context.emitter.emit_op(0x15, "F 10^x", "packed digit scale factor", line);
     emit_recall(context, match->source);
-    context.emitter.emit_op(0x34, "К [x]", "packed digit integral source", line);
+    if (!decimal_digit_bounds(context).contains(match->source)) {
+      context.emitter.emit_op(0x34, "К [x]", "packed digit integral source", line);
+    } else {
+      context.optimizations.push_back(OptimizationReport{
+          .name = "integer-permutation-source",
+          .detail = "All writes preserve an integer; omitted truncation before digit extraction.",
+      });
+    }
     context.emitter.emit_op(0x12, "*", "packed digit scaled source", line);
   } else {
     emit_recall(context, match->source);
@@ -28286,6 +28297,8 @@ bool lower_int_frac_shared_tail(LoweringContext& context, const V2Statement& fir
   return true;
 }
 
+bool program_contains_branch_payload_raw_stack_use(const V2Program& program);
+
 struct DivmodPair {
   const V2Statement* remainder_statement = nullptr;
   std::string value;
@@ -28345,42 +28358,53 @@ match_divmod_pair_fusion_run(LoweringContext& context,
   }
 
   const std::string& target = *quotient_statement.target;
-  std::set<std::string> values;
+  std::map<std::string, DivmodPair*> by_value;
   std::set<int> physical_registers;
   const auto target_register = context.register_index_by_name.find(target);
   if (target_register == context.register_index_by_name.end())
     return std::nullopt;
   physical_registers.insert(target_register->second);
 
-  for (std::size_t pair_index = 0; pair_index < pairs.size(); ++pair_index) {
-    DivmodPair& pair = pairs.at(pair_index);
-    if (pair.value == target || !values.insert(pair.value).second)
+  // The quotient expression fixes the arithmetic order. Match the kill of
+  // each dividend by identity instead of moving it to a positional slot.
+  for (auto& pair : pairs) {
+    const auto reg = context.register_index_by_name.find(pair.value);
+    if (pair.value == target || !by_value.emplace(pair.value, &pair).second ||
+        reg == context.register_index_by_name.end() || !physical_registers.insert(reg->second).second)
       return std::nullopt;
-    const auto value_register = context.register_index_by_name.find(pair.value);
-    if (value_register == context.register_index_by_name.end() ||
-        !physical_registers.insert(value_register->second).second) {
-      return std::nullopt;
-    }
 
-    const V2Statement& remainder_statement = statements.at(start + pair_index + 1U);
-    if (!scalar_register_assignment(context, remainder_statement) ||
-        *remainder_statement.target != pair.value ||
-        context.entered_interaction_anchors.contains(&remainder_statement)) {
-      return std::nullopt;
+    // A delayed producer reading another dividend must observe its old
+    // value, not the remainder stored during the fused operation.
+    for (const auto& [name, pending] : context.deferred_values) {
+      if (!pending.evaluated && name != pair.value &&
+          core::emit::expression_references_identifier(pending.value, pair.value))
+        return std::nullopt;
     }
-    const Expression remainder_expression =
-        parse_expression(*remainder_statement.expr, remainder_statement.line);
-    const std::optional<core::emit::RemainderByConstantMatch> remainder =
-        match_remainder_by_constant(remainder_expression);
-    if (!remainder.has_value() || remainder->value.kind != "identifier" ||
-        remainder->value.name != pair.value ||
-        !expression_equals(remainder->divisor, pair.divisor) ||
-        !core::emit::fractional_remainder_safe(remainder->value,
-                                               numeric_literal_value(pair.divisor), &context)) {
-      return std::nullopt;
-    }
-    pair.remainder_statement = &remainder_statement;
   }
+
+  bool reordered = false;
+  for (std::size_t offset = 0; offset < pairs.size(); ++offset) {
+    const auto& store = statements.at(start + offset + 1U);
+    if (!scalar_register_assignment(context, store) || !store.target || !store.expr ||
+        context.entered_interaction_anchors.contains(&store) ||
+        context.prompt_interaction_anchors.contains(&store))
+      return std::nullopt;
+    const auto found = by_value.find(*store.target);
+    if (found == by_value.end() || found->second->remainder_statement)
+      return std::nullopt;
+    auto& pair = *found->second;
+    const auto expression = parse_expression(*store.expr, store.line);
+    const auto remainder = match_remainder_by_constant(expression);
+    if (!remainder || remainder->value.kind != "identifier" ||
+        remainder->value.name != pair.value || !expression_equals(remainder->divisor, pair.divisor) ||
+        !core::emit::fractional_remainder_safe(remainder->value,
+                                               numeric_literal_value(pair.divisor), &context))
+      return std::nullopt;
+    pair.remainder_statement = &store;
+    reordered |= &pair != &pairs[offset];
+  }
+  if (reordered && (!context.program || program_contains_branch_payload_raw_stack_use(*context.program)))
+    return std::nullopt;
 
   const std::size_t consumed = pairs.size() + 1U;
   return DivmodPairFusionMatch{
@@ -28391,17 +28415,107 @@ match_divmod_pair_fusion_run(LoweringContext& context,
   };
 }
 
+std::optional<int> decimal_divisor(const DivmodPair& pair) {
+  const auto n = numeric_literal_value(pair.divisor);
+  if (!n || !(*n >= 1 && *n <= core::detail::DecimalEnvelope::limit))
+    return std::nullopt;
+  const int d = static_cast<int>(*n);
+  if (*n != d || !core::detail::DecimalEnvelope::decimal_scale(d))
+    return std::nullopt;
+  return d;
+}
+
+// Sum of truncations equals truncation of the sum iff the positive tails
+// cannot carry. A common decimal divisor and an eight-digit numerator bound
+// also make every intermediate sum exact, irrespective of evaluation order.
+bool can_truncate_divmod_sum(const DivmodPairFusionMatch& match,
+                             const std::map<std::string, int>& bounds) {
+  const auto divisor = decimal_divisor(match.pairs.front());
+  if (!divisor)
+    return false;
+  int total = 0;
+  int tails = 0;
+  for (const auto& pair : match.pairs) {
+    const auto it = bounds.find(pair.value);
+    if (it == bounds.end() || decimal_divisor(pair) != divisor ||
+        it->second > core::detail::DecimalEnvelope::limit - total)
+      return false;
+    total += it->second;
+    tails += it->second % *divisor;
+    if (tails >= *divisor)
+      return false;
+  }
+  return true;
+}
+
+// The destructive consumer uses only its own pre-shift value. Independent
+// scales can be consumed out of queue order; the dependency proof in the
+// matcher forbids other pending readers of this value.
+bool emit_reduced_divmod_operands(LoweringContext& context, const DivmodPair& pair, int line) {
+  const auto deferred = context.deferred_values.find(pair.value);
+  const auto divisor = decimal_divisor(pair);
+  const auto position = std::find(context.deferred_value_order.begin(),
+                                  context.deferred_value_order.end(), pair.value);
+  if (!divisor || deferred == context.deferred_values.end() || deferred->second.evaluated ||
+      position == context.deferred_value_order.end())
+    return false;
+  const auto& product = deferred->second.value;
+  if (product.kind != "binary" || product.op != "*" || !product.left || !product.right)
+    return false;
+  const Expression* operand = product.left.get();
+  const Expression* factor = product.right.get();
+  if (operand->kind != "identifier")
+    std::swap(operand, factor);
+  if (operand->kind != "identifier" || operand->name != pair.value)
+    return false;
+  const auto scale = numeric_literal_value(*factor);
+  if (!scale || !(*scale > 1 && *scale <= *divisor))
+    return false;
+  const int k = static_cast<int>(*scale);
+  if (*scale != k || !core::detail::DecimalEnvelope::decimal_scale(k))
+    return false;
+  const int reduced = *divisor / k;
+  std::string constant = std::to_string(reduced);
+  bool square = false;
+  if (reduced != 1 && !context.preloaded_numbers.contains(constant)) {
+    const int root = static_cast<int>(std::sqrt(reduced));
+    constant = std::to_string(root);
+    if (root * root != reduced || !context.preloaded_numbers.contains(constant))
+      return false;
+    square = true;
+  }
+  context.deferred_values.erase(deferred);
+  context.deferred_value_order.erase(position);
+  emit_recall(context, pair.value);
+  if (reduced != 1) {
+    emit_number_or_preload(context, constant, "reduced decimal divisor", line);
+    if (square)
+      context.emitter.emit_op(0x22, "F x^2", "square preloaded divisor root", line);
+    context.emitter.emit_op(0x13, "/", "divmod quotient", line);
+  }
+  context.optimizations.push_back(OptimizationReport{
+      .name = "divmod-scale-cancellation",
+      .detail = "Cancelled a deferred decimal scale against the quotient divisor.",
+  });
+  return true;
+}
+
 bool lower_divmod_pair_fusion_match(LoweringContext& context,
                                     const DivmodPairFusionMatch& match) {
   const V2Statement& quotient_statement = *match.quotient_statement;
+  const auto bounds = decimal_digit_bounds(context);
+  const bool truncate_sum = can_truncate_divmod_sum(match, bounds);
 
   for (std::size_t pair_index = 0; pair_index < match.pairs.size(); ++pair_index) {
     const DivmodPair& pair = match.pairs.at(pair_index);
     const int line = pair.remainder_statement->line;
-    emit_recall(context, pair.value);
-    if (!lower_expression_to_x(context, pair.divisor))
-      return false;
-    context.emitter.emit_op(0x13, "/", "divmod quotient", quotient_statement.line);
+    if (!bounds.contains(pair.value) ||
+        !emit_reduced_divmod_operands(context, pair, quotient_statement.line)) {
+      emit_recall(context, pair.value);
+      if (!lower_expression_to_x(context, pair.divisor))
+        return false;
+      context.emitter.emit_op(0x13, "/", "divmod quotient", quotient_statement.line);
+    }
     context.emitter.emit_op(0x0e, "В↑", "preserve divmod quotient", quotient_statement.line);
     context.emitter.emit_op(0x35, "К {x}", "divmod fractional remainder", line);
     if (!lower_expression_to_x(context, pair.divisor))
@@ -28410,7 +28524,8 @@ bool lower_divmod_pair_fusion_match(LoweringContext& context,
     clear_current_x_facts(context);
     emit_store(context, pair.value, "set divmod remainder " + pair.value);
     context.emitter.emit_op(0x25, "F reverse", "restore divmod quotient", line);
-    context.emitter.emit_op(0x34, "К [x]", "divmod integer quotient", quotient_statement.line);
+    if (!truncate_sum)
+      context.emitter.emit_op(0x34, "К [x]", "divmod integer quotient", quotient_statement.line);
     clear_current_x_facts(context);
     if (pair_index != 0U) {
       context.emitter.emit_op(0x10, "+", "sum divmod quotients", quotient_statement.line);
@@ -28418,6 +28533,14 @@ bool lower_divmod_pair_fusion_match(LoweringContext& context,
     }
   }
 
+  if (truncate_sum) {
+    context.emitter.emit_op(0x34, "К [x]", "truncate carry-free sum", quotient_statement.line);
+    clear_current_x_facts(context);
+    context.optimizations.push_back(OptimizationReport{
+        .name = "carry-free-quotient-sum",
+        .detail = "Combined truncations after proving exact addition and no fractional carry.",
+    });
+  }
   emit_store(context, match.target, "set " + match.target);
   context.optimizations.push_back(OptimizationReport{
       .name = "divmod-pair-fusion",
@@ -43382,14 +43505,11 @@ bool stack_entry_call_may_access_identifier(LoweringContext& context,
                      });
 }
 
-// For a zero test, abs(sign(X)) is the exact characteristic function of
-// the nonzero edge. Choose the code from the actual physical destinations,
-// not from the source spelling of either variable. The two ungated homes
-// 0/1 need no scale; 1/10 use the machine's decimal exponent instruction.
 struct IndexedPayloadPlan {
   int zero;
   int nonzero;
   int selector;
+  std::vector<int> transform;
 };
 
 std::optional<IndexedPayloadPlan> indexed_payload_plan(
@@ -43402,12 +43522,16 @@ std::optional<IndexedPayloadPlan> indexed_payload_plan(
     return std::nullopt;
   const int a = context.register_index_by_name.at(zero.target);
   const int b = context.register_index_by_name.at(nonzero.target);
-  if (!((a == 0 && b > 0 && b <= 9) || (a == 1 && b == 10)))
+  const auto& maps = core::detail::payload_index_maps(context.allocation_profile());
+  const auto match = std::find_if(maps.begin(), maps.end(), [&](const auto& map) {
+    return map.zero == a && map.nonzero == b;
+  });
+  if (match == maps.end())
     return std::nullopt;
   const auto free = available_constant_register_index(context);
   if (!free || *free < 7 || *free > 14)
     return std::nullopt;
-  return IndexedPayloadPlan{a, b, *free};
+  return IndexedPayloadPlan{a, b, *free, match->code};
 }
 
 // Temporary roles exist only during source emission. They delimit a saved
@@ -43485,166 +43609,20 @@ void prune_overwritten_payload_guards(LoweringContext& context) {
   });
 }
 
-// Closed decimal intervals for ordinary scalar producers. Keep one full
-// mantissa below 1; whole-number endpoints alone cannot distinguish
-// trunc(2 * .9999999) from trunc(2 * .99999999) after ROM rounding.
-struct GuardInterval {
-  static constexpr std::int64_t unit = 100000000;
-  static constexpr std::int64_t limit = unit * 9999999;
-  std::int64_t low;
-  std::int64_t high;
-  bool integral;
-
-  static std::int64_t quantum(std::int64_t value) {
-    std::int64_t step = 1;
-    for (auto magnitude = std::abs(value); magnitude >= unit; magnitude /= 10)
-      step *= 10;
-    return step;
-  }
-
-  static std::optional<GuardInterval> rounded(std::int64_t low, std::int64_t high,
-                                              bool integral) {
-    if (low < -limit || high > limit)
-      return std::nullopt;
-    const auto upper = [](std::int64_t x) {
-      const auto step = quantum(x);
-      return (x > 0 ? x + step - 1 : x) / step * step;
-    };
-    return GuardInterval{-upper(-low), upper(high), integral};
-  }
-};
-
-using GuardBindings = std::map<std::string, GuardInterval>;
-
-std::optional<GuardInterval> bound_guard_expression(const Expression& e,
-                                                     const GuardBindings& bindings) {
-  constexpr auto unit = GuardInterval::unit;
-  if (e.kind == "identifier") {
-    const auto it = bindings.find(e.name);
-    if (it != bindings.end())
-      return it->second;
-    return std::nullopt;
-  }
-  if (e.kind == "unary" && e.op == "-" && e.expr) {
-    const auto a = bound_guard_expression(*e.expr, bindings);
-    if (a)
-      return GuardInterval{-a->high, -a->low, a->integral};
-    return std::nullopt;
-  }
-  if (e.kind == "binary" && e.left && e.right) {
-    auto a = bound_guard_expression(*e.left, bindings);
-    auto b = bound_guard_expression(*e.right, bindings);
-    if (!a || !b)
-      return std::nullopt;
-    if (e.op == "+")
-      return GuardInterval::rounded(a->low + b->low, a->high + b->high,
-                                    a->integral && b->integral);
-    if (e.op == "-")
-      return GuardInterval::rounded(a->low - b->high, a->high - b->low,
-                                    a->integral && b->integral);
-    if (e.op != "*")
-      return std::nullopt;
-    // Exact integer scales keep the fixed-point products inside int64.
-    const auto scale = [](const GuardInterval& x) {
-      return x.integral && x.low == x.high && std::abs(x.low) <= 100 * GuardInterval::unit;
-    };
-    if (!scale(*a))
-      std::swap(a, b);
-    if (!scale(*a))
-      return std::nullopt;
-    const auto k = a->low / unit;
-    return GuardInterval::rounded(k * (k < 0 ? b->high : b->low),
-                                  k * (k < 0 ? b->low : b->high), b->integral);
-  }
-  if (e.kind == "call") {
-    if (e.args.empty() && e.callee == "random")
-      return GuardInterval{0, unit, false};
-    if (e.args.empty() && e.callee == "pi")
-      return GuardInterval{3 * unit, 4 * unit, false};
-    if (e.args.size() != 1U)
-      return std::nullopt;
-    const auto a = bound_guard_expression(e.args.front(), bindings);
-    if (!a)
-      return std::nullopt;
-    if (e.callee == "int" || e.callee == "trunc")
-      return GuardInterval{a->low / unit * unit, a->high / unit * unit, true};
-    if (e.callee == "frac") {
-      // At least one integer digit leaves at most seven fractional
-      // digits. Crossing zero instead admits the full eight digits.
-      if (a->integral)
-        return GuardInterval{0, 0, true};
-      const auto nearest = a->low > 0 ? a->low : std::min<std::int64_t>(0, a->high);
-      const auto tail = unit - GuardInterval::quantum(nearest);
-      return GuardInterval{a->low < 0 ? -tail : 0, a->high > 0 ? tail : 0, false};
-    }
-    return std::nullopt;
-  }
-  if (const auto n = numeric_literal_value(e); n && *n >= -9999999 && *n <= 9999999) {
-    const auto k = static_cast<std::int64_t>(*n);
-    if (static_cast<double>(k) == *n)
-      return GuardInterval{k * unit, k * unit, true};
-  }
-  return std::nullopt;
+std::map<std::string, int> decimal_digit_bounds(const LoweringContext& context) {
+  if (!context.program || program_contains_branch_payload_raw_stack_use(*context.program) ||
+      !context.scaled_coord_cell_names.empty())
+    return {};
+  return core::detail::DecimalEnvelopes(
+      *context.program, [](const Expression& e) { return numeric_literal_value(e); }).prove();
 }
 
-std::optional<GuardInterval> bound_stack_entry_guard(const LoweringContext& context,
-                                                     const Expression& call) {
-  if (!stack_entry_call_supports_caller_x_to_y_recall_elision(context, call))
+std::optional<core::detail::GuardInterval> source_guard_bounds(const LoweringContext& context,
+                                                               const Expression& expression) {
+  if (!context.program || !context.scaled_coord_cell_names.empty())
     return std::nullopt;
-  const auto rule = context.rules.find(call.callee);
-  if (rule == context.rules.end() || !rule->second)
-    return std::nullopt;
-  const auto shape = stack_through_function_shape(context, *rule->second);
-  const auto argument = bound_guard_expression(call.args.front(), {});
-  if (!shape || !argument)
-    return std::nullopt;
-  const auto& name = shape->prefix_target;
-  const auto value = parse_expression(*shape->prefix.expr, shape->prefix.line);
-  auto prefix = bound_guard_expression(value, {});
-  if (!prefix) {
-    const auto& program = *context.program;
-    const auto field = std::find_if(program.state.begin(), program.state.end(),
-                                    [&](const auto& item) { return item.name == name; });
-    if (field == program.state.end() || field->bank || !field->initial || field->initial_stack ||
-        std::any_of(program.rules.begin(), program.rules.end(), [&](const auto& other) {
-          return std::find(other.params.begin(), other.params.end(), name) != other.params.end();
-        }))
-      return std::nullopt;
-    const auto seed = bound_guard_expression(parse_expression(*field->initial, field->line), {});
-    if (!seed)
-      return std::nullopt;
-    // Induction over every invocation, not only the first call. Every
-    // scalar writer, including those in other procedures and loop arms,
-    // must independently preserve the invariant. Reads and implicit
-    // definitions cannot be treated as ordinary scalar assignments.
-    const auto radius = std::max({GuardInterval::unit, std::abs(seed->low), std::abs(seed->high)});
-    const GuardInterval invariant{seed->low < 0 ? -radius : 0, radius, false};
-    const GuardBindings bindings{{name, invariant}};
-    const SourceLifetimeProjection projection(program);
-    const auto stores = std::count_if(projection.ops.begin(), projection.ops.end(),
-                                     [&](const IrOp& op) {
-      return op.kind == IrKind::Store && op.register_name == name;
-    });
-    decltype(projection.ops)::difference_type checked = 0;
-    for (const auto& [statement, exit] : projection.statement_exits) {
-      (void)exit;
-      if (!statement->target || *statement->target != name)
-        continue;
-      if (statement->kind != "v2_assign" || !statement->expr)
-        return std::nullopt;
-      const auto written = bound_guard_expression(
-          parse_expression(*statement->expr, statement->line), bindings);
-      if (!written || written->low < invariant.low || written->high > invariant.high)
-        return std::nullopt;
-      ++checked;
-    }
-    if (!checked || checked != stores)
-      return std::nullopt;
-    prefix = bound_guard_expression(value, bindings);
-  }
-  if (!prefix)
-    return std::nullopt;
-  return bound_guard_expression(shape->returned, {{shape->param, *argument}, {name, *prefix}});
+  return core::detail::DecimalEnvelopes(
+      *context.program, [](const Expression& e) { return numeric_literal_value(e); }).guard(expression);
 }
 
 bool lower_indexed_payload(LoweringContext& context, const IndexedPayloadPlan& plan,
@@ -43659,7 +43637,8 @@ bool lower_indexed_payload(LoweringContext& context, const IndexedPayloadPlan& p
   // Preserve the actual guard, not just its truth value. Rotate the extra
   // copy out before staging the payload argument; that push replaces T.
   context.emitter.emit_op(0x0e, "В↑", "preserve branch guard", line);
-  const auto bounds = bound_stack_entry_guard(context, guard);
+  using core::detail::GuardInterval;
+  const auto bounds = source_guard_bounds(context, guard);
   const bool unit = bounds && bounds->integral && bounds->low >= -GuardInterval::unit &&
                     bounds->high <= GuardInterval::unit;
   const bool nonnegative = bounds && bounds->low >= 0;
@@ -43674,12 +43653,26 @@ bool lower_indexed_payload(LoweringContext& context, const IndexedPayloadPlan& p
                   (unit ? "integral in [-1,1]" : "") + (unit && nonnegative ? " and " : "") +
                   (nonnegative ? "nonnegative" : "") + " before selecting a register.",
     });
-  if (plan.zero != 0) {
-    context.emitter.emit_op(0x15, "F 10^x", "exponential register index", line);
-  } else if (plan.nonzero != 1) {
-    context.emitter.emit_op(plan.nonzero, std::to_string(plan.nonzero),
-                            "register index stride", line);
-    context.emitter.emit_op(0x12, "*", "scale register index", line);
+  // A digit immediately after ENTER overwrites X instead of lifting the
+  // stack. Close the entry with an identity on the proved 0/1 domain.
+  if (unit && nonnegative && !plan.transform.empty() && plan.transform.front() <= 9)
+    context.emitter.emit_op(0x31, "К |x|", "close selector digit entry", line);
+  for (const int opcode : plan.transform) {
+    const auto emit = [&](const std::string& mnemonic, const std::string& comment) {
+      context.emitter.emit_op(opcode, mnemonic, comment, line);
+    };
+    switch (opcode) {
+      case 0x10: emit("+", "offset register index"); break;
+      case 0x11: emit("-", "subtract register index"); break;
+      case 0x12: emit("*", "scale register index"); break;
+      case 0x14: emit("X<->Y", "reverse register index operands"); break;
+      case 0x15: emit("F 10^x", "exponential register index"); break;
+      case 0x22: emit("F x^2", "square register index"); break;
+      default:
+        emit(std::to_string(opcode),
+             plan.transform.back() == 0x12 ? "register index stride" : "register index offset");
+        break;
+    }
   }
   clear_current_x_facts(context);
   emit_store(context, selector, "save update selector");
@@ -43708,8 +43701,8 @@ bool lower_indexed_payload(LoweringContext& context, const IndexedPayloadPlan& p
   context.optimizations.push_back(OptimizationReport{
       .name = "indexed-branch-payload",
       .detail = "Mapped the zero and nonzero successors to R" +
-                core::register_name_for_index(plan.zero) + " and R" +
-                core::register_name_for_index(plan.nonzero) +
+                core::register_name_for_index(plan.zero, context.allocation_profile()) + " and R" +
+                core::register_name_for_index(plan.nonzero, context.allocation_profile()) +
                 " and issued one indirect read/modify/write at line " +
                 std::to_string(line) + ".",
   });
@@ -82020,7 +82013,9 @@ CompileResult compile_source_for_optimizer_profile(
     const auto base = best_options;
     std::set<std::vector<std::pair<std::string, std::string>>> visited;
     for (const auto& [zero, nonzero] : payload_homes) {
-      for (const auto& [a, b] : {std::pair{0, 1}, std::pair{1, 10}, std::pair{0, -1}}) {
+      for (const auto& map : core::detail::payload_index_maps(base.feature_profile)) {
+        const int a = map.zero;
+        const int b = map.nonzero;
         try {
           auto probe = base;
           probe.analysis = true;
@@ -82030,11 +82025,9 @@ CompileResult compile_source_for_optimizer_profile(
           probe.preserve_logical_register_instruction_classes = true;
           probe.repair_logical_register_assignment_preferences = false;
           probe.forced_register_shares.clear();
-          probe.forced_logical_register_assignments = {{
-              .name = zero, .register_name = core::register_name_for_index(a)}};
-          if (b >= 0)
-            probe.forced_logical_register_assignments.push_back({
-                .name = nonzero, .register_name = core::register_name_for_index(b)});
+          probe.forced_logical_register_assignments = {
+              {.name = zero, .register_name = core::register_name_for_index(a, base.feature_profile)},
+              {.name = nonzero, .register_name = core::register_name_for_index(b, base.feature_profile)}};
           const auto allocation = compile_source_once(source, probe, source_has_entered);
           if (trace_candidates && !allocation.implemented)
             std::cerr << "[candidate-trace] index map " << a << "/" << b

@@ -1,6 +1,7 @@
 #include "mkpro/core/emit/machine_emitter.hpp"
 #include "mkpro/compiler.hpp"
 #include "mkpro/core/passes/jump_thread.hpp"
+#include "mkpro/core/detail/payload_index_maps.hpp"
 #include "mkpro/core/passes/return_suffix_gadget.hpp"
 #include "mkpro/core/passes/tail_branch_inversion.hpp"
 #include "mkpro/core/passes/register_coalesce.hpp"
@@ -196,6 +197,250 @@ void register_aware_tail_sharing_preserves_web_contracts() {
   }
 }
 
+static void check_decimal_envelopes() {
+  CompileOptions options;
+  options.analysis = true;
+  options.budget = 999999;
+  options.disable_candidate_search = true;
+  const auto run = [&](const std::string& code, const std::string& expected) {
+    const auto result = compile_source(code, options);
+    require(result.implemented, "decimal envelope example must compile");
+    std::vector<int> bytes;
+    for (const auto& step : result.steps)
+      bytes.push_back(step.opcode);
+    emulator::MK61 rom;
+    require(rom.load_program(bytes).diagnostics.empty(), "decimal envelope example must fit");
+    for (const auto& preload : result.preloads)
+      rom.set_register(preload.register_name, preload.value);
+    rom.press_sequence({"В/О", "С/П"});
+    require(rom.run_until_stable(3000, 6).stopped && rom.display_text() == expected,
+            "wrong decimal result, expected " + expected + ", got " + rom.display_text());
+    return result;
+  };
+  const auto uses = [](const CompileResult& result, const std::string& name) {
+    return std::any_of(result.optimizations.begin(), result.optimizations.end(),
+                       [&](const auto& entry) { return entry.name == name; });
+  };
+  // Encode the quotient sum and both remainder stores in the visible result.
+  const std::string split_code = R"mkpro(
+program Split {
+  state {
+    a: packed = 211
+    b: packed = 132
+    total: packed = 0
+  }
+  loop {
+    a *= 10
+    b *= 10
+    total = int(a / 1000) + int(b / 1000)
+    a = a % 1000
+    b = b % 1000
+    halt(total * 1000000 + a * 1000 + b)
+  }
+}
+)mkpro";
+  const auto split = [&](const std::string& first, const std::string& second,
+                         bool combined, const std::string& expected) {
+    auto code = split_code;
+    code.replace(code.find("132"), 3, second);
+    code.replace(code.find("211"), 3, first);
+    const auto result = run(code, expected);
+    require(uses(result, "divmod-pair-fusion") && uses(result, "divmod-scale-cancellation"),
+            "independent exact scales should still cancel");
+    require(uses(result, "carry-free-quotient-sum") == combined,
+            "wrong fractional carry proof for " + first + " and " + second);
+  };
+  split("211", "132", true, "3110320,");
+  split("198", "102", false, "2980020,");  // .98 + .02 carries exactly one.
+  split("109", "102", false, "2090020,");  // Only the next iteration carries.
+  split("211.75", "132", false, "3117820,");
+
+  const auto replace = [](std::string code, const std::string& from, const std::string& to) {
+    code.replace(code.find(from), from.size(), to);
+    return code;
+  };
+  const auto reordered = replace(split_code, "a = a % 1000\n    b = b % 1000",
+                                 "b = b % 1000\n    a = a % 1000");
+  const auto baseline = run(split_code, "3110320,").steps.size();
+  for (const auto& code : {reordered,
+                           replace(reordered, "a *= 10\n    b *= 10", "b *= 10\n    a *= 10"),
+                           replace(reordered, "int(a / 1000) + int(b / 1000)",
+                                              "int(b / 1000) + int(a / 1000)")}) {
+    const auto result = run(code, "3110320,");
+    require(result.steps.size() == baseline && uses(result, "divmod-pair-fusion") &&
+                uses(result, "carry-free-quotient-sum"),
+            "independent producer, quotient and kill orders must preserve fusion");
+  }
+  const auto reject = [&](const std::string& from, const std::string& to,
+                          const std::string& expected) {
+    require(!uses(run(replace(reordered, from, to), expected), "divmod-pair-fusion"),
+            "unsafe divmod pairing: " + to);
+  };
+  reject("b = b % 1000", "b = b % 100", "3110020,");
+  reject("a = a % 1000", "a = b % 1000", "3132132,");
+  reject("a = a % 1000", "b = b % 1000", "5110132,");
+  reject("b *= 10", "b = a * 10", "23110100,");
+  // Both kills match and commute, but 1/3 cannot be represented exactly.
+  const auto thirds = run(R"mkpro(
+program Thirds {
+  state {
+    a: packed = 7
+    b: packed = 8
+    total: packed = 0
+  }
+  loop {
+    total = int(a / 3) + int(b / 3)
+    b = b % 3
+    a = a % 3
+    halt(total * 100 + a * 10 + b)
+  }
+}
+)mkpro", "412,");
+  require(!uses(thirds, "divmod-pair-fusion"),
+          "reordering cannot waive the exact fractional remainder proof");
+
+  const auto reverse = [&](const std::string& seed, const std::string& change,
+                           bool integral, const std::string& expected) {
+    std::string code = R"mkpro(
+program Reverse {
+  state {
+    n: packed = 123
+  }
+  loop {
+    halt(digit_at(n, 1) * 100 + digit_at(n, 2) * 10 + digit_at(n, 3))
+  }
+}
+)mkpro";
+    code.replace(code.find("123"), 3, seed);
+    code.insert(code.find("halt("), change);
+    const auto result = run(code, expected);
+    require(uses(result, "packed-digit-permutation-fusion") &&
+                uses(result, "integer-permutation-source") == integral,
+            "source truncation needs an invariant on every path");
+  };
+  reverse("123", "", true, "321,");
+  reverse("123.99", "", false, "321,");
+  reverse("112", "if n == 0 {\n      n = entered()\n    }\n    ", false, "211,");
+
+  // This callee has multiple arguments, writes in both arms and a
+  // non-integral recurrence. No stack ABI is enabled for these calls.
+  options.stack_argument_function_entries = false;
+  options.stack_through_function_entries = false;
+  options.stack_ssa_function_entries = false;
+  const std::string multiple = R"mkpro(
+program Multiple {
+  state {
+    n: packed = 123
+    pos: packed = 0
+    source: packed = 1
+    count: packed = 0
+  }
+  loop {
+    n = change(n, 2)
+    halt(digit_at(n, 1) * 100 + digit_at(n, 2) * 10 + digit_at(n, 3))
+  }
+  fn change(number, increment) {
+    source = frac(source * 3 + pi())
+    count = int(source * increment)
+    if number == 0 {
+      pos = increment
+    } else {
+      pos = digit_set(number, 1, count)
+    }
+    return pos
+  }
+}
+)mkpro";
+  const auto function_case = [&](const std::string& code, bool integral, const std::string& expected) {
+    const auto result = run(code, expected);
+    require(uses(result, "packed-digit-permutation-fusion") &&
+                uses(result, "integer-permutation-source") == integral,
+            "function bounds must include both returned values and scalar writes");
+  };
+  const auto early = replace(multiple, "pos = increment", "pos = increment\n      return pos");
+  for (const auto& code : {multiple, early}) {
+    function_case(code, true, "21,");
+    function_case(replace(code, "packed = 123", "packed = 0"), true, "200,");
+  }
+  const std::string update = "pos = digit_set(number, 1, count)";
+  function_case(replace(multiple, update, "pos = number / 2"), false, "160,");
+  auto effects = replace(multiple, "n = change", "count = change");
+  for (const auto* digit : {"1", "2", "3"})
+    effects = replace(effects, std::string("digit_at(n, ") + digit, std::string("digit_at(pos, ") + digit);
+  function_case(effects, true, "21,");
+  function_case(replace(effects, update, "pos = number / 2"), false, "160,");
+
+  // The guard is a two-argument function with an early return. The
+  // stack-through requirement applies only to the independent payload.
+  options.branch_y_payload_forwarding = true;
+  options.stack_argument_function_entries = true;
+  options.stack_through_function_entries = true;
+  options.forced_logical_register_assignments = {
+      {.name = "east", .register_name = "2"}, {.name = "west", .register_name = "3"}};
+  const std::string guarded = R"mkpro(
+program Dispatch {
+  state {
+    east: packed = 2
+    west: packed = 4
+    amount: packed = 0
+    flag: packed = 0
+    cursor: packed = 1
+  }
+  loop {
+    flag = pick(1, 2)
+    amount = next(3)
+    if flag != 0 {
+      west *= amount
+    } else {
+      east *= amount
+    }
+    halt(east * 100 + west)
+  }
+  fn pick(offset, scale) {
+    flag = frac(pi() * offset + 1)
+    if flag == 0 {
+      return 0
+    }
+    return int(flag * scale)
+  }
+  fn next(factor) {
+    cursor = cursor + 1
+    return cursor * factor
+  }
+}
+)mkpro";
+  for (const auto& result : {run(guarded, "1204,"),
+                             run(replace(guarded, "pick(1, 2)", "pick(4, 2)"), "224,")}) {
+    require(uses(result, "bounded-indicator") && uses(result, "indexed-branch-payload"),
+            "source range must be independent of the guard calling convention");
+  }
+}
+
+static void check_payload_index_maps() {
+  const auto& maps = core::detail::payload_index_maps(FeatureProfile::Standard);
+  require(!maps.empty(), "standard profile needs indexed selectors");
+  for (const auto& map : maps) {
+    for (const int input : {0, 1}) {
+      const int output = input ? map.nonzero : map.zero;
+      require(output >= 0 && output <= feature_profile_max_register_index(FeatureProfile::Standard),
+              "a synthesized standard index must not name Rf");
+      std::vector<int> bytes{0x61, 0x68, 0x0e, 0x31};
+      bytes.insert(bytes.end(), map.code.begin(), map.code.end());
+      bytes.insert(bytes.end(), {0x4c, 0x25, 0x50, 0x6c, 0x50});
+      emulator::MK61 rom;
+      require(rom.load_program(bytes).diagnostics.empty(), "selector example must fit");
+      rom.set_register("8", std::to_string(input));
+      rom.set_register("1", "234");
+      rom.press_sequence({"В/О", "С/П"});
+      require(rom.run_until_stable(3000, 6).stopped && rom.display_text() == std::to_string(input) + ",",
+              "selector must preserve the saved guard");
+      rom.press_sequence({"С/П"});
+      require(rom.run_until_stable(3000, 6).stopped && rom.display_text() == std::to_string(output) + ",",
+              "synthesized selector disagrees with ROM");
+    }
+  }
+}
+
 static void check_return_entries() {
   using namespace irbuild;
   CompileOptions options;
@@ -371,12 +616,12 @@ program Dispatch {
     }
     return false;
   };
-  // Exercise all three encodings with an inverted test and a product.
+  // Addition, composition, reversed destinations and two-digit indices.
   // Read both accumulators: an update to the wrong one must not pass.
-  for (const std::string west : {"1", "a", "6"}) {
+  for (const std::string pair : {"01", "1a", "23", "49", "32", "cd", "2b", "06"}) {
     options.forced_logical_register_assignments = {
-        {.name = "east", .register_name = west == "a" ? "1" : "0"},
-        {.name = "west", .register_name = west}};
+        {.name = "east", .register_name = pair.substr(0, 1)},
+        {.name = "west", .register_name = pair.substr(1, 1)}};
     const CompileResult result = compile_source(source, options);
     require(result.implemented && applied(result, "indexed-branch-payload"),
             "recoloring should permit one indexed multiplication");
@@ -411,6 +656,8 @@ program Dispatch {
 void emulator_register_aware_tail_sharing_matches_original() {
   check_indexed_branch_payload();
   check_return_entries();
+  check_decimal_envelopes();
+  check_payload_index_maps();
   check_bounded_indicator();
   // One arm jumps over the other. The common suffix on the second arm
   // has no terminating jump, and two labels alias the same continuation.

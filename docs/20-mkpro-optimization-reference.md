@@ -778,8 +778,12 @@ the same generalized lowering strategy.
 - `indexed-branch-payload` replaces two mutually exclusive updates using
   the same commutative operator with one indexed read/modify/write. The
   zero and nonzero destinations are physical register indices. With
-  `b = abs(sign(guard))`, the allocator tries `b`, `10^b` and `n*b` for
-  a single-digit stride. A fresh non-incrementing selector must survive
+  `b = abs(sign(guard))`, a bounded search executes up to three cells on
+  both possible inputs. Each candidate must preserve the stack below the
+  predicate and yield distinct legal register indices on the target.
+  The shortest sequence for each pair wins, then the cheaper ROM time.
+  The allocator tries the resulting pairs rather than a fixed register list.
+  A fresh non-incrementing selector must survive
   the independent stack-through call. Both indirect operations carry the
   full target set. Recoloring, setup and final layout compete with the
   original branches; an incompatible counter allocation can lose.
@@ -803,6 +807,28 @@ the same generalized lowering strategy.
   multiple entry labels. Only read-only target ranges may overlap.
   If the new matched-call graph cannot be proved, including the five-frame
   hardware limit, it retries with disjoint entries.
+- Decimal digit envelopes bound each digit of nonnegative integer state
+  independently. Source-level calls bind arguments to parameters and join
+  return values together with the scalar writes on each exit. Early exits
+  do not reach the suffix. This proof does not depend on the machine ABI.
+  A branch joins digit maxima; a loop must reach a fixed point, widening
+  growing values to unknown before rechecking the backedge if needed.
+  Unknown writes, unsupported effects and an exhausted proof budget
+  cannot establish a bound. The following reductions use facts valid at
+  every write, including the setup seed:
+  - `integer-permutation-source` skips truncation before digit extraction
+    when all values of the source are already integers.
+  - `divmod-scale-cancellation` cancels a deferred power-of-ten multiply
+    against a decimal divisor. The fractional remainder is still scaled by
+    the original divisor. The smaller divisor can be read directly or formed
+    by squaring a preloaded power of ten. Quotient order is preserved;
+    independent remainder stores are paired by dividend and divisor, not
+    position. Every dividend needs a distinct home and exactly one matching
+    store. A deferred reader of another dividend blocks early overwrite.
+  - `carry-free-quotient-sum` truncates a sum of quotients just once if
+    their common divisor is a power of ten, the combined numerator fits
+    the eight-digit mantissa, and the sum of remainder bounds is strictly
+    below the divisor. Equality would contribute an unwanted whole unit.
 - With exact terminal reachability, `jump-thread` can redirect the taken
   edge of an FL loop through an ordinary symbolic jump. Its counter and exit
   edge stay intact; only the CFG pass may remove an unreachable trampoline.
