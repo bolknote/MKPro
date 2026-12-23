@@ -293,6 +293,7 @@ void example_sizes_match_typescript_baselines() {
       {"lunar", 43},
       {"minesweeper-9x7", 72},
       {"minesweeper-9x9", 72},
+      {"nekromant", 104},
       {"raja-yoga", 85},
       {"rambo-iii", 103},
       {"river-battle", 90},
@@ -311,7 +312,6 @@ void example_sizes_match_typescript_baselines() {
     OutputFormat output = OutputFormat::Listing;
   };
   const std::map<std::string, PendingSizeBaseline> PENDING_BASELINE{
-      {"nekromant", {.cells = 104}},
       {"podvodnaya-lodka-lazarev", {.cells = 245}},
   };
 
@@ -684,6 +684,29 @@ void example_sizes_match_typescript_baselines() {
               "game-100-pig should not rank persistent die stores as a positive next scheduler "
               "action");
     }
+    if (name == "nekromant") {
+      const CompileResult result = compile_example(path, /*analysis_budgeted=*/true);
+      const SizeHelperSummaryReport* draw = find_size_helper(result, "draw stack entry");
+      require(draw != nullptr &&
+                  draw->details.contains("valueAwareMixedStateRequiredUpdateNames") &&
+                  draw->details.at("valueAwareMixedStateRequiredUpdateNames")
+                          .find("random_state") != std::string::npos &&
+                  draw->details.contains(
+                      "valueAwareEstimatedNetSavingsAfterMaterialization") &&
+                  draw->details.at(
+                      "valueAwareEstimatedNetSavingsAfterMaterialization") == "0" &&
+                  !draw->details.contains("valueAwareMixedStateTempCarrierNames"),
+              "nekromant random_state recall-before-store must remain among persistent RNG "
+              "updates");
+      const SizeOpportunityReport* draw_traffic =
+          find_size_opportunity_detail(result, "helper-register-traffic", "helperLabel",
+                                       "draw stack entry");
+      require(draw_traffic != nullptr && draw_traffic->savings == 0 &&
+                  draw_traffic->details.contains("sizeImpactStatus") &&
+                  draw_traffic->details.at("sizeImpactStatus") ==
+                      "estimated-nonpositive-net",
+              "nekromant RNG state update must not be ranked as removable register traffic");
+    }
     if (name == "rambo-iii") {
       const CompileResult result = compile_example(path, /*analysis_budgeted=*/true);
       require_first_round(result);
@@ -736,31 +759,6 @@ void example_sizes_match_typescript_baselines() {
     options.output = expected.output;
     const CompileResult result = compile_example(path, options);
     record_size_mismatch("pending example", name, expected.cells, result.steps.size());
-    if (size_only)
-      continue;
-
-    if (name == "nekromant") {
-      const SizeHelperSummaryReport* draw = find_size_helper(result, "draw stack entry");
-      require(draw != nullptr &&
-                  draw->details.contains("valueAwareMixedStateRequiredUpdateNames") &&
-                  draw->details.at("valueAwareMixedStateRequiredUpdateNames")
-                          .find("random_state") != std::string::npos &&
-                  draw->details.contains(
-                      "valueAwareEstimatedNetSavingsAfterMaterialization") &&
-                  draw->details.at(
-                      "valueAwareEstimatedNetSavingsAfterMaterialization") == "0" &&
-                  !draw->details.contains("valueAwareMixedStateTempCarrierNames"),
-              "nekromant random_state recall-before-store must remain among persistent RNG "
-              "updates");
-      const SizeOpportunityReport* draw_traffic =
-          find_size_opportunity_detail(result, "helper-register-traffic", "helperLabel",
-                                       "draw stack entry");
-      require(draw_traffic != nullptr && draw_traffic->savings == 0 &&
-                  draw_traffic->details.contains("sizeImpactStatus") &&
-                  draw_traffic->details.at("sizeImpactStatus") ==
-                      "estimated-nonpositive-net",
-              "nekromant RNG state update must not be ranked as removable register traffic");
-    }
   }
   require(size_mismatches.empty(), "example size mismatches: " + size_mismatches);
 }

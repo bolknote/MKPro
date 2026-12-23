@@ -15,7 +15,6 @@ with a raw listing: the goal is to make the high-level source fit.
 
 | File | Current | Target | Gap | Status |
 | --- | ---: | ---: | ---: | --- |
-| `nekromant.mkpro` | 104 | 105 | -1 | fits stock MK-61; direct ROM comparison with the original |
 | `podvodnaya-lodka-lazarev.mkpro` | 245 | 105 | +140 | pending optimizer, continuous symbolic display |
 
 The `Current` number is the local `--analysis` size. Strict `mk-pro compile`
@@ -39,7 +38,7 @@ Corrections can invalidate a formerly smaller artifact.
   distinguishes a fresh digit after a recall from an Enter-suppressed lift.
 - The target remains 105 cells for a standard MK-61. The MK61S expanded model
   has 112 cells, a separate capacity rather than extra standard storage; 141
-  fits neither profile. Nekromant currently uses 134 cells.
+  fits neither profile.
 
 - Atomic finalization now bounds rebindable companion targets during component
   placement instead of rejecting an unencodable chosen order afterward.

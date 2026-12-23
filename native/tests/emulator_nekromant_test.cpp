@@ -213,7 +213,7 @@ void emulator_nekromant_reference_and_source_contract() {
           "surviving the last minute should stop with the documented 1000 fee");
 
   const std::filesystem::path source =
-      root / "examples" / "pending-optimizer" / "nekromant.mkpro";
+      root / "examples" / "nekromant.mkpro";
   const std::string text = read_text(source);
   require(text.find("program Nekromant") != std::string::npos &&
               text.find("preview(minutes)") != std::string::npos,

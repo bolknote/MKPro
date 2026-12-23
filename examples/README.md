@@ -1,9 +1,9 @@
 # MK-Pro examples
 
-All 32 top-level examples fit the 105-cell stock MK-61 window using their
-documented input contracts. The two [pending examples](pending-optimizer/README.md)
-are still too large. The main listing and the installer are loaded separately;
-they do not occupy memory at the same time.
+All 33 top-level examples fit the 105-cell stock MK-61 window using their
+documented input contracts. Only [Lazarev's submarine](pending-optimizer/README.md)
+still exceeds that limit. The main listing and the installer are loaded
+separately; they do not occupy memory at the same time.
 
 ## Random integers
 
@@ -83,7 +83,7 @@ program Slots {
   and `halt(__result)`.
 - [Jack Pot](jack-pot.mkpro) tests whether the sum of three digits is divisible
   by five with `(digits[2] + digits[3] + digits[4]) % 5 == 0`.
-- [Nekromant](pending-optimizer/nekromant.mkpro) keeps the last three digits
+- [Nekromant](nekromant.mkpro) keeps the last three digits
   with `left %= 1000` after extracting the leading digit.
 - [Treasure Cave](cave-treasure.mkpro) decrements the first resource with
   `resources[1]--`.
@@ -440,6 +440,7 @@ compiled size minus reference size. A dash means no measured reference.
 | [lunar.mkpro](lunar.mkpro) | 43 | - | - |
 | [minesweeper-9x7.mkpro](minesweeper-9x7.mkpro) | 72 | - | - |
 | [minesweeper-9x9.mkpro](minesweeper-9x9.mkpro) | 72 | 97 | -25 |
+| [nekromant.mkpro](nekromant.mkpro) | 104 | 105 | -1 |
 | [raja-yoga.mkpro](raja-yoga.mkpro) | 85 | 98 | -13 |
 | [rambo-iii.mkpro](rambo-iii.mkpro) | 103 | - | - |
 | [river-battle.mkpro](river-battle.mkpro) | 90 | - | - |

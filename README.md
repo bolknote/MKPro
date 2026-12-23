@@ -156,6 +156,8 @@ All top-level `examples/*.mkpro` programs are runnable MK-Pro programs. They cov
   probes match the original 104-cell listing.
 - `examples/minesweeper-9x9.mkpro`: Anvarov Minesweeper port using shared
   board-hit helpers and fitting the original.
+- [Nekromant](examples/nekromant.mkpro): Anvarov's game fits in 104 cells on a
+  stock MK-61, with a separate 51-cell setup program.
 - `examples/raja-yoga.mkpro`: Anvarov one-dimensional mask game port that fits
   the original.
 - `examples/rambo-iii.mkpro`: Lord_BSS Rambo-III three-front defense port that
