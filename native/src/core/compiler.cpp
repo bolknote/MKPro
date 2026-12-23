@@ -4,6 +4,7 @@
 #include "mkpro/core/detail/guarded_copy_order.hpp"
 #include "mkpro/core/detail/decimal_envelopes.hpp"
 #include "mkpro/core/detail/payload_index_maps.hpp"
+#include "mkpro/core/detail/signed_update_selection.hpp"
 #include "mkpro/core/passes/selector_charge_literal_sinking.hpp"
 #include "mkpro/core/compiler.hpp"
 #include "mkpro/core/finalization_direct_flow.hpp"
@@ -20042,22 +20043,11 @@ void mark_function_call_result_x(LoweringContext& context, const V2Rule& rule) {
   }
 }
 
-bool lower_stack_argument_function_call(LoweringContext& context, const V2Rule& rule,
-                                        const std::vector<Expression>& args, int line,
-                                        std::string_view comment_prefix) {
+bool emit_staged_stack_call(LoweringContext& context, const V2Rule& rule, int line,
+                            std::string_view comment_prefix) {
   const auto plan_it = context.stack_entry_functions.find(rule.name);
-  if (plan_it == context.stack_entry_functions.end() ||
-      !stack_entry_function_call_arguments_safe(rule, args)) {
+  if (plan_it == context.stack_entry_functions.end())
     return false;
-  }
-  for (const std::string& stack_param : plan_it->second.params) {
-    const auto param_it = std::find(rule.params.begin(), rule.params.end(), stack_param);
-    if (param_it == rule.params.end())
-      return false;
-    const std::size_t index = static_cast<std::size_t>(param_it - rule.params.begin());
-    if (!lower_expression_to_x(context, args.at(index)))
-      return false;
-  }
   context.emitter.emit_jump(0x53, "ПП",
                             plan_it->second.primary ? function_label(rule.name)
                                                     : function_stack_entry_label(rule.name),
@@ -20087,6 +20077,25 @@ bool lower_stack_argument_function_call(LoweringContext& context, const V2Rule& 
     });
   }
   return true;
+}
+
+bool lower_stack_argument_function_call(LoweringContext& context, const V2Rule& rule,
+                                        const std::vector<Expression>& args, int line,
+                                        std::string_view comment_prefix) {
+  const auto plan_it = context.stack_entry_functions.find(rule.name);
+  if (plan_it == context.stack_entry_functions.end() ||
+      !stack_entry_function_call_arguments_safe(rule, args)) {
+    return false;
+  }
+  for (const std::string& stack_param : plan_it->second.params) {
+    const auto param_it = std::find(rule.params.begin(), rule.params.end(), stack_param);
+    if (param_it == rule.params.end())
+      return false;
+    const std::size_t index = static_cast<std::size_t>(param_it - rule.params.begin());
+    if (!lower_expression_to_x(context, args.at(index)))
+      return false;
+  }
+  return emit_staged_stack_call(context, rule, line, comment_prefix);
 }
 
 bool last_emitted_step_stores_identifier(const LoweringContext& context,
@@ -31211,6 +31220,207 @@ bool lower_statement_block_with_excluded_values(
   return lowered;
 }
 
+// Collect the effects of a decision tree over the sign of a single scalar.
+// Each bit denotes one feasible sign, in the order negative, zero, positive.
+// A target may occur on disjoint paths only. No path may modify the guard.
+struct SignedUpdateTree {
+  const LoweringContext& context;
+  std::string guard;
+  std::vector<core::detail::SignedUpdate> updates;
+  int original_cells = 0;
+
+  bool collect(const V2Statement& st, unsigned paths) {
+    if (!paths)
+      return true;
+    if (context.entered_interaction_anchors.contains(&st) ||
+        context.prompt_interaction_anchors.contains(&st))
+      return false;
+    if (st.kind == "v2_if" && st.predicate && st.predicate->kind == "v2_compare" &&
+        st.body.empty()) {
+      const auto lhs = parse_expression(st.predicate->left, st.line);
+      const auto rhs = parse_expression(st.predicate->right, st.line);
+      const bool reversed = rhs.kind == "identifier";
+      const auto& id = reversed ? rhs : lhs;
+      const auto& zero = reversed ? lhs : rhs;
+      if (id.kind != "identifier" || zero.kind != "number" || numeric_literal_value(zero) != 0 ||
+          (!guard.empty() && id.name != guard) || !context.register_index_by_name.contains(id.name))
+        return false;
+      guard = id.name;
+      unsigned yes = 0;
+      for (int sign = -1; sign <= 1; ++sign) {
+        const auto test = core::detail::integer_relation(
+            reversed ? 0 : sign, st.predicate->op, reversed ? sign : 0);
+        if (!test)
+          return false;
+        if (*test != st.negated)
+          yes |= 1U << (sign + 1);
+      }
+      original_cells += 2;
+      for (const auto& arm : st.then_body)
+        if (!collect(arm, paths & yes))
+          return false;
+      for (const auto& arm : st.else_body)
+        if (!collect(arm, paths & ~yes))
+          return false;
+      return true;
+    }
+
+    if (st.kind != "v2_assign" || !st.target || !st.expr || *st.target == guard ||
+        !scalar_register_assignment(context, st) || !context.register_index_by_name.contains(*st.target))
+      return false;
+    const auto call = parse_expression(*st.expr, st.line);
+    if (call.kind != "call" || call.args.size() != 2)
+      return false;
+    const auto fn = context.rules.find(call.callee);
+    const auto entry = context.stack_entry_functions.find(call.callee);
+    if (fn == context.rules.end() || !fn->second || entry == context.stack_entry_functions.end() ||
+        entry->second.params.size() != 2 ||
+        !stack_entry_function_call_arguments_safe(*fn->second, call.args))
+      return false;
+    const std::size_t state = call.args[0].kind == "identifier" ? 0U : 1U;
+    const auto literal = numeric_literal_value(call.args[1 - state]);
+    if (call.args[state].kind != "identifier" || call.args[state].name != *st.target ||
+        call.args[1 - state].kind != "number" || !literal || !(*literal >= 0 && *literal <= 99) ||
+        *literal != static_cast<int>(*literal))
+      return false;
+    auto it = std::find_if(updates.begin(), updates.end(), [&](const auto& action) {
+      return action.target == *st.target;
+    });
+    if (it == updates.end()) {
+      updates.push_back({*st.target, fn->second, state, st.line, {}});
+      it = std::prev(updates.end());
+    }
+    if (it->rule != fn->second || it->state_arg != state)
+      return false;
+    for (std::size_t i = 0; i < it->inputs.size(); ++i) {
+      if (!(paths & (1U << i)))
+        continue;
+      if (it->inputs[i])
+        return false;
+      it->inputs[i] = static_cast<int>(*literal);
+    }
+    original_cells += 4;  // literal, load, shortest call, store
+    return true;
+  }
+};
+
+void emit_signed_argument(LoweringContext& context, const core::detail::ArgumentRecipe& recipe,
+                          const std::string& slot, bool first, int line) {
+  using core::detail::ArgumentOp;
+  clear_current_x_facts(context);
+  const auto emit = [&](int opcode, const std::string& name) {
+    context.emitter.emit_op(opcode, name, "selected call argument", line);
+  };
+  if (!first && recipe.op != ArgumentOp::Constant && recipe.op != ArgumentOp::Complement)
+    emit_recall(context, slot);
+  if (recipe.op != ArgumentOp::Input && recipe.op != ArgumentOp::Absolute)
+    emit(recipe.digit, std::to_string(recipe.digit));
+  switch (recipe.op) {
+    case ArgumentOp::Input:
+    case ArgumentOp::Constant: break;
+    case ArgumentOp::Add: emit(0x10, "+"); break;
+    case ArgumentOp::Subtract: emit(0x11, "-"); break;
+    case ArgumentOp::Absolute: emit(0x31, "К |x|"); break;
+    case ArgumentOp::Scale: emit(0x12, "*"); break;
+    case ArgumentOp::Complement:
+      if (first)
+        emit(0x14, "X<->Y");
+      else
+        emit_recall(context, slot);
+      emit(0x11, "-");
+      break;
+  }
+  clear_current_x_facts(context);
+  context.current_y_variable.reset();
+}
+
+bool lower_signed_updates(LoweringContext& context, const V2Statement& statement) {
+  if (!context.program || !context.stack_argument_function_entries ||
+      context.stack_entry_functions.empty() || context.provisional_logical_register_allocation ||
+      !context.deferred_values.empty())
+    return false;
+  SignedUpdateTree tree{context, {}, {}, 0};
+  if (!tree.collect(statement, 7U) || tree.updates.empty())
+    return false;
+  // The evaluator must never mistake a user function for a pure builtin.
+  for (const auto* name : {"abs", "int", "trunc", "lg", "digit_at", "digit_set"})
+    if (context.rules.contains(name))
+      return false;
+  std::set<int> homes;
+  int swaps = 0;
+  const auto reversed = [&](const core::detail::SignedUpdate& action) {
+    return context.stack_entry_functions.at(action.rule->name).params.back() !=
+           action.rule->params[action.state_arg];
+  };
+  for (const auto& action : tree.updates) {
+    const auto reg = context.register_index_by_name.at(action.target);
+    if (reg == context.register_index_by_name.at(tree.guard) || !homes.insert(reg).second)
+      return false;
+    if (reversed(action))
+      ++swaps;
+  }
+  // An extra (neutral) call must not clobber any live accumulator.
+  for (const auto& action : tree.updates) {
+    for (const auto& param : action.rule->params) {
+      const auto home = context.register_index_by_name.find(param);
+      if (home != context.register_index_by_name.end() && homes.contains(home->second))
+        return false;
+    }
+  }
+  const auto plan = core::detail::schedule_signed_updates(tree.updates, decimal_digit_bounds(context));
+  if (plan.order.empty())
+    return false;
+  using core::detail::ArgumentOp;
+  const bool save = std::any_of(std::next(plan.order.begin()), plan.order.end(), [](const auto& op) {
+    return op.second.op != ArgumentOp::Constant;
+  });
+  const bool sign = plan.order.front().second.op != ArgumentOp::Constant;
+  const int cost = plan.cells + swaps + static_cast<int>(save) + static_cast<int>(sign) +
+                   4 * static_cast<int>(plan.order.size());
+  if (cost >= tree.original_cells)
+    return false;
+  std::string slot;
+  if (save) {
+    if (context.idle_scalar_scratch &&
+        context.register_index_by_name.contains(*context.idle_scalar_scratch)) {
+      slot = *context.idle_scalar_scratch;
+    } else {
+      const auto index = available_constant_register_index(context);
+      if (!index)
+        return false;
+      slot = context.emitter.fresh_label("signed_argument");
+      bind_register(context, slot, *index);
+      context.idle_scalar_scratch = slot;
+    }
+  }
+  if (sign) {
+    if (!x_holds_identifier(context, tree.guard))
+      emit_recall(context, tree.guard);
+    context.emitter.emit_op(0x32, "К ЗН", "classify update guard", statement.line);
+  }
+  bool first = true;
+  for (const auto& [which, recipe] : plan.order) {
+    const auto& action = tree.updates[which];
+    emit_signed_argument(context, recipe, slot, first, action.line);
+    if (first && save)
+      emit_store(context, slot, "save selected argument");
+    emit_recall(context, action.target);
+    if (reversed(action))
+      context.emitter.emit_op(0x14, "X<->Y", "stage selected argument", action.line);
+    emit_staged_stack_call(context, *action.rule, action.line, "call function ");
+    emit_store(context, action.target, "set " + action.target);
+    clear_current_x_facts(context);
+    context.current_y_variable.reset();
+    first = false;
+  }
+  context.optimizations.push_back(OptimizationReport{
+      .name = "neutral-call-if-conversion",
+      .detail = "Selected arguments for " + std::to_string(plan.order.size()) +
+                " independent calls by sign; proved omitted updates are identities.",
+  });
+  return true;
+}
+
 bool lower_if_statement(LoweringContext& context, const V2Statement& statement) {
   const bool entered_with_errors = has_errors(context.diagnostics);
 
@@ -31219,6 +31429,10 @@ bool lower_if_statement(LoweringContext& context, const V2Statement& statement) 
   if (statement.then_body.empty() && statement.else_body.empty())
     return true;
 
+  if (lower_signed_updates(context, statement))
+    return true;
+  if (!entered_with_errors && has_errors(context.diagnostics))
+    return false;
   if (lower_domain_error_guard(context, statement))
     return true;
   if (!entered_with_errors && has_errors(context.diagnostics))
@@ -43704,6 +43918,7 @@ bool lower_indexed_payload(LoweringContext& context, const IndexedPayloadPlan& p
     context.emitter.items[restore].roles.push_back(kPayloadRestore);
     context.emitter.items.back().roles.push_back(kPayloadJoin);
   }
+  context.idle_scalar_scratch = selector;
   context.current_y_variable.reset();
   context.optimizations.push_back(OptimizationReport{
       .name = "indexed-branch-payload",

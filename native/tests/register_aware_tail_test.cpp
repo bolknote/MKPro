@@ -197,6 +197,97 @@ void register_aware_tail_sharing_preserves_web_contracts() {
   }
 }
 
+static void check_neutral_call_selection() {
+  const std::string source = R"mkpro(
+program Buckets {
+  state {
+    direction: packed = 0
+    east: packed = 4
+    west: packed = 5
+  }
+  loop {
+    if 0 < direction {
+      west = adjust(2, west)
+    } else {
+      if direction != 0 {
+        east = adjust(2, east)
+      } else {
+        west = adjust(1, west)
+        east = adjust(1, east)
+      }
+    }
+    halt(east * 100 + west)
+  }
+  fn adjust(delta, amount) {
+    if amount == 0 {
+      return amount
+    }
+    return abs(amount - delta)
+  }
+}
+)mkpro";
+  CompileOptions options;
+  options.analysis = true;
+  options.budget = 999999;
+  options.disable_candidate_search = true;
+  options.stack_argument_function_entries = true;
+  options.stack_through_function_entries = true;
+  options.stack_ssa_function_entries = true;
+  options.stack_resident_temps = true;
+  const auto compile = [&](const std::string& code, bool selected) {
+    const auto result = compile_source(code, options);
+    require(result.implemented, "signed update fixture must compile");
+    const bool converted = std::any_of(result.optimizations.begin(), result.optimizations.end(),
+                                      [](const auto& entry) {
+      return entry.name == "neutral-call-if-conversion";
+    });
+    require(converted == selected, "if-conversion must prove the neutral argument");
+    return result;
+  };
+  const auto run = [](const CompileResult& result, const std::string& input,
+                      const std::string& expected) {
+    std::vector<int> bytes;
+    for (const auto& step : result.steps)
+      bytes.push_back(step.opcode);
+    emulator::MK61 rom;
+    require(rom.load_program(bytes).diagnostics.empty(), "signed update fixture must fit");
+    for (const auto& preload : result.preloads)
+      rom.set_register(preload.register_name, preload.value);
+    rom.set_register(result.registers.at("direction"), input);
+    rom.press_sequence({"В/О", "С/П"});
+    require(rom.run_until_stable(3000, 6).stopped && rom.display_text() == expected,
+            "wrong signed update for " + input + ": " + rom.display_text());
+  };
+  const auto replace = [](std::string& code, const std::string& from, const std::string& to) {
+    code.replace(code.find(from), from.size(), to);
+  };
+  for (const bool swap_params : {false, true}) {
+    auto code = source;
+    if (swap_params) {
+      replace(code, "adjust(delta, amount)", "adjust(amount, delta)");
+      for (const std::string name : {"east", "west"})
+        for (const std::string digit : {"1", "2"})
+          replace(code, "adjust(" + digit + ", " + name + ")", "adjust(" + name + ", " + digit + ")");
+    }
+    const auto result = compile(code, true);
+    for (const auto* input : {"-2", "-2E-1"})
+      run(result, input, "205,");
+    run(result, "0", "304,");
+    for (const auto* input : {"7", "2E-1"})
+      run(result, input, "403,");
+
+    // Every positive argument of the state still has the same behavior,
+    // but no argument leaves the empty bucket alone. One counterexample
+    // inside the envelope must block the whole conversion.
+    replace(code, "return amount", "return 1");
+    const auto rejected = compile(code, false);
+    require(result.steps.size() < rejected.steps.size(), "the two folded calls must save cells");
+    run(rejected, "7", "403,");
+    replace(code, "east: packed = 4", "east: packed = 0");
+    run(compile(code, false), "7", "3,");
+  }
+}
+
 static void check_decimal_envelopes() {
   CompileOptions options;
   options.analysis = true;
@@ -656,6 +747,7 @@ program Dispatch {
 void emulator_register_aware_tail_sharing_matches_original() {
   check_indexed_branch_payload();
   check_return_entries();
+  check_neutral_call_selection();
   check_decimal_envelopes();
   check_payload_index_maps();
   check_bounded_indicator();

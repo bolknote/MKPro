@@ -274,6 +274,8 @@ struct LoweringContext {
   std::map<std::string, std::string> bit_mask_helper_labels;
   std::vector<std::string> bit_mask_helper_order;
   std::optional<std::string> bit_mask_helper_scratch;
+  // Reserved temporary, dead between complete scalar updates.
+  std::optional<std::string> idle_scalar_scratch;
   std::optional<std::string> packed_bcd_split_helper_label;
   std::optional<std::string> packed_bcd_full_helper_label;
   std::optional<std::string> packed_bcd_low_mask;

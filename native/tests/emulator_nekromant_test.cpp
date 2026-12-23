@@ -2,7 +2,6 @@
 #include "mkpro/core/opcodes.hpp"
 #include "mkpro/emulator/mk61.hpp"
 
-#include "pending_rom_overlay.hpp"
 #include "test_support.hpp"
 
 #include <algorithm>
@@ -251,6 +250,10 @@ void emulator_nekromant_reference_and_source_contract() {
               }),
           "the high-level source should preserve resumable game prompts");
 
+  std::vector<int> main_codes;
+  for (const ResolvedStep& step : compiled.steps)
+    main_codes.push_back(step.opcode);
+  require(main_codes.size() <= 105U, "compiled Nekromant must fit in stock MK-61 memory");
   require(compiled.setup_program.has_value(), "the compiled game needs its setup program");
   std::vector<int> setup_codes;
   for (const ResolvedStep& step : compiled.setup_program->steps)
@@ -264,10 +267,9 @@ void emulator_nekromant_reference_and_source_contract() {
     run_to_stop(port, "compiled setup");
     const auto& regs = compiled.registers;
     port.set_register(regs.at("random_state"), "0.2");
-    PendingRomOverlay pages(compiled);
-    pages.install(port);
+    require(port.load_program(main_codes).diagnostics.empty(), "Nekromant main program truncated");
     port.press_sequence({"В/О", "С/П"});
-    pages.until_visible(port);
+    run_to_stop(port, "compiled cold start");
     const auto compare = [&](std::string_view where) {
       // Spaces denote actual empty cells. Do not compact the two screens.
       require(original.display_text() == port.display_text(),
@@ -289,7 +291,7 @@ void emulator_nekromant_reference_and_source_contract() {
       original.press("С/П");
       port.press("С/П");
       run_to_stop(original, "original turn");
-      pages.until_visible(port);
+      run_to_stop(port, "compiled turn");
       compare(spell.empty() ? "resume" : "spell " + spell);
     };
     compare("first prompt");

@@ -829,6 +829,16 @@ the same generalized lowering strategy.
     their common divisor is a power of ten, the combined numerator fits
     the eight-digit mantissa, and the sum of remainder bounds is strictly
     below the divisor. Equality would contribute an unwanted whole unit.
+  - `neutral-call-if-conversion` partitions a decision tree by the sign of
+    one unmodified scalar. For independent self-updates through pure binary
+    functions, it synthesizes small argument expressions from the sign or
+    one saved argument. An omitted call is legal only if its replacement
+    returns the input unchanged for **every** value in the digit envelope.
+    The proof checks all three paths, including zero, with exact integer
+    operations and at most 4096 states per envelope. Unknown ranges, effects,
+    overlapping writes or a missing proof keep the original branches.
+    The emitter uses the function's normal stack entry and can reuse a
+    selector after its indirect update has finished.
 - With exact terminal reachability, `jump-thread` can redirect the taken
   edge of an FL loop through an ordinary symbolic jump. Its counter and exit
   edge stay intact; only the CFG pass may remove an unreachable trampoline.
