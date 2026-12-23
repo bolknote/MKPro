@@ -149,6 +149,23 @@ int store_count(const std::vector<IrOp>& ops) {
 } // namespace
 
 void dead_store_elimination_matches_typescript_contract() {
+  {
+    const auto result = run_dead_store_elimination(
+        {plain(1, "1"), store("1"), label("middle"), store("2"), plain(1, "1"), halt()});
+    require(result.applied == 1 && store_count(result.ops) == 1,
+            "deleting adjacent stores must not concatenate two literals");
+    IrOp branch;
+    branch.kind = IrKind::CondJump;
+    branch.opcode = 0x5e;
+    branch.target = std::string{"join"};
+    std::vector<IrOp> digits{branch, plain(0, "0"), store("1"), label("join"), store("2"),
+                             plain(4, "4"), halt()};
+    require(store_count(run_dead_store_elimination(digits).ops) == 0,
+            "a leading zero can share digit entry if the extra lift is dead");
+    digits.insert(digits.end() - 1, plain(0x10, "+"));
+    require(store_count(run_dead_store_elimination(digits).ops) == 1,
+            "the separator is required when the old Y value is observed");
+  }
   const auto logical = [](std::vector<IrOp> ops) {
     for (IrOp& op : ops)
       op.meta.logical_register_analysis = true;

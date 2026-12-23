@@ -1,5 +1,6 @@
 #include "mkpro/core/emit/stack_residency_analysis.hpp"
 
+#include "mkpro/core/emit/lowering/expr.hpp"
 #include "mkpro/core/emit/lowering_helpers.hpp"
 #include "mkpro/core/parser.hpp"
 
@@ -236,7 +237,10 @@ bool statements_read_identifier_before_write(const std::vector<V2Statement>& sta
 }
 
 bool stack_temp_other_operand_is_safe(const Expression& expression) {
-  return expression.kind != "call" && expression_pure_for_substitution(expression);
+  // The resident value occupies one of X/Y/Z/T. A comparison can need
+  // extra levels for its sign and complement even with only two operands.
+  return expression.kind != "call" && expression_pure_for_substitution(expression) &&
+         pure_numeric_stack_peak(expression).value_or(4U) < 4U;
 }
 
 bool validate_stack_resident_expression(const Expression& expression,

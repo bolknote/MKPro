@@ -54,6 +54,22 @@ constexpr bool comparison_holds(std::string_view op, int order) {
   return op == ">=" && order >= 0;
 }
 
+inline std::string invert_comparison_op(const std::string& op) {
+  if (op == "==")
+    return "!=";
+  if (op == "!=")
+    return "==";
+  if (op == "<")
+    return ">=";
+  if (op == "<=")
+    return ">";
+  if (op == ">")
+    return "<=";
+  if (op == ">=")
+    return "<";
+  return op;
+}
+
 inline std::string swap_comparison_sides_op(const std::string& op) {
   if (op == "<")
     return ">";
@@ -71,7 +87,6 @@ constexpr int binary_operator_precedence(std::string_view op) {
     return -3;
   if (op == "&&")
     return -2;
-  // Prefix ! binds below a comparison and above &&.
   if (is_comparison_operator(op) || op == "in")
     return 0;
   return op == "*" || op == "/" || op == "%" ? 2 : 1;

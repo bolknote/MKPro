@@ -114,7 +114,8 @@ with 15 registers a typo silently eats one. `name = read()` targets are
 promoted to scratch state fields without a warning. The `--strict` CLI flag
 (`strictAllocation` in the API) turns every implicit allocation into an error,
 including the silent `read()` promotion. This includes reads. If you declare
-only `score`, then `halt(socre)` reports the unknown name `socre` in strict mode.
+only `score`, then `halt(socre)` reports the source line and suggests `score`
+in strict mode. The compiler omits the suggestion if several names are equally close.
 The same rule applies to names starting with two underscores. For example,
 `halt(__score)` requires a declaration of `__score`. Internal register names
 in a listing do not declare variables in the source.
@@ -422,7 +423,15 @@ Suppose `n = 2` and `tick()` increments and returns `n`. Both `n += tick()`
 and `n = n + tick()` give `2 + 3 = 5`. The same rule applies to `-=`, `*=`,
 `/=`, `%=`, `^=` and `**=`.
 
-For a single indexed `packed` array, the bracket form is equivalent:
+Keep the right side grouped when expanding `+=`. For example,
+`a += a - (2 == a)` means `a = a + (a - (2 == a))`. With `a = 2` the
+comparison yields `1`, so the new value is `2 + (2 - 1) = 3`.
+
+A single number initializes every element of an array or group field.
+For example, `slots: packed[1..3] = 0` is equivalent to
+`slots: packed[1..3] = [0, 0, 0]`. Writing to `slots[i]` leaves the other
+elements unchanged. If the program starts by assigning numbers to individual
+elements, the compiler can load those numbers into the registers during setup.
 
 ```mkpro
 state {
@@ -580,7 +589,14 @@ if !loaded && (boat == 1 || boat == 8) {
 }
 ```
 
-`!x in obstacles` means `!(x in obstacles)`. The comparison `!=` still means
+Unary `!` binds as tightly as unary minus. For `x = 2`, `!x + 1` gives `1`
+and `!(x + 1)` gives `0`. Either operand can use negation, as in
+`score + !miss` or `x <= !y`. The expression `!x == y` compares `(!x)` with
+`y`. To negate the comparison, write `!(x == y)` or `x != y`.
+
+Membership keeps its shorthand. The expression `!x in obstacles` means
+`!(x in obstacles)`, while `(!x) in obstacles` looks up the value `0` or `1`.
+The comparison `!=` still means
 “not equal”. Writing `unless a || b` is equivalent to `if !(a || b)`.
 Before each iteration, `while` starts the test again at the leftmost operand.
 You can break a long condition after `&&` or `||`, or inside parentheses.
@@ -601,6 +617,11 @@ even = n % 2 == 0
 The first line comes from [Guess the digit](../examples/zagaday-tsifru.mkpro).
 A miss earns the player one point (`1 * 8 - 7`). A correct prediction
 costs the player seven points (`0 * 8 - 7`).
+
+The compiler can simplify a second test on a comparison result. It reduces
+`(n < 5) == 1` to `n < 5` and `0 == (n < 5)` to `n >= 5`.
+Since the result is either `0` or `1`, `(n < 5) <= -4` always gives `0`.
+In `(tick() < 5) <= -4`, the call to `tick()` still runs exactly once.
 
 Comparisons cannot be chained. Use `low <= x && x <= high` to test a range.
 Conditions with `in`, `!`, `&&`, and `||` also yield `0` or `1`.
@@ -1006,11 +1027,10 @@ The table lists operators from highest to lowest precedence.
 | Operators | Grouping | Example |
 |---|---|---|
 | Power `^` or `**` | Right to left | `2 ^ 3 ^ 2` gives `512` |
-| Unary minus | Prefix | `-2 ^ 2` gives `-4`, `(-2) ^ 2` gives `4` |
+| Unary `-` and `!` | Right to left | `-2 ^ 2` gives `-4`, `!2 + 1` gives `1` |
 | `*`, `/`, `%` | Left to right | `7 % 4 * 2` gives `6` |
 | `+`, `-` | Left to right | `8 - 3 + 1` gives `6` |
 | `==`, `!=`, `<`, `<=`, `>`, `>=`, `in` | No chaining | `2 + 3 > 4` gives `1` |
-| `!` | Prefix | `!x in cells` means `!(x in cells)` |
 | `&&` | Left to right | `0 && f()` skips the call |
 | `\|\|` | Left to right | `1 \|\| f()` skips the call |
 

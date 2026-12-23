@@ -91,6 +91,17 @@ void strict_allocation_matches_typescript_contract() {
   strict_options.budget = 999;
   strict_options.strict = true;
 
+  const auto typo = compile_source(
+      "program Typo {\n state {\n bonus: packed\n }\n pause(bonuus)\n halt(bonus)\n}",
+      strict_options);
+  require(has_diagnostic(typo, DiagnosticSeverity::Error, "at line 5. Did you mean 'bonus'?"),
+          "strict allocation should locate a misspelt read and suggest the visible variable");
+  const auto ambiguous = compile_source(
+      "program Typo {\n state {\n bar: packed\n bat: packed\n }\n halt(bad)\n}", strict_options);
+  require(has_diagnostic(ambiguous, DiagnosticSeverity::Error, "at line 6") &&
+              !has_diagnostic(ambiguous, DiagnosticSeverity::Error, "Did you mean"),
+          "avoid guessing between two equally close variable names");
+
   const CompileResult strict_assign = compile_source(kProgramWithImplicitAssign, strict_options);
   require(!strict_assign.implemented, "strict allocation should reject undeclared assignments");
   require(has_diagnostic(strict_assign, DiagnosticSeverity::Error,

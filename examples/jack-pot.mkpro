@@ -14,7 +14,8 @@ program JackPot {
     draw_count: counter 0..3 = 0
     slot: counter 1..4 = 1
     digit: counter 0..9 = 0
-    digits: counter[2..4] 0..9 = 0
+    // Each spin fills all three slots before settle() reads them.
+    digits: counter[2..4] 0..9
     reels: counter 0..999 = 0
 
   }

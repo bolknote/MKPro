@@ -8,6 +8,15 @@ using control_flow::check_display;
 using control_flow::compile_probe;
 
 void parser_logical_conditions() {
+  const auto left = parse_expression("!x + 1", 1);
+  const auto right = parse_expression("x <= !y", 1);
+  require(left.op == "+" && left.left->op == "!" && right.op == "<=" && right.right->op == "!",
+          "logical negation is a unary operand on either side");
+  const auto membership = parse_expression("!x in cells", 1);
+  const auto item = parse_expression("(!x) in cells", 1);
+  require(membership.op == "!" && membership.expr->op == "in" &&
+              item.op == "in" && item.left->op == "!",
+          "explicit parentheses distinguish negating membership from negating its item");
   const auto ast = parse_program(R"mkpro(
 program Grouped {
   if a != 0 ||
@@ -72,6 +81,22 @@ program Ranges {
 }
 
 void emulator_logical_conditions() {
+  const auto negation = compile_probe(R"mkpro(
+program Negation {
+  state {
+    x: packed
+    score: packed
+  }
+  score = !x + 1
+  if !x == 0 { score += x + !x }
+  halt(score)
+}
+)mkpro");
+  check_display(negation, {{"x", 2}}, 3, "unary ! in condition, assignment and update");
+  check_display(negation, {{"x", 0}}, 2, "unary ! of zero");
+  const auto right = compile_probe("program Right {\nstate { x: packed }\nhalt(x <= !x)\n}");
+  check_display(right, {{"x", 0}}, 1, "negation on the right of a comparison");
+  check_display(right, {{"x", 2}}, 0, "positive operand compared with its negation");
   const auto precedence = compile_probe(R"mkpro(
 program Precedence {
   state {
@@ -127,7 +152,7 @@ program Membership {
     foxes: coord_list(field, 1) = 0
     ready: flag
   }
-  if ready && !(cell in foxes) { halt(1) }
+  if ready && !cell in foxes { halt(1) }
   else { halt(2) }
 }
 )mkpro");

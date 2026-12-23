@@ -100,6 +100,16 @@ bool has_label(const std::vector<IrOp>& ops, const std::string& name) {
 
 void dead_proc_elimination_matches_typescript_contract() {
   {
+    IrOp alias;
+    alias.kind = IrKind::Label;
+    alias.name = "entry";
+    const auto result = run_dead_proc_elimination(
+        {call_to("entry"), halt(), proc_start("before"), ret(), alias, proc_end("before"),
+         proc_start("body"), plain(0x01, "1"), ret(), proc_end("body")});
+    require(has_label(result.ops, "entry") && has_label(result.ops, "body"),
+            "an entry label at a procedure boundary must keep its executable target");
+  }
+  {
     const auto result = run_dead_proc_elimination(
         {plain(0x03, "3"), proc_start("square"), plain(0x22, "x^2"), halt(), proc_end("square")});
     require(has_label(result.ops, "square"), "main falls through into a terminal procedure");

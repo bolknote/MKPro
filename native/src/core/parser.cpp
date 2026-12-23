@@ -700,11 +700,7 @@ private:
   }
 
   Expression parse_comparison() {
-    if (peek_optional() == "!") {
-      (void)next();
-      return Expression{
-          .kind = "unary", .op = "!", .expr = std::make_shared<Expression>(parse_comparison())};
-    }
+    const auto first = index_;
     auto left = parse_additive();
     if (!is_comparison_operator(peek_optional()) && peek_optional() != "in")
       return left;
@@ -714,10 +710,17 @@ private:
       throw ParseError("Expected a collection name after 'in'", line_);
     if (is_comparison_operator(peek_optional()) || peek_optional() == "in")
       throw ParseError("Use '&&' or parentheses between comparisons", line_);
-    return Expression{.kind = "binary",
-                      .op = op,
-                      .left = std::make_shared<Expression>(std::move(left)),
-                      .right = std::make_shared<Expression>(std::move(right))};
+    // Keep !x in cells as a negated membership test. An explicit (!x)
+    // instead supplies the numeric index, just as it does in arithmetic.
+    Expression* operand = &left;
+    if (op == "in")
+      for (auto i = first; tokens_[i] == "!" && operand->op == "!"; ++i)
+        operand = operand->expr.get();
+    *operand = Expression{.kind = "binary",
+                          .op = op,
+                          .left = std::make_shared<Expression>(std::move(*operand)),
+                          .right = std::make_shared<Expression>(std::move(right))};
+    return left;
   }
 
   Expression parse_additive() {
@@ -749,11 +752,10 @@ private:
   }
 
   Expression parse_unary() {
-    if (peek_optional() == "-") {
-      (void)next();
+    if (peek_optional() == "-" || peek_optional() == "!") {
       Expression result;
       result.kind = "unary";
-      result.op = "-";
+      result.op = next();
       result.expr = std::make_shared<Expression>(parse_unary());
       return result;
     }
@@ -1096,6 +1098,16 @@ std::optional<V2Statement> parse_condition(const std::string& text, int line,
     start = text.find_first_not_of(" \t", start + 1);
     if (start == std::string::npos)
       throw ParseError("Expected a condition after '!'", line);
+  }
+  // Only peel negation here when it covers the entire test. For !x + y
+  // or !x == y the expression parser must evaluate !x as a numeric operand.
+  if (start != 0) {
+    const auto end = comparisons.empty() ? text.size() : comparisons.front().first;
+    if ((!comparisons.empty() && comparisons.front().second != "in") ||
+        parse_expression(text.substr(0, end), line).op != "!") {
+      start = 0;
+      node.negated = false;
+    }
   }
   if (text[start] == '(' && first_close == text.size() - 1) {
     auto group = parse_condition(trim(text.substr(start + 1, text.size() - start - 2)), line,

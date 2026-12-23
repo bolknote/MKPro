@@ -458,6 +458,7 @@ struct CompileOptions {
   // literal. Compete against flow-selector allocation on final artifact size.
   bool late_literal_preloads = false;
   bool stack_resident_temps = false;
+  bool share_logical_flag_stores = false;
   bool share_random_cell = false;
   bool startup_aware_constant_preloads = false;
   bool guarded_prologue_gadgets = false;

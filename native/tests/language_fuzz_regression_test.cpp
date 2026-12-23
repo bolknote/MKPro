@@ -9,10 +9,10 @@ namespace mkpro::tests {
 
 namespace {
 
-// These programs are independent of changes to the generator. The numbers
-// refer to the original seed 61 corpus in tests/emulator/mkpro-fuzz.cjs.
+// The numeric IDs allow replay of the original and expanded seed 61 corpora.
+// Hand-written reductions have separate descriptive labels.
 struct Example {
-  int index;
+  std::string label;
   std::string fields;
   std::string expression;
   int result;
@@ -36,7 +36,7 @@ std::string program(const Example& example) {
     source += "  fn pair(x, y) { return x * 10 + y }\n";
   source += "  " + expr + "\n";
   if (!expr.starts_with("pause("))
-    source += expr.starts_with("a +=") ? "  pause(a)\n" : "  pause(result)\n";
+    source += expr.starts_with("a ") ? "  pause(a)\n" : "  pause(result)\n";
   return source + "  halt(n)\n}\n";
 }
 
@@ -45,7 +45,7 @@ void check_example(const Example& example, bool disable_search) {
   options.strict = true;
   options.disable_candidate_search = disable_search;
   const auto compiled = compile_source(program(example), options);
-  const auto label = "case " + std::to_string(example.index) +
+  const auto label = "case " + example.label +
                      (disable_search ? " without search" : " with search");
   for (const auto& issue : compiled.diagnostics)
     require(issue.severity != DiagnosticSeverity::Error, label + " " + issue.message);
@@ -70,34 +70,90 @@ void check_example(const Example& example, bool disable_search) {
 } // namespace
 
 void language_expression_regressions_match_rom() {
+  const auto tail = control_flow::compile_probe(R"mkpro(
+program Continuation {
+  state {
+    b: packed = 2
+    n: packed = 3
+  }
+  fn pair(x, y) { return x * 10 + y }
+  halt((abs(1) > !pair(b, b == n)) * b)
+}
+)mkpro");
+  control_flow::check_display(tail, {}, 2, "expanded 4691 must return to halt");
+  const auto fractional = control_flow::compile_probe(R"mkpro(
+program FlagLifetime {
+  state {
+    a: packed = 5
+    n: packed = -0.5
+    result: packed
+  }
+  fn tick() {
+    n++
+    return n
+  }
+  if ((a + n) || n) + tick() == (1 || n) % 9 { result = 1 }
+  else { result = 0 }
+  pause(result)
+  halt(n)
+}
+)mkpro");
+  control_flow::check_display(fractional, {}, 0, "the flag plus 0.5 is no longer a flag");
+
   const std::vector<Example> cases{
-      {51, "a: packed = -1\nn: packed = 0", "a += ((!0) * n <= 3)", 0, 0, 14},
-      {54, "n: packed = 0", "result = !abs(tick())", 0, 1},
-      {197, "a: packed = 3\nn: packed = 3",
+      {"expanded 195", "a: packed = 2\nn: packed = 5", "a += a - (3 == sum(!!1, a))", 3, 5},
+      {"single-use temp", "a: packed = 2\nn: packed = 5", "a = a + a - (3 == sum(!!1, a))", 3, 5},
+      {"expanded 2926", "a: packed = 5\nn: packed = 4",
+       "if ((a + n) || n) + tick() == (1 || n) % 9 { result = 1 }\n  else { result = 0 }", 0, 5, 26},
+      {"expanded 930", "a: packed = 5\nb: packed = -1\nn: packed = 2",
+       "result = sum(first(-4, b && a), max(tick() || 9, a))", 1, 3, 33},
+      {"expanded 1748", "a: packed = 2\nb: packed = 3\nn: packed = 0",
+       "if pair(a, a - sum(pair(n || b, b || b), a)) { result = 1 }\n  else { result = 0 }", 1, 0, 37},
+      {"expanded 2023", "a: packed = -1\nb: packed = 5\nn: packed = 1",
+       "if first(a, abs(n && int(b / 9))) == b { result = 1 }\n  else { result = 0 }", 0, 1, 24},
+      {"expanded 6028", "n: packed = 5", "pause(last(max(0, (!0)), (1 || (n % 5))))", 1, 5},
+      {"expanded 6049", "a: packed = -4\nb: packed = 3\nn: packed = 2",
+       "result = tick() * a + (tick() * a + b) % 4", -13, 4},
+      {"expanded 9971", "a: packed = 9\nn: packed = 4", "result = int(last(!(a != a), n >= n) / 3)", 0, 4},
+      {"nested first", "a: packed = 1\nn: packed = 0",
+       "pause(first(first(a, n || a), n || tick()))", 1, 1},
+      {"nested last", "a: packed = 1\nn: packed = 0",
+       "pause(last(last(a, n || a), a || tick()))", 1, 0},
+      {"boolean identity", "n: packed = 2", "pause((n < 5) == 1)", 1, 2, 12},
+      {"boolean complement", "n: packed = 2", "pause(0 == (n < 5))", 0, 2, 10},
+      {"boolean range", "n: packed = 2", "pause((n < 5) <= -4)", 0, 2, 4},
+      {"boolean left bound", "n: packed = 2", "pause(0 <= (n < 5))", 1, 2, 4},
+      {"boolean decimal", "n: packed = 2", "pause((n < 5) > 0.5)", 1, 2, 12},
+      {"boolean assignment", "n: packed = 2", "result = (n < 5) == 0", 0, 2},
+      {"observable constant", "n: packed = 2", "pause((tick() < 5) <= -4)", 0, 3},
+      {"observable inverse", "n: packed = 2", "pause((tick() < 5) == 0)", 0, 3},
+      {"51", "a: packed = -1\nn: packed = 0", "a += ((!0) * n <= 3)", 0, 0, 14},
+      {"54", "n: packed = 0", "result = !abs(tick())", 0, 1},
+      {"197", "a: packed = 3\nn: packed = 3",
        "if (a * first(a, a)) <= (n != n) { result = 1 }\n  else { result = 0 }", 0, 3},
-      {203, "a: packed = 5\nn: packed = 4", "a += tick() + int((n + (1 || tick())) / 3)", 12, 5,
+      {"203", "a: packed = 5\nn: packed = 4", "a += tick() + int((n + (1 || tick())) / 3)", 12, 5,
        20},
-      {385, "a: packed = -1\nb: packed = 1\nn: packed = 3",
+      {"385", "a: packed = -1\nb: packed = 1\nn: packed = 3",
        "a += int((n - sum(b, sum(-4, tick()))) / 4)", -1, 4, 21},
-      {746, "a: packed = -4\nn: packed = 1", "a += sum(tick(), a == n)", -2, 2, 20},
-      {833, "a: packed = 0\nn: packed = 1",
+      {"746", "a: packed = -4\nn: packed = 1", "a += sum(tick(), a == n)", -2, 2, 20},
+      {"833", "a: packed = 0\nn: packed = 1",
        "if first(a, 5 - 3) == abs(tick()) { result = 1 }\n  else { result = 0 }", 0, 2},
-      {1281, "n: packed = 1", "if pair(5, 0) != sum(-1, n) { result = 1 }\n  else { result = 0 }",
+      {"1281", "n: packed = 1", "if pair(5, 0) != sum(-1, n) { result = 1 }\n  else { result = 0 }",
        1, 1},
-      {1837, "n: packed = 2", "if ((tick() != 9) % 5) > n { result = 1 }\n  else { result = 0 }", 0,
+      {"1837", "n: packed = 2", "if ((tick() != 9) % 5) > n { result = 1 }\n  else { result = 0 }", 0,
        3},
-      {2024, "a: packed = -1\nb: packed = 3\nn: packed = 0", "a += first(a, sum(a, b)) + 2", 0, 0},
-      {2080, "a: packed = -4\nn: packed = 2", "pause(first(-4 * n, first(n, last(a, 2))))", -8, 2},
-      {2354, "a: packed = 0\nn: packed = 1",
+      {"2024", "a: packed = -1\nb: packed = 3\nn: packed = 0", "a += first(a, sum(a, b)) + 2", 0, 0},
+      {"2080", "a: packed = -4\nn: packed = 2", "pause(first(-4 * n, first(n, last(a, 2))))", -8, 2},
+      {"2354", "a: packed = 0\nn: packed = 1",
        "if (2 * a) <= (a > a) { result = 1 }\n  else { result = 0 }", 1, 1},
-      {3484, "n: packed = 3", "if int(1 / 9) == n { result = 1 }\n  else { result = 0 }", 0, 3},
-      {5282, "b: packed = 0\nn: packed = 0",
+      {"3484", "n: packed = 3", "if int(1 / 9) == n { result = 1 }\n  else { result = 0 }", 0, 3},
+      {"5282", "b: packed = 0\nn: packed = 0",
        "if (b * b) == (n == n) { result = 1 }\n  else { result = 0 }", 0, 0},
-      {6805, "b: packed = 3\nn: packed = 5", "pause(last(n, last(b, !(n <= b))))", 1, 5},
-      {6894, "n: packed = 5", "result = pair(9, 0)", 90, 5},
-      {8659, "a: packed = -1\nn: packed = 5", "a += max(tick(), int(n / 6) % 5)", 5, 6},
-      {9265, "a: packed = 9\nn: packed = 4", "a += first(a, n > min(n, -4)) + 2", 20, 4},
-      {9687, "n: packed = 2", "result = pair(1, 0) && n", 1, 2},
+      {"6805", "b: packed = 3\nn: packed = 5", "pause(last(n, last(b, !(n <= b))))", 1, 5},
+      {"6894", "n: packed = 5", "result = pair(9, 0)", 90, 5},
+      {"8659", "a: packed = -1\nn: packed = 5", "a += max(tick(), int(n / 6) % 5)", 5, 6},
+      {"9265", "a: packed = 9\nn: packed = 4", "a += first(a, n > min(n, -4)) + 2", 20, 4},
+      {"9687", "n: packed = 2", "result = pair(1, 0) && n", 1, 2},
   };
   for (const bool disable_search : {true, false})
     for (const auto& example : cases)

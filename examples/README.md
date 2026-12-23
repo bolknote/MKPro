@@ -55,8 +55,10 @@ The following program displays 74. Writing to the scalar `slots_1`
 leaves the first array element intact. Replacing `slots[1]` with
 `slots[3 / 2]` gives a compile error. For a variable index, check the
 bounds and the fractional part before accessing the array. Both
-`halt(slots)` and `slots = 9` need an index. The initializer must
-supply each item, so `[4,,6]` is an error.
+`halt(slots)` and `slots = 9` need an index. An initializer list must
+supply each item, so `[4,,6]` is an error. A single number fills every slot.
+[Guess the digit](zagaday-tsifru.mkpro) initializes all three weights with
+`weights: packed[1..3] = 0`.
 
 ```mkpro
 program Slots {
@@ -79,8 +81,7 @@ program Slots {
   Try inputs 3 and 4 for a result of 25. Adding `x++` at the start of
   `sum_of_squares(x, y)` would give 32 and leave the input field `x`
   unchanged. The example compiles with
-  `--strict`, which also catches undeclared reads such as `halt(reslut)`
-  and `halt(__result)`.
+  `--strict`, which reports the line of `halt(reslut)` and suggests `result`.
 - [Jack Pot](jack-pot.mkpro) tests whether the sum of three digits is divisible
   by five with `(digits[2] + digits[3] + digits[4]) % 5 == 0`.
 - [Nekromant](nekromant.mkpro) keeps the last three digits
@@ -97,6 +98,25 @@ program Slots {
 - [4x4 tic-tac-toe](tic-tac-toe-4x4.mkpro) uses `max0(score, best_score)` to
   preserve the MK-61 rule that zero wins. Both `max0` and `min0` return zero
   if either input is zero.
+
+### Negation in arithmetic
+
+[Teleport](teleport.mkpro) uses `if !command` to recognize zero. The same
+operator can give a numeric bonus for a turn without a miss. This program
+displays `8`, then `1`, then `0`. The parentheses on the last line extend
+negation to the entire sum.
+
+```mkpro
+program Bonus {
+  state {
+    score: packed = 7
+    miss: flag = 0
+  }
+  pause(score + !miss)
+  pause(!score + 1)
+  halt(!(score + 1))
+}
+```
 
 ### Reusing an operand
 
