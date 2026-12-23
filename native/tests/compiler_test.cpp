@@ -9835,6 +9835,8 @@ program ResidualGuardedUpdateFalseBranch {
               [](const auto& entry) { return entry.first.starts_with("__display_expr_"); }),
           "residual display elision should not allocate display-expression scratch");
 
+  // The implicit fractional width uses ordinary decimal arithmetic. An
+  // explicit :02 also keeps trailing zeroes (covered by emulator_display_formats).
   const CompileResult decimal_point_display_statement = compile_source(R"mkpro(
 program DecimalPointDisplay {
   state {
@@ -9843,7 +9845,7 @@ program DecimalPointDisplay {
   }
 
   loop {
-    pause(room, ".", arrows:02)
+    pause(room, ".", arrows)
     halt(0)
   }
 }

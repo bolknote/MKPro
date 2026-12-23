@@ -679,7 +679,7 @@ bool statement_reads_identifier(const V2Statement& statement, const std::string&
     if (statement.expr.has_value() &&
         expression_text_contains_identifier(*statement.expr, name, statement.line))
       return true;
-  } else if (statement.kind == "v2_show") {
+  } else if (statement.kind == "v2_show" || statement.items) {
     if (allow_simple_show && is_simple_show_of_target(statement, name))
       return false;
     if (statement.target.has_value() &&
@@ -1179,7 +1179,7 @@ int count_ephemeral_read_count_statement(const V2Statement& statement, const std
       statement.expr.has_value()) {
     count += count_identifier_reads_in_text(*statement.expr, name, statement.line);
   }
-  if (statement.kind == "v2_show") {
+  if (statement.kind == "v2_show" || statement.items) {
     if (statement.target.has_value())
       count += count_identifier_reads_in_text(*statement.target, name, statement.line);
     if (statement.items.has_value()) {
@@ -5467,7 +5467,7 @@ void rewrite_residual_temp_statement(V2Statement& statement, ResidualTempRewrite
       apply_residual_temp_write(state, *statement.target);
     return;
   }
-  if (statement.kind == "v2_show" || statement.kind == "v2_stop") {
+  if (statement.kind == "v2_show" || statement.kind == "v2_stop" || statement.items) {
     reject_residual_temp_display_reads(statement, state);
     if (state.failed)
       return;
@@ -17546,15 +17546,6 @@ bool lower_coord_list_line_count_assignment(LoweringContext& context, const std:
   return true;
 }
 
-std::string display_scale_for_item(const DisplayItem& item) {
-  int width = item.width.value_or(1);
-  if (!item.width.has_value() && item.kind == "literal" && is_unsigned_decimal_digits(item.text))
-    width = static_cast<int>(item.text.size());
-  std::string scale = "1";
-  scale.append(static_cast<std::size_t>(width), '0');
-  return scale;
-}
-
 std::string display_scale_for_width(int width) {
   std::string scale = "1";
   scale.append(static_cast<std::size_t>(std::max(0, width)), '0');
@@ -18511,8 +18502,12 @@ std::optional<std::string> select_display_strategy(LoweringContext& context,
       numeric_display_fields(context, *statement.items);
   const std::optional<std::vector<PackedDisplayField>> storage_fields =
       packed_storage_reuse_display_fields(context, *statement.items);
-  const bool packed_helper_available = should_share_packed_display(context, statement);
-  const bool display_byte_helper_available = should_share_display_byte(context, statement);
+  // Shared display routines contain a stop instruction. A preview must
+  // always use an inline calculation even when a pause uses the same fields.
+  const bool can_share = statement.kind != "v2_preview";
+  const bool packed_helper_available = can_share && should_share_packed_display(context, statement);
+  const bool display_byte_helper_available =
+      can_share && should_share_display_byte(context, statement);
   const std::optional<int> display_byte_cost =
       display_source_item_count(*statement.items) == 0
           ? std::nullopt
@@ -18576,6 +18571,27 @@ bool lower_literal_display_body(LoweringContext& context, const std::string& dis
     report_screen_literal_lowering(context, "screen-empty-literal-lowering",
                                    "Lowered empty screen " + display_name + " as a plain pause.");
     return true;
+  }
+  if (literal.size() > 1 && literal.front() == '0' && is_unsigned_decimal_digits(literal)) {
+    if (lower_leading_zero_hex_product_display(context, display_name, literal, line))
+      return true;
+    const auto start = literal.find_first_not_of('0');
+    context.emitter.emit_number(start == std::string::npos ? "0" : literal.substr(start));
+    auto api = display_emit_api(context);
+    const auto width = static_cast<int>(literal.size());
+    return core::emit::emit_zero_padded_decimal_display(
+        api, context, width, DisplayItem{.kind = "literal", .text = literal, .width = width}, line);
+  }
+  // A numeric preload normalizes a quoted fraction and drops its final
+  // zeroes. Keep the written positions, including any leading zeroes.
+  if (literal.size() > 1 &&
+      (literal.starts_with('0') ||
+       (literal.ends_with('0') && literal.find_first_of(".,") != std::string::npos &&
+        literal.find_first_not_of("0123456789.,") == std::string::npos))) {
+    auto api = display_emit_api(context);
+    if (const auto fixed = core::emit::lower_formatted_fields(
+            api, context, {DisplayItem{.kind = "literal", .text = literal, .line = line}}, line))
+      return *fixed;
   }
   if (lower_preloaded_display_literal(context, display_name, literal, line))
     return true;
@@ -18657,7 +18673,8 @@ bool lower_display_statement(LoweringContext& context, const V2Statement& statem
 
   if (const std::optional<std::string> literal =
           core::emit::collapse_literal_only_display(*statement.items)) {
-    if (lower_shared_literal_display_call(context, *literal, statement.line))
+    if (statement.kind != "v2_preview" &&
+        lower_shared_literal_display_call(context, *literal, statement.line))
       return true;
     if (lower_literal_display_body(context, display_name, *literal, statement.line)) {
       report_screen_video_literal_lowering(context, statement.line);
@@ -18668,7 +18685,13 @@ bool lower_display_statement(LoweringContext& context, const V2Statement& statem
   auto display_api = display_emit_api(context);
 
   const auto& items = *statement.items;
-  if (items.front().pad == "zero" && (items.size() > 1 || items.front().width.value_or(1) > 1) &&
+  const auto custom =
+      core::emit::lower_formatted_fields(display_api, context, items, statement.line);
+  if (custom)
+    return *custom;
+  const bool zero_literal = items.front().kind == "literal" && items.front().text.starts_with("0");
+  if ((zero_literal || (items.front().pad == "zero" &&
+                        (items.size() > 1 || items.front().width.value_or(1) > 1))) &&
       std::ranges::all_of(items, [](const auto& item) {
         return item.kind == "source" || is_unsigned_decimal_digits(item.text);
       })) {
@@ -18679,8 +18702,15 @@ bool lower_display_statement(LoweringContext& context, const V2Statement& statem
       width += digits;
       fields.push_back(PackedDisplayField{.item = &item, .width = digits});
     }
+    if (zero_literal && width == 1) {
+      context.emitter.emit_number("0");
+      context.emitter.emit_stop(StopDisposition::Resumable, "С/П", show_comment, statement.line);
+      return true;
+    }
+    DisplayItem first = items.front();
+    first.width = fields.front().width;
     return lower_packed_display_fields_in_order(context, fields, statement.line, true) &&
-           core::emit::emit_zero_padded_decimal_display(display_api, context, width, items.front(),
+           core::emit::emit_zero_padded_decimal_display(display_api, context, width, first,
                                                         statement.line);
   }
 
@@ -18745,7 +18775,8 @@ bool lower_display_statement(LoweringContext& context, const V2Statement& statem
 
   for (std::size_t index = 1; index < statement.items->size(); ++index) {
     const DisplayItem& item = statement.items->at(index);
-    emit_display_scale(context, display_scale_for_item(item), statement.line);
+    emit_display_scale(context, display_scale_for_width(natural_display_width(context, item)),
+                       statement.line);
     context.emitter.emit_op(0x12, "*", "packed display field shift", statement.line);
     if (!lower_display_item_to_x(context, item, display_source_comment))
       return false;
@@ -18772,7 +18803,7 @@ bool lower_literal_terminal_stop(LoweringContext& context, const std::string& li
     return true;
   }
 
-  if (normalize_number_key(literal) == "0") {
+  if (literal == "0") {
     context.emitter.emit_number("0");
     if (!context.emitter.items.empty())
       context.emitter.items.back().comment = "halt";
@@ -35462,7 +35493,40 @@ bool lower_statement(LoweringContext& context, const V2Statement& statement,
   }
 
   if (statement.kind == "v2_preview") {
-    return lower_preview_statement(context, statement);
+    if (!statement.items)
+      return lower_preview_statement(context, statement);
+    const auto literal = core::emit::collapse_literal_only_display(*statement.items);
+    const auto program = literal ? display_literal_program(*literal) : std::nullopt;
+    if (program && program->kind == "error") {
+      context.diagnostics.push_back(
+          diagnostic(DiagnosticSeverity::Error, "preview",
+                     "An error display always stops the calculator at line " +
+                         std::to_string(statement.line)));
+      return false;
+    }
+    const auto start = context.emitter.items.size();
+    if (!lower_display_statement(context, statement))
+      return false;
+    // Keep the display calculation, including both arms of a variable-width
+    // layout. A preview has no interaction boundary. Preserve stops inside
+    // functions called to evaluate the fields.
+    auto& code = context.emitter.items;
+    code.erase(std::remove_if(code.begin() + static_cast<std::ptrdiff_t>(start), code.end(),
+                              [&](const MachineItem& item) {
+                                return item.kind == MachineItemKind::Op && item.opcode == 0x50 &&
+                                       item.source_line == statement.line &&
+                                       item.stop_disposition == StopDisposition::Resumable;
+                              }),
+               code.end());
+    // The following statement may itself start with a digit. In particular
+    // it must not become another exponent digit of a video word.
+    if (const auto last = std::find_if(
+            code.rbegin(), code.rend(),
+            [](const MachineItem& item) { return item.kind != MachineItemKind::Label; });
+        last != code.rend())
+      context.emitter.machine_entry_open =
+          last->kind == MachineItemKind::Op && last->opcode <= 0x0c;
+    return true;
   }
 
   if (statement.kind == "v2_raw") {
@@ -39594,10 +39658,12 @@ void validate_strict_calls(const V2Program& program, std::vector<Diagnostic>& di
     diagnostics.push_back(diagnostic(DiagnosticSeverity::Error, "strict-call",
                                      message + " at line " + std::to_string(line)));
   };
-  const auto inspect = [&](const std::string& text, int line) {
+  const auto inspect = [&](const std::string& text, int line, bool preview) {
     if (text.find('(') == std::string::npos)
       return;
-    core::visit_expression_nodes(parse_expression(text, line), [&](const Expression& node) {
+    const auto root = parse_expression(text, line);
+    const bool frame = preview && root.kind == "call" && root.callee == "frame";
+    core::visit_expression_nodes(root, [&](const Expression& node) {
       if (node.kind != "call" || routines.contains(node.callee))
         return;
       const auto name = lower_ascii(node.callee);
@@ -39617,9 +39683,14 @@ void validate_strict_calls(const V2Program& program, std::vector<Diagnostic>& di
       } else if (name == "grid_norm" || name == "grid_wrap") {
         if (n != 1 && n != 2)
           expected = "one or two arguments";
-      } else if (name == "frame") {
+      } else if (frame && &node == &root) {
         if (n < 2)
           expected = "at least two arguments";
+      } else if (frame && name == "at" && root.args.size() > 2 &&
+                 std::any_of(root.args.begin() + 2, root.args.end(),
+                             [&](const Expression& arg) { return &arg == &node; })) {
+        if (n != 2)
+          expected = "two arguments";
       } else {
         auto arity = core::emit::calculator_builtin_arity(name);
         if (name == kSpatialHitCallee || name == kNegativeZeroDegreeSelectorGe ||
@@ -39641,7 +39712,9 @@ void validate_strict_calls(const V2Program& program, std::vector<Diagnostic>& di
     core::visit_statements(body, [&](const V2Statement& s) {
       if (s.kind == "v2_invoke" && s.name && !routines.contains(*s.name))
         error("Unknown procedure '" + *s.name + "'", s.line);
-      core::visit_statement_expressions(s, inspect);
+      core::visit_statement_expressions(s, [&](const std::string& text, int line) {
+        inspect(text, line, s.kind == "v2_preview" && s.expr.has_value());
+      });
     });
   };
   scan(program.body);
@@ -50894,8 +50967,7 @@ std::string display_expression_target_name(const V2Statement& statement, std::si
 }
 
 bool statement_has_materializable_display_items(const V2Statement& statement) {
-  return (statement.kind == "v2_show" || statement.kind == "v2_stop") &&
-         statement.items.has_value();
+  return statement.items.has_value();
 }
 
 bool can_inline_floor_packed_row_display_expression(const V2Program& program,
@@ -51026,7 +51098,16 @@ std::vector<V2Statement> materialize_display_expression_statements(
     if (elide_display_materialization) {
       ++residual_elisions;
     } else if (statement_has_materializable_display_items(statement)) {
-      for (std::size_t index = 0; index < statement.items->size(); ++index) {
+      // A lone expression between literals can otherwise be allocated only
+      // to X. Painting the prefix needs X before the expression is consumed.
+      // Let the painter evaluate that expression after saving the prefix.
+      const auto& items = *statement.items;
+      const bool inline_value =
+          items.size() > 1 && display_source_item_count(items) == 1 &&
+          std::ranges::any_of(items, [](const DisplayItem& item) {
+            return item.kind == "literal" && !is_unsigned_decimal_digits(item.text);
+          });
+      for (std::size_t index = 0; !inline_value && index < items.size(); ++index) {
         DisplayItem& item = statement.items->at(index);
         if (item.kind != "source" || !item.expr.has_value())
           continue;
@@ -51759,8 +51840,7 @@ bool display_consumer_uses_name(const V2Statement& statement, const std::string&
 }
 
 bool display_string_consumer_statement(const V2Statement& statement) {
-  return (statement.kind == "v2_show" || statement.kind == "v2_stop") &&
-         statement.items.has_value();
+  return statement.items.has_value();
 }
 
 V2Statement inline_display_consumer_copy(V2Statement statement,

@@ -1,7 +1,7 @@
 reference monatkodenis_clock
 
-// Program-chime style clock with a calibrated tick. The compact numeric
-// display pads only the minutes. At 9:05 the MK-61 shows 905.
+// Only minutes are zero-padded. At 9:05 the MK-61 shows 905.
+// For 0905 use pause(hour:02, minute:02). A space uses minute:2.
 
 program MonatkodenisClock {
   state {

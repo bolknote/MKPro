@@ -133,7 +133,11 @@ that the Р-ГРД-Г switch will not change while the program is running. That
 stronger form enables runtime trigonometric rewrites whose result depends on
 the selected angle units.
 
-Display output is a list of visible fragments. A fragment can be state or text:
+### Display formats
+
+`pause`, `preview` and `halt` accept the same list of fields. A field can be
+a variable, an expression or a display string. `pause` waits for `С/П`,
+`preview` continues execution and `halt` ends the program.
 
 ```mkpro
 state {
@@ -149,20 +153,48 @@ Commas separate fragments without adding characters. Write
 `pause(a, " ", b)` for a space or `pause(a, "-", b)` for a dash.
 Every fragment needs a comma before the next one.
 
-In a numeric display, `:03` requests three digits with leading zeroes.
-With `score = 2`, both `pause(score:03)` and `halt(score:03)` display
-`002`. The same rule applies to the first field of a list.
-`halt(score:03, 7)` displays `0027`. Keep each field an unsigned integer
-that fits its width. The combined width can be at most eight digits.
+A width of 1 through 8 may follow an expression. Use `:3` to pad on the left
+with spaces and `:03` to pad with zeroes. Spaces at the edges are invisible.
+The examples use `a = 1` and `b = 2`, with `b` declared as `counter 0..99`.
+The table omits the decimal comma that the MK-61 shows after an integer.
 
-For a compact numeric display, omit the leading zero in the width or
-leave the first width unspecified. `pause(hour, minute:02)` shows
-`905` at 9:05. `pause(hour:02, minute:02)` shows `0905` and needs a
-padding constant in a register. Both `:3` and `:03` reserve three decimal
-places after another field. The default width of a counter comes from
-its range, so `0..99` reserves two places.
+| Statement | Display |
+|---|---|
+| `pause(b:3)` | `2` |
+| `pause(b:03)` | `002` |
+| `pause(a, b:3)` | `1  2` |
+| `pause(a, b:03)` | `1002` |
+| `halt(a, b + 0)` | `102` |
+| `pause(a, "-", b + 0:02)` | `1-02` |
+| `preview(a, ".", b:02)` | `1,02` |
+| `halt("002")` | `002` |
 
-`pause` and `halt` evaluate fields from left to right. With `a = 1` and
+In a list, a counter's default width comes from its range. The compiler
+also uses constants and simple integer arithmetic to infer widths. When
+`b = 20`, the lists `a, b`, `a, (b)` and `a, b + 0` all display `120`.
+An unknown field in a packed number defaults to one digit. Specify an
+explicit width for a multi-digit `packed` value. A single expression without
+a width uses the calculator's ordinary numeric display.
+
+For a compact integer display, leave the first field unpadded. At 9:05
+`pause(hour, minute:02)` shows `905` and `pause(hour:02, minute:02)` shows
+`0905`. The latter needs an extra register. Embedded spaces require display
+masks and may cost more than zeroes.
+
+Each numeric field must hold an unsigned integer that fits its width.
+The compiler rejects a declared range that exceeds the width, such as
+`b:01` for `0..99`. There are no runtime range checks. Ordinary displays
+have eight positions. A decimal point takes no position. A fractional field
+with an explicit width retains trailing zeroes (`1,20`) and needs one
+spare position after the fraction.
+
+The MK-61 cannot reliably preserve an initial zero on a screen with letters,
+separators, embedded spaces or fixed fractional digits. For example, replace
+`pause(a:02, "-", b:02)` with `pause("L", a:02, "-", b:02)` for `L01-02`
+or `pause(a, "-", b:02)` for `1-02`. When the first field of a compact
+number is zero, leading blanks disappear and fractions may lose trailing zeroes.
+
+`pause`, `preview` and `halt` evaluate fields from left to right. With `a = 1` and
 `b = 2`, `halt(a, b:02)` displays `102` even when both fields are
 `packed`. If `inc()` increments `a` and returns the new value,
 `halt(a, inc())` displays `12`. The first field retains the value of
@@ -189,7 +221,7 @@ strings, sign/exponent tricks, and other known compact forms). If no special
 case applies, a generic display-cell builder handles fixed-width mixed screens
 up to eight display cells, including combinations of numeric fields and literal
 cells such as `pause(room, " ", arrows, " ", clue)`, `pause("L-L ", clue)`, and
-`pause("0 L", clue)`. Leading and trailing literal spaces are trimmed because the
+`pause("L0 ", clue)`. Leading and trailing literal spaces are trimmed because the
 calculator display has no stable visible edge space.
 
 A packed video row can also be spliced under a one-digit leading field with
@@ -207,15 +239,18 @@ move_number = read()
 ```
 
 Use `halt(...)` for the final screen. To update the display while the program
-keeps running, use `preview(expr)`.
+keeps running, use `preview(...)`.
 
 `pause("ЕГГОГ")` lowers as a resumable error pause: the compiler emits the
 one-cell error opcode plus a skipped padding cell because the calculator resumes
 at the cell after that padding. `halt("ЕГГОГ")` can use only the one-cell error
 opcode because the source-level terminal path has no resumable continuation.
 
-`preview(expr)` computes a numeric expression and leaves it visible without
+`preview(score:03)` and `preview("L", score:03)` display fields without
 emitting `С/П`. The next calculation may overwrite the displayed value.
+`preview("ЕГГОГ")` is invalid because the error instruction always stops
+the calculator. Use `preview(frame(...))` for animation. An `at` call is
+valid only as an overlay directly inside `frame`, including in strict mode.
 
 Do not write setup or storage tactics as top-level implementation blocks:
 
@@ -1392,9 +1427,9 @@ expression remains one source statement and keeps the line number of its first
 physical line.
 
 - `pause(...)`
-- `preview(expr)`
+- `preview(...)`, `preview(frame(...))`
 - `name = read()`
-- `halt()`, `halt(expr)`, or `halt("text")`
+- `halt()` or `halt(...)` with a list of fields
 - `name = expr`
 - `name = predicate` stores `1` or `0`
 - `name += expr`, `name -= expr`, `name *= expr`, `name /= expr`

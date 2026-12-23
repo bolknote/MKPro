@@ -10,6 +10,8 @@
 #include <algorithm>
 #include <cctype>
 #include <cmath>
+#include <iterator>
+#include <map>
 #include <optional>
 #include <set>
 #include <string>
@@ -798,19 +800,16 @@ void collect_display_scratch_register_names(const V2Statement& statement,
       names.push_back("__display_position_" + suffix);
     }
   }
-  const bool display_statement = statement.kind == "v2_show" || statement.kind == "v2_stop";
-  if (display_statement && statement.items.has_value() &&
-      looks_like_mantissa_exponent_display_template(*statement.items)) {
+  if (statement.items && looks_like_mantissa_exponent_display_template(*statement.items)) {
     const std::string name = display_template_name(statement);
     names.push_back(display_template_value_scratch_name(name));
     names.push_back(display_template_loop_scratch_name(name));
     names.push_back(display_template_mask_scratch_name(name));
   }
-  if (display_statement && statement.items.has_value() &&
-      looks_like_fixed_display_mask_template(*statement.items)) {
+  if (statement.items && looks_like_fixed_display_mask_template(*statement.items)) {
     names.push_back(display_template_value_scratch_name(display_template_name(statement)));
   }
-  if (statement.kind == "v2_show" && statement.items.has_value()) {
+  if ((statement.kind == "v2_show" || statement.kind == "v2_preview") && statement.items) {
     const std::optional<std::string> literal = literal_only_display_text(*statement.items);
     if (literal.has_value() && literal_needs_first_splice_scratch(*literal))
       names.push_back(first_splice_display_scratch_name());
@@ -831,9 +830,7 @@ void collect_display_scratch_register_names(const V2Statement& statement,
 
 void collect_display_template_mask_scratch_register_names(const V2Statement& statement,
                                                           std::vector<std::string>& names) {
-  const bool display_statement = statement.kind == "v2_show" || statement.kind == "v2_stop";
-  if (display_statement && statement.items.has_value() &&
-      looks_like_mantissa_exponent_display_template(*statement.items)) {
+  if (statement.items && looks_like_mantissa_exponent_display_template(*statement.items)) {
     names.push_back(display_template_mask_scratch_name(display_template_name(statement)));
   }
   for (const V2Statement& child : statement.body)
@@ -879,8 +876,7 @@ void collect_display_constant_preload_values(const LoweringContext& context,
             parse_expression(*statement.expr, statement.line)))
       values.push_back(*value);
   }
-  const bool display_statement = statement.kind == "v2_show" || statement.kind == "v2_stop";
-  if (display_statement && statement.items.has_value()) {
+  if (statement.items) {
     if (plan_mantissa_exponent_template(context, *statement.items).has_value()) {
       values.push_back("1000");
       values.push_back("10000000");
@@ -1134,6 +1130,445 @@ bool emit_first_splice_display_literal_program(DisplayEmitApi& api, LoweringCont
   return true;
 }
 
+namespace {
+
+// Keep the ordinary glyph for B whenever the label is already valid.
+// A word such as BEEr needs the alternative seven-segment spelling.
+std::string display_label_text(std::string text) {
+  if (text.find('r') != std::string::npos && !display_literal_cells(text)) {
+    std::replace(text.begin(), text.end(), 'B', '8');
+    std::replace(text.begin(), text.end(), 'r', 'D');
+  }
+  return text;
+}
+
+// A field occupies the same columns before and after instruction selection.
+// The decimal point sets the display order and consumes no column.
+struct DisplayColumns {
+  const DisplayItem* item;
+  int start;
+  int width;
+};
+
+struct DisplayLayout {
+  std::vector<int> cells;
+  std::vector<DisplayColumns> fields;
+  int point = -1;
+  bool spaces = false;
+  bool fixed = false;
+  bool text = false;
+  bool expression = false;
+};
+
+int field_width(const LoweringContext& context, const DisplayItem& item) {
+  if (item.width)
+    return *item.width;
+  if (const auto bounds = decimal_display_field_bounds(context, item.name)) {
+    const auto magnitude = std::max(std::abs(static_cast<long long>(bounds->first)),
+                                    std::abs(static_cast<long long>(bounds->second)));
+    return static_cast<int>(std::to_string(magnitude).size());
+  }
+  return 1;
+}
+
+bool load_display_mask(DisplayEmitApi& api, std::vector<int> cells, int line,
+                       const std::string& accumulator = {}) {
+  // K INV supplies F in all omitted columns. An explicit trailing
+  // zero selects XOR and keeps the units (and later fields) intact.
+  if (cells.size() < 8 && cells.back() == 15)
+    cells.push_back(0);
+  const auto word = display_cells_literal(cells);
+  if (const auto reg = api.ensure_preloaded_number(word)) {
+    api.emit_recall(*reg);
+    return true;
+  }
+  const auto raw = display_literal_program_from_cells(cells, false);
+  // Constructing a missing mask inline uses the stack. Preserve the
+  // packed digits across that calculation when they are still in X.
+  if (!accumulator.empty())
+    api.emit_store(accumulator, "save display columns");
+  if (!raw || !emit_display_literal_program_to_x(api.emitter, *raw, line, "display mask"))
+    return false;
+  if (!accumulator.empty())
+    api.emit_recall(accumulator);
+  return true;
+}
+
+struct DisplayPadding {
+  int start;
+  int width;
+  std::string value;
+  // A literal blank run has no digits. A field uses only the masks its
+  // range can need, e.g. two masks for a 0..99 counter formatted as :7.
+  int least = 0;
+  int most = 0;
+};
+
+bool pad_display_field(DisplayEmitApi& api, const DisplayPadding& field,
+                       const std::map<int, std::string>& prefix, const std::string& body,
+                       int line) {
+  const auto& [start, width, value, least, most] = field;
+  if (least >= width)
+    return true;
+  auto& emitter = api.emitter;
+  const auto padded = emitter.fresh_label("display_spaces_done");
+  const auto merge = emitter.fresh_label("display_spaces_merge");
+  // A zero in the first field only hides spaces up to the first visible
+  // digit. Subsequent fields still need their own alignment.
+  if (!prefix.empty()) {
+    const auto visible = emitter.fresh_label("display_visible_prefix");
+    const auto stop = prefix.lower_bound(start);
+    for (auto p = prefix.begin(); p != stop; ++p) {
+      api.emit_recall(p->second);
+      if (std::next(p) == stop)
+        emitter.emit_jump(0x57, "F x!=0", padded, "omit leading spaces", line);
+      else
+        emitter.emit_jump(0x5e, "F x=0", visible, "visible prefix", line);
+    }
+    emitter.emit_label(visible, {.hidden = true});
+  }
+  std::vector<std::string> labels;
+  for (int n = least; n < most; ++n) {
+    labels.push_back(emitter.fresh_label("display_spaces"));
+    api.emit_recall(value);
+    api.emit_display_scale(std::to_string(decimal_power10(n)), line);
+    emitter.emit_op(0x11, "-", "display space threshold", line);
+    emitter.emit_jump(0x59, "F x>=0", labels.back(), "short display field", line);
+  }
+  for (int n = most; n >= least; --n) {
+    if (n < most)
+      emitter.emit_label(labels.at(static_cast<std::size_t>(n - least)), {.hidden = true});
+    if (n == width) {
+      emitter.emit_jump(0x51, "БП", padded, "full display field", line);
+      continue;
+    }
+    std::vector<int> cells(static_cast<std::size_t>(start + width - n), 0);
+    cells.front() = 8;
+    std::fill(cells.begin() + start, cells.end(), 15);
+    if (!load_display_mask(api, std::move(cells), line))
+      return false;
+    if (n > least)
+      emitter.emit_jump(0x51, "БП", merge, "merge padding", line);
+  }
+  emitter.emit_label(merge, {.hidden = true});
+  api.emit_recall(body);
+  emitter.emit_op(0x38, "К ∨", "right-align with spaces", line);
+  api.emit_store(body, "padded display columns");
+  emitter.emit_label(padded, {.hidden = true});
+  return true;
+}
+
+bool emit_compact_zero_prefix(DisplayEmitApi& api, const DisplayLayout& layout,
+                              const std::string& first_value, const std::string& body,
+                              const std::string& splice, const std::string& done, int line) {
+  auto& emitter = api.emitter;
+  const int width = static_cast<int>(layout.cells.size());
+  const int point = layout.point < 0 ? width : layout.point;
+  const auto paint = emitter.fresh_label("fields_paint");
+  api.emit_store(body, "unmasked display digits");
+  api.emit_recall(first_value);
+  emitter.emit_jump(0x5e, "F x=0", paint, "nonempty display prefix", line);
+  api.emit_recall(body);
+  if (std::ranges::any_of(layout.cells.begin() + 1, layout.cells.end(),
+                          [](int cell) { return cell != 0 && cell != 15; })) {
+    auto compact = layout.cells;
+    std::replace(compact.begin(), compact.end(), 15, 0);
+    if (!load_display_mask(api, std::move(compact), line, body))
+      return false;
+    emitter.emit_op(0x38, "К ∨", "compact display prefix", line);
+    api.emit_store(body, "display columns");
+    emitter.emit_jump(0x51, "БП", splice, "omit leading blanks", line);
+  } else {
+    api.emit_number_or_preload(std::to_string(9 * decimal_power10(width - 1)), "display anchor",
+                               line);
+    emitter.emit_op(0x11, "-", "drop display anchor", line);
+    if (point < width) {
+      api.emit_display_scale(std::to_string(decimal_power10(width - point)), line);
+      emitter.emit_op(0x13, "/", "compact fraction", line);
+      if (point == layout.fields.front().width) {
+        const auto zero = api.ensure_preloaded_number("A.0E0");
+        if (!zero)
+          return false;
+        api.emit_recall(*zero);
+        emitter.emit_op(0x10, "+", "retain the zero before the decimal point", line, true);
+      }
+    }
+    emitter.emit_jump(0x51, "БП", done, "compact numeric display", line);
+  }
+  emitter.emit_label(paint, {.hidden = true});
+  api.emit_recall(body);
+  return true;
+}
+
+// Construct a video word with an anchor in the first position. OR merges
+// only its seven remaining cells. The first digit is restored separately.
+bool paint_fields(DisplayEmitApi& api, LoweringContext& context, DisplayLayout layout, int line) {
+  auto& emitter = api.emitter;
+  const auto body = display_template_value_scratch_name("fields");
+  const std::string leader = "__display_fields_leader";
+  if (!api.ensure_hidden_register(body) || !api.ensure_hidden_register(leader))
+    return false;
+  const int width = static_cast<int>(layout.cells.size());
+  const int point = layout.point < 0 ? width : layout.point;
+  const auto scale = [&](int digits) {
+    if (digits > 0) {
+      api.emit_display_scale(std::to_string(decimal_power10(digits)), line);
+      emitter.emit_op(0x12, "*", "shift display columns", line);
+    }
+  };
+  const bool initial_source = !layout.fields.empty() && layout.fields.front().start == 0;
+  if (!initial_source) {
+    if (!emit_display_first_digit(context, layout.cells.front(), line, "display prefix"))
+      return false;
+    api.emit_store(leader, "display prefix");
+  }
+  // F means a blank only inside a mantissa. Normalizing a leading F
+  // can corrupt the program counter on resume. If the first field is
+  // zero, omit leading blanks just as on a compact numeric screen.
+  bool guard = false;
+  std::string first_value = leader;
+  if (initial_source) {
+    const auto& first = layout.fields.front();
+    const auto marker =
+        std::find_if(layout.cells.begin(), layout.cells.end(), [](int cell) { return cell != 0; });
+    const auto before_marker = [&](const DisplayColumns& f) {
+      return f.start > 0 && f.width > 1 && f.item->pad == "space" &&
+             f.start < marker - layout.cells.begin();
+    };
+    guard = ((marker != layout.cells.end() && *marker == 15) ||
+             std::ranges::any_of(layout.fields, before_marker)) &&
+            display_source_can_be_zero(context, *first.item);
+    if (guard && first.width > 1) {
+      first_value = "__display_fields_first";
+      if (!api.ensure_hidden_register(first_value))
+        return false;
+    }
+  }
+  const bool compact_fraction = guard && point < width;
+  std::vector<DisplayPadding> blanks;
+  std::map<int, std::string> prefix;
+  int marker_column = 0;
+  if (guard && !compact_fraction) {
+    prefix.emplace(0, first_value);
+    // Defer blanks that could normalize into the leading cell. Once a
+    // fixed nonzero glyph is present, all later spaces are safe.
+    while (marker_column < width) {
+      const auto cell = static_cast<std::size_t>(marker_column);
+      if (layout.cells[cell] != 0 && layout.cells[cell] != 15)
+        break;
+      if (layout.cells[cell] == 15) {
+        const int start = marker_column;
+        while (marker_column < width && layout.cells[static_cast<std::size_t>(marker_column)] == 15)
+          layout.cells[static_cast<std::size_t>(marker_column++)] = 0;
+        blanks.push_back({.start = start, .width = marker_column - start});
+      } else {
+        ++marker_column;
+      }
+    }
+  }
+  layout.cells.front() = 8;
+  bool packed = false;
+  int end = 1;
+  for (const auto& field : layout.fields) {
+    const DisplayItem& item = *field.item;
+    const bool need_spaces = field.start > 0 && item.pad == "space" && field.width > 1;
+    if (field.start > 0) {
+      if (!packed)
+        emitter.emit_number("9");
+      scale(field.start + field.width - end);
+    }
+    const bool save_prefix = field.start > 0 && item.expr.has_value();
+    if (save_prefix)
+      api.emit_store(body, "save preceding display fields");
+    if (!api.lower_display_item_to_x(item, "display value"))
+      return false;
+    const bool prefix_value = field.start > 0 && field.start < marker_column;
+    if (need_spaces || prefix_value) {
+      std::string reg = item.name;
+      if (item.expr || !context.register_index_by_name.contains(reg)) {
+        reg = "__display_spaces_" + std::to_string(field.start);
+        if (!api.ensure_hidden_register(reg))
+          return false;
+        api.emit_store(reg, "save display value");
+      }
+      if (prefix_value)
+        prefix.emplace(field.start, reg);
+      if (need_spaces) {
+        DisplayPadding pad{.start = field.start,
+                           .width = field.width,
+                           .value = reg,
+                           .least = 1,
+                           .most = field.width};
+        if (const auto bounds = decimal_display_field_bounds(context, item.name);
+            bounds && bounds->first >= 0) {
+          pad.least = static_cast<int>(std::to_string(bounds->first).size());
+          pad.most = static_cast<int>(std::to_string(bounds->second).size());
+        }
+        blanks.push_back(std::move(pad));
+      }
+    }
+    if (save_prefix)
+      api.emit_recall(body);
+    if (field.start == 0) {
+      if (field.width == 1) {
+        api.emit_store(leader, "display first digit");
+        continue;
+      }
+      if (guard)
+        api.emit_store(first_value, "save first field before padding");
+      // Split once, without applying the MK-61 [x] operation to a draw.
+      api.emit_store(body, "save first field");
+      api.emit_display_scale(std::to_string(decimal_power10(field.width - 1)), line);
+      emitter.emit_op(0x13, "/", "first display digit", line);
+      emitter.emit_op(0x0e, "В↑", "copy first field", line, true);
+      emitter.emit_op(0x35, "К {x}", "remaining digits", line);
+      emitter.emit_op(0x11, "-", "first display digit", line);
+      api.emit_store(leader, "display first digit");
+      emitter.emit_number("9");
+      emitter.emit_op(0x14, "<->", "anchor before first field", line);
+      emitter.emit_op(0x11, "-", "replace first digit", line);
+      scale(field.width - 1);
+      api.emit_recall(body);
+    }
+    emitter.emit_op(0x10, "+", "append display field", line);
+    packed = true;
+    end = field.start + field.width;
+  }
+  if (!packed)
+    emitter.emit_number("9");
+  scale(width - end);
+  const auto done = emitter.fresh_label("fields_done");
+  const auto splice = emitter.fresh_label("fields_splice");
+  if (compact_fraction &&
+      !emit_compact_zero_prefix(api, layout, first_value, body, splice, done, line))
+    return false;
+  if (std::ranges::any_of(layout.cells.begin() + 1, layout.cells.end(),
+                          [](int cell) { return cell != 0; })) {
+    if (!load_display_mask(api, layout.cells, line, body))
+      return false;
+    emitter.emit_op(0x38, "К ∨", "display fixed columns", line);
+  } else {
+    // Blue operations set order zero. Scaling a decimal anchor alone
+    // to the same order avoids reserving a blank mask in a register.
+    api.emit_display_scale(std::to_string(decimal_power10(width - 1)), line);
+    emitter.emit_op(0x13, "/", "normalize display columns", line);
+  }
+  api.emit_store(body, "display columns");
+
+  const std::map<int, std::string> unconditional;
+  for (const auto& pad : blanks) {
+    if (!pad_display_field(api, pad, pad.start < marker_column ? prefix : unconditional, body,
+                           line))
+      return false;
+  }
+  if (compact_fraction)
+    emitter.emit_label(splice, {.hidden = true});
+  api.emit_recall(leader);
+  api.emit_recall(body);
+  emit_first_digit_splice(emitter, line);
+  emit_open_display_exponent_digits(emitter, point - 1, line, "display exponent");
+  if (compact_fraction)
+    emitter.emit_label(done, {.hidden = true});
+  emitter.emit_stop(api.stop_disposition, "С/П", "show formatted fields", line);
+  return true;
+}
+
+} // namespace
+
+std::optional<bool> lower_formatted_fields(DisplayEmitApi& api, LoweringContext& context,
+                                           const std::vector<DisplayItem>& items, int line) {
+  if (items.empty() || (items.size() == 1 && items.front().kind != "literal") ||
+      items_match_formatted_coord_report_shape(items) ||
+      (items.size() == 2 && items.front().text == "8.-0" &&
+       is_one_digit_display_source(context, items.back())) ||
+      looks_like_mantissa_exponent_display_template(items))
+    return std::nullopt;
+  const auto fail = [&](const std::string& message) {
+    context.diagnostics.push_back(
+        Diagnostic{.severity = DiagnosticSeverity::Error,
+                   .code = "display-width",
+                   .message = message + " at line " + std::to_string(line)});
+    return false;
+  };
+  DisplayLayout layout;
+  for (const auto& item : items) {
+    if (item.kind == "source") {
+      const auto width = field_width(context, item);
+      layout.fixed |= item.pad.has_value();
+      layout.expression |=
+          item.expr.has_value() || !decimal_display_field_bounds(context, item.name);
+      layout.spaces |= !layout.cells.empty() && item.pad == "space" && width > 1;
+      layout.fields.push_back({&item, static_cast<int>(layout.cells.size()), width});
+      layout.cells.resize(layout.cells.size() + static_cast<std::size_t>(width), 0);
+    } else {
+      const auto text = normalize_display_literal_text(display_label_text(item.text));
+      if (!text)
+        return std::nullopt;
+      for (char ch : *text) {
+        if (ch == '.' || ch == ',') {
+          if (layout.point >= 0)
+            return std::nullopt;
+          layout.point = static_cast<int>(layout.cells.size());
+          continue;
+        }
+        const auto cells = display_literal_mantissa_cells(std::string(1, ch));
+        if (!cells || cells->empty())
+          return std::nullopt;
+        layout.fixed |= layout.point >= 0;
+        layout.text |= cells->front() > 9;
+        layout.cells.push_back(cells->front());
+      }
+    }
+  }
+  const int width = static_cast<int>(layout.cells.size());
+  if (width > 8 && (!layout.fields.empty() || layout.fixed))
+    return fail("Display fields exceed the eight digits of the MK-61");
+  if (width < 2 || width > 8)
+    return std::nullopt;
+  const bool decimal = layout.point > 0 && layout.point < width;
+  const bool leading_zeros = items.front().pad == "zero" && items.front().width.value_or(1) > 1;
+  const bool blank = std::ranges::find(layout.cells, 15) != layout.cells.end();
+  // A quoted fraction such as "0.02" needs the same raw A prefix as
+  // a zero-padded integer. The order is the number of integer places.
+  if (decimal && layout.fields.empty() && !layout.text && layout.cells.front() == 0 &&
+      layout.cells.back() != 0) {
+    auto number = display_cells_literal(layout.cells);
+    number.insert(static_cast<std::size_t>(layout.point), 1, '.');
+    api.emitter.emit_number(number);
+    const auto first = DisplayItem{.kind = "literal", .text = number, .width = layout.point};
+    return emit_zero_padded_decimal_display(api, context, layout.point, first, line);
+  }
+  const bool video = layout.spaces || layout.text || decimal;
+  if (video &&
+      (leading_zeros || (items.front().kind == "literal" && items.front().text.starts_with("0")))) {
+    const auto bounds = decimal_display_field_bounds(context, items.front().name);
+    if (!bounds || bounds->first < decimal_power10(items.front().width.value_or(1) - 1))
+      return fail("The MK-61 drops leading zeroes on a mixed display. Add a visible prefix or omit "
+                  "zero padding on the first field");
+  }
+  const bool wide_first = layout.text && items.front().kind == "source" &&
+                          layout.fields.front().width > 1 &&
+                          !plan_variable_leading_display_mask_template(context, items);
+  const bool safe_blanks =
+      blank && items.front().kind == "source" && display_source_can_be_zero(context, items.front());
+  if (!layout.spaces && !(decimal && layout.fixed) &&
+      !(layout.text && (wide_first || leading_zeros || layout.expression || safe_blanks)))
+    return std::nullopt;
+  // Keep the comma of a compact 8.xxx label in the same position when
+  // its numeric suffix needs a computed value or space padding.
+  if (layout.point < 0 && width < 8 && layout.text && layout.cells.front() == 8 &&
+      items.size() == 2 && items.front().kind == "literal" && items.back().kind == "source")
+    layout.point = 1;
+  // A nonzero blank beyond the fraction prevents the ROM from dropping
+  // its trailing zeroes. It is invisible on the indicator.
+  if (layout.point > 0 && layout.point < width && layout.cells.back() == 0) {
+    if (width == 8)
+      return fail("Fixed fractional digits need a spare display cell for a trailing blank");
+    layout.cells.push_back(15);
+  }
+  return paint_fields(api, context, std::move(layout), line);
+}
+
 bool emit_zero_padded_decimal_display(DisplayEmitApi& api, LoweringContext& context, int width,
                                       const DisplayItem& first, int source_line) {
   if (width > 8) {
@@ -1149,8 +1584,9 @@ bool emit_zero_padded_decimal_display(DisplayEmitApi& api, LoweringContext& cont
   // numbers unless the declared range rules out that carry.
   const auto bounds = decimal_display_field_bounds(context, first.name);
   const int place = decimal_power10(*first.width - 1);
-  const bool nonnegative = bounds && bounds->first >= 0;
-  const bool needs_guard = !bounds || bounds->second >= 6 * place;
+  const bool fixed_zero = first.kind == "literal" && first.text.starts_with("0");
+  const bool nonnegative = fixed_zero || (bounds && bounds->first >= 0);
+  const bool needs_guard = !fixed_zero && (!bounds || bounds->second >= 6 * place);
   auto& emitter = api.emitter;
   const auto stop = emitter.fresh_label("padded_display");
   if (!bounds || bounds->first < place) {
@@ -1214,8 +1650,12 @@ bool lower_decimal_point_display_statement(DisplayEmitApi& api, LoweringContext&
   for (std::size_t index = 0; index < items.size(); ++index) {
     if (static_cast<int>(index) == dot_index)
       continue;
+    const auto& item = items.at(index);
+    // An expression materialized in a temporary still carries its inferred
+    // width. Only explicit padding requests a fixed fractional display.
     const std::optional<DecimalDisplayField> measured =
-        measure_decimal_display_field(context, items.at(index));
+        item.width && !item.pad ? std::optional(DecimalDisplayField{&item, *item.width})
+                                : measure_decimal_display_field(context, item);
     if (!measured.has_value())
       return false;
     if (static_cast<int>(index) < dot_index) {
@@ -1517,14 +1957,7 @@ bool lower_text_display_statement(DisplayEmitApi& api, LoweringContext& context,
   if (prefix.empty() || prefix.find_first_of(".,") != std::string::npos)
     return false;
 
-  // Preserve the usual display alphabet (including hexadecimal B) whenever
-  // possible. For otherwise unrepresentable words accept seven-segment aliases.
-  auto cells = display_literal_cells(prefix);
-  if (!cells.has_value()) {
-    std::replace(prefix.begin(), prefix.end(), 'B', '8');
-    std::replace(prefix.begin(), prefix.end(), 'r', 'D');
-    cells = display_literal_cells(prefix);
-  }
+  auto cells = display_literal_cells(display_label_text(prefix));
   // K OR forces the leading digit to 8. Other leaders need the normal splice.
   if (!cells || cells->empty() || cells->front() != 8 ||
       std::none_of(cells->begin(), cells->end(), [](int cell) { return cell > 9; }))

@@ -161,6 +161,39 @@ program Pair {
 }
 ```
 
+## Display fields
+
+`pause`, `preview` and `halt` use the same fields. The two pauses here show
+`1  2` and `1002`. The final screen reads `L01-02`. A visible prefix lets
+the calculator keep both digits of the first number on a mixed screen.
+
+```mkpro
+program Fields {
+  state {
+    a: counter 1..9 = 1
+    b: counter 0..99 = 2
+  }
+  pause(a, b:3)
+  pause(a, b:03)
+  halt("L", a:02, "-", b:02)
+}
+```
+
+This program prepares `1-20` and continues immediately. The pause shows
+`1,20`. Press `С/П` to see the three digits of the quoted string.
+
+```mkpro
+program Fraction {
+  state {
+    a: counter 1..9 = 1
+    b: counter 0..99 = 20
+  }
+  preview(a, "-", b + 0:02)
+  pause(a, ".", b:02)
+  halt("002")
+}
+```
+
 Use explicit zero padding on the first field for a fixed number of digits.
 This program pauses at `002`. Press `С/П` again to see `0027`.
 [Clock](clock.mkpro) pads only the minutes. Its 33-cell main program
