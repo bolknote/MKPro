@@ -1,4 +1,5 @@
 #include "mkpro/core/emit/machine_emitter.hpp"
+#include "mkpro/compiler.hpp"
 #include "mkpro/core/passes/jump_thread.hpp"
 #include "mkpro/core/passes/register_coalesce.hpp"
 #include "mkpro/core/passes/shared_call_tail.hpp"
@@ -193,7 +194,85 @@ void register_aware_tail_sharing_preserves_web_contracts() {
   }
 }
 
+static void check_indexed_branch_payload() {
+  const std::string source = R"mkpro(
+program Dispatch {
+  state {
+    east: packed = 2
+    west: packed = 4
+    amount: packed = 0
+    flag: packed = 0
+    cursor: packed = 1
+  }
+  loop {
+    flag = next(1)
+    amount = next(3)
+    if flag != 0 {
+      west *= amount
+    } else {
+      east *= amount
+    }
+    halt(east * 100 + west)
+  }
+  fn next(factor) {
+    cursor = cursor + 1
+    return cursor * factor
+  }
+}
+)mkpro";
+  CompileOptions options;
+  options.analysis = true;
+  options.budget = 999999;
+  options.disable_candidate_search = true;
+  options.branch_y_payload_forwarding = true;
+  options.stack_argument_function_entries = true;
+  options.stack_through_function_entries = true;
+  const auto applied = [](const CompileResult& result, const std::string& name) {
+    for (const auto& report : result.optimizations) {
+      if (report.name == name)
+        return true;
+    }
+    return false;
+  };
+  // Exercise all three encodings with an inverted test and a product.
+  // Read both accumulators: an update to the wrong one must not pass.
+  for (const std::string west : {"1", "a", "6"}) {
+    options.forced_logical_register_assignments = {
+        {.name = "east", .register_name = west == "a" ? "1" : "0"},
+        {.name = "west", .register_name = west}};
+    const CompileResult result = compile_source(source, options);
+    require(result.implemented && applied(result, "indexed-branch-payload"),
+            "recoloring should permit one indexed multiplication");
+    require(!applied(result, "overwritten-payload-guard"),
+            "an arithmetic consumer is not a proof of four fresh pushes");
+    std::vector<int> bytes;
+    for (const auto& step : result.steps)
+      bytes.push_back(step.opcode);
+    const auto run = [&](const std::string& initial, const std::string& expected) {
+      emulator::MK61 rom;
+      require(rom.load_program(bytes).diagnostics.empty(), "indexed update must fit");
+      for (const auto& preload : result.preloads)
+        rom.set_register(preload.register_name, preload.value);
+      rom.set_register(result.registers.at("cursor"), initial);
+      rom.press_sequence({"В/О", "С/П"});
+      rom.run_until_stable(3000, 6);
+      require(rom.display_text() == expected, "wrong accumulator for cursor " + initial);
+    };
+    run("-1", "604,");
+    run("1", "236,");
+    run("-3", "188,");
+    run("-0.5", "218,");
+  }
+
+  auto different = source;
+  different.replace(different.find("east *="), 7, "east +=");
+  const auto mixed = compile_source(different, options);
+  require(mixed.implemented && !applied(mixed, "indexed-branch-payload"),
+          "different arithmetic operators cannot share an indexed update");
+}
+
 void emulator_register_aware_tail_sharing_matches_original() {
+  check_indexed_branch_payload();
   // One arm jumps over the other. The common suffix on the second arm
   // has no terminating jump, and two labels alias the same continuation.
   const std::vector<IrOp> join{

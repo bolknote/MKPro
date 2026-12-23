@@ -775,6 +775,19 @@ the same generalized lowering strategy.
 - `branch-y-payload-forwarding` can reuse a temporary with later readers if
   matched-call liveness proves that its current definition dies at the join.
   A read in a caller before the next write still requires materialization.
+- `indexed-branch-payload` replaces two mutually exclusive updates using
+  the same commutative operator with one indexed read/modify/write. The
+  zero and nonzero destinations are physical register indices. With
+  `b = abs(sign(guard))`, the allocator tries `b`, `10^b` and `n*b` for
+  a single-digit stride. A fresh non-incrementing selector must survive
+  the independent stack-through call. Both indirect operations carry the
+  full target set. Recoloring, setup and final layout compete with the
+  original branches; an incompatible counter allocation can lose.
+- `overwritten-payload-guard` drops the caller's guard save and rotation
+  only for a fresh argument followed by a proved stack-through call and
+  an indexed update whose continuation replaces the stack before use.
+  A multi-digit literal counts once. Arithmetic, stops, jumps and manual
+  entries block the fresh-push proof.
 - With exact terminal reachability, `jump-thread` can redirect the taken
   edge of an FL loop through an ordinary symbolic jump. Its counter and exit
   edge stay intact; only the CFG pass may remove an unreachable trampoline.

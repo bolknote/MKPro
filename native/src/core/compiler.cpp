@@ -43362,6 +43362,164 @@ bool stack_entry_call_may_access_identifier(LoweringContext& context,
                      });
 }
 
+// For a zero test, abs(sign(X)) is the exact characteristic function of
+// the nonzero edge. Choose the code from the actual physical destinations,
+// not from the source spelling of either variable. The two ungated homes
+// 0/1 need no scale; 1/10 use the machine's decimal exponent instruction.
+struct IndexedPayloadPlan {
+  int zero;
+  int nonzero;
+  int selector;
+};
+
+std::optional<IndexedPayloadPlan> indexed_payload_plan(
+    const LoweringContext& context, const BranchCarriedPayloadUpdate& zero,
+    const BranchCarriedPayloadUpdate& nonzero) {
+  if (zero.opcode != nonzero.opcode || zero.target == nonzero.target ||
+      context.provisional_logical_register_allocation ||
+      !context.forced_logical_register_indices.contains(zero.target) ||
+      !context.forced_logical_register_indices.contains(nonzero.target))
+    return std::nullopt;
+  const int a = context.register_index_by_name.at(zero.target);
+  const int b = context.register_index_by_name.at(nonzero.target);
+  if (!((a == 0 && b > 0 && b <= 9) || (a == 1 && b == 10)))
+    return std::nullopt;
+  const auto free = available_constant_register_index(context);
+  if (!free || *free < 7 || *free > 14)
+    return std::nullopt;
+  return IndexedPayloadPlan{a, b, *free};
+}
+
+// Temporary roles exist only during source emission. They delimit a saved
+// caller X, its restore, and a consumer whose result in X is independent
+// of that saved value. No comments, physical offsets or source lines are
+// part of this proof.
+constexpr const char* kPayloadSave = "payload-save-guard";
+constexpr const char* kPayloadRestore = "payload-restore-guard";
+constexpr const char* kPayloadJoin = "payload-result";
+
+bool fresh_stack_before_use(const std::vector<MachineItem>& items, std::size_t next) {
+  // Start after an indirect store with numeric entry closed. Count only
+  // fresh pushes. A run of digits is one push, not one per cell. Labels
+  // have no effect on a fallthrough path, even if they have other entries.
+  int pushes = 0;
+  bool entering = false;
+  for (; next < items.size(); ++next) {
+    const auto& item = items[next];
+    if (item.raw || item.manual_interaction || item.procedure_boundary)
+      return false;
+    if (item.kind == MachineItemKind::Label)
+      continue;
+    if (item.kind != MachineItemKind::Op)
+      return false;
+    if (item.opcode >= 0 && item.opcode <= 9) {
+      if (!entering)
+        ++pushes;
+      entering = true;
+    } else {
+      entering = false;
+      if (item.opcode >= 0x60 && item.opcode <= 0x6e)
+        ++pushes;
+      else if (item.opcode < 0x40 || item.opcode > 0x4e)
+        return false;
+    }
+    if (pushes == 4)
+      return true;
+  }
+  return false;
+}
+
+void prune_overwritten_payload_guards(LoweringContext& context) {
+  auto& items = context.emitter.items;
+  std::size_t save = items.size();
+  std::size_t restore = items.size();
+  std::vector<std::size_t> redundant;
+  for (std::size_t i = 0; i < items.size(); ++i) {
+    auto& roles = items[i].roles;
+    if (roles.empty())
+      continue;
+    if (std::erase(roles, kPayloadSave))
+      save = i;
+    if (std::erase(roles, kPayloadRestore))
+      restore = i;
+    if (!std::erase(roles, kPayloadJoin))
+      continue;
+    // The stack-through ABI consumes only the fresh argument and leaves
+    // the old X below the payload. The selected arithmetic overwrites X1;
+    // both paths read the same operand before the update. Do not waive
+    // any subsequent stack observation, including a stop or a VP splice.
+    if (save < restore && restore < i && fresh_stack_before_use(items, i + 1U)) {
+      redundant.push_back(save);
+      redundant.push_back(restore);
+    }
+    save = restore = items.size();
+  }
+  if (redundant.empty())
+    return;
+  for (auto it = redundant.rbegin(); it != redundant.rend(); ++it)
+    items.erase(items.begin() + static_cast<std::ptrdiff_t>(*it));
+  context.optimizations.push_back(OptimizationReport{
+      .name = "overwritten-payload-guard",
+      .detail = "Elided " + std::to_string(redundant.size() / 2U) +
+                " guard save/restore pair(s) overwritten before stack observation.",
+  });
+}
+
+bool lower_indexed_payload(LoweringContext& context, const IndexedPayloadPlan& plan,
+                           const Expression& value, const BranchCarriedPayloadUpdate& update,
+                           int line) {
+  // Reserve the scratch before lowering the independent producer. It must
+  // survive a call, and neither indirect operation may advance the selector.
+  const std::string selector = context.emitter.fresh_label("payload_selector");
+  bind_register(context, selector, plan.selector);
+  const auto save = context.emitter.items.size();
+  // Preserve the actual guard, not just its truth value. Rotate the extra
+  // copy out before staging the payload argument; that push replaces T.
+  context.emitter.emit_op(0x0e, "В↑", "preserve branch guard", line);
+  context.emitter.emit_op(0x32, "К ЗН", "branch guard sign", line);
+  context.emitter.emit_op(0x31, "К |x|", "nonzero indicator", line);
+  if (plan.zero != 0) {
+    context.emitter.emit_op(0x15, "F 10^x", "exponential register index", line);
+  } else if (plan.nonzero != 1) {
+    context.emitter.emit_op(plan.nonzero, std::to_string(plan.nonzero),
+                            "register index stride", line);
+    context.emitter.emit_op(0x12, "*", "scale register index", line);
+  }
+  clear_current_x_facts(context);
+  emit_store(context, selector, "save update selector");
+  const auto restore = context.emitter.items.size();
+  context.emitter.emit_op(0x25, "F reverse", "restore branch guard", line);
+  clear_current_x_facts(context);
+  context.current_y_variable.reset();
+  if (!lower_expression_to_x(context, value))
+    return false;
+  mark_last_emitted_call_role(context, "stack-entry-caller-x-to-y");
+  const auto& items = context.emitter.items;
+  const bool fresh_argument = restore + 1U < items.size() &&
+      items[restore + 1U].kind == MachineItemKind::Op &&
+      ((items[restore + 1U].opcode >= 0 && items[restore + 1U].opcode <= 9) ||
+       (items[restore + 1U].opcode >= 0x60 && items[restore + 1U].opcode <= 0x6e));
+  const std::vector<int> targets{plan.zero, plan.nonzero};
+  emit_packed_bcd_indirect_recall(context, selector, line, "read selected operand", targets);
+  context.emitter.emit_op(update.opcode, update.mnemonic, "indexed payload update", line);
+  emit_packed_bcd_indirect_store(context, selector, line, "write selected operand", targets);
+  if (fresh_argument) {
+    context.emitter.items[save].roles.push_back(kPayloadSave);
+    context.emitter.items[restore].roles.push_back(kPayloadRestore);
+    context.emitter.items.back().roles.push_back(kPayloadJoin);
+  }
+  context.current_y_variable.reset();
+  context.optimizations.push_back(OptimizationReport{
+      .name = "indexed-branch-payload",
+      .detail = "Mapped the zero and nonzero successors to R" +
+                core::register_name_for_index(plan.zero) + " and R" +
+                core::register_name_for_index(plan.nonzero) +
+                " and issued one indirect read/modify/write at line " +
+                std::to_string(line) + ".",
+  });
+  return true;
+}
+
 bool lower_branch_carried_payload_run(LoweringContext& context,
                                       const std::vector<V2Statement>& statements,
                                       std::size_t start, std::size_t& consumed) {
@@ -43433,6 +43591,17 @@ bool lower_branch_carried_payload_run(LoweringContext& context,
   if (!lower_expression_to_x(context, guard_value))
     return false;
   emit_store(context, guard, "set " + guard);
+  if (stack_entry_guard_carry) {
+    const bool then_on_zero = (branch.predicate->op == "==") != branch.negated;
+    const auto& zero = then_on_zero ? *then_update : *else_update;
+    const auto& nonzero = then_on_zero ? *else_update : *then_update;
+    if (const auto plan = indexed_payload_plan(context, zero, nonzero)) {
+      if (!lower_indexed_payload(context, *plan, payload_value, zero, branch.line))
+        return false;
+      consumed = 3U;
+      return true;
+    }
+  }
   if (!lower_expression_to_x(context, payload_value))
     return false;
   mark_current_x(context, payload);
@@ -53973,6 +54142,9 @@ CompileResult compile_source_once(std::string source, const CompileOptions& requ
     result.implemented = true;
     return result;
   }
+
+  if (context.branch_y_payload_forwarding && !options.forced_logical_register_assignments.empty())
+    prune_overwritten_payload_guards(context);
 
   // A physical share proposed after cleanup is not a proof for regenerated
   // source. Re-lowering may resurrect stores that were dead in that probe.
@@ -76436,8 +76608,12 @@ bool statement_may_consume_commutative_branch_payload(
          (is_payload(*value.left) && is_target(*value.right));
 }
 
-bool program_may_have_branch_y_payload_forwarding(const V2Program& program) {
-  std::function<bool(const std::vector<V2Statement>&)> inspect;
+using BranchPayloadHomes = std::set<std::pair<std::string, std::string>>;
+
+bool program_may_have_branch_y_payload_forwarding(const V2Program& program,
+                                                  BranchPayloadHomes& homes) {
+  bool found = false;
+  std::function<void(const std::vector<V2Statement>&)> inspect;
   inspect = [&](const std::vector<V2Statement>& statements) {
     for (std::size_t index = 0; index < statements.size(); ++index) {
       if (index + 2U < statements.size()) {
@@ -76459,28 +76635,31 @@ bool program_may_have_branch_y_payload_forwarding(const V2Program& program) {
                 branch.then_body.front(), *payload.target) &&
             statement_may_consume_commutative_branch_payload(
                 branch.else_body.front(), *payload.target)) {
-          return true;
+          found = true;
+          const auto& yes = branch.then_body.front().target;
+          const auto& no = branch.else_body.front().target;
+          if (yes && no && *yes != *no) {
+            const bool then_on_zero = (branch.predicate->op == "==") != branch.negated;
+            homes.emplace(then_on_zero ? *yes : *no, then_on_zero ? *no : *yes);
+          }
         }
       }
       const V2Statement& statement = statements.at(index);
-      if (inspect(statement.body) || inspect(statement.then_body) ||
-          inspect(statement.else_body)) {
-        return true;
-      }
+      inspect(statement.body);
+      inspect(statement.then_body);
+      inspect(statement.else_body);
       for (const V2MatchCase& match_case : statement.cases) {
-        if (match_case.action != nullptr && inspect({*match_case.action}))
-          return true;
+        if (match_case.action != nullptr)
+          inspect({*match_case.action});
       }
-      if (statement.otherwise != nullptr && inspect({*statement.otherwise}))
-        return true;
+      if (statement.otherwise != nullptr)
+        inspect({*statement.otherwise});
     }
-    return false;
   };
-
-  if (inspect(program.body))
-    return true;
-  return std::any_of(program.rules.begin(), program.rules.end(),
-                     [&](const V2Rule& rule) { return inspect(rule.body); });
+  inspect(program.body);
+  for (const V2Rule& rule : program.rules)
+    inspect(rule.body);
+  return found;
 }
 
 CompileResult compile_source_for_optimizer_profile(
@@ -76729,9 +76908,10 @@ CompileResult compile_source_for_optimizer_profile(
   const bool may_use_materialized_function_stack_entry =
       selector_probe_program.has_value() &&
       program_may_have_profitable_materialized_function_stack_entry(*selector_probe_program);
+  BranchPayloadHomes payload_homes;
   const bool may_use_branch_y_payload_forwarding =
       selector_probe_program.has_value() &&
-      program_may_have_branch_y_payload_forwarding(*selector_probe_program);
+      program_may_have_branch_y_payload_forwarding(*selector_probe_program, payload_homes);
   const bool may_use_parametric_siblings = [&]() {
     if (!selector_probe_program.has_value())
       return false;
@@ -81584,6 +81764,77 @@ CompileResult compile_source_for_optimizer_profile(
           if (trace_candidates)
             std::cerr << "[candidate-trace] logical allocation exception: "
                       << error.what() << '\n';
+        }
+      }
+    }
+  }
+
+  // Recolor the whole program for the cheap two-point index maps. A pair
+  // may displace a counter or a preloaded constant; measure regenerated code
+  // and final layout rather than estimating savings from the diamond alone.
+  if (best.implemented && allow_aggressive_post_layout && !payload_homes.empty() &&
+      best_options.branch_y_payload_forwarding && best_options.stack_through_function_entries) {
+    const auto base = best_options;
+    std::set<std::vector<std::pair<std::string, std::string>>> visited;
+    for (const auto& [zero, nonzero] : payload_homes) {
+      for (const auto& [a, b] : {std::pair{0, 1}, std::pair{1, 10}, std::pair{0, -1}}) {
+        try {
+          auto probe = base;
+          probe.analysis = true;
+          probe.collect_coalesce_shares = false;
+          probe.collect_logical_register_allocation = true;
+          probe.compact_logical_register_allocation = true;
+          probe.preserve_logical_register_instruction_classes = true;
+          probe.repair_logical_register_assignment_preferences = false;
+          probe.forced_register_shares.clear();
+          probe.forced_logical_register_assignments = {{
+              .name = zero, .register_name = core::register_name_for_index(a)}};
+          if (b >= 0)
+            probe.forced_logical_register_assignments.push_back({
+                .name = nonzero, .register_name = core::register_name_for_index(b)});
+          const auto allocation = compile_source_once(source, probe, source_has_entered);
+          if (trace_candidates && !allocation.implemented)
+            std::cerr << "[candidate-trace] index map " << a << "/" << b
+                      << " has no legal coloring\n";
+          if (!allocation.implemented || allocation.logical_register_assignments.empty())
+            continue;
+          std::vector<std::pair<std::string, std::string>> key;
+          for (const auto& assignment : allocation.logical_register_assignments)
+            key.emplace_back(assignment.name, assignment.register_name);
+          if (!visited.insert(std::move(key)).second)
+            continue;
+          auto trial = base;
+          trial.analysis = true;
+          trial.coalesce_copies = true;
+          trial.register_aware_tail_sharing = true;
+          trial.exact_terminal_dead_code_elimination = true;
+          trial.collect_coalesce_shares = false;
+          trial.collect_logical_register_allocation = false;
+          trial.forced_register_shares.clear();
+          trial.forced_logical_register_assignments = allocation.logical_register_assignments;
+          auto candidate = compile_source_once(source, trial, source_has_entered, true);
+          if (trace_candidates)
+            std::cerr << "[candidate-trace] index map " << a << "/" << b
+                      << " lowered=" << candidate.implemented << " cells=" << candidate.steps.size()
+                      << " indexed=" << has_optimization_named(candidate.optimizations, "indexed-branch-payload")
+                      << '\n';
+          if (!candidate.implemented ||
+              !has_optimization_named(candidate.optimizations, "indexed-branch-payload") ||
+              optimizer_static_gate_rejection_reason(trial, candidate))
+            continue;
+          candidate = apply_finalization_fixed_point_to_selected_result(
+              source, std::move(candidate), trial, options);
+          if (trace_candidates)
+            std::cerr << "[candidate-trace] indexed-branch-payload steps=" << candidate.steps.size()
+                      << " incumbent=" << best.steps.size() << '\n';
+          if (candidate.implemented && !optimizer_static_gate_rejection_reason(trial, candidate) &&
+              candidate_beats_best(candidate, best, options)) {
+            best_options = std::move(trial);
+            best = std::move(candidate);
+          }
+        } catch (const std::exception& error) {
+          if (trace_candidates)
+            std::cerr << "[candidate-trace] indexed payload allocation: " << error.what() << '\n';
         }
       }
     }
