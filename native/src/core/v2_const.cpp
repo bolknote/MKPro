@@ -92,21 +92,13 @@ Expression number_expression(std::string raw) {
 std::string format_number_literal(double value) {
   if (!std::isfinite(value))
     throw std::runtime_error("non-finite constant expression");
-  const double rounded = std::round(value);
-  if (std::fabs(value - rounded) < 1e-12 &&
-      std::fabs(rounded) <= static_cast<double>(std::numeric_limits<long long>::max())) {
-    return std::to_string(static_cast<long long>(rounded));
-  }
+  if (std::trunc(value) == value && value >= std::numeric_limits<long long>::min() &&
+      value < -static_cast<double>(std::numeric_limits<long long>::min()))
+    return std::to_string(static_cast<long long>(value));
+  // defaultfloat trims the mantissa. A trailing zero may belong to the exponent.
   std::ostringstream out;
   out << std::setprecision(15) << value;
-  std::string text = out.str();
-  if (text.find('.') != std::string::npos) {
-    while (!text.empty() && text.back() == '0')
-      text.pop_back();
-    if (!text.empty() && text.back() == '.')
-      text.pop_back();
-  }
-  return text.empty() ? "0" : text;
+  return out.str();
 }
 
 std::optional<double> numeric_value_of_expression(

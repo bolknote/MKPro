@@ -35,12 +35,28 @@ program Roll {
 the original listing. [Dungeon](dungeon.mkpro) stores a random corridor
 plan. It counts down from three lives and ends on the third mistake.
 
+Reusing the variable for input ends the dependency on the draw. Try
+entering `2.7` when this program pauses. It displays `2`. The four
+instructions in the main listing are `К СЧ`, `С/П`, `К [x]` and `С/П`.
+
+```mkpro
+program DrawAndRead {
+  state { x: packed }
+  x = random()
+  pause(x)
+  x = read()
+  halt(int(x))
+}
+```
+
 ## Array indices
 
 The following program displays 74. Writing to the scalar `slots_1`
 leaves the first array element intact. Replacing `slots[1]` with
 `slots[3 / 2]` gives a compile error. For a variable index, check the
-bounds and the fractional part before accessing the array.
+bounds and the fractional part before accessing the array. Both
+`halt(slots)` and `slots = 9` need an index. The initializer must
+supply each item, so `[4,,6]` is an error.
 
 ```mkpro
 program Slots {
@@ -53,6 +69,10 @@ program Slots {
 ```
 
 ## Arithmetic and comparisons
+
+- The victory code in [Rambo III](rambo-iii.mkpro) is `8.1020088E14`.
+  The installer enters `81020088 ВП 7` to fit the eight-digit mantissa.
+  At the other end of the scale, `halt(1.2 / 1E10)` displays `1.2E-10`.
 
 - [Functions Demo](functions-demo.mkpro) squares a parameter with `n ^ 2`.
   The equivalent spelling `n ** 2` uses the same calculator instruction.
@@ -101,12 +121,31 @@ program Points {
 }
 ```
 
+## Checking a computed value
+
+The expression after `match` is evaluated once. One interval covers
+all 256 byte values. Try inputs `-1`, `0`, `0.5`, `254` and `255`.
+The corresponding results are `1`, `1`, `0`, `1` and `0`.
+
+```mkpro
+program NextByte {
+  state { n: packed }
+  n = read()
+  match n + 1 {
+    0..255 => halt(1)
+    otherwise => halt(0)
+  }
+}
+```
+
 ## Calls and display order
 
 The first field keeps the original digit. The second field uses the
 result of `tick()` and occupies two places, so the display reads `102`.
 `finish` takes exactly two arguments and halts without returning a value.
 Both `finish(n)` and `halt(finish(n, n))` are compile errors.
+`finish(n,,tick())` has an empty argument. With `--strict`,
+`if 0 { halt(tik()) }` reports the misspelled function name.
 
 ```mkpro
 program Pair {
@@ -119,6 +158,20 @@ program Pair {
     halt(a, b:02)
   }
   finish(n, tick())
+}
+```
+
+Use explicit zero padding on the first field for a fixed number of digits.
+This program pauses at `002`. Press `С/П` again to see `0027`.
+[Clock](clock.mkpro) pads only the minutes. Its 33-cell main program
+displays `905` at 9:05. Changing the line to `pause(hour:02, minute:02)`
+displays `0905` and takes 38 cells in the main program.
+
+```mkpro
+program Code {
+  state { code: counter 0..99 = 2 }
+  pause(code:03)
+  halt(code:03, 7)
 }
 ```
 

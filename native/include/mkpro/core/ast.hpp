@@ -136,10 +136,18 @@ struct RawBlockLine {
 struct V2Statement;
 using V2StatementPtr = std::shared_ptr<V2Statement>;
 
+struct V2MatchRange {
+  // Preserve the order of tests when a case also contains computed labels.
+  std::size_t before_value;
+  int min;
+  int max;
+};
+
 struct V2MatchCase {
   std::vector<std::string> values;
   V2StatementPtr action;
   int line = 0;
+  std::vector<V2MatchRange> ranges;
 };
 
 struct V2Statement {

@@ -38,8 +38,17 @@ bool starts_with(std::string_view value, std::string_view prefix) {
 
 std::pair<std::string, std::optional<std::string>> split_exponent(std::string value) {
   const std::size_t pos = value.find('e');
-  if (pos == std::string::npos)
+  if (pos == std::string::npos) {
+    // Decimal normalization can turn 1.2e10 into 12000000000. Only eight
+    // digits fit in the entry register. ВП shifts relative to the entered
+    // digits, so 12 ВП 9 represents the full value.
+    if (value.size() > 8 && value.size() <= 100 && value.front() != '0' &&
+        value.find_first_not_of("0123456789") == std::string::npos) {
+      const auto digits = std::min<std::size_t>(8, value.find_last_not_of('0') + 1);
+      return {value.substr(0, digits), std::to_string(value.size() - digits)};
+    }
     return {std::move(value), std::nullopt};
+  }
   return {value.substr(0, pos), value.substr(pos + 1U)};
 }
 

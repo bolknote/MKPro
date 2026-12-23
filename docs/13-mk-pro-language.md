@@ -119,6 +119,10 @@ The same rule applies to names starting with two underscores. For example,
 `halt(__score)` requires a declaration of `__score`. Internal register names
 in a listing do not declare variables in the source.
 
+Strict mode checks function names and argument counts before removing
+unreachable branches. Both `if 0 { halt(typo(1)) }` and
+`if 0 { halt(abs(1, 2)) }` report errors on the line of the call.
+
 Field names must be unique across all `state` blocks in a program. Duplicate
 boards, functions and repeated parameters in one signature are errors.
 Different functions may use the same parameter name.
@@ -141,15 +145,22 @@ fn beer() {
 }
 ```
 
-Commas separate fragments; they do not add visible characters. `pause(a, b)`
-means `a` directly followed by `b`; write `pause(a, " ", b)` for an explicit
-space or `pause(a, "-", b)` for `a-b`. Adjacent fragments without commas are a
-syntax error. A source can request a fixed width with zero
-padding, such as `bottles:02` or `score:03`; without an explicit width, the
-counter range gives the natural visible width (`0..99` is two digits,
-`0..9999` is four). The compiler decides whether that display becomes ordinary
-numeric output, packed display bytes, sign-digit forms, `К ИНВ`, or another
-proved MK-61 lowering.
+Commas separate fragments without adding characters. Write
+`pause(a, " ", b)` for a space or `pause(a, "-", b)` for a dash.
+Every fragment needs a comma before the next one.
+
+In a numeric display, `:03` requests three digits with leading zeroes.
+With `score = 2`, both `pause(score:03)` and `halt(score:03)` display
+`002`. The same rule applies to the first field of a list.
+`halt(score:03, 7)` displays `0027`. Keep each field an unsigned integer
+that fits its width. The combined width can be at most eight digits.
+
+For a compact numeric display, omit the leading zero in the width or
+leave the first width unspecified. `pause(hour, minute:02)` shows
+`905` at 9:05. `pause(hour:02, minute:02)` shows `0905` and needs a
+padding constant in a register. Both `:3` and `:03` reserve three decimal
+places after another field. The default width of a counter comes from
+its range, so `0..99` reserves two places.
 
 `pause` and `halt` evaluate fields from left to right. With `a = 1` and
 `b = 2`, `halt(a, b:02)` displays `102` even when both fields are
@@ -363,6 +374,9 @@ adds no run-time checks.
 
 `slots[1]` and a separately declared `slots_1` store independent values.
 The same applies to `front_line[2].robots` and `front_line_robots_2`.
+Always supply the index when reading or writing an array or group.
+`slots = 9`, `halt(slots)` and `front_line++` are errors in both modes.
+Use `slots[1] = 9`, `halt(slots[1])` or `front_line[2].robots++`.
 
 In `slots[next()] = n != 0`, the program calls `next()` once before testing
 the current value of `n`. If the right side changes the index, the result
@@ -641,6 +655,11 @@ given `fn finish(a, b) { halt(a + b) }`, calling `finish(2, 3)` displays
 `5`. Arguments are evaluated once each, from left to right. A function
 can use a parameter several times, as in `fn square(a) { halt(a * a) }`.
 
+Separate arguments with commas. A function without parameters takes
+`()`. Leading, doubled and trailing commas are errors in calls,
+array initializers and `match` labels. For instance, `finish(2,,3)`
+contains an empty argument.
+
 Each call must supply exactly one argument per parameter. The compiler
 rejects `finish(2)` and `finish(2, 3, 4)` even in an unreachable branch.
 Call a function without `return` as a statement. For `result = add(2, 3)`
@@ -882,6 +901,10 @@ to interpret positions.
 board giant_country(decimal_player)
 ```
 
+In [Giants Country](../examples/giants-country.mkpro),
+`plans: cells(giant_country) = random()` generates a room plan of up to
+eight digits. The units digit holds the code for the first room.
+
 This is a semantic commitment, not a storage hint: if the compiler has no lowerer
 for that board operation, it rejects the program instead of selecting a canned
 game template.
@@ -934,6 +957,10 @@ fn move_monster() {
 `random(board)` draws a coordinate from that board domain.
 
 ## Formulas
+
+Use `E` for a decimal exponent. `1.2E-10`, `1.2 / 1E10` and a constant
+defined as `const SMALL = 1.2 / 1E10` give the same value.
+`1E-13 * 2` gives `2E-13`. The MK-61 stores eight mantissa digits.
 
 Parentheses control the order of operations, which matters for rounding
 on the MK-61. With `a` set to `1` and both `b` and `c` set to `1E12`,
@@ -1019,6 +1046,12 @@ truncates a `К СЧ` draw. Both the main program and the installer use
 `x - frac(x)` for that operation. The compiler follows draws through
 variables, array elements, function arguments and return values. If an
 index is unknown, the compiler accounts for every slot it might select.
+An unconditional overwrite with an independent value ends that dependency.
+After `x = random()`, `pause(x)` and `x = read()`, the expression
+`int(x)` operates on the player's input and takes one instruction.
+If the overwrite can be skipped, or another variable still holds the draw,
+the compiler keeps the workaround for any use that can see the draw.
+
 This loop makes one draw per turn, just like `pause(random(1..9))`.
 
 ```mkpro
@@ -1260,8 +1293,9 @@ Use `match` when a tile or event code selects one of several actions. Each
 numeric value may appear only once. With `const N = 3`, the cases `1..N`
 and `3..5` overlap. Repeating a value within a single case, as in
 `N, 2 + 1`, is also an error. The diagnostic identifies both the duplicate
-and the first occurrence. A range includes both endpoints and may contain
-up to 100 values.
+and the first occurrence. A range includes both endpoints and matches integers only. The compiler
+checks the bounds directly, so `0..255` needs no splitting. A fractional
+label such as `5.5` can appear alongside `0..255`.
 
 ```mkpro
 match tile {
@@ -1405,8 +1439,9 @@ match key {
   Combine ranges that share an action in one case. For example,
   `1..9, 11..15 => halt(1)` tests the outer bounds and excludes 10.
   A `packed` selector needs only one fractional check for the entire case.
-  The compiler applies this shortcut to scalar fields with numeric labels
-  and preserves single evaluation of computed selectors.
+  The same code handles `match key` and `match (key)`. With numeric labels,
+  `match key + 1`, `match slots[i]` and `match next()` share the range checks
+  and evaluate the selector once, even when the first test fails.
 
   Blocks stay in the enclosing function's scope, so `return` inside a block
   case returns from the surrounding `fn`. Single-action cases and helper

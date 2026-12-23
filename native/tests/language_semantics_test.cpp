@@ -6,7 +6,9 @@
 
 namespace mkpro::tests {
 using control_flow::check_display;
+using control_flow::check_display_text;
 using control_flow::compile_probe;
+using control_flow::run_listing;
 
 void emulator_indexed_operand_order() {
   const auto bank = [](const std::string& expression) {
@@ -98,6 +100,30 @@ void compiler_compact_conditional_values() {
         0);
 }
 
+void emulator_scientific_constants() {
+  for (const auto& [expr, expected] :
+       std::map<std::string, std::string>{{"1.2 / 1E10", "1,2      -10"},
+                                          {"1.2 / 1E20", "1,2      -20"},
+                                          {"1E-13 * 2", "2,       -13"},
+                                          {"1E-13 / 2", "5,       -14"},
+                                          {"1.2 * 1E10", "1,2       10"},
+                                          {"1.2 * 1E20", "1,2       20"}}) {
+    for (const auto& body : {"halt(" + expr + ")", "const C = " + expr + "\nhalt(C)"})
+      check_display_text(compile_probe("program Tiny {\n" + body + "\n}"), {}, expected, body);
+  }
+  check_display(compile_probe("program Tiny { halt(1E-13 != 0) }"), {}, 1, "tiny value");
+  check_display_text(compile_probe("program Tiny {\nstate { x: packed }\nhalt(1E-13*x)\n}"),
+                     {{"x", 2}}, "2,       -13", "tiny nonzero coefficient");
+  const auto installed = compile_probe("program Large {\nstate {\nexpected_mode_only(\"grd\")\n"
+                                       "code: packed = 8.1020088E14\n}\nhalt(code)\n}");
+  require(installed.setup_program.has_value(), "large constant needs the setup listing");
+  emulator::MK61 calc({.angle_mode = "grad"});
+  run_listing(calc, installed.setup_program->steps, "large constant installer");
+  run_listing(calc, installed.steps, "large constant main");
+  require(calc.display_text() == "8,1020088 14",
+          "installer must enter the exponent after 8 digits");
+}
+
 void parser_named_ranges_and_match_cases() {
   const auto program = parse_program(R"mkpro(
 program Ranges {
@@ -124,7 +150,9 @@ program Ranges {
   require(p.boards.front().width == 3 && p.boards.front().height == 7 && p.state[0].min == -3 &&
               p.state[0].max == 3 && p.state[1].bank->max == 3 && p.state[2].bank->min == 1 &&
               p.state[3].count == 3 && p.body.at(1).predicate->op == ">=" &&
-              p.body.at(1).body.back().expr == "2" && p.body.back().cases[0].values.size() == 5,
+              p.body.at(1).body.back().expr == "2" &&
+              p.body.back().cases[0].ranges.at(0).min == -3 &&
+              p.body.back().cases[0].ranges.at(0).max == 1,
           "all static integer bounds must share constant resolution");
   const auto rejected = [](const std::string& body, int line, const std::string& fragment) {
     try {
@@ -142,6 +170,10 @@ program Ranges {
   rejected("match x {\n1..3 => halt(1)\n3 => halt(2)\n}", 5, "Duplicate");
   rejected("match x {\n1..N => halt(1)\nN..5 => halt(2)\n}", 5, "Duplicate");
   rejected("match x {\nN, 3 => halt(1)\n}", 4, "Duplicate");
+  rejected("match x {\n0..255 => halt(1)\n100 => halt(2)\n}", 5, "first used on line 4");
+  rejected("match x {\nN => halt(1)\n-99999..99999 => halt(2)\n}", 5, "Duplicate");
+  rejected("match x {\n-3..10, 0..255 => halt(2)\n}", 4, "Duplicate");
+  rejected("match x {\n2,,3 => halt(2)\n}", 4, "Empty item");
   rejected("match x {\n3 => halt(1)\n2 + 1 => halt(2)\n}", 5, "Duplicate");
   rejected("fn abs(x) { return 7 }\nconst X = abs(-3)", 4, "user function");
   rejected("fn abs(x) { return 7 }\nstate { y: packed = abs(-3) }", 4, "user function");
@@ -295,6 +327,14 @@ void compiler_source_validation() {
     require(result.implemented && result.diagnostics.empty(), "clean compilation of " + body);
     check_display(result, {}, expected, body);
   };
+  for (const auto& use : {"halt(typo(1))", "bogus()", "halt(abs(1,2))", "halt(pow(3))",
+                          "halt(bit_set(1))", "halt(random(1,2,3,4))", "halt(entered(1))"}) {
+    rejected("if 0 { " + std::string(use) + " }\nhalt(1)", "at line 2");
+  }
+  rejected("fn unused() { return typo(1) }\nhalt(0)", "Unknown function 'typo'");
+  good("fn abs(a,b) { return a+b }\nhalt(abs(1,2))", 3);
+  good("fn empty() { return 2 }\nhalt(empty())", 2);
+  good(bank + "fn f(a) { return a + 1 }\nhalt(f(3))", 4);
   good("state { __x: packed = 7 }\nhalt(__x)", 7);
   good(bank + "halt(a[1.0] + a[1+2])", 10);
   const std::string both = bank + "state { a_1: packed = 7 }\n";
@@ -311,6 +351,16 @@ void compiler_source_validation() {
     rejected(f + "state { x: packed }\nx=f(3,4)\nhalt(f(2))", "got 1 at line 5", strict);
     rejected("if 0 { halt(f()) }\n" + f, "got 0", strict);
     rejected(f + "f(1,2,3)", "got 3", strict);
+    for (const auto& use :
+         {"halt(a)", "a = 9", "a++", "a = read()", "pause(a:02)", "if 0 { halt(a) }"})
+      rejected(bank + use, "requires an index", strict);
+    rejected("state { g: group(1..2) { x: packed } }\ng = 3\nhalt(g)", "requires an index", strict);
+    rejected(bank + "if 0 { halt(b[1]) }", "Unknown indexed state", strict);
+    for (const auto& args : {"1,,2", ",1,2", "1,2,"}) {
+      rejected(f + "f(" + args + ")", "Empty item", strict);
+      rejected("state { a: packed[1..2] = [" + std::string(args) + "] }\nhalt(a[1])", "Empty item",
+               strict);
+    }
     rejected("fn finish(a,b) { halt(a+b) }\nfinish(1)", "got 1", strict);
     rejected("fn finish() { halt(1) }\nhalt(finish())", "has no return value", strict);
     rejected("fn int(x) { return x }\nhalt(int(1,2))", "Function 'int' expects 1 argument, got 2",
@@ -335,6 +385,28 @@ void emulator_disjoint_ranges() {
       check_display(separate, {{"x", n}}, n == 2 || (6 <= n && n <= 10) || (20 <= n && n <= 24),
                     type);
   }
+  const auto wide = select("packed", "0..255");
+  const auto split = select("packed", "0..99,100..199,200..255");
+  require(wide.steps.size() <= split.steps.size() &&
+              select("packed", "0..99999999").steps.size() <= wide.steps.size(),
+          "wide intervals must not enumerate labels");
+  for (int n : {-1, 0, 100, 255, 256})
+    check_display(wide, {{"x", n}}, n >= 0 && n <= 255, "byte range");
+  check_display(select("packed = 5.5", "0..255"), {}, 0, "integer interval excludes fractions");
+  check_display(select("packed = 5.5", "0..255,5.5"), {}, 1, "explicit fractional label");
+  check_display(select("packed = 5.5", "5.5 => halt(2)\n0..255"), {}, 2, "mixed labels");
+
+  const auto dispatch = [](const std::string& prefix, const std::string& selector) {
+    return compile_probe("program Once {\nstate {\nx: packed\ny: packed\n}\n" + prefix + "match " +
+                         selector + " {\n1..9,11..15 => halt(1)\notherwise => halt(0)\n}\n}");
+  };
+  require(dispatch("", "(x)").steps.size() == dispatch("", "x").steps.size(),
+          "parentheses must not inhibit compact intervals");
+  const auto computed = dispatch("", "x + 1");
+  require(computed.steps.size() <= dispatch("y=x+1\n", "y").steps.size(),
+          "a computed selector must be as compact as a manual temporary");
+  for (int n : {0, 9, 10, 14, 15})
+    check_display(computed, {{"x", n}}, n != 9 && n < 15, "computed range with one hole");
   for (const std::string x : {"-2.5", "1.5", "6.5", "10.5"})
     check_display(select("packed = " + x, "-4..-1, 1..3, 6..9, 11..15"), {}, 0, x);
 }
@@ -391,6 +463,15 @@ void compiler_compact_score_and_ranges() {
       compile_probe("program Once {\nstate { n: packed = 0 }\nfn tick() {\nn++\nreturn n\n}\n"
                     "match tick() {\n2..5 => halt(1)\notherwise => halt(n+10)\n}\n}");
   check_display(call, {}, 11, "evaluate a match selector once");
+  const auto label =
+      compile_probe("program Label {\nstate { x: packed = 2 }\n"
+                    "fn next() {\nx=9\nreturn 6\n}\nmatch x {\nnext(), 1..3 => halt(x)\n"
+                    "otherwise => halt(0)\n}\n}");
+  check_display(label, {}, 9, "save the selector before an effectful label");
+  const auto indexed = compile_probe("program Index {\nstate { a: packed[1..3] = [1,6,9] }\n"
+                                     "match a[2] {\n1..9 => halt(1)\notherwise => halt(0)\n}\n}");
+  require(indexed.steps.size() <= packed.steps.size(), "a static indexed read needs no temporary");
+  check_display(indexed, {}, 1, "indexed range selector");
 }
 
 void emulator_observable_calls() {
@@ -442,9 +523,45 @@ void emulator_display_field_order() {
                          "\n}");
   };
   check_display(fields("halt(a,b:02)"), {}, 102, "scale packed prefix");
-  check_display(fields("pause(a:02,b:02)\nhalt(0)"), {}, 102, "scale packed pause");
-  check_display(fields("halt(a:01,a:01)"), {}, 11, "repeat packed field");
-  check_display(fields("halt(a:01,b:02,a:02)"), {}, 10201, "scale all packed fields");
+  const auto padded = [](const CompileResult& program, int value, const std::string& expected,
+                         bool resume = false) {
+    emulator::MK61 calc;
+    require(program.setup_program.has_value(), "install the display mask on the calculator");
+    run_listing(calc, program.setup_program->steps, "decimal display installer");
+    if (program.registers.contains("a"))
+      calc.set_register(program.registers.at("a"), std::to_string(value));
+    run_listing(calc, program.steps, "decimal display");
+    require(calc.display_text() == expected,
+            "expected " + expected + " got " + calc.display_text());
+    if (resume) {
+      calc.press("С/П");
+      require(calc.run_until_stable(1000, 6).stopped && calc.display_text() == "7,",
+              "resume after a zero-padded pause");
+    }
+  };
+  padded(fields("pause(a:02,b:02)\nhalt(7)"), 1, "0102,", true);
+  padded(fields("halt(a:03,b)"), 2, "0022,");
+  padded(fields("halt(a + 1:03)"), 1, "002,");
+  padded(fields("halt(a:08)"), 2, "00000002,");
+  for (const auto& body : {"halt(a:03)", "pause(a:03)\nhalt(7)"}) {
+    const auto display = fields(body);
+    for (const auto& [n, expected] : std::map<int, std::string>{{0, "000,"},
+                                                                {2, "002,"},
+                                                                {99, "099,"},
+                                                                {100, "100,"},
+                                                                {600, "600,"},
+                                                                {999, "999,"},
+                                                                {1234, "1234,"},
+                                                                {-2, "-2,"}})
+      padded(display, n, expected, std::string(body).starts_with("pause"));
+  }
+  const auto bounded = compile_probe("program Count {\nstate { a: counter 0..59 }\nhalt(a:02)\n}");
+  require(bounded.steps.size() <= 4, "a bounded field needs only a mask recall and addition");
+  padded(bounded, 9, "09,");
+  padded(bounded, 59, "59,");
+  padded(fields("halt(a:01,a:01)"), 1, "11,");
+  padded(fields("halt(a:01,b:02)"), 0, "002,");
+  padded(fields("halt(a:01,b:02,a:02)"), 1, "10201,");
   check_display(compile_probe("program Changed {\nstate {\na: packed = 0\nb: packed = 2\n}\n"
                               "a++\nhalt(a,b:02)\n}"),
                 {}, 102, "a zero initializer is not proof of a zero prefix");
@@ -457,7 +574,9 @@ void emulator_display_field_order() {
   };
   check("halt(a,inc())", 12);
   check("pause(a,inc())\nhalt(0)", 12);
-  check("halt(a:02,next():02)", 102);
+  padded(compile_probe("program Order {\nstate { a: counter 0..99 = 1 }\n"
+                       "fn next() {\na++\nreturn a\n}\nhalt(a:02,next():02)\n}"),
+         1, "0102,");
   check("halt(inc(),a)", 202);
   check("halt(inc(),inc())", 23);
   check("halt(inc(),a,inc())", 2023);

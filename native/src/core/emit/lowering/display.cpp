@@ -1134,6 +1134,62 @@ bool emit_first_splice_display_literal_program(DisplayEmitApi& api, LoweringCont
   return true;
 }
 
+bool emit_zero_padded_decimal_display(DisplayEmitApi& api, LoweringContext& context, int width,
+                                      const DisplayItem& first, int source_line) {
+  if (width > 8) {
+    context.diagnostics.push_back(
+        Diagnostic{.severity = DiagnosticSeverity::Error,
+                   .code = "display-width",
+                   .message = "A zero-padded numeric display fits at most eight digits at line " +
+                              std::to_string(source_line)});
+    return false;
+  }
+  // With the raw digit A in X, the MK-61 adds 2 + A00 as 002. Order matters.
+  // A leading 6..9 would carry, so bypass the addition for full-width
+  // numbers unless the declared range rules out that carry.
+  const auto bounds = decimal_display_field_bounds(context, first.name);
+  const int place = decimal_power10(*first.width - 1);
+  const bool nonnegative = bounds && bounds->first >= 0;
+  const bool needs_guard = !bounds || bounds->second >= 6 * place;
+  auto& emitter = api.emitter;
+  const auto stop = emitter.fresh_label("padded_display");
+  if (!bounds || bounds->first < place) {
+    const auto mask = api.ensure_preloaded_number("A.0E" + std::to_string(width - 1));
+    if (!mask) {
+      context.diagnostics.push_back(
+          Diagnostic{.severity = DiagnosticSeverity::Error,
+                     .code = "display-register",
+                     .message = "Leading zero padding needs a free register"});
+      return false;
+    }
+    if (!nonnegative)
+      emitter.emit_jump(0x59, "F x>=0", stop, "display signed value", source_line);
+    if (needs_guard) {
+      emitter.emit_op(0x0e, "В↑", "preserve display digits", source_line, true);
+      const auto limit = std::to_string(decimal_power10(width - 1));
+      if (const auto reg = api.ensure_preloaded_number(limit))
+        api.emit_recall(*reg);
+      else
+        api.emit_number_or_preload(limit, "display width", source_line);
+      emitter.emit_op(0x11, "-", "display width check", source_line);
+      const auto pad = emitter.fresh_label("pad_digits");
+      emitter.emit_jump(0x59, "F x>=0", pad, "short field", source_line);
+      emitter.emit_op(0x14, "<->", "full-width field", source_line);
+      emitter.emit_jump(0x51, "БП", stop, "skip leading zeroes", source_line);
+      emitter.emit_label(pad, {.hidden = true});
+      emitter.emit_op(0x14, "<->", "short field", source_line);
+    }
+    api.emit_recall(*mask);
+    emitter.emit_op(0x10, "+", "preserve leading zeroes", source_line, true);
+    context.optimizations.push_back(OptimizationReport{
+        .name = "display-leading-zero-padding",
+        .detail = "Preserved leading zeroes in a " + std::to_string(width) + "-digit display."});
+  }
+  emitter.emit_label(stop, {.hidden = true});
+  emitter.emit_stop(api.stop_disposition, "С/П", "show padded digits", source_line);
+  return true;
+}
+
 bool lower_decimal_point_display_statement(DisplayEmitApi& api, LoweringContext& context,
                                            const std::vector<DisplayItem>& items,
                                            const std::string& display_name, int source_line) {

@@ -159,6 +159,55 @@ void collect_random_origins(LoweringContext& context, const V2Program& program) 
   } while (previous != context.random_values.size() + context.random_results.size());
 }
 
+void RandomBlockOrigins::enter(std::size_t index) {
+  if (context_.random_values.empty())
+    return;
+  // Include statements already consumed by a fused lowering, e.g. pause/read.
+  for (; next_ <= index; ++next_) {
+    const auto& s = statements_[next_];
+    bool barrier = s.kind != "v2_read" && s.kind != "v2_assign" && s.kind != "v2_update" &&
+                   s.kind != "v2_show" && s.kind != "v2_stop" && s.kind != "v2_return";
+    if (!barrier && !context_.rules.empty()) {
+      visit_statement_expressions(s, [&](const std::string& text, int line) {
+        if (text.find('(') != std::string::npos)
+          visit_expression_nodes(parse_expression(text, line), [&](const Expression& node) {
+            if (node.kind == "call" && context_.rules.contains(node.callee))
+              barrier = true;
+          });
+      });
+    }
+    if (barrier || (s.target && s.target->find('[') != std::string::npos &&
+                    (s.kind == "v2_update" || s.kind == "v2_assign"))) {
+      reaching_ = context_.random_values;
+      continue;
+    }
+    // Read the RHS with the previous origins. Only a complete assignment
+    // overwrites a draw. A compound update also reads the old destination.
+    if (next_ == index) {
+      reaching_.swap(context_.random_values);
+      active_ = true;
+      return;
+    }
+    if (!s.target || !context_.random_values.contains(*s.target))
+      continue;
+    if (s.kind == "v2_read")
+      reaching_.erase(*s.target);
+    if ((s.kind == "v2_assign" || s.kind == "v2_update") && s.expr) {
+      if (from_draw(parse_expression(*s.expr, s.line), reaching_, context_.random_results))
+        reaching_.insert(*s.target);
+      else if (s.kind == "v2_assign")
+        reaching_.erase(*s.target);
+    }
+  }
+}
+
+void RandomBlockOrigins::leave() {
+  if (active_) {
+    reaching_.swap(context_.random_values);
+    active_ = false;
+  }
+}
+
 bool random_setup_operand(const Expression& expression,
                           const std::vector<PreloadReport>& preloads) {
   std::set<std::string> draws;

@@ -529,6 +529,7 @@ set(MKPRO_NATIVE_TEST_NAMES
   emulator_comparison_expressions
   emulator_indexed_operand_order
   emulator_expression_effects
+  emulator_scientific_constants
   compiler_compact_conditional_values
   parser_named_ranges_and_match_cases
   emulator_assignment_consumers
@@ -541,6 +542,7 @@ set(MKPRO_NATIVE_TEST_NAMES
   emulator_observable_calls
   emulator_statement_parameters
   emulator_display_field_order
+  emulator_clock_optimized_source_preserves_tick
   compiler_bounded_values
   parser_random_ranges
   emulator_random_ranges

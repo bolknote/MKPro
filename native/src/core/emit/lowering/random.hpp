@@ -9,6 +9,23 @@ void collect_random_origins(LoweringContext& context, const V2Program& program);
 bool random_operand(const LoweringContext& context, const Expression& expression);
 bool random_setup_operand(const Expression& expression, const std::vector<PreloadReport>& preloads);
 
+// Narrow the whole-program set only for a single straight-line statement.
+// Calls, raw code and control-flow joins revert to the conservative union.
+class RandomBlockOrigins {
+public:
+  RandomBlockOrigins(LoweringContext& context, const std::vector<V2Statement>& statements)
+      : context_(context), statements_(statements), reaching_(context.random_values) {}
+  void enter(std::size_t index);
+  void leave();
+
+private:
+  LoweringContext& context_;
+  const std::vector<V2Statement>& statements_;
+  std::set<std::string> reaching_;
+  std::size_t next_ = 0;
+  bool active_ = false;
+};
+
 // MK-61 hardware bug: using К [x] (0x34) to truncate a К СЧ draw can
 // trap the RNG in a short cycle (e.g. 3, 1, 4, 3, 1, 4... on a die).
 // Keep x - frac(x) in both setup and main despite the two extra cells.

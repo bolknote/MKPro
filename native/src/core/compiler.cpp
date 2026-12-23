@@ -537,14 +537,11 @@ std::optional<long long> safe_integer_number(const std::string& value) {
     const long double number = std::stold(value, &parsed);
     if (parsed != value.size() || !std::isfinite(static_cast<double>(number)))
       return std::nullopt;
-    const long double rounded = std::round(number);
-    if (std::fabs(number - rounded) > 1e-12L)
+    // Integer synthesis must never treat a small nonzero mantissa as zero.
+    if (number != std::trunc(number) || number < std::numeric_limits<long long>::min() ||
+        number >= -static_cast<long double>(std::numeric_limits<long long>::min()))
       return std::nullopt;
-    if (rounded < static_cast<long double>(std::numeric_limits<long long>::min()) ||
-        rounded > static_cast<long double>(std::numeric_limits<long long>::max())) {
-      return std::nullopt;
-    }
-    return static_cast<long long>(rounded);
+    return static_cast<long long>(number);
   } catch (const std::exception&) {
     return std::nullopt;
   }
@@ -621,6 +618,8 @@ std::optional<std::string> simple_show_target(const V2Statement& statement) {
   }
   if (statement.items.has_value() && statement.items->size() == 1) {
     const DisplayItem& item = statement.items->front();
+    if (item.pad == "zero" && item.width.value_or(1) > 1)
+      return std::nullopt;
     if (item.kind == "source") {
       if (item.expr.has_value() && item.expr->kind == "identifier")
         return item.expr->name;
@@ -780,25 +779,7 @@ std::set<std::string> transient_show_targets(const V2Program& program) {
   return result;
 }
 
-std::optional<std::pair<int, std::string>> x_transform_unary_opcode(const std::string& name) {
-  static const std::map<std::string, std::pair<int, std::string>> opcodes = {
-      {"abs", {0x31, "К |x|"}},         {"sign", {0x32, "К ЗН"}},
-      {"int", {0x34, "К [x]"}},         {"frac", {0x35, "К {x}"}},
-      {"sqr", {0x22, "F x^2"}},         {"inv", {0x23, "F 1/x"}},
-      {"sqrt", {0x21, "F sqrt"}},       {"lg", {0x17, "F lg"}},
-      {"ln", {0x18, "F ln"}},           {"sin", {0x1c, "F sin"}},
-      {"cos", {0x1d, "F cos"}},         {"tg", {0x1e, "F tg"}},
-      {"asin", {0x19, "F sin^-1"}},     {"acos", {0x1a, "F cos^-1"}},
-      {"atg", {0x1b, "F tg^-1"}},       {"exp", {0x16, "F e^x"}},
-      {"pow10", {0x15, "F 10^x"}},      {"bit_not", {0x3a, "К ИНВ"}},
-      {"to_min", {0x26, "К °->′"}},     {"to_sec", {0x2a, "К °->′\""}},
-      {"from_sec", {0x30, "К °<-′\""}}, {"from_min", {0x33, "К °<-′"}},
-  };
-  const auto it = opcodes.find(lower_ascii(name));
-  if (it == opcodes.end())
-    return std::nullopt;
-  return it->second;
-}
+using core::emit::x_transform_unary_opcode;
 
 struct StackUnaryTransformCall {
   int opcode = 0;
@@ -1417,7 +1398,7 @@ bool identifier_expression_is(const Expression& expression, const std::string& n
 bool numeric_expression_is(const Expression& expression, double value) {
   const std::optional<double> parsed =
       core::numeric_value_of_expression(expression, std::map<std::string, Expression>{});
-  return parsed.has_value() && std::fabs(*parsed - value) < 1e-12;
+  return parsed.has_value() && *parsed == value;
 }
 
 std::optional<int> match_positive_modulo_expression(const Expression& expression,
@@ -1793,7 +1774,7 @@ bool packed_score_accumulator_term_syntax_safe(const Expression& expression) {
 bool expression_is_zero_literal_syntax(const Expression& expression) {
   const std::optional<double> value =
       core::numeric_value_of_expression(expression, std::map<std::string, Expression>{});
-  return value.has_value() && std::abs(*value) < 1e-12;
+  return value.has_value() && *value == 0.0;
 }
 
 bool stack_accumulator_initial_addend_can_start(const Expression& expression) {
@@ -6600,44 +6581,60 @@ struct IntegerIntervalCase {
   std::vector<std::pair<int, int>> ranges;
 };
 
-// Reread only scalar storage. A range denotes a set of integers, so for
-// packed selectors the bounds alone are insufficient.
+std::optional<int> match_integer_label(const std::string& text) {
+  int value;
+  const auto end = text.data() + text.size();
+  const auto parsed = std::from_chars(text.data(), end, value);
+  if (parsed.ec != std::errc{} || parsed.ptr != end)
+    return std::nullopt;
+  return value;
+}
+
+// A range denotes integers, so for a packed selector the bounds alone
+// are insufficient. Computed selectors have already been captured once.
 std::optional<IntegerIntervalCase> integer_interval_case(const V2Statement& statement,
                                                          const V2Program& program) {
+  const bool explicit_ranges = std::ranges::any_of(
+      statement.cases, [](const auto& branch) { return !branch.ranges.empty(); });
   const auto selector =
-      std::find_if(program.state.begin(), program.state.end(), [&](const auto& field) {
-        return field.name == *statement.expr && !field.bank &&
-               (field.type == "packed" || (field.type == "counter" && field.min && field.max));
-      });
-  if (selector == program.state.end())
+      std::find_if(program.state.begin(), program.state.end(),
+                   [&](const auto& field) { return field.name == *statement.expr && !field.bank; });
+  if (!explicit_ranges && (selector == program.state.end() ||
+                           (selector->type != "packed" && selector->type != "counter")))
     return std::nullopt;
+  const bool check_fraction = selector == program.state.end() ||
+                              (selector->type != "flag" &&
+                               !(selector->type == "counter" && selector->min && selector->max));
   std::optional<IntegerIntervalCase> interval;
   for (std::size_t index = 0; index < statement.cases.size(); ++index) {
-    const auto& values = statement.cases[index].values;
-    std::vector<int> labels;
-    for (const auto& text : values) {
-      int value;
-      const auto end = text.data() + text.size();
-      const auto parsed = std::from_chars(text.data(), end, value);
-      if (parsed.ec != std::errc{} || parsed.ptr != end)
-        return std::nullopt;
-      labels.push_back(value);
-    }
-    // Keep checking the other cases for dynamic labels before moving this
-    // test ahead of them. Literal labels are disjoint by construction.
-    if (interval || labels.size() < 3)
-      continue;
-    std::sort(labels.begin(), labels.end());
+    const auto& branch = statement.cases[index];
     std::vector<std::pair<int, int>> ranges;
-    for (const int value : labels) {
-      if (ranges.empty() || ranges.back().second + 1LL != value)
-        ranges.emplace_back(value, value);
-      else
-        ranges.back().second = value;
+    for (const auto& range : branch.ranges)
+      ranges.emplace_back(range.min, range.max);
+    for (const auto& text : branch.values) {
+      const auto value = match_integer_label(text);
+      if (!value) {
+        // A computed label can overlap an interval. Keep source order up to
+        // the last explicit range, then return to ordinary dispatch.
+        if (explicit_ranges)
+          return IntegerIntervalCase{0, check_fraction, {}};
+        return std::nullopt;
+      }
+      ranges.emplace_back(*value, *value);
     }
-    if (std::any_of(ranges.begin(), ranges.end(),
+    if (interval)
+      continue;
+    std::sort(ranges.begin(), ranges.end());
+    std::vector<std::pair<int, int>> merged;
+    for (const auto& range : ranges) {
+      if (merged.empty() || merged.back().second + 1LL != range.first)
+        merged.push_back(range);
+      else
+        merged.back().second = range.second;
+    }
+    if (std::any_of(merged.begin(), merged.end(),
                     [](const auto& range) { return range.first + 2LL <= range.second; }))
-      interval = IntegerIntervalCase{index, selector->type == "packed", std::move(ranges)};
+      interval = IntegerIntervalCase{index, check_fraction, std::move(merged)};
   }
   return interval;
 }
@@ -6666,7 +6663,8 @@ void lower_small_case_matches(V2Program& program) {
       return V2Predicate{.kind = "v2_compare", .left = *s.expr, .op = op, .right = value};
     };
     V2Statement guard{.kind = "v2_if", .line = s.line};
-    if (s.cases.size() == 1 && s.cases.front().values.size() == 1) {
+    if (s.cases.size() == 1 && s.cases.front().ranges.empty() &&
+        s.cases.front().values.size() == 1) {
       const auto& branch = s.cases.front();
       guard.predicate = predicate("==", branch.values.front());
       guard.then_body = actions(branch.action);
@@ -6677,39 +6675,57 @@ void lower_small_case_matches(V2Program& program) {
                            .predicate = predicate(op, std::to_string(value)),
                            .line = branch.line};
       };
+      const auto bounds = [&](const std::vector<std::pair<int, int>>& ranges) {
+        V2Statement test{.kind = "v2_condition", .op = "||", .line = branch.line};
+        for (std::size_t i = 0; i < ranges.size(); ++i) {
+          const int low = ranges[i].first;
+          // A single missing integer costs one != instead of two more bounds.
+          V2Statement range{.kind = "v2_condition", .op = "&&", .line = branch.line};
+          while (i + 1 < ranges.size() && ranges[i].second + 2LL == ranges[i + 1].first) {
+            range.body.push_back(compare("!=", ranges[i].second + 1));
+            ++i;
+          }
+          const int high = ranges[i].second;
+          if (low == high) {
+            test.body.push_back(compare("==", low));
+          } else {
+            range.body.push_back(compare(">=", low));
+            range.body.push_back(compare("<=", high));
+            test.body.push_back(std::move(range));
+          }
+        }
+        if (test.body.size() == 1) {
+          auto only = std::move(test.body.front());
+          test = std::move(only);
+        }
+        if (interval->check_fraction) {
+          if (test.op != "&&") {
+            V2Statement bounds{.kind = "v2_condition", .op = "&&", .line = branch.line};
+            bounds.body.push_back(std::move(test));
+            test = std::move(bounds);
+          }
+          auto integral = predicate("==", "0");
+          integral.left += " % 1";
+          test.body.push_back(V2Statement{
+              .kind = "v2_condition", .predicate = std::move(integral), .line = branch.line});
+        }
+        return test;
+      };
       V2Statement test{.kind = "v2_condition", .op = "||", .line = branch.line};
-      const auto& ranges = interval->ranges;
-      for (std::size_t i = 0; i < ranges.size(); ++i) {
-        const int low = ranges[i].first;
-        // A single missing integer costs one != instead of two more bounds.
-        V2Statement range{.kind = "v2_condition", .op = "&&", .line = branch.line};
-        while (i + 1 < ranges.size() && ranges[i].second + 2LL == ranges[i + 1].first) {
-          range.body.push_back(compare("!=", ranges[i].second + 1));
-          ++i;
+      if (!interval->ranges.empty()) {
+        test = bounds(interval->ranges);
+      } else {
+        auto range = branch.ranges.begin();
+        for (std::size_t i = 0; i <= branch.values.size(); ++i) {
+          while (range != branch.ranges.end() && range->before_value == i) {
+            test.body.push_back(bounds({{range->min, range->max}}));
+            ++range;
+          }
+          if (i < branch.values.size())
+            test.body.push_back(V2Statement{.kind = "v2_condition",
+                                            .predicate = predicate("==", branch.values[i]),
+                                            .line = branch.line});
         }
-        const int high = ranges[i].second;
-        if (low == high) {
-          test.body.push_back(compare("==", low));
-        } else {
-          range.body.push_back(compare(">=", low));
-          range.body.push_back(compare("<=", high));
-          test.body.push_back(std::move(range));
-        }
-      }
-      if (test.body.size() == 1) {
-        auto only = std::move(test.body.front());
-        test = std::move(only);
-      }
-      if (interval->check_fraction) {
-        if (test.op != "&&") {
-          V2Statement bounds{.kind = "v2_condition", .op = "&&", .line = branch.line};
-          bounds.body.push_back(std::move(test));
-          test = std::move(bounds);
-        }
-        auto integral = predicate("==", "0");
-        integral.left += " % 1";
-        test.body.push_back(V2Statement{
-            .kind = "v2_condition", .predicate = std::move(integral), .line = branch.line});
       }
       guard.kind = "v2_logical_if";
       guard.body.push_back(std::move(test));
@@ -18651,6 +18667,23 @@ bool lower_display_statement(LoweringContext& context, const V2Statement& statem
 
   auto display_api = display_emit_api(context);
 
+  const auto& items = *statement.items;
+  if (items.front().pad == "zero" && (items.size() > 1 || items.front().width.value_or(1) > 1) &&
+      std::ranges::all_of(items, [](const auto& item) {
+        return item.kind == "source" || is_unsigned_decimal_digits(item.text);
+      })) {
+    int width = 0;
+    std::vector<PackedDisplayField> fields;
+    for (const auto& item : items) {
+      const int digits = natural_display_width(context, item);
+      width += digits;
+      fields.push_back(PackedDisplayField{.item = &item, .width = digits});
+    }
+    return lower_packed_display_fields_in_order(context, fields, statement.line, true) &&
+           core::emit::emit_zero_padded_decimal_display(display_api, context, width, items.front(),
+                                                        statement.line);
+  }
+
   if (core::emit::lower_text_display_statement(display_api, context, *statement.items,
                                                statement.line))
     return true;
@@ -21075,7 +21108,7 @@ bool collect_packed_score_sum_terms_with_initial(LoweringContext& context,
       },
       [&](const Expression& item) {
         const std::optional<double> value = numeric_value_of_expression(context, item);
-        return value.has_value() && std::abs(*value) < 1e-12;
+        return value.has_value() && *value == 0.0;
       },
       terms, initial);
 }
@@ -21092,7 +21125,7 @@ bool collect_packed_score_signed_sum_steps_with_initial(
     std::vector<PackedScoreAccumulatorStep>& steps, std::optional<Expression>& initial,
     bool subtract = false) {
   const std::optional<double> value = numeric_value_of_expression(context, expression);
-  if (value.has_value() && std::abs(*value) < 1e-12)
+  if (value.has_value() && *value == 0.0)
     return true;
   if (const std::optional<PackedScoreTerm> term =
           packed_score_accumulator_expression_term(context, expression);
@@ -21476,7 +21509,7 @@ std::optional<StackAccumulatorSequenceStart> packed_score_sequence_start_terms(
         },
         [&](const Expression& item) {
           const std::optional<double> value = numeric_value_of_expression(context, item);
-          return value.has_value() && std::abs(*value) < 1e-12;
+          return value.has_value() && *value == 0.0;
         },
         collected, initial, saw_target);
     return ok && saw_target;
@@ -21589,7 +21622,7 @@ bool collect_packed_score_sequence_accumulator_steps(
         },
         [&](const Expression& item) {
           const std::optional<double> value = numeric_value_of_expression(context, item);
-          return value.has_value() && std::abs(*value) < 1e-12;
+          return value.has_value() && *value == 0.0;
         },
         collected, collected_initial, saw_target);
     if (!ok || !saw_target || (collected.empty() && !collected_initial.has_value()))
@@ -21683,7 +21716,7 @@ bool collect_x_param_packed_score_accumulator_items(
   }
 
   const std::optional<double> value = numeric_value_of_expression(context, expression);
-  if (value.has_value() && std::abs(*value) < 1e-12)
+  if (value.has_value() && *value == 0.0)
     return true;
 
   if (const std::optional<PackedScoreTerm> returned =
@@ -23172,7 +23205,7 @@ std::optional<int> integer_value_of_expression(const LoweringContext& context,
 
 bool is_zero_expression(const LoweringContext& context, const Expression& expression) {
   const std::optional<double> value = numeric_value_of_expression(context, expression);
-  return value.has_value() && std::fabs(*value) < 1e-12;
+  return value.has_value() && *value == 0.0;
 }
 
 std::optional<int> physical_indexed_selector_register(const LoweringContext& context,
@@ -24291,7 +24324,7 @@ bool lower_x_param_indexed_fractional_report_tail_rule(LoweringContext& context,
 
 bool is_numeric_zero_expression(const LoweringContext& context, const Expression& expression) {
   const std::optional<double> value = numeric_value_of_expression(context, expression);
-  return value.has_value() && std::fabs(*value) < 1e-12;
+  return value.has_value() && *value == 0.0;
 }
 
 Expression random_range_expression(const Expression& min, const Expression& max) {
@@ -39551,6 +39584,71 @@ void warn_undeclared_allocations_in_statements(const std::vector<V2Statement>& s
                                          diagnostics);
 }
 
+// Check builtin signatures before unreachable statements disappear. Source
+// functions shadow builtins and have already been checked by bind_parameters.
+void validate_strict_calls(const V2Program& program, std::vector<Diagnostic>& diagnostics) {
+  std::set<std::string> routines;
+  for (const auto& rule : program.rules)
+    routines.insert(rule.name);
+  const auto error = [&](const std::string& message, int line) {
+    diagnostics.push_back(diagnostic(DiagnosticSeverity::Error, "strict-call",
+                                     message + " at line " + std::to_string(line)));
+  };
+  const auto inspect = [&](const std::string& text, int line) {
+    if (text.find('(') == std::string::npos)
+      return;
+    core::visit_expression_nodes(parse_expression(text, line), [&](const Expression& node) {
+      if (node.kind != "call" || routines.contains(node.callee))
+        return;
+      const auto name = lower_ascii(node.callee);
+      const auto n = node.args.size();
+      std::string expected;
+      if (name == "sum")
+        return;
+      if (is_small_set_macro_name(name)) {
+        if (!small_set_macro_arity_ok(name, n))
+          expected = small_set_macro_arity_text(name);
+      } else if (name == "entered") {
+        if (n != 0 && n != 2)
+          expected = "zero or two arguments";
+      } else if (name == "random") {
+        if (n > 3)
+          expected = "at most three arguments";
+      } else if (name == "grid_norm" || name == "grid_wrap") {
+        if (n != 1 && n != 2)
+          expected = "one or two arguments";
+      } else if (name == "frame") {
+        if (n < 2)
+          expected = "at least two arguments";
+      } else {
+        auto arity = core::emit::calculator_builtin_arity(name);
+        if (name == kSpatialHitCallee || name == kNegativeZeroDegreeSelectorGe ||
+            name == "cell_at" || name == "contains" || name == "has")
+          arity = 2;
+        if (!arity) {
+          error("Unknown function '" + node.callee + "'", line);
+          return;
+        }
+        if (n != *arity)
+          expected = std::to_string(*arity) + (*arity == 1 ? " argument" : " arguments");
+      }
+      if (!expected.empty())
+        error("Function '" + node.callee + "' expects " + expected + ", got " + std::to_string(n),
+              line);
+    });
+  };
+  const auto scan = [&](const auto& body) {
+    core::visit_statements(body, [&](const V2Statement& s) {
+      if (s.kind == "v2_invoke" && s.name && !routines.contains(*s.name))
+        error("Unknown procedure '" + *s.name + "'", s.line);
+      core::visit_statement_expressions(s, inspect);
+    });
+  };
+  scan(program.body);
+  for (const auto& rule : program.rules)
+    scan(rule.body);
+}
+
 void warn_undeclared_allocations(const V2Program& program, bool strict,
                                  const std::set<std::string>& ignored_targets,
                                  std::vector<Diagnostic>& diagnostics) {
@@ -44002,6 +44100,7 @@ bool lower_statement_block(LoweringContext& context, const std::vector<V2Stateme
       context.deferred_value_region_end = 0;
     }
   } deferred_cleanup{context, &statements};
+  core::emit::RandomBlockOrigins origins(context, statements);
 
   if (has_errors(context.diagnostics)) {
     for (std::size_t index = 0; index < statements.size(); ++index) {
@@ -44548,7 +44647,10 @@ bool lower_statement_block(LoweringContext& context, const std::vector<V2Stateme
       ++index;
       continue;
     }
-    if (!lower_statement(context, statements.at(index), next))
+    origins.enter(index);
+    const bool lowered = lower_statement(context, statements.at(index), next);
+    origins.leave();
+    if (!lowered)
       return false;
   }
   return true;
@@ -45889,7 +45991,10 @@ std::vector<PreloadReport> build_preload_reports(const LoweringContext& context,
         if (world_it != context.worlds.end() && world_it->second != nullptr &&
             world_it->second->position.has_value() &&
             world_it->second->position->encoding == "decimal_player") {
-          value = "int(random() * 999999999) + 1";
+          // A decimal plan occupies the eight digits of the MK-61 mantissa.
+          // A ninth 9 used to be ignored during entry. Scaling by 10 instead
+          // would lose the units digit used by the first room.
+          value = "int(random() * 99999999) + 1";
           setup_expression = true;
         } else {
           value = "random()";
@@ -46925,6 +47030,8 @@ std::optional<std::string> executable_setup_value(const std::string& value,
                                                   AddressSpaceModel model);
 
 bool preload_is_display_literal_setup(const PreloadReport& preload, AddressSpaceModel model) {
+  if (core::emit::padding_word_width(preload.value))
+    return true;
   if (executable_setup_value(preload.value, model).has_value())
     return false;
   if (const std::optional<DisplayLiteralProgram> literal = display_literal_program(preload.value)) {
@@ -53260,6 +53367,7 @@ CompileResult compile_source_once(std::string source, const CompileOptions& requ
   }
   // Check source scopes before pruning branches or creating parameter storage.
   if (options.strict) {
+    validate_strict_calls(*ast.v2, result.diagnostics);
     warn_undeclared_allocations(*ast.v2, true, {}, result.diagnostics);
     if (has_errors(result.diagnostics)) {
       result.implemented = false;

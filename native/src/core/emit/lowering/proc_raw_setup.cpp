@@ -1,5 +1,6 @@
 #include "mkpro/core/post_layout_numeric_ranges.hpp"
 #include "mkpro/core/raw_bcd_word.hpp"
+#include "mkpro/core/emit/lowering/display.hpp"
 #include "mkpro/core/emit/lowering/proc_raw_setup.hpp"
 
 #include "mkpro/core/builtin_stack_effects.hpp"
@@ -2829,6 +2830,20 @@ SetupProgramReport build_setup(const std::map<std::string, const V2Board*>& boar
             preload.setup_target_name.value_or("R" + preload.register_name) + ": " +
             expr_text);
       }
+      continue;
+    }
+    if (const auto width = padding_word_width(preload.value)) {
+      // 18 OR 12 -> 8.A000000, then isolate A and shift it into place.
+      setup.emit_number("18");
+      setup.emit_op(0x0e, "В↑", "padding high bit", std::nullopt, true);
+      setup.emit_number("12");
+      setup.emit_op(0x38, "К ∨", "padding mask", std::nullopt, true);
+      setup.emit_op(0x35, "К {x}", "isolate A", std::nullopt, true);
+      setup.emit_op(0x0e, "В↑", "commit mantissa", std::nullopt, true);
+      setup.emit_op(0x0c, "ВП", "padding order", std::nullopt, true);
+      setup.emit_op(*width, std::to_string(*width), "padding width", std::nullopt, true);
+      emit_setup_store(setup, preload.register_name, setup_display_literal_comment(preload));
+      consumed.insert(index);
       continue;
     }
     if (preload.value == "1|-00") {

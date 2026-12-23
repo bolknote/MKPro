@@ -8,6 +8,7 @@ reference lordbss_pmk53
 
 program RamboIII {
   const REINFORCEMENT_CAP = 10000
+  // Enter all eight digits followed by ВП 7 for the victory display.
   const VICTORY = 8.1020088E14
 
   state {

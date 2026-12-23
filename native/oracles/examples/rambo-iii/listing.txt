@@ -41,30 +41,25 @@
    37 |  00  | 0                       |
    38 |  08  | 8                       |
    39 |  08  | 8                       |
-   40 |  00  | 0                       |
-   41 |  00  | 0                       |
-   42 |  00  | 0                       |
-   43 |  00  | 0                       |
-   44 |  00  | 0                       |
-   45 |  00  | 0                       |
-   46 |  00  | 0                       |
-   47 |  4E  | X→П e                   | setup Re
-   48 |  09  | 9                       |
-   49 |  05  | 5                       |
-   50 |  49  | X→П 9                   | setup R9
-   51 |  03  | 3                       |
-   52 |  06  | 6                       |
-   53 |  4A  | X→П a                   | setup Ra
-   54 |  03  | 3                       |
-   55 |  01  | 1                       |
-   56 |  4B  | X→П b                   | setup Rb
-   57 |  50  | С/П                     | setup complete
+   40 |  0C  | ВП                      | exponent
+   41 |  07  | 7                       |
+   42 |  4E  | X→П e                   | setup Re
+   43 |  09  | 9                       |
+   44 |  05  | 5                       |
+   45 |  49  | X→П 9                   | setup R9
+   46 |  03  | 3                       |
+   47 |  06  | 6                       |
+   48 |  4A  | X→П a                   | setup Ra
+   49 |  03  | 3                       |
+   50 |  01  | 1                       |
+   51 |  4B  | X→П b                   | setup Rb
+   52 |  50  | С/П                     | setup complete
 
 # Main Listing
  Step | Code  | Command                 | Comment
 ------+-------+-------------------------+----------------
-   00 | 60    | П→X 0                   | display __inline_show_30_0 source
-   01 | 50    | С/П                     | show __inline_show_30_0
+   00 | 60    | П→X 0                   | display __inline_show_31_0 source
+   01 | 50    | С/П                     | show __inline_show_31_0
    02 | AB    | К ПП b                  | proc call random_92; reused preloaded Rb=31 indirect-target=31 direct flow
    03 | 01 03 | 13                      |
    05 | 12    | ×                       | expr *
@@ -102,7 +97,7 @@
    37 | 03    | 3                       |
    38 | 11    | −                       | expr -
    39 | 4C    | X→П c                   | set slot
-   40 | 50    | С/П                     | show __inline_show_55_1
+   40 | 50    | С/П                     | show __inline_show_56_1
    41 | 34    | К [x]                   | int()
    42 | 67    | П→X 7                   | decrement cells_7
    43 | 14    | X↔Y                     | decrement input order

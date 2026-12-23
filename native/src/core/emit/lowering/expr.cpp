@@ -198,7 +198,7 @@ bool expression_equals(const Expression& left, const Expression& right) {
 bool is_numeric_value(const LoweringContext& context, const Expression& expression,
                       double expected) {
   const std::optional<double> value = numeric_value_of_expression(expression, context.constants);
-  return value.has_value() && std::fabs(*value - expected) < 1e-12;
+  return value.has_value() && *value == expected;
 }
 
 bool is_decimal_width_term(const Expression& expression, const Expression& value) {
@@ -409,14 +409,27 @@ bool is_simple_stack_load(const Expression& expression) {
 
 const std::map<std::string, std::pair<int, std::string>>& current_x_unary_opcodes() {
   static const std::map<std::string, std::pair<int, std::string>> opcodes = {
-      {"abs", {0x31, "К |x|"}},     {"sign", {0x32, "К ЗН"}},     {"int", {0x34, "К [x]"}},
-      {"frac", {0x35, "К {x}"}},    {"sqr", {0x22, "F x^2"}},     {"inv", {0x23, "F 1/x"}},
-      {"sqrt", {0x21, "F sqrt"}},   {"lg", {0x17, "F lg"}},       {"ln", {0x18, "F ln"}},
-      {"sin", {0x1c, "F sin"}},     {"cos", {0x1d, "F cos"}},     {"tg", {0x1e, "F tg"}},
-      {"asin", {0x19, "F sin^-1"}}, {"acos", {0x1a, "F cos^-1"}}, {"atg", {0x1b, "F tg^-1"}},
-      {"exp", {0x16, "F e^x"}},     {"pow10", {0x15, "F 10^x"}},  {"bit_not", {0x3a, "К ИНВ"}},
+      {"abs", {0x31, "К |x|"}},         {"sign", {0x32, "К ЗН"}},
+      {"int", {0x34, "К [x]"}},         {"frac", {0x35, "К {x}"}},
+      {"sqr", {0x22, "F x^2"}},         {"inv", {0x23, "F 1/x"}},
+      {"sqrt", {0x21, "F sqrt"}},       {"lg", {0x17, "F lg"}},
+      {"ln", {0x18, "F ln"}},           {"sin", {0x1c, "F sin"}},
+      {"cos", {0x1d, "F cos"}},         {"tg", {0x1e, "F tg"}},
+      {"asin", {0x19, "F sin^-1"}},     {"acos", {0x1a, "F cos^-1"}},
+      {"atg", {0x1b, "F tg^-1"}},       {"exp", {0x16, "F e^x"}},
+      {"pow10", {0x15, "F 10^x"}},      {"bit_not", {0x3a, "К ИНВ"}},
+      {"to_min", {0x26, "К °->′"}},     {"to_sec", {0x2a, "К °->′\""}},
+      {"from_sec", {0x30, "К °<-′\""}}, {"from_min", {0x33, "К °<-′"}},
   };
   return opcodes;
+}
+
+const std::map<std::string, std::pair<int, std::string>>& calculator_binary_opcodes() {
+  static const std::map<std::string, std::pair<int, std::string>> binary_opcodes = {
+      {"pow", {0x24, "F x^y"}},  {"max0", {0x36, "К max"}},  {"bit_and", {0x37, "К ∧"}},
+      {"bit_or", {0x38, "К ∨"}}, {"bit_xor", {0x39, "К ⊕"}},
+  };
+  return binary_opcodes;
 }
 
 struct CurrentXUnaryStep {
@@ -1172,6 +1185,25 @@ std::optional<bool> lower_current_xy_leading_packed_digit_rmw_to_x(
     const std::string& current_y_name) {
   return lower_current_xy_leading_packed_digit_rmw_to_x_impl(
       api, context, expression, current_y_name);
+}
+
+std::optional<std::pair<int, std::string>> x_transform_unary_opcode(const std::string& name) {
+  const auto& opcodes = current_x_unary_opcodes();
+  const auto it = opcodes.find(lower_ascii(name));
+  if (it == opcodes.end())
+    return std::nullopt;
+  return it->second;
+}
+
+std::optional<std::size_t> calculator_builtin_arity(const std::string& name) {
+  if (name == "read" || name == "pi" || name == "e")
+    return 0;
+  if (current_x_unary_opcodes().contains(name))
+    return 1;
+  if (calculator_binary_opcodes().contains(name) || name == "min" || name == "max" ||
+      name == "min0" || name == "line_count" || name == "neighbor_count")
+    return 2;
+  return packed_grid_macro_arity_impl(name);
 }
 
 std::optional<std::size_t> packed_grid_macro_arity(const std::string& name) {
@@ -2028,10 +2060,7 @@ std::optional<bool> lower_calculator_builtin_call_to_x(ExpressionEmitApi& api,
     }
   }
 
-  const std::map<std::string, std::pair<int, std::string>> binary_opcodes = {
-      {"pow", {0x24, "F x^y"}},  {"max0", {0x36, "К max"}},   {"bit_and", {0x37, "К ∧"}},
-      {"bit_or", {0x38, "К ∨"}}, {"bit_xor", {0x39, "К ⊕"}},
-  };
+  const auto& binary_opcodes = calculator_binary_opcodes();
   const auto binary_it = binary_opcodes.find(callee);
   if (binary_it != binary_opcodes.end()) {
     if (expression.args.size() != 2) {

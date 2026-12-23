@@ -104,6 +104,15 @@ void emulator_random_origins() {
     check_single_draw(opcodes(test.steps));
     require(sequence(test) == expected, "preserve all ten rolls through " + body);
   }
+  const auto overwritten = opcodes(compile("x=random()\npause(x)\nx=read()\nhalt(int(x))").steps);
+  require(overwritten == std::vector<int>{0x3b, 0x50, 0x34, 0x50},
+          "an unconditional read replaces the draw and saves two cells");
+  const auto assigned = opcodes(compile("x=random()\npause(x)\nx=y+1\nhalt(int(x))").steps);
+  require(std::count(assigned.begin(), assigned.end(), 0x34) == 1,
+          "an independent assignment also replaces the draw");
+  check_single_draw(opcodes(compile("x=random()\nif y { x=read() }\nhalt(int(x))").steps));
+  check_single_draw(opcodes(compile("x=random()\ny=x\nx=read()\nhalt(int(y))").steps));
+  check_single_draw(opcodes(compile("x=read()\nx=random()\nhalt(int(x))").steps));
   const auto independent = opcodes(compile("x=random(9)\nhalt(x + int(y))").steps);
   require(std::count(independent.begin(), independent.end(), 0x34) == 1,
           "ordinary int must stay one cell in a program with random draws");

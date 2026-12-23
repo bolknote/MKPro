@@ -219,7 +219,8 @@ program StackZT {
   require(loop.body.at(1).kind == "v2_preview", "preview should parse");
   require(loop.body.at(2).kind == "v2_read", "read assignment should parse");
   require(loop.body.at(3).kind == "v2_match", "match should parse");
-  require(loop.body.at(3).cases.at(0).values.size() == 3, "match range should expand");
+  const auto& range = loop.body.at(3).cases.at(0).ranges.at(0);
+  require(range.min == 1 && range.max == 3, "match preserves inclusive bounds");
   require(loop.body.at(3).otherwise != nullptr, "match otherwise should parse");
   require(rich_program.v2->rules.at(0).params == std::vector<std::string>{"delta"},
           "function params should parse");
