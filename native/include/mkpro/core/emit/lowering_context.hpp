@@ -364,6 +364,7 @@ struct LoweringContext {
   bool use_packed_score_accumulator_for_singletons = false;
   bool packed_score_helper_paid_by_non_accumulator_groups = false;
   bool stack_resident_temps = false;
+  bool share_logical_flag_stores = false;
   bool stack_argument_helper_entries = false;
   bool single_x_expression_helper_entries = false;
   bool setup_only_counted_loop_init = false;

@@ -2,7 +2,8 @@
 
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
-const { generate, program, execute, reductions, sameFailure, compare } = require('./mkpro-fuzz.cjs');
+const { generate, program, execute, reductions, sameFailure, compare, corpus,
+  matchesDisplay, recordSizes } = require('./mkpro-fuzz.cjs');
 
 test('each index reproduces the same program in isolation', () => {
   const cases = Array.from({ length: 64 }, (_, i) => program(generate(61, i)));
@@ -23,6 +24,59 @@ test('the oracle tracks evaluation order and skipped calls', () => {
   assert.deepEqual(observe(['&&', 1, 'tick()'], 'if'), [1, 2]);
   assert.deepEqual(observe(['div', -7, 3]), [-2, 1]);
   assert.deepEqual(observe(['%', -7, 3]), [-1, 1]);
+});
+
+test('expanded corpus includes distinct deep, indexed, fractional and loop programs', () => {
+  const inputs = new Set(), forms = new Set();
+  let deep = false, power = false, variableDivisor = false, fractional = false;
+  for (const { index, test } of corpus({ seed: 61, start: 0, count: 10000, expanded: true })) {
+    const { source, expected } = program(test);
+    assert.deepEqual(test, generate(61, index, true));
+    assert.ok(expected.every(Number.isFinite));
+    inputs.add(source);
+    forms.add(test.form);
+    if (test.expr) deep ||= test.expr.flat(Infinity).length > 9;
+    power ||= source.includes(' ^ ') || source.includes(' ** ');
+    variableDivisor ||= source.includes(' % b') || source.includes(' / b');
+    fractional ||= expected.some(value => !Number.isInteger(value));
+  }
+  assert.equal(inputs.size, 10000);
+  for (const target of ['array', 'group', 'nested', 'loop', 'if', 'assign', 'update'])
+    assert.ok(forms.has(target));
+  assert.ok(deep && power && variableDivisor && fractional);
+});
+
+test('indexed updates bind the target once before any reads on the right', () => {
+  for (const form of ['array', 'group']) {
+    const test = { form, slots: [2, -4, -4], n: 0, op: '+=', factor: 8,
+      indexCall: true, readCall: true };
+    assert.deepEqual(program(test).expected, [-27, 3]);
+    assert.deepEqual(program({ ...test, indexCall: false }).expected, [20, 2]);
+    assert.deepEqual(program({ ...test, indexCall: false, readCall: false }).expected, [19, 1]);
+  }
+  assert.deepEqual(program({ form: 'nested', n: 0, rows: 3, columns: 4, skip: 1,
+    stop: 3, outerSkip: 2, weight: 10 }).expected, [44, 4]);
+});
+
+test('exact fractions include the scientific notation used below one', () => {
+  assert.ok(matchesDisplay('-1,25     -01', -0.125));
+  assert.ok(matchesDisplay('5,       -01', 0.5));
+  assert.ok(matchesDisplay('-0,', 0));
+  assert.ok(!matchesDisplay('1,2499999', 1.25));
+  assert.ok(!matchesDisplay('ЕГГОГ', 0));
+});
+
+test('size comparisons use the same source and each mode independently', () => {
+  const report = { source: 'test', normal: { status: 'pass', cells: 4 },
+    noSearch: { status: 'pass', cells: 5 } };
+  const baseline = recordSizes(report);
+  report.normal.cells = 5;
+  report.noSearch.cells = 4;
+  recordSizes(report, baseline);
+  assert.equal(report.normal.status, 'growth');
+  assert.equal(report.normal.previousCells, 4);
+  assert.equal(report.noSearch.status, 'pass');
+  assert.throws(() => recordSizes({ ...report, source: 'changed' }, baseline), /source/);
 });
 
 test('for retains the index at break and steps on continue', () => {
@@ -56,6 +110,9 @@ test('shrinking keeps the effects of short circuits and the failure in each mode
   assert.ok(!sameFailure(report, { ...report, noSearch: { status: 'pass' } }));
   const rejection = message => ({ ...report, normal: { status: 'compile', message } });
   assert.ok(!sameFailure(rejection('unknown label'), rejection('unknown register')));
+  const stalled = { ...report, normal: { status: 'execution', message: 'Frame limit reached' } };
+  assert.ok(sameFailure(stalled, { ...stalled, ...program({ ...source, expr: 'tick()' }) }));
+  assert.ok(!sameFailure(stalled, { ...stalled, normal: { status: 'execution', message: 'load' } }));
 });
 
 test('a successful compiler response must fit the requested cell limit', () => {
@@ -69,6 +126,9 @@ test('a successful compiler response must fit the requested cell limit', () => {
   assert.equal(report.limit, 1);
   assert.equal(compare(compiled, [1], 2).status, 'pass');
   assert.equal(compare(compiled, [2], 2).screen, 1);
+  const lost = compare({ ...compiled, steps: compiled.steps.slice(0, 1) }, [1], 2);
+  assert.equal(lost.status, 'execution');
+  assert.match(lost.message, /stop/);
 });
 
 test('ROM runner loads either the installer or preloads and resumes the same machine', () => {

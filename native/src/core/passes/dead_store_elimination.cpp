@@ -2,6 +2,7 @@
 
 #include "mkpro/core/indirect_addressing.hpp"
 #include "mkpro/core/passes/cfg.hpp"
+#include "mkpro/core/passes/helpers.hpp"
 #include "mkpro/core/passes/indirect_selector_liveness.hpp"
 #include "mkpro/core/passes/liveness_analysis.hpp"
 
@@ -33,10 +34,11 @@ bool leaves_entry_open(const IrOp& op) {
   return op.kind == IrKind::Stop && op.meta.stop_disposition != StopDisposition::Terminal;
 }
 
-const IrOp* previous_effective_op(const std::vector<IrOp>& ops, int index) {
+const IrOp* previous_effective_op(const std::vector<IrOp>& ops, int index,
+                                 const std::set<int>& removed) {
   for (int cursor = index - 1; cursor >= 0; --cursor) {
     const IrOp& op = ops.at(static_cast<std::size_t>(cursor));
-    if (op.kind != IrKind::Label)
+    if (op.kind != IrKind::Label && !removed.contains(cursor))
       return &op;
   }
   return nullptr;
@@ -51,11 +53,33 @@ const IrOp* next_effective_op(const std::vector<IrOp>& ops, int index) {
   return nullptr;
 }
 
-bool finalizes_number_entry(const std::vector<IrOp>& ops, int index) {
-  const IrOp* previous = previous_effective_op(ops, index);
+bool finalizes_number_entry(const std::vector<IrOp>& ops, int index,
+                            const std::set<int>& removed) {
   const IrOp* next = next_effective_op(ops, index);
-  return previous != nullptr && next != nullptr && leaves_entry_open(*previous) &&
-         is_number_entry(*next);
+  if (!next || !is_number_entry(*next))
+    return false;
+  // Several adjacent stores may all be dead. The last one still has to
+  // separate two numeric entries after the earlier stores disappear.
+  const IrOp* previous = previous_effective_op(ops, index, removed);
+  if (!previous || !leaves_entry_open(*previous))
+    return false;
+  // An unused flag often leaves the literal 0 at the end of the false
+  // branch. 0 followed by a single digit enters that digit unchanged.
+  // Check that this really is a leading zero and that nothing needs the
+  // extra stack lift which two separate number entries would perform.
+  if (previous->kind == IrKind::Plain && previous->opcode == 0 && next->opcode <= 9 &&
+      !previous->meta.raw && !next->meta.raw &&
+      !ops.at(static_cast<std::size_t>(index)).meta.manual_interaction) {
+    const int zero = static_cast<int>(previous - ops.data());
+    const int digit = static_cast<int>(next - ops.data());
+    const auto* before = previous_effective_op(ops, zero, removed);
+    const auto* after = next_effective_op(ops, digit);
+    if (before && (before->kind == IrKind::Jump || before->kind == IrKind::CondJump) &&
+        after && !is_number_entry(*after) &&
+        !replacing_number_entry_can_expose_stack_lift(ops, digit, zero))
+      return false;
+  }
+  return true;
 }
 
 bool is_vp_op(const IrOp& op) {
@@ -323,7 +347,7 @@ PassResult eliminate_dead_stores(const std::vector<IrOp>& ops,
         continue;
       }
     }
-    if (finalizes_number_entry(ops, static_cast<int>(index)))
+    if (finalizes_number_entry(ops, static_cast<int>(index), removed))
       continue;
     if (provides_vp_restore_context(ops, static_cast<int>(index)))
       continue;

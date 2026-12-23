@@ -93,7 +93,12 @@ std::optional<Region> procedure_region(const std::vector<IrOp>& ops,
   }
   if (label + 1 >= end)
     return std::nullopt;
-  return Region{.label = label, .begin = label + 1, .end = end};
+  // Neighbouring labels can name the very same instruction. Count entries
+  // through an earlier alias when checking whether all callers are known.
+  int first = label;
+  while (first > 0 && ops.at(static_cast<std::size_t>(first - 1)).kind == IrKind::Label)
+    --first;
+  return Region{.label = first, .begin = label + 1, .end = end};
 }
 
 bool is_flow(const IrOp& op) {
@@ -122,6 +127,20 @@ bool has_unmodelled_entry_or_exit(const std::vector<IrOp>& ops,
                                   const std::map<std::string, int>& labels,
                                   const Region& region,
                                   const std::string& producer) {
+  // A previous pass can remove a jump to the next label. That fallthrough
+  // still enters the helper with a different continuation. Composing its
+  // remaining calls alone could send the helper back into its own caller.
+  if (region.label == 0)
+    return true;
+  const auto& previous = ops.at(static_cast<std::size_t>(region.label - 1));
+  const bool terminal = previous.kind == IrKind::Stop &&
+                        (previous.meta.stop_disposition == StopDisposition::Terminal ||
+                         (previous.meta.stop_disposition != StopDisposition::Resumable &&
+                          previous.semantic == "halt"));
+  if (!terminal && previous.kind != IrKind::Jump && previous.kind != IrKind::IndirectJump &&
+      previous.kind != IrKind::Return)
+    return true;
+
   for (int index = 0; index < static_cast<int>(ops.size()); ++index) {
     const IrOp& op = ops.at(static_cast<std::size_t>(index));
     const bool inside = index >= region.begin && index < region.end;

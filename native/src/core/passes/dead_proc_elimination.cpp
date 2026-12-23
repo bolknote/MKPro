@@ -107,11 +107,14 @@ PassResult dead_proc_elimination(const std::vector<IrOp>& ops, const PassContext
   }
 
   std::map<int, std::string> address_owner;
+  std::map<std::string, int> label_address;
   int address = 0;
   for (std::size_t index = 0; index < ops.size(); ++index) {
     const IrOp& op = ops.at(index);
-    if (op.kind == IrKind::Label)
+    if (op.kind == IrKind::Label) {
+      label_address.emplace(op.name, address);
       continue;
+    }
     const auto owner = owner_by_index.find(static_cast<int>(index));
     if (owner != owner_by_index.end()) {
       for (int offset = 0; offset < cells_per_op(op); ++offset)
@@ -170,9 +173,16 @@ PassResult dead_proc_elimination(const std::vector<IrOp>& ops, const PassContext
 
     if (const auto* label = std::get_if<std::string>(&op.target)) {
       const auto owner = label_owner.find(*label);
-      mark_reference(static_cast<int>(index),
-                     owner == label_owner.end() ? std::optional<std::string>{}
-                                                : std::optional<std::string>{owner->second});
+      if (owner != label_owner.end())
+        mark_reference(static_cast<int>(index), owner->second);
+      // Removing the last prologue store can leave a label on one side of
+      // a procedure boundary and its first executable instruction on the other.
+      // Retain both the symbolic target and the code the machine will enter.
+      if (const auto site = label_address.find(*label); site != label_address.end()) {
+        const auto body = address_owner.find(site->second);
+        if (body != address_owner.end())
+          mark_reference(static_cast<int>(index), body->second);
+      }
     } else if (const auto* target_address = std::get_if<int>(&op.target)) {
       const auto owner = address_owner.find(*target_address);
       mark_reference(static_cast<int>(index),

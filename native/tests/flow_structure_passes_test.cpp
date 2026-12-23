@@ -351,6 +351,17 @@ void flow_structure_passes_match_typescript_contract() {
             "call-continuation-composition optimization name");
   }
   {
+    const std::vector<IrOp> fallthrough = {
+        label("main"), call("producer"), call("consumer"), halt(),
+        proc_start("consumer"), plain(0x10, "+"), label("alias"),
+        proc_start("producer"), plain(0x31, "abs"), ret(),
+    };
+    const auto result =
+        core::passes::call_continuation_composition_pass().run(fallthrough, ctx);
+    require_ops_equal(result.ops, fallthrough,
+                      "composing a helper entered by fallthrough would create a cycle");
+  }
+  {
     const std::vector<IrOp> mixed = {
         label("main"),       call("producer"), call("consumer"), jump("second"),
         label("second"),     call("producer"), plain(0x01, "1"), halt(),

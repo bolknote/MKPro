@@ -8,6 +8,8 @@ const os = require('node:os');
 const path = require('node:path');
 const { execFile } = require('node:child_process');
 const { promisify, parseArgs } = require('node:util');
+const { once } = require('node:events');
+const { Worker, parentPort, workerData } = require('node:worker_threads');
 const { MK61 } = require('./mk61.cjs');
 
 const exec = promisify(execFile);
@@ -20,6 +22,7 @@ const modes = { normal: [], noSearch: ['--disable-candidate-search'] };
 const binary = {
   '+': (a, b) => a + b, '-': (a, b) => a - b, '*': (a, b) => a * b,
   '%': (a, b) => a % b, div: (a, b) => Math.trunc(a / b),
+  '^': (a, b) => a ** b, '**': (a, b) => a ** b,
   '==': (a, b) => +(a === b), '!=': (a, b) => +(a !== b),
   '>': (a, b) => +(a > b), '<': (a, b) => +(a < b),
   '>=': (a, b) => +(a >= b), '<=': (a, b) => +(a <= b),
@@ -35,7 +38,7 @@ const helpers = {
 
 // Start a fresh xorshift32 stream per index. Replaying a case never
 // depends on how many draws previous cases used or on worker scheduling.
-function generate(seed, index) {
+function generate(seed, index, expanded = false) {
   let bits = (seed ^ Math.imul(index + 1, 0x9e3779b9)) || 1;
   function next(n) {
     bits ^= bits << 13;
@@ -46,14 +49,41 @@ function generate(seed, index) {
   const pick = items => items[next(items.length)];
   const value = () => pick([-4, -1, 0, 1, 2, 3, 5, 9]);
   const a = value(), b = value(), n = next(6);
+  if (expanded) {
+    const family = next(10);
+    if (family < 2)
+      return { form: family ? 'group' : 'array', slots: [value(), value(), value()],
+        n: next(2), op: pick(['=', '+=', '-=', '*=']), factor: 1 + next(9),
+        indexCall: !!next(2), readCall: !!next(2) };
+    if (family === 2)
+      return { form: 'nested', n, rows: 1 + next(4), columns: 1 + next(4),
+        skip: next(5), stop: next(5), outerSkip: next(5), weight: 1 + next(9) };
+    if (family === 3) {
+      // Exact quarters, small integral powers and nonzero variable divisors.
+      // Keep every intermediate within eight significant decimal digits.
+      const base = (next(33) - 16) / 4;
+      const divisor = (next(9) + 1) * pick([-1, 1]);
+      const power = [pick(['^', '**']), 'a', 2 + next(2)];
+      const expr = pick([power, ['%', power, 'b'], ['div', power, 'b'],
+        ['+', ['%', 'a', 'b'], 'tick()'], ['*', ['%', 'a', 'b'], 'n']]);
+      return { form: pick(['pause', 'assign', 'update']), n, a: base, b: divisor, expr };
+    }
+    if (family === 4) {
+      // Exercise shared function entries, including a skipped final argument.
+      const fn = pick(['first', 'last', 'pair']);
+      const join = () => pick(['&&', '||']);
+      return { form: pick(['pause', 'assign', 'update']), a, b, n,
+        expr: [fn, [fn, pick(['a', 'b', 'n']), [join(), 'n', 'a']],
+          [join(), pick(['a', 'b', 'n']), 'tick()']] };
+    }
+  }
   const form = pick(['halt', 'pause', 'assign', 'update', 'if', 'loop']);
   if (form === 'loop') {
     return { form, n, start: next(6), end: next(6), step: pick([1, 2, -1, -2]),
       skip: next(6), stop: next(6) };
   }
 
-  // At most four operators. Divisors are positive literal integers.
-  // No floating-point powers or approximate equalities in the oracle.
+  // Keep the original seed/index stream intact outside expanded mode.
   const comparisons = ['==', '!=', '<', '>', '<=', '>='];
   function tree(size) {
     if (!size) return pick(['a', 'b', 'n', 'tick()', value()]);
@@ -64,9 +94,13 @@ function generate(seed, index) {
     const left = next(size);
     return [op, tree(left), tree(size - left - 1)];
   }
-  const expr = form === 'if' ? [pick(comparisons), tree(1 + next(2)), tree(next(2))]
-                             : tree(1 + next(4));
-  return { form, a, b, n, expr };
+  const expr = expanded ? tree(5 + next(2))
+    : form === 'if' ? [pick(comparisons), tree(1 + next(2)), tree(next(2))]
+                    : tree(1 + next(4));
+  // Make the last side effect observable even when only the return value
+  // of a pure outer function is used.
+  const observe = expanded && form === 'halt' && expr.flat(Infinity).includes('tick()');
+  return { form: observe ? 'pause' : form, a, b, n, expr };
 }
 
 function render(expr) {
@@ -92,13 +126,73 @@ function evaluate(expr, state) {
   if (op === '&&') return +(!!x && !!evaluate(right, state));
   if (op === '||') return +(!!x || !!evaluate(right, state));
   const result = binary[op](x, evaluate(right, state));
-  if (!Number.isSafeInteger(result) || Math.abs(result) > 99999999)
-    throw new Error('Generated value outside the integer oracle');
+  if (!Number.isSafeInteger(result * 64) ||
+      String(Math.abs(result)).replace('.', '').replace(/^0+/, '').length > 8)
+    throw new Error('Generated value outside the exact decimal oracle');
   return result;
+}
+
+function indexedProgram(test) {
+  const { form, slots, n, op, factor, indexCall, readCall } = test;
+  const group = form === 'group';
+  const field = group ? '.value' : '';
+  const declaration = group
+    ? `group(1..3) {\n      value: packed = ${slots[0]}\n    }`
+    : `packed[1..3] = [${slots.join(', ')}]`;
+  const init = group ? `  slots[2].value = ${slots[1]}\n  slots[3].value = ${slots[2]}\n` : '';
+  let counter = n;
+  const target = indexCall ? ++counter : counter + 1;
+  const index = readCall ? ++counter : counter + 1;
+  const rhs = slots[index - 1] * factor + ++counter;
+  const result = op === '=' ? rhs : binary[op[0]](slots[target - 1], rhs);
+  const selector = call => call ? 'tick()' : 'n + 1';
+  return { expected: [result, counter], ticks: counter - n, source: `program Fuzz {
+  state {
+    n: packed = ${n}
+    slots: ${declaration}
+  }
+  ${helpers.tick}
+${init}  slots[${selector(indexCall)}]${field} ${op} slots[${selector(readCall)}]${field} * ${factor} + tick()
+  pause(slots[${target}]${field})
+  halt(n)
+}
+` };
+}
+
+function nestedProgram({ n, rows, columns, skip, stop, outerSkip, weight }) {
+  let total = n, i, j;
+  for (i = 1; i <= rows; ++i) {
+    if (i === outerSkip) continue;
+    for (j = 1; j <= columns; ++j) {
+      if (j === skip) continue;
+      if (j === stop) break;
+      total += i * weight + j;
+    }
+  }
+  return { expected: [total, i], source: `program Fuzz {
+  state {
+    n: packed = ${n}
+    i: packed
+    j: packed
+  }
+  for i in 1..${rows} {
+    if i == ${outerSkip} { continue }
+    for j in 1..${columns} {
+      if j == ${skip} { continue }
+      if j == ${stop} { break }
+      n += i * ${weight} + j
+    }
+  }
+  pause(n)
+  halt(i)
+}
+` };
 }
 
 function program(test) {
   const { form, n } = test;
+  if (form === 'array' || form === 'group') return indexedProgram(test);
+  if (form === 'nested') return nestedProgram(test);
   if (form === 'loop') {
     const { start, end, step, skip, stop } = test;
     let i = start, total = n;
@@ -173,19 +267,28 @@ function execute(compiled, count) {
   return Array.from({ length: count }, resume);
 }
 
+function matchesDisplay(text, expected) {
+  // The MK-61 switches to scientific notation below one. Reject error
+  // displays and compare the exact decimal value without a tolerance.
+  const match = /^(-?\d+,\d*)(?:\s+(-?\d{2}))?$/.exec(text);
+  return !!match && Number(match[1].replace(',', '.') + 'e' + (match[2] || 0)) === expected;
+}
+
 function compare(compiled, expected, limit) {
   const codes = compiled.steps.map(s => s.hex).join(' ');
   const listing = {
     cells: compiled.steps.length, codes, preloads: compiled.preloads,
     setup: compiled.setupProgram?.steps.map(s => s.hex).join(' '),
   };
-  // A rejected over-budget program is allowed. A successful compilation
-  // must fit, even when the ROM loader could silently truncate the tail.
+  // Never run a truncated program, even if the ROM loader would accept it.
   if (listing.cells > limit) return { status: 'overrun', limit, ...listing };
+  // Every generated program has a terminal halt. Detect a deleted
+  // continuation before spending 2000 ROM frames on each reduction.
+  if (!compiled.steps.some(step => step.opcode === 0x50))
+    return { status: 'execution', message: 'No stop instruction', ...listing };
   try {
     const actual = execute(compiled, expected.length);
-    const wrong = actual.findIndex((s, i) =>
-      s !== expected[i] + ',' && !(s === '-0,' && expected[i] === 0));
+    const wrong = actual.findIndex((s, i) => !matchesDisplay(s, expected[i]));
     if (wrong >= 0) return { status: 'mismatch', screen: wrong + 1, actual, ...listing };
     return { status: 'pass', actual, ...listing };
   } catch (error) {
@@ -198,7 +301,7 @@ async function check({ compiler, budget }, file, flags, expected) {
   try {
     const args = ['compile', file, '--strict', '--out', 'json', ...flags];
     if (budget !== undefined) args.push('--budget', String(budget));
-    const { stdout } = await exec(compiler, args, { timeout: 15000, maxBuffer: 8 * 1024 * 1024 });
+    const { stdout } = await exec(compiler, args, { timeout: 60000, maxBuffer: 8 * 1024 * 1024 });
     compiled = JSON.parse(stdout);
   } catch (error) {
     if (error.code === 'ENOENT' || error.code === 'EACCES') throw error;
@@ -218,8 +321,7 @@ async function trial(options, file, test) {
   return report;
 }
 
-// Removing an operator strictly decreases tree size. A divisor is already
-// a literal, so descending into operands never creates division by zero.
+// Divisors and exponents are nonzero literals or immutable variables.
 function* reductions(expr) {
   if (!Array.isArray(expr)) return;
   yield 0;
@@ -243,7 +345,7 @@ function sameFailure(original, candidate) {
     if (a.status !== b.status) return false;
     if (a.status === 'mismatch')
       return a.screen === b.screen && a.actual[1] === b.actual[1];
-    if (a.status === 'compile')
+    if (a.status === 'compile' || a.status === 'execution')
       return a.message.split('\n')[0] === b.message.split('\n')[0];
     return true;
   });
@@ -269,22 +371,84 @@ async function shrink(options, file, original) {
   }
 }
 
+// Allocate indices in the parent, including duplicate detection. A replay
+// starting at the reported index always gets exactly the original program.
+function* corpus({ seed, start, count, expanded }) {
+  const seen = new Set();
+  for (let index = start; count > 0; index++) {
+    if (index > 0xffffffff) throw new Error('Case index overflow');
+    const test = generate(seed, index, expanded);
+    if (expanded) {
+      const { source } = program(test);
+      if (seen.has(source)) continue;
+      seen.add(source);
+    }
+    count--;
+    yield { index, test };
+  }
+}
+
+function recordSizes(report, baseline) {
+  if (baseline && baseline.source !== report.source)
+    throw new Error('Size baseline does not match the generated source');
+  const entry = { source: report.source };
+  for (const mode of Object.keys(modes)) {
+    const result = report[mode];
+    entry[mode] = result.status === 'pass' ? result.cells : null;
+    if (baseline && baseline[mode] !== null) {
+      if (!Number.isInteger(baseline[mode]) || baseline[mode] < 1)
+        throw new Error('Invalid size baseline for ' + mode);
+      result.previousCells = baseline[mode];
+      if (result.status === 'pass' && result.cells > baseline[mode])
+        result.status = 'growth';
+    }
+  }
+  return entry;
+}
+
+async function runCase(options, file, test) {
+  const report = await trial(options, file, test);
+  if (options.shrink && report.test.expr &&
+      Object.keys(modes).some(mode => ['mismatch', 'compile', 'execution', 'overrun'].includes(report[mode].status))) {
+    const reduced = await shrink(options, file, report);
+    if (reduced !== report) report.reduced = reduced;
+  }
+  return report;
+}
+
 async function run(options) {
   const { seed, start, count, compiler, budget, jobs, out } = options;
   if (!compiler) throw new Error('Build mkpro-native or specify --compiler PATH');
-  const summary = { seed, start, count, budget, normal: {}, noSearch: {}, failures: 0 };
+  const settings = { seed, start, count, expanded: !!options.expanded, budget: budget ?? 105 };
+  const summary = { ...settings, normal: {}, noSearch: {}, failures: 0 };
+  const sizes = { ...settings, cases: {} };
+  const baseline = options.baseline && JSON.parse(fs.readFileSync(options.baseline, 'utf8'));
+  if (options.baseline && (!baseline?.cases ||
+      Object.keys(settings).some(key => settings[key] !== baseline[key])))
+    throw new Error('Size baseline does not match the requested corpus and budget');
   const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'mkpro-fuzz-'));
-  let folder, next = start;
-  async function worker() {
-    while (next < start + count) {
-      const index = next++;
+  const cases = corpus(options);
+  let folder;
+  async function worker(thread) {
+    for (let item; !(item = cases.next()).done;) {
+      const { index, test } = item.value;
       const file = path.join(temp, `case-${index}.mkpro`);
-      const report = await trial(options, file, generate(seed, index));
+      let report;
+      if (thread) {
+        thread.postMessage({ file, test });
+        [report] = await once(thread, 'message');
+      } else {
+        report = await runCase(options, file, test);
+      }
+      if (baseline && !baseline.cases[index])
+        throw new Error('Size baseline missing case ' + index);
+      const entry = recordSizes(report, baseline?.cases[index]);
+      if (options['write-sizes']) sizes.cases[index] = entry;
       let failed = false;
       for (const mode of Object.keys(modes)) {
         const { status } = report[mode];
         summary[mode][status] = (summary[mode][status] || 0) + 1;
-        if (status !== 'pass' && status !== 'budget') failed = true;
+        if (status !== 'pass') failed = true;
       }
       if (!failed) {
         fs.unlinkSync(file);
@@ -297,15 +461,9 @@ async function run(options) {
       }
       const base = path.join(folder, `case-${index}`);
       fs.writeFileSync(base + '.mkpro', report.source);
-      const record = { seed, index, budget, ...report };
-      if (options.shrink && report.test.expr &&
-          Object.keys(modes).some(mode => ['mismatch', 'compile', 'overrun'].includes(report[mode].status))) {
-        const reduced = await shrink(options, file, report);
-        if (reduced !== report) {
-          record.reduced = reduced;
-          fs.writeFileSync(base + '.reduced.mkpro', reduced.source);
-        }
-      }
+      const record = { seed, index, budget, expanded: !!options.expanded, ...report };
+      if (report.reduced)
+        fs.writeFileSync(base + '.reduced.mkpro', report.reduced.source);
       fs.writeFileSync(base + '.json', JSON.stringify(record, null, 2) + '\n');
       fs.unlinkSync(file);
       summary.failures++;
@@ -313,12 +471,18 @@ async function run(options) {
     }
   }
   try {
-    const workers = Array.from({ length: Math.min(count, jobs) }, async () => {
+    // A lengthy synchronous ROM run must not block other compiler processes
+    // from draining stdout or trigger a spurious compiler timeout.
+    const concurrency = Math.min(count, jobs);
+    const workers = Array.from({ length: concurrency }, async () => {
+      const thread = concurrency > 1 ? new Worker(__filename, { workerData: options }) : null;
       try {
-        await worker();
+        await worker(thread);
       } catch (error) {
-        next = start + count;
+        cases.return();
         throw error;
+      } finally {
+        if (thread) await thread.terminate();
       }
     });
     const results = await Promise.allSettled(workers);
@@ -328,6 +492,8 @@ async function run(options) {
     fs.rmSync(temp, { recursive: true, force: true });
   }
   if (folder) fs.writeFileSync(path.join(folder, 'summary.json'), JSON.stringify(summary, null, 2) + '\n');
+  if (options['write-sizes'])
+    fs.writeFileSync(options['write-sizes'], JSON.stringify(sizes, null, 2) + '\n');
   console.log(JSON.stringify(summary));
   if (summary.failures || !summary.normal.pass || !summary.noSearch.pass) process.exitCode = 1;
 }
@@ -336,6 +502,8 @@ function options(argv) {
   const { values } = parseArgs({ args: argv, options: {
     compiler: { type: 'string', default: defaultCompiler },
     budget: { type: 'string' },
+    expanded: { type: 'boolean' },
+    baseline: { type: 'string' }, 'write-sizes': { type: 'string' },
     shrink: { type: 'boolean' }, help: { type: 'boolean', short: 'h' },
     seed: { type: 'string', default: '61' }, count: { type: 'string', default: '100' },
     start: { type: 'string', default: '0' }, jobs: { type: 'string', default: '3' },
@@ -347,6 +515,9 @@ function options(argv) {
   --seed N              unsigned 32-bit seed (61)
   --start N             first zero-based case index (0)
   --count N             number of programs (100)
+  --expanded            distinct programs with deeper trees, banks, powers and nested loops
+  --write-sizes FILE    save sources and passing sizes in both modes
+  --baseline FILE       fail if any previously passing program grows
   --jobs N              concurrent compiler processes, 1..16 (3)
   --budget N            request and verify a cell limit, 1..105 (MK-61 default 105)
   --out DIR             parent of the failure directory (build/language-fuzz)
@@ -370,10 +541,15 @@ async function main() {
   if (config) await run(config);
 }
 
-if (require.main === module) {
+if (require.main === module && parentPort) {
+  parentPort.on('message', async ({ file, test }) => {
+    parentPort.postMessage(await runCase(workerData, file, test));
+  });
+} else if (require.main === module) {
   main().catch(error => {
     console.error(error.message);
     process.exitCode = 2;
   });
 }
-module.exports = { generate, program, execute, reductions, sameFailure, compare };
+module.exports = { generate, program, execute, reductions, sameFailure, compare, corpus,
+  recordSizes, matchesDisplay };

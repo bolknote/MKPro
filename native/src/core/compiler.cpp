@@ -5617,6 +5617,10 @@ bool rewrite_residual_temp_block(std::vector<V2Statement>& statements,
         .source = *source,
         .residual = parse_expression(*assignment.expr, assignment.line),
     };
+    // A structural match of the entire residual happens before descending
+    // into its operands. It must never subsume a second user function call.
+    if (core::expression_calls_any(state.residual, projection.rules))
+      continue;
     std::vector<V2Statement> suffix;
     for (std::size_t next = index + 1; next < statements.size(); ++next)
       suffix.push_back(clone_residual_temp_statement(statements[next]));
@@ -5844,6 +5848,51 @@ int count_identifier_writes_in_program(const V2Program& program, const std::stri
 }
 
 bool expression_equals(const Expression& left, const Expression& right);
+
+// Fold a leading run of literal element assignments into an existing bank
+// preload. This runs only at program entry, never inside a loop or a rule.
+// An initializer expression could observe the old contents during setup.
+void fold_bank_entry_assignments(V2Program& program, std::vector<OptimizationReport>& optimizations) {
+  if (program.body.empty() || program.body.front().kind != "v2_assign" ||
+      !program.body.front().target)
+    return;
+  for (auto& field : program.state) {
+    if (!field.bank || !field.initial || field.type != "packed")
+      continue;
+    const auto names = storage_names_for_state_field(field);
+    if (std::ranges::find(names, *program.body.front().target) == names.end())
+      continue;
+    const auto literal = [](const std::string& text, int line) {
+      try {
+        const auto value = parse_expression(text, line);
+        return value.kind == "number" || (value.op == "-" && value.expr &&
+                                          value.expr->kind == "number");
+      } catch (const ParseError&) {
+        return false;
+      }
+    };
+    for (const auto& other : program.state)
+      if (other.initial_stack || (other.initial && !literal(*other.initial, other.line)))
+        return;
+    std::vector<std::string> values(names.size(), *field.initial);
+    auto it = program.body.begin();
+    for (; it != program.body.end() && it->kind == "v2_assign" && it->target && it->expr; ++it) {
+      const auto slot = std::ranges::find(names, *it->target);
+      if (slot == names.end() || !literal(*it->expr, it->line))
+        break;
+      values[static_cast<std::size_t>(slot - names.begin())] = *it->expr;
+    }
+    if (it == program.body.begin())
+      return;
+    field.initial = "[" + join_strings(values, ", ") + "]";
+    program.body.erase(program.body.begin(), it);
+    optimizations.push_back(OptimizationReport{
+        .name = "bank-entry-preloads",
+        .detail = "Applied leading literal assignments to the initial contents of " +
+                  field.name + "."});
+    return;
+  }
+}
 
 void hoist_one_shot_loop_initializers(V2Program& program,
                                       std::vector<OptimizationReport>& optimizations) {
@@ -6385,24 +6434,8 @@ hoist_common_tail_from_branch_bodies(std::vector<std::vector<V2Statement>*> bran
   return tails;
 }
 
-std::string common_branch_invert_comparison_op(const std::string& op) {
-  if (op == "==")
-    return "!=";
-  if (op == "!=")
-    return "==";
-  if (op == "<")
-    return ">=";
-  if (op == "<=")
-    return ">";
-  if (op == ">")
-    return "<=";
-  if (op == ">=")
-    return "<";
-  return op;
-}
-
 V2Predicate common_branch_invert_predicate(V2Predicate predicate) {
-  predicate.op = common_branch_invert_comparison_op(predicate.op);
+  predicate.op = invert_comparison_op(predicate.op);
   return predicate;
 }
 
@@ -11719,13 +11752,22 @@ std::set<std::string> collect_stack_only_state_fields(LoweringContext& context,
                                                       const V2Program& program) {
   std::set<std::string> result;
   std::set<std::string> explicit_state_names;
+  std::set<std::string> bank_elements;
   for (const V2StateField& field : program.state) {
     if (!field.implicit)
       explicit_state_names.insert(field.name);
+    if (field.bank) {
+      const auto elements = storage_names_for_state_field(field);
+      bank_elements.insert(elements.begin(), elements.end());
+    }
   }
   const bool register_pressure_for_show_read_local =
       explicit_state_names.size() >= core::register_order_indices().size();
   for (const std::string& name : collect_stack_only_candidate_names(program)) {
+    // Bank elements always have physical addresses. Their indirect reads
+    // do not mention the storage name used by constant-index assignments.
+    if (bank_elements.contains(name))
+      continue;
     if (context.constants.contains(name) || context.loop_prompt_initials.contains(name) ||
         is_domain_name(context, name) || is_coord_list_state_name(context, name) ||
         is_segmented_cells_name(context, name)) {
@@ -19549,7 +19591,8 @@ bool stack_entry_expression_references_any_temp(const Expression& expression,
 }
 
 bool stack_entry_non_temp_operand_safe(const Expression& expression) {
-  if (!expression_pure_for_substitution(expression))
+  if (!expression_pure_for_substitution(expression) ||
+      core::emit::pure_numeric_stack_peak(expression).value_or(0U) >= 4U)
     return false;
   if (expression.kind == "number" || expression.kind == "string" ||
       expression.kind == "identifier") {
@@ -22181,7 +22224,7 @@ bool statement_directly_consumes_current_x_identifier(LoweringContext& context,
       Expression right = parse_expression(predicate.right, line);
       std::string op = predicate.op;
       if (negated)
-        op = common_branch_invert_comparison_op(op);
+        op = invert_comparison_op(op);
       const bool left_current = expression_derives_current_x_identifier(left, target);
       const bool right_current = expression_derives_current_x_identifier(right, target);
       if (left_current == right_current)
@@ -25917,22 +25960,6 @@ bool lower_expression_to_x(LoweringContext& context, const Expression& expressio
       diagnostic(DiagnosticSeverity::Error, "native-unsupported",
                  "Native lowering does not support expression kind '" + expression.kind + "' yet"));
   return false;
-}
-
-std::string invert_comparison_op(const std::string& op) {
-  if (op == "==")
-    return "!=";
-  if (op == "!=")
-    return "==";
-  if (op == "<")
-    return ">=";
-  if (op == "<=")
-    return ">";
-  if (op == ">")
-    return "<=";
-  if (op == ">=")
-    return "<";
-  return op;
 }
 
 bool lower_coord_list_contains_false_branch(LoweringContext& context, const V2Predicate& predicate,
@@ -31817,6 +31844,29 @@ bool lower_logical_if(LoweringContext& context, const V2Statement& statement) {
 
   const bool has_else = !statement.else_body.empty();
   const std::string otherwise = context.emitter.fresh_label(has_else ? "if_else" : "if_end");
+  // A short-circuit expression selects a digit in X. Both outcomes write
+  // the same temporary, so share that store at the join and keep its value
+  // available for the next operand. Compete with ordinary lowering because
+  // carrying X can also prevent a cheaper argument order at the next call.
+  if (context.share_logical_flag_stores && statement.then_body.size() == 1 &&
+      statement.else_body.size() == 1) {
+    const auto& yes = statement.then_body.front();
+    const auto& no = statement.else_body.front();
+    if (yes.kind == "v2_assign" && no.kind == "v2_assign" && yes.target &&
+        yes.target == no.target && yes.target->starts_with("__mkpro_value_") &&
+        yes.expr == "1" && no.expr == "0" && context.registers.contains(*yes.target)) {
+      if (!lower_logical_branch(context, condition, false, otherwise))
+        return false;
+      const auto end = context.emitter.fresh_label("if_end");
+      emit_number_or_preload(context, "1", "true", statement.line);
+      context.emitter.emit_jump(0x51, "БП", end, "if end", statement.line);
+      emit_logical_join(context, otherwise);
+      emit_number_or_preload(context, "0", "false", statement.line);
+      emit_logical_join(context, end);
+      emit_store(context, *yes.target, "set " + *yes.target);
+      return true;
+    }
+  }
   if (!lower_logical_branch(context, condition, false, otherwise) ||
       !lower_statement_block(context, statement.then_body))
     return false;
@@ -39734,7 +39784,39 @@ void warn_undeclared_allocations_in_statements(const std::vector<V2Statement>& s
                                                std::set<std::string>& seen,
                                                std::vector<Diagnostic>& diagnostics);
 
-void report_undeclared_allocation(const std::string& target, bool strict,
+// Suggest a single unambiguous spelling one edit away. Ignore compiler
+// temporaries and very short identifiers (many programs use a, b, i, j).
+std::string nearby_variable(const std::string& target, const std::set<std::string>& declared) {
+  if (target.size() < 3)
+    return {};
+  std::string match;
+  for (const auto& candidate : declared) {
+    if (candidate.starts_with("__") || candidate == target)
+      continue;
+    std::string_view a = target, b = candidate;
+    if (a.size() > b.size())
+      std::swap(a, b);
+    if (b.size() > a.size() + 1)
+      continue;
+    const auto pos = std::mismatch(a.begin(), a.end(), b.begin()).first - a.begin();
+    a.remove_prefix(static_cast<std::size_t>(pos));
+    b.remove_prefix(static_cast<std::size_t>(pos));
+    if (a.size() == b.size()) {
+      if (a.substr(1) != b.substr(1) &&
+          !(a.size() >= 2 && a[0] == b[1] && a[1] == b[0] && a.substr(2) == b.substr(2)))
+        continue;
+    } else if (a != b.substr(1)) {
+      continue;
+    }
+    if (!match.empty())
+      return {};
+    match = candidate;
+  }
+  return match.empty() ? "" : " Did you mean '" + match + "'?";
+}
+
+void report_undeclared_allocation(const std::string& target, int line, bool strict,
+                                  const std::set<std::string>& declared,
                                   std::set<std::string>& seen,
                                   std::vector<Diagnostic>& diagnostics) {
   // Strict checking runs on source bindings. By the time non-strict warnings
@@ -39742,14 +39824,15 @@ void report_undeclared_allocation(const std::string& target, bool strict,
   if ((!strict && (target.starts_with("__mkpro_") || target.starts_with("__display_expr_"))) ||
       !seen.insert(target).second)
     return;
-  diagnostics.push_back(
-      diagnostic(strict ? DiagnosticSeverity::Error : DiagnosticSeverity::Warning,
-                 strict ? "strict-allocation" : "implicit-allocation",
-                 strict ? "Undeclared variable '" + target +
-                              "' (strict allocation). Declare it in state { ... } or pass it as a "
-                              "function parameter."
-                        : "Implicit allocation for undeclared variable '" + target +
-                              "'. Declare it in state { ... } to silence."));
+  std::string message = strict ? "Undeclared variable '" + target + "' (strict allocation)"
+                               : "Implicit allocation for undeclared variable '" + target + "'";
+  if (line > 0)
+    message += " at line " + std::to_string(line);
+  message += "." + nearby_variable(target, declared);
+  message += strict ? " Declare it in state { ... } or pass it as a function parameter."
+                    : " Declare it in state { ... } to silence.";
+  diagnostics.push_back(diagnostic(strict ? DiagnosticSeverity::Error : DiagnosticSeverity::Warning,
+                                   strict ? "strict-allocation" : "implicit-allocation", message));
 }
 
 void warn_undeclared_allocation_statement(const V2Statement& statement,
@@ -39761,7 +39844,7 @@ void warn_undeclared_allocation_statement(const V2Statement& statement,
     core::visit_statement_expressions(statement, [&](const std::string& text, int line) {
       core::visit_variable_names(parse_expression(text, line), [&](const std::string& name) {
         if (!declared.contains(name) && !ignored_targets.contains(name))
-          report_undeclared_allocation(name, true, seen, diagnostics);
+          report_undeclared_allocation(name, line, true, declared, seen, diagnostics);
       });
     });
   } else if ((statement.kind == "v2_assign" || statement.kind == "v2_update") &&
@@ -39769,7 +39852,7 @@ void warn_undeclared_allocation_statement(const V2Statement& statement,
     const std::optional<std::string> target =
         allocation_target_name(*statement.target, statement.line);
     if (target.has_value() && !ignored_targets.contains(*target) && !declared.contains(*target))
-      report_undeclared_allocation(*target, false, seen, diagnostics);
+      report_undeclared_allocation(*target, statement.line, false, declared, seen, diagnostics);
   }
 
   warn_undeclared_allocations_in_statements(statement.body, declared, strict, ignored_targets, seen,
@@ -39880,7 +39963,7 @@ void warn_undeclared_allocations(const V2Program& program, bool strict,
   if (strict) {
     for (const V2StateField& field : program.state) {
       if (field.implicit)
-        report_undeclared_allocation(field.name, true, seen, diagnostics);
+        report_undeclared_allocation(field.name, field.line, true, declared, seen, diagnostics);
     }
   }
   warn_undeclared_allocations_in_statements(program.body, declared, strict, ignored_targets, seen,
@@ -39974,6 +40057,24 @@ IdentifierAccess statement_first_identifier_access(LoweringContext& context,
                                                    const V2Statement& statement,
                                                    const std::string& name,
                                                    std::set<std::string>& seen_rules) {
+  // A constant index has already become a storage name. A later dynamic
+  // access can still select that register, even if the spelling never recurs.
+  if (context.program && name.contains('_')) {
+    bool may_alias = false;
+    core::visit_statement_expressions(statement, [&](const std::string& text, int line) {
+      if (may_alias || !text.contains('['))
+        return;
+      core::visit_expression_nodes(parse_expression(text, line), [&](const Expression& node) {
+        if (node.kind == "indexed") {
+          const auto names = indexed_state_storage_names(*context.program, node);
+          if (std::find(names.begin(), names.end(), name) != names.end())
+            may_alias = true;
+        }
+      });
+    });
+    if (may_alias)
+      return IdentifierAccess::Read;
+  }
   if (statement.kind == "v2_assign" || statement.kind == "v2_update" ||
       statement.kind == "v2_read") {
     if (statement.target.has_value()) {
@@ -42467,13 +42568,19 @@ bool can_compile_indexed_stack_temp_expression(const LoweringContext& context,
   if (expression.kind == "binary" && expression.left != nullptr && expression.right != nullptr) {
     const int left_reads = core::emit::count_identifier_reads(*expression.left, temp);
     const int right_reads = core::emit::count_identifier_reads(*expression.right, temp);
+    // The accumulator is already in X. A full-stack operand would push it
+    // past T before the binary instruction can consume it.
+    const auto safe_operand = [](const Expression& operand) {
+      return expression_pure_for_substitution(operand) &&
+             core::emit::pure_numeric_stack_peak(operand).value_or(0U) < 4U;
+    };
     if (left_reads == 1 && right_reads == 0) {
       return can_compile_indexed_stack_temp_expression(context, *expression.left, temp) &&
-             expression_pure_for_substitution(*expression.right);
+             safe_operand(*expression.right);
     }
     if (left_reads == 0 && right_reads == 1) {
       return can_compile_indexed_stack_temp_expression(context, *expression.right, temp) &&
-             expression_pure_for_substitution(*expression.left) &&
+             safe_operand(*expression.left) &&
              (expression.op == "+" || expression.op == "*" ||
               is_simple_stack_load(*expression.left));
     }
@@ -46476,16 +46583,25 @@ std::vector<PreloadReport> build_preload_reports(const LoweringContext& context,
       const bool bank_needs_generated_setup =
           field->initial_stack.has_value() || setup_expression ||
           value->starts_with("random(");
-      if (!bank_needs_generated_setup)
-        continue;
+      // A scalar initializer applies to every element, including literal
+      // values that need only a preload and no setup expression.
       for (int index = field->bank->min; index <= field->bank->max; ++index) {
         const std::string element = state_bank_element_name(*field, index);
         const auto register_it = context.registers.find(element);
-        if (register_it != context.registers.end())
-          add_preload(element, register_it->second, *value,
-                      bank_needs_generated_setup ? std::optional<std::string>{element}
-                                                 : std::nullopt,
-                      setup_expression, field->line);
+        if (register_it == context.registers.end())
+          continue;
+        if (bank_needs_generated_setup) {
+          add_preload(element, register_it->second, *value, element, setup_expression, field->line);
+        } else {
+          // Keep the register order identical to an explicit list of the
+          // same literal, including the separately loaded setup program.
+          deferred_indexed_initializer_preloads.push_back(
+              {PreloadReport{.register_name = register_it->second,
+                             .value = *value,
+                             .counts_against_program = false,
+                             .setup_source_line = field->line},
+               element});
+        }
       }
       continue;
     }
@@ -53919,6 +54035,7 @@ CompileResult compile_source_once(std::string source, const CompileOptions& requ
   context.segmented_bitplanes = options.segmented_bitplanes;
   context.segmented_line_count_scan = options.segmented_line_count_scan;
   context.stack_resident_temps = options.stack_resident_temps;
+  context.share_logical_flag_stores = options.share_logical_flag_stores;
   context.stack_argument_helper_entries = options.stack_argument_helper_entries;
   context.single_x_expression_helper_entries = options.single_x_expression_helper_entries;
   context.stack_argument_function_entries = options.stack_argument_function_entries;
@@ -54052,6 +54169,7 @@ CompileResult compile_source_once(std::string source, const CompileOptions& requ
                                                                      : "sign-pack-state");
       }
       resolve_constant_indexed_state(*ast.v2, context.optimizations);
+      fold_bank_entry_assignments(*ast.v2, context.optimizations);
       materialize_display_expressions(*ast.v2, context.optimizations,
                                       options.inline_floor_packed_row_expressions);
       // Preserve the finite call/parameter proof before storage elision or
@@ -57458,7 +57576,7 @@ bool has_explicit_lowering_variant(const CompileOptions& options) {
          options.preloaded_indirect_flow || options.forward_indirect_flow ||
          options.runtime_indirect_call_flow ||
          options.general_constant_preloads || options.late_literal_preloads ||
-         options.stack_resident_temps ||
+         options.stack_resident_temps || options.share_logical_flag_stores ||
          options.stack_argument_helper_entries || options.single_x_expression_helper_entries ||
          options.stack_argument_function_entries ||
          options.stack_through_function_entries || options.stack_ssa_function_entries ||
@@ -58378,6 +58496,7 @@ std::string reclaim_base_key(const CompileOptions& options) {
       << ";late_literal_preloads=" << options.late_literal_preloads
       << ";startup_aware_constant_preloads=" << options.startup_aware_constant_preloads
       << ";stack_resident_temps=" << options.stack_resident_temps
+      << ";share_logical_flag_stores=" << options.share_logical_flag_stores
       << ";stack_argument_helper_entries=" << options.stack_argument_helper_entries
       << ";single_x_expression_helper_entries="
       << options.single_x_expression_helper_entries
@@ -79687,6 +79806,18 @@ CompileResult compile_source_for_optimizer_profile(
     add_configured_candidate(std::move(composed), "aggressive-post-layout-incumbent",
                              "Recomputed indirect control flow on the winning lowering");
     evaluate_queued_candidates(winning_selections);
+  }
+
+  // A shared flag store can change the best argument order. Compare it
+  // after recomposing the incumbent so it cannot hide a shorter layout
+  // obtained by coalescing ordinary stores and then shortening jumps.
+  if (source.contains("&&") || source.contains("||")) {
+    CompileOptions shared = options;
+    shared.share_logical_flag_stores = true;
+    shared.aggressive_post_layout_indirect_flow = allow_aggressive_post_layout;
+    add_configured_candidate(std::move(shared), "logical-flag-store-sharing",
+                             "Shared the flag store after short-circuit branches");
+    evaluate_queued_candidates();
   }
 
   if (options.fast_candidate_search && !needs_size_rescue) {

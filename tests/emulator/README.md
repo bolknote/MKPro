@@ -43,21 +43,34 @@ The wrapper exposes calculator-style operations:
 
 Run this optional check from the repository root with Node.js.
 The first command tests the generator, reference evaluator and emulator driver
-without a compiler. The remaining commands build the CLI and check 1000 programs.
+without a compiler. The remaining commands build the CLI and check 10,000
+distinct programs.
 
 ```sh
 node --test tests/emulator/mkpro-fuzz.test.cjs
 cmake --preset release && cmake --build --preset release --target mkpro-native
-node tests/emulator/mkpro-fuzz.cjs --seed 61 --count 1000 --jobs 4
+node tests/emulator/mkpro-fuzz.cjs --expanded --seed 61 --count 10000 --jobs 4
 ```
 
 The generator builds small expression trees and bounded `for` loops. A separate
-JavaScript evaluator computes the expected integer displays from those trees.
+JavaScript evaluator computes the expected displays from those trees.
 It models truncating division, signed remainder, comparisons, short circuits,
 left-to-right calls, updates, `break` and `continue`. A generated `tick()` increments
 `n` and returns its new value. Programs with `pause` also show `n` or the loop
 index after resuming. This checks side effects even when the first value is correct.
 The generator avoids approximate math, zero divisors and random input.
+
+`--expanded` adds trees with five or six operations, nested calls to the same
+function, exact fractional values, small powers written with both `^` and
+`**`, variable divisors, array and group updates, and nested loops. An indexed
+update may change the index while computing its right operand. The evaluator
+determines the original target first and checks the final call count. The
+decimal cases use quarters and small powers that fit the eight-digit mantissa.
+Scientific notation is compared exactly, including values below one.
+
+The original mode keeps its seed and index mapping. Expanded runs skip duplicate
+sources and keep drawing until they have the requested count. Each worker runs
+its own ROM so that a lengthy execution cannot stall another compiler process.
 
 Each program compiles with `--strict` both normally and with
 `--disable-candidate-search`. Each result runs on a fresh MK-61 emulator with its
@@ -71,19 +84,41 @@ worker count. To replay case 385 and try to simplify the failing expression, run
 node tests/emulator/mkpro-fuzz.cjs --seed 61 --start 385 --count 1 --shrink
 ```
 
+Include `--expanded` when replaying a failure from the expanded corpus.
+For example, case 195 exercises a comparison that needs the full calculator stack.
+
+```sh
+node tests/emulator/mkpro-fuzz.cjs --expanded --seed 61 --start 195 --count 1 --shrink
+```
+
 On failure the runner prints a new directory under `build/language-fuzz/`
 (override with `--out DIR`). It saves the source, a JSON report for each case
 and a run summary. The reports include the expected displays and each mode's
 actual displays, opcodes and preloads or compiler diagnostics. When possible,
 `--shrink` also saves a smaller `.reduced.mkpro` with the same expected call
-count and failing display position, first diagnostic or size overrun in each mode.
+count and failing display position, first diagnostic, execution failure
+(including a missing stop or frame limit) or size overrun in each mode.
 Keep the original source for regression tests because simplification can change
 the cause.
 
 The runner checks that successful builds fit the MK-61's 105 cells. Use
-`--budget N` to request and verify a smaller limit. A compiler rejection with
-`BUDGET_EXCEEDED` is a skipped case (`budget`). A successful build above the
-limit is a failure (`overrun`) and never runs on a truncated program.
+`--budget N` to request and verify a smaller limit. Both a compiler rejection
+with `BUDGET_EXCEEDED` (`budget`) and a published listing above the limit
+(`overrun`) fail the run. The emulator never receives a truncated program.
+
+To compare sizes across builds, save a snapshot before changing the compiler,
+rebuild, then use the same generator, seed, start, count and budget.
+
+```sh
+node tests/emulator/mkpro-fuzz.cjs --expanded --count 100 --write-sizes build/before.json
+node tests/emulator/mkpro-fuzz.cjs --expanded --count 100 --baseline build/before.json
+```
+
+Each snapshot contains the generated sources and the main listing sizes for
+both modes. A case that failed its reference check has a null size for that
+mode. A larger listing for any previously passing case fails as `growth`,
+even when the total shrinks. A missing case or different source invalidates
+the comparison.
 
 The final JSON line counts outcomes separately for each mode and counts each
 failing case once. Exit status 1 means a failure or no passing cases in at

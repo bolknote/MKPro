@@ -39,7 +39,7 @@ program Teleport {
     command = read()
 
     unless frac(command) {
-      if command == 0 {
+      if !command {
         teleport_to_storage()
       }
       else {
@@ -85,7 +85,7 @@ program Teleport {
       room = 0
     }
     else {
-      if room == 0 {
+      if !room {
         charge_storage()
       }
       else {

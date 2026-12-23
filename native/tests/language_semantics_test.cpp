@@ -12,6 +12,24 @@ using control_flow::compile_probe;
 using control_flow::run_listing;
 
 void emulator_indexed_operand_order() {
+  for (const bool group : {false, true}) {
+    const std::string declaration = group ? "slots: group(1..3) {\nvalue: packed = -4\n}"
+                                          : "slots: packed[1..3] = -4";
+    const std::string suffix = group ? ".value" : "";
+    const auto test = compile_probe("program Init {\nstate {\ni: packed\n" + declaration +
+                                    "\n}\nslots[2]" + suffix + " = 7\nhalt(slots[i]" + suffix + ")\n}");
+    for (int i : {1, 2, 3})
+      check_display(test, {{"i", i}}, i == 2 ? 7 : -4, "uniform bank initializer");
+    require(std::ranges::any_of(test.optimizations, [](const auto& item) {
+              return item.name == "bank-entry-preloads";
+            }), "literal bank assignments at entry should reuse the preload");
+    const auto alias = compile_probe("program Alias {\nstate {\ni: packed\nsaved: packed\n" +
+                                     declaration + "\n}\nsaved = slots[2]" + suffix +
+                                     "\nslots[2]" + suffix + " = -1\nslots[3]" + suffix +
+                                     " = -1\nhalt(slots[i]" + suffix + " - saved)\n}");
+    for (int i : {1, 2, 3})
+      check_display(alias, {{"i", i}}, i == 1 ? 0 : 3, "indexed read after equal stores");
+  }
   const auto bank = [](const std::string& expression) {
     return compile_probe("program Bank {\nstate {\nslots: packed[0..1] = [3,4]\n"
                          "i: packed\nx: packed\n}\nhalt(" +

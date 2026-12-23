@@ -46,6 +46,8 @@ bool lower_isolated_binary(ExpressionEmitApi& api, LoweringContext& context,
   return true;
 }
 
+} // namespace
+
 // Peak of the ordinary left-to-right arithmetic evaluation on X/Y/Z/T.
 // Recognize pure numeric subtrees only. In particular a callback, a random
 // draw or an indexed/destructive operand is not a license to delay a read.
@@ -95,6 +97,8 @@ std::optional<unsigned> pure_numeric_stack_peak(const Expression& e) {
   const unsigned pending = e.op == "%" ? 2U : 1U;
   return std::max(*a, std::min(4U, pending + *b));
 }
+
+namespace {
 
 bool lower_remainder(ExpressionEmitApi& api, LoweringContext& context,
                      const Expression& left, const Expression& right) {

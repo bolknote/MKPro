@@ -718,7 +718,15 @@ std::optional<PassResult> share_entry(const Model& m,const EntrySharing& p,
     const std::vector<bool>& lift,const PostLayoutNumericRangeProof& stack,
     const PostLayoutRegisterNumericProof& regs) {
   const auto& ops=m.ops;
-  const Id insert=p.existing?p.landing-p.length:p.landing;
+  Id insert=p.existing?p.landing-p.length:p.landing;
+  // A run of labels can begin with the preceding procedure's end marker.
+  // Put the shared code after that boundary. Otherwise the new entry belongs
+  // to the caller's neighbour and the callee can look unreferenced.
+  if (!p.existing) {
+    while (insert < ops.size() && ops[insert].procedure_boundary == "end")
+      ++insert;
+    if (insert == ops.size()) return std::nullopt;
+  }
   if(std::count_if(ops.begin(),ops.begin()+static_cast<std::ptrdiff_t>(insert),
                    [](const auto& op){return op.kind!=IrKind::Label;})<2) return std::nullopt;
   std::set<Id> starts(p.transfers.begin(),p.transfers.end());

@@ -2,6 +2,7 @@
 #include "mkpro/core/emit/stack_residency_analysis.hpp"
 #include "mkpro/emulator/mk61.hpp"
 
+#include "control_flow_test_support.hpp"
 #include "test_support.hpp"
 
 #include <algorithm>
@@ -662,16 +663,19 @@ program RuleStackInputSecondaryEntryProbe {
     require_clean_compile(baseline, "secondary rule stack-input baseline");
     require(count_steps_with_comment(baseline, "recall x") == 1,
             "baseline helper should recall x inside hot");
-    require(count_steps_with_comment(baseline, "set x") == 1,
-            "generic current-X forwarding should already remove the second x store");
+    // The first hot() falls through to cold(). Composing the standalone
+    // cold() call without this entry used to delete the second call and halt.
+    control_flow::check_display(baseline, {}, 7, "both hot calls and the final halt");
+    require(count_steps_with_comment(baseline, "set x") == 2,
+            "both calls need x in memory without the secondary entry");
 
     CompileOptions stack_input_options = baseline_options;
     stack_input_options.stack_argument_function_entries = true;
     const CompileResult stack_input = compile_source(source, stack_input_options);
     require_clean_compile(stack_input, "secondary rule stack-input entry variant");
-    require(stack_input.steps.size() == baseline.steps.size(),
-            "secondary stack-input entry should preserve the size already reached by generic "
-            "current-X forwarding");
+    control_flow::check_display(stack_input, {}, 7, "secondary entry must return to halt");
+    require(stack_input.steps.size() + 1 == baseline.steps.size(),
+            "secondary stack-input entry should save one store");
     require(has_optimization(stack_input, "rule-stack-input-entry-secondary"),
             "partial current-X callsites should compile hot with a secondary stack-input entry");
     require(count_steps_with_comment(stack_input, "regular stack-input preload x") == 1,

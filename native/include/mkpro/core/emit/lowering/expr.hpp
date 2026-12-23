@@ -11,6 +11,9 @@
 
 namespace mkpro::core::emit {
 
+// A missing bound gives no guarantee that a pending stack operand survives.
+std::optional<unsigned> pure_numeric_stack_peak(const Expression& expression);
+
 struct ExpressionEmitApi {
   MachineEmitter& emitter;
   std::function<void(const std::string&)> emit_recall;

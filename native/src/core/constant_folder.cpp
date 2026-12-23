@@ -68,7 +68,7 @@ int expression_precedence(const Expression& expression) {
     return 4;
   }
   if (expression.kind == "unary")
-    return expression.op == "!" ? -1 : 3;
+    return 3;
   if (expression.kind == "binary")
     return binary_operator_precedence(expression.op);
   return 0;
@@ -104,7 +104,9 @@ std::string expression_to_source(const Expression& expression) {
     return expression.op + wrap_expression_source(*expression.expr, 3);
   if (expression.kind == "binary" && expression.left != nullptr && expression.right != nullptr) {
     const auto precedence = operand_precedence(expression.op);
-    return wrap_expression_source(*expression.left, precedence.left) + " " + expression.op + " " +
+    const bool negated_item = expression.op == "in" && expression.left->op == "!";
+    return wrap_expression_source(*expression.left, negated_item ? 4 : precedence.left) +
+           " " + expression.op + " " +
            wrap_expression_source(*expression.right, precedence.right);
   }
   if (expression.kind == "call") {
@@ -1197,6 +1199,40 @@ class ConstantFolder {
     return std::nullopt;
   }
 
+  // Every comparison yields exactly 0 or 1. Test the outer relation against
+  // both values, using the same decimal comparison as literal folding.
+  std::optional<Expression> fold_boolean_comparison(const std::string& op, const Expression& left,
+                                                    const Expression& right) const {
+    const bool swapped = is_comparison_operator(right.op);
+    const auto& test = swapped ? right : left;
+    const auto& literal = swapped ? left : right;
+    if (!is_comparison_operator(test.op) || !test.left || !test.right)
+      return std::nullopt;
+    auto bound = decimal_from_expression(literal);
+    if (literal.kind == "unary" && literal.op == "-" && literal.expr) {
+      if (auto magnitude = decimal_from_expression(*literal.expr))
+        bound = negate_decimal(*magnitude);
+    }
+    if (!bound)
+      return std::nullopt;
+    const auto check = [&](int value) {
+      const auto order = compare_decimal(decimal(value), *bound);
+      return comparison_holds(op, swapped ? -order : order);
+    };
+    const bool zero = check(0), one = check(1);
+    if (zero == one) {
+      // Discard only total, effect-free reads. A call, an indexed read or
+      // a division can still be observable even when the answer is fixed.
+      if (!scalar_read(*test.left) || !scalar_read(*test.right))
+        return std::nullopt;
+      return number_expression(one ? "1" : "0");
+    }
+    Expression result = test;
+    if (zero)
+      result.op = invert_comparison_op(test.op);
+    return result;
+  }
+
   std::optional<Expression> fold_bounded_comparison(const std::string& op, const Expression& left,
                                                     const Expression& right) const {
     const auto truth = [](bool value) { return number_expression(value ? "1" : "0"); };
@@ -1338,6 +1374,10 @@ class ConstantFolder {
           return folded(number_expression("1"));
       }
       Expression right = fold_expression(*expression.right);
+      if (mode_ == ConstantFoldMode::Full && is_comparison_operator(expression.op)) {
+        if (auto result = fold_boolean_comparison(expression.op, left, right))
+          return folded(*result);
+      }
       // Algebraic simplifications must not merge two calls into one.
       if (mode_ == ConstantFoldMode::Full &&
           !expression_calls_any(left, functions_) && !expression_calls_any(right, functions_)) {
@@ -1587,6 +1627,16 @@ class ConstantFolder {
       const auto lhs = parse_expression(p.left, statement.line);
       const auto rhs = parse_expression(p.right, statement.line);
       auto result = fold_numeric_binary(p.op, lhs, rhs);
+      if (!result && mode_ == ConstantFoldMode::Full) {
+        result = fold_boolean_comparison(p.op, lhs, rhs);
+        if (result && result->kind == "binary") {
+          p.left = expression_to_source(*result->left);
+          p.op = result->op;
+          p.right = expression_to_source(*result->right);
+          ++result_.applied;
+          return;
+        }
+      }
       if (!result && !written_.contains(lhs.name) && !written_.contains(rhs.name))
         result = fold_bounded_comparison(p.op, lhs, rhs);
       if (!result)
