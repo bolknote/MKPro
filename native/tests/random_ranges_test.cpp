@@ -104,6 +104,7 @@ void emulator_random_origins() {
     check_single_draw(opcodes(test.steps));
     require(sequence(test) == expected, "preserve all ten rolls through " + body);
   }
+  check_single_draw(opcodes(compile("loop {\nx=random(9)\npause(x % 3)\n}").steps));
   const auto overwritten = opcodes(compile("x=random()\npause(x)\nx=read()\nhalt(int(x))").steps);
   require(overwritten == std::vector<int>{0x3b, 0x50, 0x34, 0x50},
           "an unconditional read replaces the draw and saves two cells");

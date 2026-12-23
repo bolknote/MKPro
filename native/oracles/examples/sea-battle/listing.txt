@@ -44,7 +44,7 @@
    38 |  05  | 5                       |
    39 |  4B  | X→П b                   | setup Rb
    40 |  05  | 5                       |
-   41 |  09  | 9                       |
+   41 |  08  | 8                       |
    42 |  4E  | X→П e                   | setup Re
    43 |  3B  | К СЧ                    | random()
    44 |  09  | 9                       |
@@ -60,7 +60,7 @@
 # Main Listing
  Step | Code | Command                 | Comment
 ------+------+-------------------------+----------------
-   00 |  AE  | К ПП e                  | proc call calculator_turn; preloaded Re=59 indirect-target=59 shifted-forward indirect flow
+   00 |  AE  | К ПП e                  | proc call calculator_turn; preloaded Re=58 indirect-target=58 shifted-forward indirect flow
    01 |  50  | С/П                     | read response
    02 |  5C  | F x<0                   | false branch for <
    03 |  15  | 15                      | false branch for <
@@ -73,57 +73,56 @@
    10 |  13  | 13                      | false branch for <=
    11 |  6C  | П→X c                   | preload const 33333331
    12 |  50  | С/П                     | halt
-   13 |  AE  | К ПП e                  | proc call calculator_turn; preloaded Re=59 indirect-target=59 shifted-forward indirect flow
+   13 |  AE  | К ПП e                  | proc call calculator_turn; preloaded Re=58 indirect-target=58 shifted-forward indirect flow
    14 |  8A  | К БП a                  | continue; preloaded Ra=100 indirect-target=0 indirect flow
    15 |  45  | X→П 5                   | set player_shot
-   16 |  08  | 8                       |
-   17 |  65  | П→X 5                   | recall player_shot
-   18 |  04  | 4                       |
-   19 |  13  | ÷                       | remainder quotient
-   20 |  35  | К {x}                   | remainder fractional part
-   21 |  04  | 4                       |
-   22 |  12  | ×                       | remainder scale
-   23 |  02  | 2                       |
-   24 |  24  | F xʸ                    | pow()
-   25 |  6B  | П→X b                   | preload const 0.5
-   26 |  10  | +                       | expr +
-   27 |  34  | К [x]                   | int()
-   28 |  65  | П→X 5                   | recall player_shot
-   29 |  04  | 4                       |
-   30 |  13  | ÷                       | expr /
-   31 |  34  | К [x]                   | int()
-   32 |  01  | 1                       |
-   33 |  10  | +                       | expr +
-   34 |  15  | F 10ˣ                   | pow10()
-   35 |  13  | ÷                       | expr /
-   36 |  10  | +                       | expr +
-   37 |  61  | П→X 1                   | recall enemy_fleet
-   38 |  37  | К ∧                     | bit_and()
-   39 |  35  | К {x}                   | frac()
-   40 |  7A  | К x≠0 a                 | false branch for !=; preloaded Ra=100 indirect-target=0 indirect flow
-   41 |  14  | X↔Y                     | reuse membership mask for clear
-   42 |  61  | П→X 1                   | recall enemy_fleet
-   43 |  39  | К ⊕                     | clear matched cell with reused mask
-   44 |  41  | X→П 1                   | set enemy_fleet
-   45 |  63  | П→X 3                   | recall enemy_ships
-   46 |  01  | 1                       |
-   47 |  11  | −                       | expr -
-   48 |  43  | X→П 3                   | set enemy_ships
-   49 |  0B  | /-/                     | negate enemy_ships for zero test
-   50 |  59  | F x≥0                   | false branch for <=
-   51 |  57  | 57                      | false branch for <=
-   52 |  6D  | П→X d                   | preload const 13139545
-   53 |  3A  | К ИНВ                   | display literal video bytes
-   54 |  0B  | /-/                     | display literal sign
-   55 |  50  | С/П                     | show __inline_show_32_0
-   56 |  8A  | К БП a                  | if end; preloaded Ra=100 indirect-target=0 indirect flow
-   57 |  50  | С/П                     | show __inline_show_78_2
-   58 |  8A  | К БП a                  | loop back; preloaded Ra=100 indirect-target=0 indirect flow
-   59 |  3B  | К СЧ                    | random()
-   60 |  6A  | П→X a                   | preload const 100
-   61 |  12  | ×                       | expr *
-   62 |  0E  | В↑                      | random int keep scaled draw
-   63 |  35  | К {x}                   | random int fractional part
-   64 |  11  | −                       | random int floor
-   65 |  50  | С/П                     | show __inline_show_50_1
-   66 |  52  | В/О                     | implicit return from proc
+   16 |  04  | 4                       |
+   17 |  13  | ÷                       | remainder quotient
+   18 |  35  | К {x}                   | remainder fractional part
+   19 |  04  | 4                       |
+   20 |  12  | ×                       | remainder scale
+   21 |  02  | 2                       |
+   22 |  24  | F xʸ                    | pow()
+   23 |  6B  | П→X b                   | preload const 0.5
+   24 |  10  | +                       | expr +
+   25 |  34  | К [x]                   | int()
+   26 |  65  | П→X 5                   | recall player_shot
+   27 |  04  | 4                       |
+   28 |  13  | ÷                       | expr /
+   29 |  34  | К [x]                   | int()
+   30 |  01  | 1                       |
+   31 |  10  | +                       | expr +
+   32 |  15  | F 10ˣ                   | pow10()
+   33 |  13  | ÷                       | expr /
+   34 |  08  | 8                       |
+   35 |  10  | +                       | expression +
+   36 |  61  | П→X 1                   | recall enemy_fleet
+   37 |  37  | К ∧                     | bit_and()
+   38 |  35  | К {x}                   | frac()
+   39 |  7A  | К x≠0 a                 | false branch for !=; preloaded Ra=100 indirect-target=0 indirect flow
+   40 |  14  | X↔Y                     | reuse membership mask for clear
+   41 |  61  | П→X 1                   | recall enemy_fleet
+   42 |  39  | К ⊕                     | clear matched cell with reused mask
+   43 |  41  | X→П 1                   | set enemy_fleet
+   44 |  63  | П→X 3                   | recall enemy_ships
+   45 |  01  | 1                       |
+   46 |  11  | −                       | expr -
+   47 |  43  | X→П 3                   | set enemy_ships
+   48 |  0B  | /-/                     | negate enemy_ships for zero test
+   49 |  59  | F x≥0                   | false branch for <=
+   50 |  56  | 56                      | false branch for <=
+   51 |  6D  | П→X d                   | preload const 13139545
+   52 |  3A  | К ИНВ                   | display literal video bytes
+   53 |  0B  | /-/                     | display literal sign
+   54 |  50  | С/П                     | show __inline_show_32_0
+   55 |  8A  | К БП a                  | if end; preloaded Ra=100 indirect-target=0 indirect flow
+   56 |  50  | С/П                     | show __inline_show_78_2
+   57 |  8A  | К БП a                  | loop back; preloaded Ra=100 indirect-target=0 indirect flow
+   58 |  3B  | К СЧ                    | random()
+   59 |  6A  | П→X a                   | preload const 100
+   60 |  12  | ×                       | expr *
+   61 |  0E  | В↑                      | random int keep scaled draw
+   62 |  35  | К {x}                   | random int fractional part
+   63 |  11  | −                       | random int floor
+   64 |  50  | С/П                     | show __inline_show_50_1
+   65 |  52  | В/О                     | implicit return from proc

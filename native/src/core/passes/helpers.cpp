@@ -823,7 +823,9 @@ std::vector<std::string> computed_dispatch_target_labels(const IrOp& op) {
 }
 
 std::optional<std::string> removable_recall_value_register(const IrOp& op) {
-  if (has_rewrite_barrier(op))
+  // A repeated recall can supply a live Y operand even when X already
+  // equals the register. A following digit would overwrite an Enter copy.
+  if (has_rewrite_barrier(op) || has_role(op.meta.roles, "preserve-dependent-current-x"))
     return std::nullopt;
   if (op.kind == IrKind::Recall)
     return op.register_name;
@@ -15595,6 +15597,11 @@ std::vector<X2HiddenTempReplacement> compute_x2_hidden_temp_restore(const std::v
       continue;
     const std::string register_name = *register_opt;
     if (!htr_is_supported_scratch_recall(op))
+      continue;
+    // A recall separates numeric operands. A dot before a digit would
+    // instead continue mantissa entry, e.g. 1 / recall / 1 becomes 1.1.
+    const auto* next = next_immediate_x2_restore_op(ops, index + 1);
+    if (next && next->kind == IrKind::Plain && next->opcode >= 0 && next->opcode <= 9)
       continue;
     if (is_display_focus_sensitive(op))
       continue;

@@ -1,6 +1,7 @@
 #include "mkpro/core/emit/lowering/expr.hpp"
 
 #include "mkpro/core/builtin_stack_effects.hpp"
+#include "mkpro/core/emit/integer_power.hpp"
 #include "mkpro/core/emit/lowering_helpers.hpp"
 #include "mkpro/core/expression_operators.hpp"
 #include "mkpro/core/rules.hpp"
@@ -94,16 +95,30 @@ bool lower_remainder(ExpressionEmitApi& api, LoweringContext& context,
   }
   if (!api.lower_expression_to_x(left))
     return false;
+  if (divisor && std::abs(*divisor) > 1 && !expression_calls_any(left, context.rules)) {
+    const auto range = integer_bounds(left, context.constants, context.state_fields, &context);
+    if (range && static_cast<double>(std::max(std::abs(range->first), std::abs(range->second))) <
+                     std::abs(*divisor))
+      return true;
+  }
+  const bool scale = fractional_remainder_safe(left, divisor, &context);
+  if (scale)
+    context.optimizations.push_back(OptimizationReport{
+        .name = "remainder-fraction-lowering",
+        .detail = "Used the exact fractional quotient for a remainder."});
+  const bool protect_random = random_operand(context, left) || random_operand(context, right);
   // Keep the dividend in Z unless the divisor needs more than X and Y.
   const auto lower_right = [&] { return api.lower_expression_to_x(right); };
-  if (!divisor && pure_numeric_stack_peak(right).value_or(4U) > 2U) {
+  if (!divisor && (pure_numeric_stack_peak(right).value_or(4U) > 2U ||
+                   BuiltinStackEffects(&context).clobbers_pending_operands(right, 1))) {
     const std::string temporary = api.emitter.fresh_label("operand_stack");
     if (!api.ensure_hidden_register(temporary))
       return false;
     api.emit_store(temporary, "preserve dividend");
-    if (!emit_remainder(api.emitter, divisor, lower_right, [&] { api.emit_recall(temporary); }))
+    if (!emit_remainder(api.emitter, divisor, scale, protect_random, lower_right,
+                        [&] { api.emit_recall(temporary); }))
       return false;
-  } else if (!emit_remainder(api.emitter, divisor, lower_right)) {
+  } else if (!emit_remainder(api.emitter, divisor, scale, protect_random, lower_right)) {
     return false;
   }
   context.current_x_memory_aliases.clear();
@@ -130,6 +145,8 @@ bool is_pure_expression(const Expression& expression) {
     return true;
   if (expression.kind == "indexed")
     return expression.index == nullptr || is_pure_expression(*expression.index);
+  if (expression.kind == "call" && expression.callee == "pow" && expression.args.size() == 2)
+    return is_pure_expression(expression.args[0]) && is_pure_expression(expression.args[1]);
   if (expression.kind == "unary")
     return expression.expr != nullptr && is_pure_expression(*expression.expr);
   if (expression.kind == "binary")
@@ -1367,6 +1384,26 @@ std::optional<bool> lower_basic_expression_to_x(ExpressionEmitApi& api, Lowering
   return std::nullopt;
 }
 
+// A digit after В↑ overwrites X instead of lifting it. If memory is
+// current, a recall costs the same cell and leaves numeric entry closed.
+// Stack-only parameters need a second lift only before a numeric literal.
+static void preserve_dependent_operand(ExpressionEmitApi& api, LoweringContext& context,
+                                       const std::string& name) {
+  auto& emitter = api.emitter;
+  if (context.current_x_memory_aliases.contains(name) &&
+      !context.stack_only_state_fields.contains(name) && !context.deferred_values.contains(name)) {
+    emitter.current_x_variable.reset();
+    emitter.current_x_aliases.clear();
+    api.emit_recall(name);
+  } else {
+    emitter.emit_op(0x0e, "В↑", "preserve current-X operand");
+    emitter.machine_entry_open = true;
+    emitter.current_x_variable = name;
+    emitter.current_x_aliases = {name};
+  }
+  emitter.items.back().roles.push_back("preserve-dependent-current-x");
+}
+
 bool lower_binary_expression_to_x(ExpressionEmitApi& api, LoweringContext& context,
                                   const Expression& expression, bool allow_constant_fold) {
   if (allow_constant_fold) {
@@ -1382,7 +1419,15 @@ bool lower_binary_expression_to_x(ExpressionEmitApi& api, LoweringContext& conte
     return false;
 
   if (is_comparison_operator(expression.op))
-    return api.lower_expression_to_x(comparison_value_expression(expression));
+    return api.lower_expression_to_x(comparison_value_expression(expression, &context));
+
+  // Recognize a written-out remainder before current-X scheduling can
+  // separate its repeated dividend from the quotient.
+  if (expression.op == "%")
+    return lower_remainder(api, context, *expression.left, *expression.right);
+
+  if (const auto remainder = match_remainder_by_constant(expression))
+    return lower_remainder(api, context, remainder->value, remainder->divisor);
 
   const std::map<std::string, int> arithmetic_opcodes = {
       {"+", 0x10},
@@ -1485,10 +1530,7 @@ bool lower_binary_expression_to_x(ExpressionEmitApi& api, LoweringContext& conte
         });
         return true;
       }
-      api.emitter.emit_op(0x0e, "В↑", "preserve current-X left operand");
-      api.emitter.items.back().roles.push_back("preserve-dependent-current-x");
-      api.emitter.current_x_variable = expression.left->name;
-      api.emitter.current_x_aliases = {expression.left->name};
+      preserve_dependent_operand(api, context, expression.left->name);
       if (!api.lower_expression_to_x(*expression.right))
         return false;
       api.emitter.emit_op(duplicated_opcode_it->second, expression.op,
@@ -1524,10 +1566,7 @@ bool lower_binary_expression_to_x(ExpressionEmitApi& api, LoweringContext& conte
         });
         return true;
       }
-      api.emitter.emit_op(0x0e, "В↑", "preserve current-X right operand");
-      api.emitter.items.back().roles.push_back("preserve-dependent-current-x");
-      api.emitter.current_x_variable = expression.right->name;
-      api.emitter.current_x_aliases = {expression.right->name};
+      preserve_dependent_operand(api, context, expression.right->name);
       if (!api.lower_expression_to_x(*expression.left))
         return false;
       if (expression.op == "-" || expression.op == "/")
@@ -1564,29 +1603,6 @@ bool lower_binary_expression_to_x(ExpressionEmitApi& api, LoweringContext& conte
     context.optimizations.push_back(OptimizationReport{
         .name = "reciprocal-division-lowering",
         .detail = "Lowered reciprocal division through F 1/x.",
-    });
-    return true;
-  }
-
-  if (expression.op == "%")
-    return lower_remainder(api, context, *expression.left, *expression.right);
-
-  if (const std::optional<RemainderByConstantMatch> remainder =
-          match_remainder_by_constant(expression)) {
-    if (!api.lower_expression_to_x(remainder->value))
-      return false;
-    if (!api.lower_expression_to_x(remainder->divisor))
-      return false;
-    api.emitter.emit_op(0x13, "/", "remainder quotient");
-    api.emitter.emit_op(0x35, "К {x}", "remainder fractional part");
-    if (!api.lower_expression_to_x(remainder->divisor))
-      return false;
-    api.emitter.emit_op(0x12, "*", "remainder scale");
-    api.emitter.current_x_variable.reset();
-    api.emitter.current_x_aliases.clear();
-    context.optimizations.push_back(OptimizationReport{
-        .name = "remainder-fraction-lowering",
-        .detail = "Lowered integer remainder without recomputing the dividend.",
     });
     return true;
   }
@@ -1642,10 +1658,7 @@ bool lower_binary_expression_to_x(ExpressionEmitApi& api, LoweringContext& conte
         (current_x_holds_name(api, expression.left->name) ||
          api.x_holds_expression(*expression.left)) &&
         api.expression_contains_identifier(*expression.right, expression.left->name)) {
-      api.emitter.emit_op(0x0e, "В↑", "preserve current-X left operand");
-      api.emitter.items.back().roles.push_back("preserve-dependent-current-x");
-      api.emitter.current_x_variable = expression.left->name;
-      api.emitter.current_x_aliases = {expression.left->name};
+      preserve_dependent_operand(api, context, expression.left->name);
       preserved_dependent_current_x = true;
     }
     const auto lower_right = [&] { return api.lower_expression_to_x(*expression.right); };
@@ -2038,14 +2051,21 @@ std::optional<bool> lower_calculator_builtin_call_to_x(ExpressionEmitApi& api,
       });
       return false;
     }
-    if (is_numeric_value(context, expression.args.at(1), 2.0)) {
-      if (!api.lower_expression_to_x(expression.args.at(0)))
-        return false;
-      api.emitter.emit_op(0x22, "F x^2", callee + "()");
+    const auto exponent = integer_power_exponent(
+        numeric_value_of_expression(expression.args[1], context.constants));
+    if (exponent && (*exponent == 2 || !is_numeric_value(context, expression.args[0], 10.0))) {
+      const auto& base = expression.args[0];
+      if (*exponent == 0 && (base.kind == "number" || base.kind == "identifier")) {
+        api.emitter.emit_number("1");
+      } else {
+        if (!api.lower_expression_to_x(base))
+          return false;
+        emit_integer_power(api.emitter, *exponent);
+      }
       context.optimizations.push_back(OptimizationReport{
-          .name = "pow-square-lowering",
-          .detail = "Lowered " + expression.callee + "() through F x^2.",
-      });
+          .name = *exponent == 2 ? "pow-square-lowering" : "integer-power-lowering",
+          .detail = "Lowered integer power " + std::to_string(*exponent) +
+                    " without the logarithmic power instruction."});
       return true;
     }
     if (is_numeric_value(context, expression.args.at(0), 10.0)) {

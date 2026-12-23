@@ -15,6 +15,11 @@ CompileResult formula(const std::string& text) {
                        ")\n}");
 }
 
+CompileResult bounded_formula(const std::string& text) {
+  return compile_probe("program Bounded {\nstate { a: counter -999..999 }\nhalt(" + text +
+                       ")\n}");
+}
+
 void same_code(const CompileResult& a, const CompileResult& b, const std::string& label) {
   require(std::equal(a.steps.begin(), a.steps.end(), b.steps.begin(), b.steps.end(),
                      [](const auto& x, const auto& y) { return x.opcode == y.opcode; }),
@@ -135,7 +140,7 @@ program Shadow {
   same_code(formula("10 ^ a"), formula("pow10(a)"), "decimal power");
   same_code(formula("7 % 2"), formula("1"), "constant remainder");
   same_code(formula("a % 1"), formula("frac(a)"), "fractional part");
-  require(formula("a % 2").steps.size() <= formula("frac(a / 2) * 2").steps.size(),
+  require(bounded_formula("a % 2").steps.size() <= bounded_formula("frac(a / 2) * 2").steps.size(),
           "parity must fit the fractional quotient listing");
   check_display(formula("2 ^ 3 ** 2"), {}, 512, "right-associative powers");
   check_display(formula("-a ^ 2"), {{"a", 3}}, -9, "negated square");
@@ -176,6 +181,74 @@ program Fold {
                         return diagnostic.severity == DiagnosticSeverity::Error;
                       }),
           "a zero divisor must be diagnosed");
+}
+
+void emulator_dependent_arithmetic() {
+  const auto difference = formula("a - a / 3");
+  require(difference.steps.size() <= 6, "a second register recall costs one cell");
+  for (const int initial : {0, 1, 6, 9}) {
+    emulator::MK61 calc;
+    std::vector<int> codes;
+    for (const auto& step : difference.steps)
+      codes.push_back(step.opcode);
+    require(calc.load_program(codes).diagnostics.empty(), "load dependent arithmetic");
+    calc.set_register(difference.registers.at("a"), "6");
+    calc.press("В/О");
+    calc.input_number(std::to_string(initial));
+    calc.press("С/П");
+    require(calc.run_until_stable(1000, 6).stopped && calc.display_text() == "4,",
+            "initial X must not affect dependent arithmetic");
+  }
+  for (const auto& [expr, expected] : std::map<std::string, int>{
+           {"a - (a + 1)", -1}, {"a - (a - 1)", 1}, {"a == a + 1", 0}, {"a + 1 == a", 0},
+           {"a < a / 2", 0}, {"a == a % 3", 0}, {"a ^ 3 == a ^ 3", 1},
+           {"a ^ 3 == a * a * a", 1}, {"a % (a - 1)", 1}}) {
+    check_display(formula(expr), {{"a", 6}}, expected, expr);
+  }
+  for (const auto& condition : {"a < a / 2", "a / 2 > a", "a == a % 3", "a % 3 == a",
+                                "a == a + 1", "a ^ 3 != a ^ 3"}) {
+    const auto test = compile_probe(std::string("program Branch {\nstate { a: packed }\nif ") +
+                                    condition + " { halt(1) }\nhalt(0)\n}");
+    check_display(test, {{"a", 6}}, 0, condition);
+  }
+
+  same_code(formula("a ^ 1"), formula("a"), "power one");
+  same_code(bounded_formula("a % 1000"), bounded_formula("a"), "bounded remainder");
+  check_random_initializer("random(7..7) ^ 3", "343,");
+  same_code(formula("a ** 4"), formula("(a ^ 2) ^ 2"), "power four");
+  same_code(formula("a ^ -1"), formula("inv(a)"), "reciprocal");
+  check_display(formula("a ^ 4"), {{"a", -2}}, 16, "negative base");
+  check_display(formula("pow(a, 3)"), {{"a", -2}}, -8, "negative cube");
+  check_display(formula("a ^ 3"), {{"a", 7}}, 343, "exact cube");
+  check_display(formula("a ^ 7"), {{"a", -2}}, -128, "multiple saved factors");
+  check_display(formula("a ^ 4"), {{"a", 0}}, 0, "zero base");
+  check_display(formula("a ^ b == a ^ b"), {{"a", 7}, {"b", 3}}, 1,
+                "F x^y must not supply its exponent to a surrounding comparison");
+  const std::string calls = "program Calls {\nstate { n: packed = 0 }\n"
+                            "fn next() {\nn++\nreturn n + 1\n}\n";
+  check_display(compile_probe(calls + "halt(next() ^ 3 + n)\n}"), {}, 9,
+                "evaluate a cubed call once");
+  const auto units = compile_probe(calls + "pause(next() ^ 0 == next() ^ 0)\nhalt(n)\n}");
+  emulator::MK61 calc;
+  for (const auto& preload : units.preloads)
+    calc.set_register(preload.register_name, preload.value);
+  control_flow::run_listing(calc, units.steps, "compare zero powers");
+  require(calc.display_text() == "1,", "separate unit powers must not form a decimal literal");
+  calc.press("С/П");
+  require(calc.run_until_stable(1000, 6).stopped && calc.display_text() == "2,",
+          "both zero powers must evaluate their base once");
+
+  same_code(formula("a - int(a / 3) * 3"), formula("a % 3"), "recurring quotient");
+  check_display(formula("(a - 3 * int(a / 3)) == 1"), {{"a", 7}}, 1,
+                "the recognized remainder must compare equal to one");
+  for (const int divisor : {2, 3, 5, 8, 10}) {
+    const auto remainder = formula("a % " + std::to_string(divisor));
+    const auto divisible = formula("a % " + std::to_string(divisor) + " == 0");
+    for (const int a : {99999999, -99999999, 99999998}) {
+      check_display(remainder, {{"a", a}}, a % divisor, "eight-digit remainder");
+      check_display(divisible, {{"a", a}}, a % divisor == 0, "eight-digit zero test");
+    }
+  }
 }
 
 void emulator_comparison_expressions() {
@@ -263,7 +336,8 @@ program Lookup {
 )mkpro");
   check_display(indexed, {{"a", 2}, {"b", 5}}, 8, "true comparison selects index one");
   check_display(indexed, {{"a", 2}, {"b", 2}}, 3, "false comparison selects index zero");
-  same_code(formula("a % 2 == 0"), formula("frac(a / 2) == 0"), "divisibility as a value");
+  same_code(bounded_formula("a % 2 == 0"), bounded_formula("frac(a / 2) == 0"),
+            "bounded divisibility as a value");
   const auto sum = formula("(a > b) + (a == b) * 2");
   check_display(sum, {{"a", 3}, {"b", 3}}, 2, "two comparison results");
   check_display(sum, {{"a", 4}, {"b", 3}}, 1, "strict comparison in a sum");
@@ -373,7 +447,7 @@ program Member {
   check_display(member, {{"cell", 0}}, 3, "membership as assignment and factor");
   check_display(member, {{"cell", 3}}, 0, "membership miss");
   const auto parity = [](const std::string& test) {
-    return compile_probe("program Parity {\n state { n: packed }\n if " + test +
+    return compile_probe("program Parity {\n state { n: counter -999..999 }\n if " + test +
                          " { halt(1) }\n else { halt(2) }\n}");
   };
   same_code(parity("n % 2 == 0"), parity("frac(n / 2) == 0"), "divisibility");
@@ -389,6 +463,8 @@ program Parity {
 )mkpro");
   check_display(even, {{"n", 6}}, 1, "divisibility must test the fractional part of n / 2");
   check_display(even, {{"n", -7}}, 0, "odd negative input");
+  check_display(even, {{"n", 99999999}}, 0, "a large odd value must survive the branch");
+  check_display(even, {{"n", 99999998}}, 1, "an eight-digit even input");
 }
 
 } // namespace mkpro::tests

@@ -4,6 +4,7 @@
 #include "mkpro/core/emit/lowering/proc_raw_setup.hpp"
 
 #include "mkpro/core/builtin_stack_effects.hpp"
+#include "mkpro/core/emit/integer_power.hpp"
 #include "mkpro/core/emit/lowering_helpers.hpp"
 #include "mkpro/core/expression_operators.hpp"
 #include "mkpro/core/formal_address.hpp"
@@ -1584,6 +1585,9 @@ bool lower_setup_binary_operands(MachineEmitter& setup, const Expression& left,
                                  const std::string& done = {}) {
   const bool remainder = op == "%";
   const auto divisor = remainder ? numeric_value_of_expression(right, {}) : std::nullopt;
+  const bool scale = remainder && fractional_remainder_safe(left, divisor, nullptr);
+  const bool protect_random = remainder && (random_setup_operand(left, preloads) ||
+                                             random_setup_operand(right, preloads));
   if (divisor == 0.0)
     return false;
   const auto lower_left = [&] {
@@ -1604,7 +1608,7 @@ bool lower_setup_binary_operands(MachineEmitter& setup, const Expression& left,
     const auto lower_right = [&] {
       return lower_setup_expression_to_x(setup, right, preloads, reserved);
     };
-    return remainder ? emit_remainder(setup, divisor, lower_right)
+    return remainder ? emit_remainder(setup, divisor, scale, protect_random, lower_right)
                      : lower_preserving_x_before_random(setup, lower_right);
   }
 
@@ -1620,7 +1624,7 @@ bool lower_setup_binary_operands(MachineEmitter& setup, const Expression& left,
   };
   const auto recall = [&] { emit_setup_recall(setup, name, "restore setup operand"); };
   if (remainder)
-    return emit_remainder(setup, divisor, lower_right, recall);
+    return emit_remainder(setup, divisor, scale, protect_random, lower_right, recall);
   if (!lower_right())
     return false;
   recall();
@@ -1746,6 +1750,15 @@ bool lower_setup_expression_to_x(MachineEmitter& setup, const Expression& expres
       return emit_minmax_selection(setup, callee == "min", start, true,
           BuiltinStackEffects().clobbers_pending_operands(right),
           [&] { return lower_setup_expression_to_x(setup, right, preloads, nested); }, save_left);
+    }
+    if (callee == "pow" && expression.args.size() == 2) {
+      const auto n = integer_power_exponent(numeric_value_of_expression(expression.args[1], {}));
+      if (n) {
+        if (!lower_setup_expression_to_x(setup, expression.args[0], preloads, reserved))
+          return false;
+        emit_integer_power(setup, *n);
+        return true;
+      }
     }
     if (const std::optional<std::pair<int, std::string>> opcode =
             setup_binary_call_opcode(callee)) {

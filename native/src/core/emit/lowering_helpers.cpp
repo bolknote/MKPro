@@ -1,5 +1,6 @@
 #include "mkpro/core/emit/lowering_helpers.hpp"
 #include "mkpro/core/expression_operators.hpp"
+#include "lowering/remainder.hpp"
 
 #include <algorithm>
 #include <array>
@@ -714,14 +715,16 @@ Expression one_minus_expression(Expression expression) {
   return subtract_expression(number_expression("1"), std::move(expression));
 }
 
-Expression remainder_zero_test(const Expression& expression) {
-  if (const auto divisor = numeric_literal_value(*expression.right);
-      divisor && std::abs(*divisor) == 1)
+Expression remainder_zero_test(const Expression& expression, const LoweringContext* context) {
+  const auto divisor = numeric_literal_value(*expression.right);
+  if (!fractional_remainder_safe(*expression.left, divisor, context, true))
+    return expression;
+  if (std::abs(*divisor) == 1)
     return unary_expression("frac", *expression.left);
   return unary_expression("frac", divide_expression(*expression.left, *expression.right));
 }
 
-Expression comparison_value_expression(const Expression& comparison) {
+Expression comparison_value_expression(const Expression& comparison, const LoweringContext* context) {
   const bool swap = numeric_literal_value(*comparison.left) == 0;
   const auto op = swap ? swap_comparison_sides_op(comparison.op) : comparison.op;
   const auto& left = swap ? *comparison.right : *comparison.left;
@@ -733,7 +736,7 @@ Expression comparison_value_expression(const Expression& comparison) {
   if (op == "==" || op == "!=") {
     if (test_zero && left.kind == "binary" && left.op == "%" &&
         numeric_literal_value(*left.right) != 0)
-      difference = remainder_zero_test(left);
+      difference = remainder_zero_test(left, context);
     auto different = unary_expression("sign", unary_expression("abs", std::move(difference)));
     return op == "==" ? one_minus_expression(std::move(different)) : std::move(different);
   }

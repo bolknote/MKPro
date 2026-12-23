@@ -174,6 +174,7 @@ void emulator_logical_conditions();
 void parser_loop_control();
 void parser_expression_operators();
 void emulator_expression_operators();
+void emulator_dependent_arithmetic();
 void emulator_comparison_expressions();
 void emulator_indexed_operand_order();
 void emulator_expression_effects();
@@ -496,6 +497,7 @@ int main(int argc, char** argv) {
       MKPRO_TEST(parser_loop_control),
       MKPRO_TEST(parser_expression_operators),
       MKPRO_TEST(emulator_expression_operators),
+      MKPRO_TEST(emulator_dependent_arithmetic),
       MKPRO_TEST(emulator_comparison_expressions),
       MKPRO_TEST(emulator_indexed_operand_order),
       MKPRO_TEST(emulator_expression_effects),

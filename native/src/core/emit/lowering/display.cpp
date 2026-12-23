@@ -1,6 +1,7 @@
 #include "mkpro/core/emit/lowering/display.hpp"
 
 #include "mkpro/core/emit/lowering_helpers.hpp"
+#include "mkpro/core/integer_bounds.hpp"
 #include "mkpro/core/machine_profile.hpp"
 #include "mkpro/core/parser.hpp"
 #include "mkpro/core/rule_cfg.hpp"
@@ -47,24 +48,6 @@ int decimal_power10(int exponent) {
   for (int index = 0; index < exponent; ++index)
     value *= 10;
   return value;
-}
-
-std::optional<std::pair<int, int>> coord_field_bounds(const LoweringContext& context,
-                                                      const V2StateField& field) {
-  if (field.type != "coord" || !field.domain.has_value())
-    return std::nullopt;
-  const auto board_it = context.boards.find(*field.domain);
-  if (board_it == context.boards.end())
-    return std::nullopt;
-  const V2Board& board = *board_it->second;
-  if (board.height == 1)
-    return std::pair<int, int>{board.x_min, board.x_max};
-  if (board.width == 1)
-    return std::pair<int, int>{board.y_min, board.y_max};
-  if (board.x_min >= 0 && board.x_max <= 9 && board.y_min >= 0 && board.y_max <= 9) {
-    return std::pair<int, int>{board.x_min + 10 * board.y_min, board.x_max + 10 * board.y_max};
-  }
-  return std::nullopt;
 }
 
 std::optional<std::pair<int, int>> decimal_display_field_bounds(const LoweringContext& context,

@@ -19,6 +19,7 @@
 #include "mkpro/core/emit/lowering/expr.hpp"
 #include "mkpro/core/emit/lowering/proc_raw_setup.hpp"
 #include "emit/lowering/random.hpp"
+#include "emit/lowering/remainder.hpp"
 #include "mkpro/core/emit/lowering_context.hpp"
 #include "mkpro/core/emit/lowering_helpers.hpp"
 #include "mkpro/core/int128.hpp"
@@ -26409,11 +26410,15 @@ bool lower_remainder_zero_false_branch(LoweringContext& context, const V2Predica
     return false;
   if (left.kind == "binary" && left.op == "%") {
     if (is_zero_expression(context, *left.right) ||
-        !lower_expression_to_x(context, remainder_zero_test(left)))
+        !lower_expression_to_x(context, remainder_zero_test(left, &context)))
       return false;
   } else {
     const auto remainder = match_remainder_by_constant(left);
     if (!remainder || numeric_literal_value(remainder->divisor).value_or(0.0) == 0.0)
+      return false;
+    if (!core::emit::fractional_remainder_safe(remainder->value,
+                                                numeric_literal_value(remainder->divisor),
+                                                &context, true))
       return false;
     if (!lower_expression_to_x(context, remainder->value) ||
         !lower_expression_to_x(context, remainder->divisor))
@@ -27145,6 +27150,24 @@ bool lower_negative_zero_threshold_flow_false_branch(LoweringContext& context,
                                                      const std::string& false_label,
                                                      int source_line);
 
+// Keep comparison operands subject to the same X/Y lifetime rules as an
+// arithmetic difference, including shared reads, large RHS trees and draws.
+bool lower_condition_difference(LoweringContext& context, const Expression& left,
+                                const Expression& right, int source_line) {
+  if (is_zero_expression(context, right))
+    return lower_expression_to_x(context, left);
+  // Independent literals and register reads simply lift X. Keep unary
+  // derivations and the established condition-specific instruction order.
+  if (right.kind == "number" ||
+      (right.kind == "identifier" && !expression_contains_identifier(left, right.name))) {
+    if (!lower_expression_to_x(context, left) || !lower_expression_to_x(context, right))
+      return false;
+    context.emitter.emit_op(0x11, "-", "condition compare", source_line);
+    return true;
+  }
+  return lower_binary_to_x(context, subtract_expression(left, right));
+}
+
 bool lower_condition_false_branch(LoweringContext& context, const V2Predicate& predicate,
                                   bool negated, const std::string& false_label, int source_line,
                                   std::optional<std::string> branch_comment) {
@@ -27314,19 +27337,8 @@ bool lower_condition_false_branch(LoweringContext& context, const V2Predicate& p
 
   const Expression left = parse_expression(left_text, source_line);
   const Expression right = parse_expression(right_text, source_line);
-  if (expression_contains_random_call(right)) {
-    // Reuse arithmetic operand preservation for К СЧ, including loop bounds.
-    if (!lower_binary_to_x(context, subtract_expression(left, right)))
-      return false;
-  } else {
-    if (!lower_expression_to_x(context, left))
-      return false;
-    if (!is_zero_expression(context, right)) {
-      if (!lower_expression_to_x(context, right))
-        return false;
-      context.emitter.emit_op(0x11, "-", "condition compare", source_line);
-    }
-  }
+  if (!lower_condition_difference(context, left, right, source_line))
+    return false;
   context.emitter.emit_jump(branch_opcode, branch_mnemonic, false_label,
                             branch_comment.value_or("false branch for " + op), source_line);
   return true;
@@ -28354,7 +28366,9 @@ match_divmod_pair_fusion_run(LoweringContext& context,
         match_remainder_by_constant(remainder_expression);
     if (!remainder.has_value() || remainder->value.kind != "identifier" ||
         remainder->value.name != pair.value ||
-        !expression_equals(remainder->divisor, pair.divisor)) {
+        !expression_equals(remainder->divisor, pair.divisor) ||
+        !core::emit::fractional_remainder_safe(remainder->value,
+                                               numeric_literal_value(pair.divisor), &context)) {
       return std::nullopt;
     }
     pair.remainder_statement = &remainder_statement;
@@ -28739,11 +28753,9 @@ bool compile_residual_guarded_condition(LoweringContext& context,
                                         const std::string& false_label, int line) {
   const auto& first = update.reversed_residual ? update.condition.right : update.condition.left;
   const auto& second = update.reversed_residual ? update.condition.left : update.condition.right;
-  if (!lower_expression_to_x(context, parse_expression(first, line)))
+  if (!lower_condition_difference(context, parse_expression(first, line),
+                                  parse_expression(second, line), line))
     return false;
-  if (!lower_expression_to_x(context, parse_expression(second, line)))
-    return false;
-  context.emitter.emit_op(0x11, "-", "condition compare", line);
   if (update.reversed_residual)
     clear_current_x_facts(context);
   const bool strict = update.condition.op == "<" || update.condition.op == ">";

@@ -1,3 +1,4 @@
+#include "control_flow_test_support.hpp"
 #include "example_input_contract.hpp"
 #include "mkpro/compiler.hpp"
 #include "mkpro/core/opcodes.hpp"
@@ -55,6 +56,34 @@ void require_first_round(const CompileResult& result) {
   for (const auto* expected : {"2,", "3,", "24,"}) {
     calc.input_number("5000");
     require(resume() == expected, "defend all three fronts and advance the turn");
+  }
+}
+
+// The mask for a cell at the start of a nibble needs 2^0. The MK-61's
+// general power instruction leaves its exponent in Y. Adding that zero
+// instead of the pending mask prefix used to turn these hits into misses.
+void require_sea_battle_shots(const CompileResult& result) {
+  for (const int cell : {0, 4}) {
+    for (const int offset : {0, 1}) {
+      emulator::MK61 calc({.extended = true, .angle_mode = "grad"});
+      if (result.setup_program)
+        control_flow::run_listing(calc, result.setup_program->steps, "Sea Battle setup");
+      else
+        for (const auto& preload : result.preloads)
+          calc.set_register(preload.register_name, preload.value);
+      calc.set_register(result.registers.at("own_ships"), "3");
+      calc.set_register(result.registers.at("enemy_ships"), "4");
+      calc.set_register(result.registers.at("enemy_fleet"), cell == 0 ? "8.1" : "8.01");
+      control_flow::run_listing(calc, result.steps, "Sea Battle opening shot");
+      calc.press("С/П");
+      require(calc.run_until_stable(1000, 6).stopped, "Sea Battle response prompt");
+      calc.input_number(std::to_string(cell + offset));
+      calc.press("С/П");
+      require(calc.run_until_stable(1000, 6).stopped &&
+                  calc.read_register(result.registers.at("enemy_ships")) ==
+                      (offset == 0 ? "3," : "4,"),
+              "only the occupied cell should sink a ship");
+    }
   }
 }
 
@@ -267,7 +296,7 @@ void example_sizes_match_typescript_baselines() {
       {"raja-yoga", 85},
       {"rambo-iii", 103},
       {"river-battle", 90},
-      {"sea-battle", 67},
+      {"sea-battle", 66},
       {"teleport", 96},
       {"tic-tac-toe", 105},
       {"tic-tac-toe-4x4", 105},
@@ -364,6 +393,8 @@ void example_sizes_match_typescript_baselines() {
               "example must report its measured decimal keyboard contract: " + name);
     if (name == "tic-tac-toe-4x4")
       require_4x4_openings_on_rom(measured);
+    if (name == "sea-battle")
+      require_sea_battle_shots(measured);
     if (!size_only && name == "tic-tac-toe-4x4") {
       const auto& result = measured;
       const SizeHelperSummaryReport* packed_score =

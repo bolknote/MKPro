@@ -1,6 +1,9 @@
 #pragma once
 
-#include "mkpro/core/emit/machine_emitter.hpp"
+#include "mkpro/core/emit/lowering_context.hpp"
+#include "mkpro/core/integer_bounds.hpp"
+#include "mkpro/core/rule_cfg.hpp"
+#include "random.hpp"
 
 #include <cmath>
 #include <functional>
@@ -8,25 +11,46 @@
 
 namespace mkpro::core::emit {
 
-// For an integer divisor containing only factors 2 and 5, scaling the
-// fractional quotient back does not introduce recurring decimal digits.
-inline bool terminating_remainder_divisor(double divisor) {
-  double n = std::abs(divisor);
-  if (n == 0 || !std::isfinite(n) || std::trunc(n) != n)
+// A terminating decimal is insufficient: 99999999 / 2 loses its last
+// digit on the MK-61. For d = 2^p * 5^q, a / d is a decimal shift of
+// a * 5^(p-q) or a * 2^(q-p). Prove that product fits the mantissa.
+inline bool fractional_remainder_safe(const Expression& dividend, std::optional<double> divisor,
+                                      const LoweringContext* context, bool zero_test = false) {
+  if (!divisor || !std::isfinite(*divisor) || *divisor == 0 ||
+      std::trunc(*divisor) != *divisor)
     return false;
-  for (const int factor : {2, 5})
-    while (std::fmod(n, factor) == 0)
+  double n = std::abs(*divisor);
+  while (std::fmod(n, 10) == 0)
+    n /= 10;
+  if (n == 1)
+    return true;
+  if (!context || expression_calls_any(dividend, context->rules))
+    return false;
+  const auto range = integer_bounds(dividend, context->constants, context->state_fields, context);
+  if (!range)
+    return false;
+  const auto magnitude = std::max(std::abs(range->first), std::abs(range->second));
+  // With at most seven integral digits the quotient error is smaller
+  // than 1 / |d|, so a nonzero residue cannot disappear in a zero test.
+  if (zero_test && magnitude < 10000000)
+    return true;
+  double scaled = static_cast<double>(magnitude);
+  for (const int factor : {2, 5}) {
+    while (std::fmod(n, factor) == 0) {
       n /= factor;
-  return n == 1;
+      scaled *= 10 / factor;
+    }
+  }
+  return n == 1 && scaled < 1e8;
 }
 
 // The dividend is in X. Evaluate each operand exactly once, including calls.
-// Use frac(a / b) * b for terminating quotients. Otherwise compute
+// Use frac(a / b) * b for exact quotients. Otherwise compute
 // a - int(a / b) * b, since frac(7 / 3) * 3 gives 0.9999999 on the MK-61.
 template <typename LowerDivisor>
-bool emit_remainder(MachineEmitter& emitter, std::optional<double> divisor,
-                    LowerDivisor lower_divisor, const std::function<void()>& recall_dividend = {}) {
-  const bool scale = divisor && terminating_remainder_divisor(*divisor);
+bool emit_remainder(MachineEmitter& emitter, std::optional<double> divisor, bool scale,
+                    bool protect_random, LowerDivisor lower_divisor,
+                    const std::function<void()>& recall_dividend = {}) {
   if (scale && std::abs(*divisor) == 1) {
     emitter.emit_op(0x35, "К {x}", "remainder modulo one");
     return true;
@@ -48,6 +72,11 @@ bool emit_remainder(MachineEmitter& emitter, std::optional<double> divisor,
       emitter.items[start].roles.push_back("preserve-dependent-current-x");
     ++start;
   }
+  // The divisor may start by loading the same variable, e.g. a % (a - 1).
+  // This read puts a third live value on the stack.
+  if (on_stack && start < emitter.items.size() && emitter.items[start].kind == MachineItemKind::Op &&
+      emitter.items[start].opcode >= 0x60 && emitter.items[start].opcode <= 0x6e)
+    emitter.items[start].roles.push_back("preserve-dependent-current-x");
   // Re-enter a single digit or recall a register in one cell. A longer
   // divisor costs only two cells to recover from X1 just after division.
   std::optional<MachineItem> reload;
@@ -70,6 +99,8 @@ bool emit_remainder(MachineEmitter& emitter, std::optional<double> divisor,
   }
   if (scale)
     emitter.emit_op(0x35, "К {x}", "remainder fractional part");
+  else if (protect_random)
+    emit_random_integer(emitter);
   else
     emitter.emit_op(0x34, "К [x]", "truncate quotient");
   if (reload)

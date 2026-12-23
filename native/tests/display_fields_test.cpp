@@ -57,6 +57,14 @@ void emulator_display_formats() {
     check_screen("halt(" + fields + ")", expected);
     check_screen("pause(" + fields + ")\nhalt(7)", expected, 20, true);
   }
+  for (const std::string field : {"b/1", "abs(b)", "int(b)", "min(b,99)", "b%1000",
+                                  "b%1000:02", "100/5", "-(-b)", "b^1", "(b>0)*20"}) {
+    check_screen("halt(a," + field + ")", "120,");
+  }
+  check_screen("pause(a,b/1)\nhalt(7)", "102,", 2, true);
+  check_screen("preview(a,abs(b))\npause()\nhalt(7)", "120,", 20, true);
+  check_screen("halt(a,b-b+3:01)", "13,");
+  check_screen("halt(a,b^2)", "10400,");
   check_screen("halt(a,b:3)", "1  2,", 2);
   check_screen("halt(a,b:3)", "1  0,", 0);
   check_screen("halt(a,\"-\",b:3)", "1-  2,", 2);
@@ -92,6 +100,22 @@ void emulator_display_formats() {
 }
 
 void compiler_display_contract() {
+  const auto full_width = [](const std::string& spec) {
+    return control_flow::compile_probe("program Full {\nstate {\na: counter 1..9 = 1\n"
+                                       "b: counter 10..99 = 20\n}\npause(a,b" + spec +
+                                       ")\nhalt(7)\n}");
+  };
+  const auto compact = full_width("");
+  for (const auto& pad : {":2", ":02"}) {
+    const auto padded = full_width(pad);
+    require(padded.registers == compact.registers && compact.steps.size() <= 8 &&
+                std::equal(compact.steps.begin(), compact.steps.end(), padded.steps.begin(),
+                           padded.steps.end(),
+                           [](const auto& a, const auto& b) { return a.opcode == b.opcode; }),
+            "a full-width counter needs no space masks or scratch registers");
+    control_flow::check_display(padded, {{"b", 10}}, 110, pad);
+    control_flow::check_display(padded, {{"b", 99}}, 199, pad);
+  }
   const auto compile = [](const std::string& body) {
     return compile_source(screen(body), CompileOptions{.strict = true});
   };
