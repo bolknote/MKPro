@@ -945,54 +945,25 @@ DisplayItem parse_display_item(const std::string& text, int line) {
     return DisplayItem{.kind = "literal", .text = trimmed, .line = line};
   }
 
-  static const std::regex source_regex(R"(^([A-Za-z_][A-Za-z0-9_]*)(?::(0?)(\d+))?$)");
-  std::smatch source_match;
-  if (std::regex_match(trimmed, source_match, source_regex)) {
-    DisplayItem item{
-        .kind = "source",
-        .name = source_match[1].str(),
-        .line = line,
-    };
-    if (source_match[3].matched) {
-      const int width = std::stoi(source_match[3].str());
-      if (width <= 0 || width > 8) {
-        throw ParseError("Display width must be 1..8, got '" + source_match[3].str() + "'", line);
-      }
-      item.width = width;
-      item.pad = source_match[2].str() == "0" ? "zero" : "space";
-    }
-    return item;
-  }
-
-  if (trimmed.find('"') != std::string::npos) {
+  if (trimmed.find('"') != std::string::npos)
     throw ParseError("Display fragments must be separated by commas", line);
-  }
 
-  std::string expr_text = trimmed;
-  std::optional<std::string> zero;
-  std::optional<std::string> width_text;
-  const std::size_t colon = trimmed.rfind(':');
-  if (colon != std::string::npos) {
-    const std::string maybe_width = trimmed.substr(colon + 1);
-    if (std::regex_match(maybe_width, std::regex(R"(0?\d+)"))) {
-      expr_text = trim(trimmed.substr(0, colon));
-      zero = starts_with(maybe_width, "0") ? std::optional<std::string>("0") : std::nullopt;
-      width_text = maybe_width;
-    }
+  DisplayItem item{.kind = "source", .name = trimmed, .line = line};
+  if (const auto colon = trimmed.rfind(':'); colon != std::string::npos) {
+    const auto width = trim(trimmed.substr(colon + 1));
+    if ((width.size() != 1 && (width.size() != 2 || width.front() != '0')) || width.back() < '1' ||
+        width.back() > '8')
+      throw ParseError("Display width must be 1..8 or 01..08, got '" + width + "'", line);
+    item.name = trim(trimmed.substr(0, colon));
+    item.width = width.back() - '0';
+    item.pad = width.size() == 2 ? "zero" : "space";
   }
-  DisplayItem item{
-      .kind = "source",
-      .name = expr_text,
-      .expr = parse_expression(expr_text, line),
-      .line = line,
-  };
-  if (width_text.has_value()) {
-    const int width = std::stoi(*width_text);
-    if (width <= 0 || width > 8) {
-      throw ParseError("Display width must be 1..8, got '" + *width_text + "'", line);
-    }
-    item.width = width;
-    item.pad = zero.has_value() ? "zero" : "space";
+  if (!is_identifier_text(item.name)) {
+    auto expression = parse_expression(item.name, line);
+    if (expression.kind == "identifier")
+      item.name = expression.name;
+    else
+      item.expr = std::move(expression);
   }
   return item;
 }
@@ -1922,6 +1893,86 @@ class ValueExpressions {
     });
   }
 
+  // Resolve widths while expressions still refer to declared fields. After
+  // lifting a call or folding b+0, a temporary can look like an untyped digit.
+  using DisplayBounds = std::pair<long long, long long>;
+  std::optional<DisplayBounds>
+  display_bounds(const Expression& e, const std::map<std::string, Expression>& constants) const {
+    if (e.kind == "number" || e.kind == "identifier") {
+      if (const auto n = core::numeric_value_of_expression(e, constants);
+          n && std::isfinite(*n) && std::trunc(*n) == *n && std::abs(*n) <= 1e9) {
+        const auto v = static_cast<long long>(*n);
+        return DisplayBounds{v, v};
+      }
+    }
+    if (e.kind == "identifier" || e.kind == "indexed") {
+      const auto key = e.kind == "identifier" ? e.name : core::bank_member_key(e.base, e.field);
+      for (const auto& field : program_.state) {
+        if (core::state_bank_key(field) != key)
+          continue;
+        if (field.type == "flag")
+          return DisplayBounds{0, 1};
+        if (field.min && field.max)
+          return DisplayBounds{*field.min, *field.max};
+      }
+    }
+    if (e.kind == "binary" && e.left && e.right) {
+      auto a = display_bounds(*e.left, constants);
+      auto b = display_bounds(*e.right, constants);
+      if (!a || !b || a->first < -1000000000 || a->second > 1000000000 || b->first < -1000000000 ||
+          b->second > 1000000000)
+        return std::nullopt;
+      if (e.op == "+")
+        return DisplayBounds{a->first + b->first, a->second + b->second};
+      if (e.op == "-")
+        return DisplayBounds{a->first - b->second, a->second - b->first};
+      if (e.op == "*")
+        return std::minmax({a->first * b->first, a->first * b->second, a->second * b->first,
+                            a->second * b->second});
+      if (e.op == "%" && a->first >= 0 && b->first > 0)
+        return DisplayBounds{0, b->second - 1};
+    }
+    return std::nullopt;
+  }
+
+  void resolve_display_fields(std::vector<DisplayItem>& items,
+                              const std::map<std::string, Expression>& constants) {
+    for (auto& item : items) {
+      if (item.kind != "source" || (!item.width && items.size() == 1))
+        continue;
+      const auto e = item.expr ? *item.expr : Expression{.kind = "identifier", .name = item.name};
+      auto bounds = display_bounds(e, constants);
+      if (item.width && !core::expression_calls_any(e, observable_calls_)) {
+        const auto literal = core::fold_numeric_constant(e, constants);
+        if (literal) {
+          const auto number = core::numeric_value_of_expression(*literal, constants);
+          if (number && (*number < 0 || std::trunc(*number) != *number ||
+                         *number >= std::pow(10, *item.width)))
+            throw ParseError("Display value '" + item.name + "' does not fit in " +
+                                 std::to_string(*item.width) + " unsigned digits",
+                             item.line);
+        }
+      }
+      if (!bounds)
+        continue;
+      const auto magnitude = std::max(std::abs(bounds->first), std::abs(bounds->second));
+      const int digits = static_cast<int>(std::to_string(magnitude).size());
+      if (item.width && (digits > *item.width || bounds->first < 0))
+        throw ParseError("Display field '" + item.name + "' can exceed its width of " +
+                             std::to_string(*item.width) + " digits",
+                         item.line);
+      if (!item.width && digits > 1 && (item.expr || constants.contains(item.name)))
+        item.width = digits;
+      if (items.size() == 1 && item.width && bounds->first == bounds->second &&
+          e.kind == "number") {
+        std::string text = std::to_string(bounds->first);
+        if (item.pad == "zero")
+          text.insert(0, static_cast<std::size_t>(*item.width - digits), '0');
+        item = DisplayItem{.kind = "literal", .text = std::move(text), .line = item.line};
+      }
+    }
+  }
+
   // The display packer reads simple fields after evaluating expressions.
   // Save earlier values that a later call could change, in source order.
   void display_items(std::vector<DisplayItem>& items, Statements& before) {
@@ -2259,10 +2310,10 @@ public:
         check_value(field, item, field.line);
       });
     }
-    const auto check_assignments = [&](const Statements& body) {
-      if (bounded.empty())
-        return;
-      visit_statements(body, [&](const V2Statement& s) {
+    const auto check_assignments = [&](Statements& body) {
+      visit_statements(body, [&](V2Statement& s) {
+        if (s.items)
+          resolve_display_fields(*s.items, constants);
         if (s.kind != "v2_assign" || !s.target || !s.expr)
           return;
         auto key = *s.target;
@@ -2275,7 +2326,7 @@ public:
       });
     };
     check_assignments(program_.body);
-    for (const auto& rule : program_.rules)
+    for (auto& rule : program_.rules)
       check_assignments(rule.body);
 
     observable_calls_.insert({"random", "read", "entered"});
@@ -2680,7 +2731,7 @@ private:
         visit_statement(statement, visit_statement);
     };
     const auto visit_statement = [&](V2Statement& statement, const auto& self) -> void {
-      if (statement.kind == "v2_show" && statement.items.has_value()) {
+      if ((statement.kind == "v2_show" || statement.kind == "v2_preview") && statement.items) {
         assign_inline_screen_name(statement, *statement.items, screens, next);
       }
       if (statement.kind == "v2_stop" && statement.items.has_value() &&
@@ -3282,6 +3333,12 @@ private:
       const std::string expr = trim(preview->second);
       if (expr.empty())
         throw ParseError("Preview must look like 'preview(expr)'", line);
+      if (starts_with(expr, "\"") || expr.find(':') != std::string::npos ||
+          split_top_level(expr, ",").size() > 1) {
+        V2Statement statement{.kind = "v2_preview", .line = line};
+        statement.items = parse_display_item_list(expr, line);
+        return statement;
+      }
       return V2Statement{.kind = "v2_preview", .expr = expr, .line = line};
     }
     if (auto halt = parse_named_call(text, "halt"); halt.has_value())

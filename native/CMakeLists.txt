@@ -190,6 +190,7 @@ add_executable(mkpro_tests
   tests/compiler_coord_list_test.cpp
   tests/examples_contract_test.cpp
   tests/compiler_display_test.cpp
+  tests/display_fields_test.cpp
   tests/compiler_test.cpp
   tests/logical_conditions_test.cpp
   tests/loop_control_test.cpp
@@ -542,6 +543,8 @@ set(MKPRO_NATIVE_TEST_NAMES
   emulator_observable_calls
   emulator_statement_parameters
   emulator_display_field_order
+  emulator_display_formats
+  compiler_display_contract
   emulator_clock_optimized_source_preserves_tick
   compiler_bounded_values
   parser_random_ranges

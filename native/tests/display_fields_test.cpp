@@ -1,0 +1,123 @@
+#include "control_flow_test_support.hpp"
+
+#include <algorithm>
+
+namespace mkpro::tests {
+namespace {
+
+std::string screen(const std::string& body) {
+  return "program Screen {\nstate {\na: counter 0..9 = 1\nb: counter 0..99 = 20\n}\n" + body +
+         "\n}";
+}
+
+void initialize(emulator::MK61& calc, const CompileResult& program, const std::string& body) {
+  if (program.setup_program)
+    control_flow::run_listing(calc, program.setup_program->steps, body + " setup");
+  else
+    for (const auto& preload : program.preloads)
+      calc.set_register(preload.register_name, preload.value);
+}
+
+void check_screen(const std::string& body, const std::string& expected, int b = 20,
+                  bool resume = false, int a = 1) {
+  const auto program = control_flow::compile_probe(screen(body));
+  emulator::MK61 calc;
+  initialize(calc, program, body);
+  if (program.registers.contains("a"))
+    calc.set_register(program.registers.at("a"), std::to_string(a));
+  if (program.registers.contains("b"))
+    calc.set_register(program.registers.at("b"), std::to_string(b));
+  control_flow::run_listing(calc, program.steps, body);
+  require(calc.display_text() == expected,
+          body + " expected '" + expected + "' got '" + calc.display_text() + "'");
+  if (resume) {
+    calc.press("С/П");
+    require(calc.run_until_stable(1000, 6).stopped && calc.display_text() == "7,",
+            body + " must resume");
+  }
+}
+
+} // namespace
+
+void emulator_display_formats() {
+  for (const auto& [fields, expected] :
+       std::map<std::string, std::string>{{"a,b", "120,"},
+                                          {"a,(b)", "120,"},
+                                          {"a,b+0", "120,"},
+                                          {"a,b+0:02", "120,"},
+                                          {"a,\"-\",b+0:02", "1-20,"},
+                                          {"\"L\",a:02,\"-\",b:02", "L01-20,"},
+                                          {"\"L\",a:02,\".\",b:02", "L01,20"},
+                                          {"a,\".\",b+0:02", "1,20"},
+                                          {"\"002\"", "002,"},
+                                          {"\"020\"", "020,"},
+                                          {"\"0\",b:02", "020,"},
+                                          {"a,b:3", "1 20,"},
+                                          {"a,b:03", "1020,"}}) {
+    check_screen("halt(" + fields + ")", expected);
+    check_screen("pause(" + fields + ")\nhalt(7)", expected, 20, true);
+  }
+  check_screen("halt(a,b:3)", "1  2,", 2);
+  check_screen("halt(a,b:3)", "1  0,", 0);
+  check_screen("halt(a,\"-\",b:3)", "1-  2,", 2);
+  check_screen("halt(a,\".\",b:02)", "1,00", 0);
+  check_screen("halt(\"L\",a:02,\"-\",b:03)", "L01-002,", 2);
+  check_screen("halt(a : 02, b:03)", "01002,", 2);
+  check_screen("pause(a,b:3)\nhalt(7)", "2,", 2, true, 0);
+  check_screen("pause(a,\".\",b:02)\nhalt(7)", "0,02", 2, true, 0);
+  check_screen("pause(a,\".\",b:02)\nhalt(7)", "0,", 0, true, 0);
+  check_screen("halt(a,b:2)", "120,", 20);
+  check_screen("halt(a,b+0:3)", "1  2,", 2);
+  check_screen("halt(2:03)", "002,");
+  check_screen("pause(\"BEEr \", b:2)\nhalt(7)", "8,ЕЕГ  2", 2, true);
+  check_screen("halt(\"8E \", b:2)", "8,Е  2", 2);
+  check_screen("halt(b:3,\"-\",a)", "20-1,");
+  check_screen("halt(a,b:2,a:2)", "1 2 1,", 2);
+  check_screen("pause(a,b:2,b:2)\nhalt(7)", "2 2,", 2, true, 0);
+  check_screen("pause(a,\" \",b,\" \",b)\nhalt(7)", "2 02,", 2, true, 0);
+  check_screen("pause(a,b:3)\nhalt(7)", "0,", 0, true, 0);
+  check_screen("halt(\"012\")", "012,");
+  check_screen("pause(\"1.20\")\nhalt(7)", "1,20", 20, true);
+  check_screen("halt(a,\".\",\"20\")", "1,20");
+  check_screen("halt(a,\".\",b)", "1,2");
+  check_screen("halt(a,\".\",(b))", "1,2");
+  check_screen("halt(a,\".\",b+0)", "1,2");
+  check_screen("pause(b,\".\",a:02)\nhalt(7)", "12,03", 12, true, 3);
+  check_screen("halt(\"L\", b + 0:03)", "L020,");
+  check_screen("halt(\"0.02\")", "0,02");
+  check_screen("pause(a,b:7)\nhalt(7)", "1     20,", 20, true);
+  check_screen("preview(a,b:3)\npause()\nhalt(7)", "1 20,", 20, true);
+  check_screen("preview(a,\"-\",b+0:02)\npause()\nhalt(7)", "1-20,", 20, true);
+  check_screen("preview(\"002\")\npause()\nhalt(7)", "002,", 20, true);
+}
+
+void compiler_display_contract() {
+  const auto compile = [](const std::string& body) {
+    return compile_source(screen(body), CompileOptions{.strict = true});
+  };
+  for (const auto& preview : {"preview(a:03)", "preview(a,b)", "preview(a,\"-\",b:02)",
+                              "preview(\"002\")", "preview(frame(\"--------\",0,at(1,\"8\")))"}) {
+    const auto test = compile(std::string(preview) + "\nhalt(7)");
+    require(test.implemented && test.diagnostics.empty(), std::string(preview) + " must compile");
+    emulator::MK61 calc;
+    initialize(calc, test, preview);
+    control_flow::run_listing(calc, test.steps, preview);
+    require(calc.display_text() == "7,", std::string(preview) +
+                                             " must allow the next digit to be entered, got " +
+                                             calc.display_text());
+    require(std::count_if(test.steps.begin(), test.steps.end(),
+                          [](const auto& step) { return step.opcode == 0x50; }) == 1,
+            std::string(preview) + " must not stop");
+  }
+  for (const auto& body :
+       {"halt(a,b:01)", "pause(a:04,b:05)", "pause(b:003)", "halt(a:0)", "halt(b:)",
+        "pause(a:02,\"-\",b:02)", "halt(a:02,\".\",b:02)", "preview(\"ЕГГОГ\")", "halt(a,b:09)",
+        "pause(\"01-02\")", "preview(123:02)", "halt(at(1,2))",
+        "preview(frame(\"--------\",0,at(1)))"}) {
+    const auto test = compile(body);
+    require(!test.implemented && !test.diagnostics.empty(),
+            std::string(body) + " must be rejected");
+  }
+}
+
+} // namespace mkpro::tests

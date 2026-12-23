@@ -50,11 +50,15 @@ bool emit_first_splice_display_literal_program(DisplayEmitApi& api, LoweringCont
 // A followed by width-1 zeroes. An explicit exponent distinguishes A0 from
 // the formal address with the same spelling.
 inline std::optional<int> padding_word_width(std::string_view value) {
-  if (value.size() == 5 && value.starts_with("A.0E") && value[4] >= '1' && value[4] <= '7')
+  if (value.size() == 5 && value.starts_with("A.0E") && value[4] >= '0' && value[4] <= '7')
     return value[4] - '0' + 1;
   return std::nullopt;
 }
 
+// nullopt leaves ordinary packed numbers and the dedicated video layouts
+// to their compact paths. A diagnosed format must never fall back to arithmetic.
+std::optional<bool> lower_formatted_fields(DisplayEmitApi& api, LoweringContext& context,
+                                           const std::vector<DisplayItem>& items, int source_line);
 bool emit_zero_padded_decimal_display(DisplayEmitApi& api, LoweringContext& context, int width,
                                       const DisplayItem& first, int source_line);
 bool lower_decimal_point_display_statement(DisplayEmitApi& api, LoweringContext& context,
