@@ -1,6 +1,7 @@
 #include "mkpro/core/passes/tail_branch_inversion.hpp"
 
 #include "mkpro/core/opcodes.hpp"
+#include "mkpro/core/passes/outline.hpp"
 #include "mkpro/core/post_layout_control_flow.hpp"
 
 #include <map>
@@ -48,10 +49,52 @@ std::map<std::string, int> count_label_refs(const std::vector<IrOp>& ops) {
   return refs;
 }
 
+bool plain_return(const IrOp& op) {
+  return op.kind == IrKind::Return && op.opcode == 0x52 && !has_rewrite_barrier(op) &&
+         !op.meta.manual_interaction && !op.procedure_boundary &&
+         op.meta.roles.empty() && op.meta.semantic_call_origins.empty();
+}
+
+// No label may enter the removed return. The taken edge must already
+// reach the next instruction, possibly through several label aliases.
+bool guards_return(const std::vector<IrOp>& ops, std::size_t i) {
+  const auto& branch = ops[i];
+  if (branch.kind != IrKind::CondJump || i + 2U >= ops.size() ||
+      !plain_return(ops[i + 1U]) || has_rewrite_barrier(branch) ||
+      branch.meta.manual_interaction || !branch.meta.roles.empty() ||
+      !branch.target_meta.roles.empty() || branch.target_meta.formal_opcode)
+    return false;
+  const auto* target = std::get_if<std::string>(&branch.target);
+  if (!target)
+    return false;
+  for (std::size_t j = i + 2U; j < ops.size() && ops[j].kind == IrKind::Label; ++j) {
+    if (ops[j].name == *target)
+      return true;
+  }
+  return false;
+}
+
+std::optional<std::size_t> shared_return_landing(const std::vector<IrOp>& ops) {
+  for (std::size_t i = 0; i < ops.size(); ++i) {
+    if (!guards_return(ops, i))
+      continue;
+    if (has_numeric_outline_flow_target(ops))
+      return std::nullopt;
+    for (std::size_t j = 0; j < ops.size(); ++j) {
+      if (j != i + 1U && plain_return(ops[j]))
+        return j;
+    }
+    break;
+  }
+  return std::nullopt;
+}
+
 } // namespace
 
 PassResult tail_branch_inversion(const std::vector<IrOp>& ops, const PassContext& context) {
-  if (!context.options.tail_branch_inversion)
+  const auto landing = context.options.exact_terminal_dead_code_elimination
+      ? shared_return_landing(ops) : std::nullopt;
+  if (!context.options.tail_branch_inversion && !landing)
     return PassResult{.ops = ops, .applied = 0, .optimizations = {}};
 
   const auto input = lower_ir_to_machine(ops);
@@ -75,6 +118,8 @@ PassResult tail_branch_inversion(const std::vector<IrOp>& ops, const PassContext
   std::vector<IrOp> result;
   result.reserve(ops.size());
   int applied = 0;
+  std::vector<std::size_t> shared_returns;
+  const auto return_label = landing ? LabelAllocator(ops, "__shared_return_").next() : std::string{};
 
   for (int index = 0; index < static_cast<int>(ops.size()); ++index) {
     ir_mapping[static_cast<std::size_t>(index)] = result.size();
@@ -91,22 +136,22 @@ PassResult tail_branch_inversion(const std::vector<IrOp>& ops, const PassContext
       continue;
     }
     const IrOp& jump = ops.at(static_cast<std::size_t>(*jump_index));
-    if (jump.kind != IrKind::Jump || has_rewrite_barrier(jump)) {
-      result.push_back(op);
-      continue;
-    }
-
+    const bool to_return = landing && static_cast<std::size_t>(*jump_index) != *landing &&
+                           guards_return(ops, static_cast<std::size_t>(index));
     const int label_index = *jump_index + 1;
-    if (label_index >= static_cast<int>(ops.size())) {
-      result.push_back(op);
-      continue;
-    }
-    const IrOp& label = ops.at(static_cast<std::size_t>(label_index));
-    const auto ref_count = refs.find(label.name);
-    if (label.kind != IrKind::Label || label.name != *target || ref_count == refs.end() ||
-        ref_count->second != 1) {
-      result.push_back(op);
-      continue;
+    if (!to_return) {
+      if (!context.options.tail_branch_inversion || jump.kind != IrKind::Jump ||
+          has_rewrite_barrier(jump) || label_index >= static_cast<int>(ops.size())) {
+        result.push_back(op);
+        continue;
+      }
+      const IrOp& label = ops.at(static_cast<std::size_t>(label_index));
+      const auto ref_count = refs.find(label.name);
+      if (label.kind != IrKind::Label || label.name != *target || ref_count == refs.end() ||
+          ref_count->second != 1) {
+        result.push_back(op);
+        continue;
+      }
     }
 
     const std::optional<InvertedCondition> inverted = inverted_condition(op.condition);
@@ -119,10 +164,12 @@ PassResult tail_branch_inversion(const std::vector<IrOp>& ops, const PassContext
 
     IrOp inverted_op = op;
     inverted_op.condition = inverted->condition;
-    inverted_op.target = jump.target;
+    inverted_op.target = to_return ? IrTarget{return_label} : jump.target;
     inverted_op.opcode = inverted->opcode;
     inverted_op.meta.mnemonic = opcode_by_code(inverted->opcode).name;
-    if (op.meta.comment == "case mismatch") {
+    if (to_return) {
+      inverted_op.meta.comment = "guarded return";
+    } else if (op.meta.comment == "case mismatch") {
       inverted_op.meta.comment = op.meta.comment;
     } else {
       inverted_op.meta.comment =
@@ -131,17 +178,40 @@ PassResult tail_branch_inversion(const std::vector<IrOp>& ops, const PassContext
                                            op.meta.comment->substr(std::string("false branch").size())}
               : std::optional<std::string>{"direct tail branch"};
     }
-    inverted_op.target_meta = jump.target_meta;
+    inverted_op.target_meta = to_return ? IrTargetMeta{} : jump.target_meta;
+    if (to_return)
+      inverted_op.target_meta.comment = "shared return";
     result.push_back(std::move(inverted_op));
     transport.inverted_direct_conditional_items.push_back(
         old_machine[static_cast<std::size_t>(index)]);
-    // Direct and indirect references were counted; this label is now unused.
-    index = label_index;
+    if (to_return) {
+      // Keep every alias of the old target: it is now the fallthrough.
+      shared_returns.push_back(static_cast<std::size_t>(*jump_index));
+      index = *jump_index;
+    } else {
+      index = label_index;
+    }
     ++applied;
   }
 
   if (applied == 0)
     return PassResult{.ops = std::move(result), .applied = 0, .optimizations = {}};
+
+  if (landing && !shared_returns.empty()) {
+    // Preserve the identity of the retained return. The relocation proof
+    // compares each old frame and its actual continuation, not just depth.
+    const std::size_t at = ir_mapping.at(*landing).value();
+    IrOp label;
+    label.kind = IrKind::Label;
+    label.name = return_label;
+    result.insert(result.begin() + static_cast<std::ptrdiff_t>(at), std::move(label));
+    for (auto& index : ir_mapping) {
+      if (index && *index >= at)
+        ++*index;
+    }
+    for (const auto removed : shared_returns)
+      ir_mapping[removed] = ir_mapping[*landing];
+  }
 
   const auto output = lower_ir_to_machine(result);
   std::vector<std::size_t> new_machine;
@@ -173,7 +243,8 @@ PassResult tail_branch_inversion(const std::vector<IrOp>& ops, const PassContext
                   .name = "tail-branch-inversion",
                   .detail = "Inverted " + std::to_string(applied) + " branch" +
                             (applied == 1 ? "" : "es") +
-                            " whose then-path was only a tail jump.",
+                            " with a tail transfer (" + std::to_string(shared_returns.size()) +
+                            " shared returns).",
               },
           },
   };

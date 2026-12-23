@@ -43465,7 +43465,170 @@ void prune_overwritten_payload_guards(LoweringContext& context) {
   });
 }
 
+// Closed decimal intervals for ordinary scalar producers. Keep one full
+// mantissa below 1; whole-number endpoints alone cannot distinguish
+// trunc(2 * .9999999) from trunc(2 * .99999999) after ROM rounding.
+struct GuardInterval {
+  static constexpr std::int64_t unit = 100000000;
+  static constexpr std::int64_t limit = unit * 9999999;
+  std::int64_t low;
+  std::int64_t high;
+  bool integral;
+
+  static std::int64_t quantum(std::int64_t value) {
+    std::int64_t step = 1;
+    for (auto magnitude = std::abs(value); magnitude >= unit; magnitude /= 10)
+      step *= 10;
+    return step;
+  }
+
+  static std::optional<GuardInterval> rounded(std::int64_t low, std::int64_t high,
+                                              bool integral) {
+    if (low < -limit || high > limit)
+      return std::nullopt;
+    const auto upper = [](std::int64_t x) {
+      const auto step = quantum(x);
+      return (x > 0 ? x + step - 1 : x) / step * step;
+    };
+    return GuardInterval{-upper(-low), upper(high), integral};
+  }
+};
+
+using GuardBindings = std::map<std::string, GuardInterval>;
+
+std::optional<GuardInterval> bound_guard_expression(const Expression& e,
+                                                     const GuardBindings& bindings) {
+  constexpr auto unit = GuardInterval::unit;
+  if (e.kind == "identifier") {
+    const auto it = bindings.find(e.name);
+    if (it != bindings.end())
+      return it->second;
+    return std::nullopt;
+  }
+  if (e.kind == "unary" && e.op == "-" && e.expr) {
+    const auto a = bound_guard_expression(*e.expr, bindings);
+    if (a)
+      return GuardInterval{-a->high, -a->low, a->integral};
+    return std::nullopt;
+  }
+  if (e.kind == "binary" && e.left && e.right) {
+    auto a = bound_guard_expression(*e.left, bindings);
+    auto b = bound_guard_expression(*e.right, bindings);
+    if (!a || !b)
+      return std::nullopt;
+    if (e.op == "+")
+      return GuardInterval::rounded(a->low + b->low, a->high + b->high,
+                                    a->integral && b->integral);
+    if (e.op == "-")
+      return GuardInterval::rounded(a->low - b->high, a->high - b->low,
+                                    a->integral && b->integral);
+    if (e.op != "*")
+      return std::nullopt;
+    // Exact integer scales keep the fixed-point products inside int64.
+    const auto scale = [](const GuardInterval& x) {
+      return x.integral && x.low == x.high && std::abs(x.low) <= 100 * GuardInterval::unit;
+    };
+    if (!scale(*a))
+      std::swap(a, b);
+    if (!scale(*a))
+      return std::nullopt;
+    const auto k = a->low / unit;
+    return GuardInterval::rounded(k * (k < 0 ? b->high : b->low),
+                                  k * (k < 0 ? b->low : b->high), b->integral);
+  }
+  if (e.kind == "call") {
+    if (e.args.empty() && e.callee == "random")
+      return GuardInterval{0, unit, false};
+    if (e.args.empty() && e.callee == "pi")
+      return GuardInterval{3 * unit, 4 * unit, false};
+    if (e.args.size() != 1U)
+      return std::nullopt;
+    const auto a = bound_guard_expression(e.args.front(), bindings);
+    if (!a)
+      return std::nullopt;
+    if (e.callee == "int" || e.callee == "trunc")
+      return GuardInterval{a->low / unit * unit, a->high / unit * unit, true};
+    if (e.callee == "frac") {
+      // At least one integer digit leaves at most seven fractional
+      // digits. Crossing zero instead admits the full eight digits.
+      if (a->integral)
+        return GuardInterval{0, 0, true};
+      const auto nearest = a->low > 0 ? a->low : std::min<std::int64_t>(0, a->high);
+      const auto tail = unit - GuardInterval::quantum(nearest);
+      return GuardInterval{a->low < 0 ? -tail : 0, a->high > 0 ? tail : 0, false};
+    }
+    return std::nullopt;
+  }
+  if (const auto n = numeric_literal_value(e); n && *n >= -9999999 && *n <= 9999999) {
+    const auto k = static_cast<std::int64_t>(*n);
+    if (static_cast<double>(k) == *n)
+      return GuardInterval{k * unit, k * unit, true};
+  }
+  return std::nullopt;
+}
+
+std::optional<GuardInterval> bound_stack_entry_guard(const LoweringContext& context,
+                                                     const Expression& call) {
+  if (!stack_entry_call_supports_caller_x_to_y_recall_elision(context, call))
+    return std::nullopt;
+  const auto rule = context.rules.find(call.callee);
+  if (rule == context.rules.end() || !rule->second)
+    return std::nullopt;
+  const auto shape = stack_through_function_shape(context, *rule->second);
+  const auto argument = bound_guard_expression(call.args.front(), {});
+  if (!shape || !argument)
+    return std::nullopt;
+  const auto& name = shape->prefix_target;
+  const auto value = parse_expression(*shape->prefix.expr, shape->prefix.line);
+  auto prefix = bound_guard_expression(value, {});
+  if (!prefix) {
+    const auto& program = *context.program;
+    const auto field = std::find_if(program.state.begin(), program.state.end(),
+                                    [&](const auto& item) { return item.name == name; });
+    if (field == program.state.end() || field->bank || !field->initial || field->initial_stack ||
+        std::any_of(program.rules.begin(), program.rules.end(), [&](const auto& other) {
+          return std::find(other.params.begin(), other.params.end(), name) != other.params.end();
+        }))
+      return std::nullopt;
+    const auto seed = bound_guard_expression(parse_expression(*field->initial, field->line), {});
+    if (!seed)
+      return std::nullopt;
+    // Induction over every invocation, not only the first call. Every
+    // scalar writer, including those in other procedures and loop arms,
+    // must independently preserve the invariant. Reads and implicit
+    // definitions cannot be treated as ordinary scalar assignments.
+    const auto radius = std::max({GuardInterval::unit, std::abs(seed->low), std::abs(seed->high)});
+    const GuardInterval invariant{seed->low < 0 ? -radius : 0, radius, false};
+    const GuardBindings bindings{{name, invariant}};
+    const SourceLifetimeProjection projection(program);
+    const auto stores = std::count_if(projection.ops.begin(), projection.ops.end(),
+                                     [&](const IrOp& op) {
+      return op.kind == IrKind::Store && op.register_name == name;
+    });
+    decltype(projection.ops)::difference_type checked = 0;
+    for (const auto& [statement, exit] : projection.statement_exits) {
+      (void)exit;
+      if (!statement->target || *statement->target != name)
+        continue;
+      if (statement->kind != "v2_assign" || !statement->expr)
+        return std::nullopt;
+      const auto written = bound_guard_expression(
+          parse_expression(*statement->expr, statement->line), bindings);
+      if (!written || written->low < invariant.low || written->high > invariant.high)
+        return std::nullopt;
+      ++checked;
+    }
+    if (!checked || checked != stores)
+      return std::nullopt;
+    prefix = bound_guard_expression(value, bindings);
+  }
+  if (!prefix)
+    return std::nullopt;
+  return bound_guard_expression(shape->returned, {{shape->param, *argument}, {name, *prefix}});
+}
+
 bool lower_indexed_payload(LoweringContext& context, const IndexedPayloadPlan& plan,
+                           const Expression& guard,
                            const Expression& value, const BranchCarriedPayloadUpdate& update,
                            int line) {
   // Reserve the scratch before lowering the independent producer. It must
@@ -43476,8 +43639,21 @@ bool lower_indexed_payload(LoweringContext& context, const IndexedPayloadPlan& p
   // Preserve the actual guard, not just its truth value. Rotate the extra
   // copy out before staging the payload argument; that push replaces T.
   context.emitter.emit_op(0x0e, "В↑", "preserve branch guard", line);
-  context.emitter.emit_op(0x32, "К ЗН", "branch guard sign", line);
-  context.emitter.emit_op(0x31, "К |x|", "nonzero indicator", line);
+  const auto bounds = bound_stack_entry_guard(context, guard);
+  const bool unit = bounds && bounds->integral && bounds->low >= -GuardInterval::unit &&
+                    bounds->high <= GuardInterval::unit;
+  const bool nonnegative = bounds && bounds->low >= 0;
+  if (!unit)
+    context.emitter.emit_op(0x32, "К ЗН", "branch guard sign", line);
+  if (!nonnegative)
+    context.emitter.emit_op(0x31, "К |x|", "nonzero indicator", line);
+  if (unit || nonnegative)
+    context.optimizations.push_back(OptimizationReport{
+        .name = "bounded-indicator",
+        .detail = std::string("Proved the guard ") +
+                  (unit ? "integral in [-1,1]" : "") + (unit && nonnegative ? " and " : "") +
+                  (nonnegative ? "nonnegative" : "") + " before selecting a register.",
+    });
   if (plan.zero != 0) {
     context.emitter.emit_op(0x15, "F 10^x", "exponential register index", line);
   } else if (plan.nonzero != 1) {
@@ -43596,7 +43772,7 @@ bool lower_branch_carried_payload_run(LoweringContext& context,
     const auto& zero = then_on_zero ? *then_update : *else_update;
     const auto& nonzero = then_on_zero ? *else_update : *then_update;
     if (const auto plan = indexed_payload_plan(context, zero, nonzero)) {
-      if (!lower_indexed_payload(context, *plan, payload_value, zero, branch.line))
+      if (!lower_indexed_payload(context, *plan, guard_value, payload_value, zero, branch.line))
         return false;
       consumed = 3U;
       return true;

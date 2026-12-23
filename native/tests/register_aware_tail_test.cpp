@@ -1,6 +1,8 @@
 #include "mkpro/core/emit/machine_emitter.hpp"
 #include "mkpro/compiler.hpp"
 #include "mkpro/core/passes/jump_thread.hpp"
+#include "mkpro/core/passes/return_suffix_gadget.hpp"
+#include "mkpro/core/passes/tail_branch_inversion.hpp"
 #include "mkpro/core/passes/register_coalesce.hpp"
 #include "mkpro/core/passes/shared_call_tail.hpp"
 #include "mkpro/core/passes/shared_terminal_tail.hpp"
@@ -194,6 +196,141 @@ void register_aware_tail_sharing_preserves_web_contracts() {
   }
 }
 
+static void check_return_entries() {
+  using namespace irbuild;
+  CompileOptions options;
+  options.exact_terminal_dead_code_elimination = true;
+  const auto invert = [&](const auto& ops) {
+    return passes::tail_branch_inversion(ops, {options});
+  };
+  const auto outline = [&](const auto& ops) {
+    return passes::return_suffix_gadget(ops, {options});
+  };
+  const std::vector<IrOp> guard{
+      recall("e"), call("choose"), recall("d"), operation(0x10),
+      stop(false), operation(0x0c), operation(2), stop(false),
+      recall("b"), stop(false), recall("c"), stop(true),
+      label("choose"), cjump("rest"), ret(), label("rest"),
+      recall("b"), operation(0x10), ret()};
+  const auto merged = invert(guard);
+  require(merged.applied == 1 && cells(merged.ops) == cells(guard) - 1,
+          "one identical return should remain for both continuations");
+  for (const char* x : {"0", "-2", "7.125"})
+    require(observe(guard, x, "13") == observe(merged.ops, x, "13"),
+            "sharing a return must preserve the matched caller and hidden state");
+  auto vp_guard = guard;
+  vp_guard[16] = operation(0x0c);
+  require(!invert(vp_guard).applied, "VP can observe X2 on the fallthrough");
+  auto separate_entry = guard;
+  separate_entry.insert(separate_entry.begin() + 14, label("alternate"));
+  require(!invert(separate_entry).applied, "do not erase an independently entered return");
+
+  // A full tail and a shorter suffix ending in the very same return.
+  // The shorter copy is in its own caller's body, not in a second function.
+  const std::vector<IrOp> suffix{
+      recall("e"), recall("d"), operation(0x14), operation(0x31), operation(0x34),
+      store("c"), call("sub"), stop(false), operation(0x0c), operation(2), stop(false),
+      recall("b"), stop(false), recall("c"), stop(true),
+      label("sub"), recall("b"), operation(0x14), operation(0x31), operation(0x34),
+      operation(0x10), recall("d"), operation(0x14), operation(0x31), operation(0x34), ret()};
+  const auto outlined = outline(suffix);
+  require(outlined.applied == 2 && cells(outlined.ops) == cells(suffix) - 3,
+          "the retained body can host two read-only entries");
+  require(observe(suffix, "-3.625", "17") == observe(outlined.ops, "-3.625", "17"),
+          "all paths through the nested suffix must preserve the stack and VP");
+  auto protected_copy = suffix;
+  protected_copy[18].meta.manual_interaction.emplace();
+  require(outline(protected_copy).applied == 1, "keep a manual interior entry");
+  auto deep = suffix;
+  deep[6] = call("outer");
+  deep.insert(deep.end(), {label("outer"), call("second"), ret(),
+                           label("second"), call("third"), ret(),
+                           label("third"), call("fourth"), ret(),
+                           label("fourth"), call("sub"), ret()});
+  const auto limited = outline(deep);
+  require(limited.applied == 1 && cells(limited.ops) == cells(deep) - 2,
+          "the sixth frame must fall back to the original single entry");
+  require(observe(deep, "12", "31") == observe(limited.ops, "12", "31"),
+          "five-deep callers must return to the same continuations");
+}
+
+static void check_bounded_indicator() {
+  const std::string source = R"mkpro(
+program Bins {
+  state {
+    east: packed = 2
+    west: packed = 4
+    amount: packed = 0
+    flag: packed = 0
+    cursor: packed = 1
+  }
+  loop {
+    flag = next(2)
+    amount = next(3)
+    if flag != 0 {
+      west *= amount
+    } else {
+      east *= amount
+    }
+    halt(east * 100 + west)
+  }
+  fn next(factor) {
+    cursor = frac(cursor * 3 + 1)
+    return int(cursor * factor)
+  }
+}
+)mkpro";
+  CompileOptions options;
+  options.analysis = true;
+  options.budget = 999999;
+  options.disable_candidate_search = true;
+  options.branch_y_payload_forwarding = true;
+  options.stack_argument_function_entries = true;
+  options.stack_through_function_entries = true;
+  options.forced_logical_register_assignments = {
+      {.name = "east", .register_name = "1"}, {.name = "west", .register_name = "a"}};
+  const auto variant = [&](const std::string& from, const std::string& to,
+                           bool sign, bool absolute) {
+    auto code = source;
+    code.replace(code.find(from), from.size(), to);
+    auto result = compile_source(code, options);
+    require(result.implemented && std::any_of(result.optimizations.begin(), result.optimizations.end(),
+                [](const auto& opt) { return opt.name == "indexed-branch-payload"; }),
+            "all range variants must use the indexed update");
+    const auto contains = [&](int opcode) {
+      return std::any_of(result.steps.begin(), result.steps.end(),
+                         [&](const auto& step) { return step.opcode == opcode; });
+    };
+    require(contains(0x32) == sign && contains(0x31) == absolute,
+            "sign and unit bounds are independent: " + to);
+    return result;
+  };
+  const auto run = [](const CompileResult& result, const std::string& seed,
+                      const std::string& expected) {
+    std::vector<int> bytes;
+    for (const auto& step : result.steps)
+      bytes.push_back(step.opcode);
+    emulator::MK61 rom;
+    require(rom.load_program(bytes).diagnostics.empty(), "bounded indicator must fit");
+    for (const auto& preload : result.preloads)
+      rom.set_register(preload.register_name, preload.value);
+    rom.set_register(result.registers.at("cursor"), seed);
+    rom.press_sequence({"В/О", "С/П"});
+    require(rom.run_until_stable(3000, 6).stopped && rom.display_text() == expected,
+            "wrong indexed result at seed " + seed);
+  };
+  const auto bounded = variant("next(2)", "next(2)", false, false);
+  run(bounded, "0", "4,");
+  run(bounded, "0.25", "200,");
+  run(bounded, "3.333333E-1", "208,");
+  // An eighth fractional digit makes 2 * .99999999 round to 2 on ROM.
+  // Normalized input is essential: a leading zero consumes a digit.
+  const auto full = variant("cursor * 3 + 1", "cursor", true, false);
+  run(full, "9.9999999E-1", "212,");
+  variant("next(2)", "next(3)", true, false);
+  variant("flag = next(2)", "cursor = read()\n    flag = next(2)", true, true);
+}
+
 static void check_indexed_branch_payload() {
   const std::string source = R"mkpro(
 program Dispatch {
@@ -273,6 +410,8 @@ program Dispatch {
 
 void emulator_register_aware_tail_sharing_matches_original() {
   check_indexed_branch_payload();
+  check_return_entries();
+  check_bounded_indicator();
   // One arm jumps over the other. The common suffix on the second arm
   // has no terminating jump, and two labels alias the same continuation.
   const std::vector<IrOp> join{

@@ -1,6 +1,7 @@
 #include "mkpro/core/passes/return_suffix_gadget.hpp"
 
 #include "mkpro/core/passes/outline.hpp"
+#include "mkpro/core/post_layout_control_flow.hpp"
 
 #include <algorithm>
 #include <map>
@@ -432,10 +433,39 @@ bool same_target_body(const BodyOccurrence& occurrence, const BodyTarget& target
   return occurrence.start == target.start && occurrence.end == target.body_end;
 }
 
+// A retained return body is read-only. Adding an entry into its suffix
+// cannot invalidate an earlier caller. Never treat a replaced range or a
+// tail jump as such a body. Limit new entries to pure stack code, with
+// a fresh arithmetic/stack command at the call and resume boundaries:
+// a direct call must not split numeric entry or resume into a VP splice.
+bool plain_stack_command(const IrOp& op) {
+  if (op.kind != IrKind::Plain || has_rewrite_barrier(op) || op.meta.manual_interaction ||
+      !op.meta.roles.empty() || !op.meta.semantic_call_origins.empty())
+    return false;
+  return (op.opcode >= 0x10 && op.opcode <= 0x14) || op.opcode == 0x25 ||
+         op.opcode == 0x31 || op.opcode == 0x32 || op.opcode == 0x34 || op.opcode == 0x35;
+}
+
+bool nested_entry_body(const std::vector<IrOp>& ops, int start, int end) {
+  if (!plain_stack_command(ops.at(static_cast<std::size_t>(start))))
+    return false;
+  for (int i = start + 1; i <= end; ++i) {
+    const auto& op = ops.at(static_cast<std::size_t>(i));
+    if (plain_stack_command(op))
+      continue;
+    if (op.kind != IrKind::Plain || op.opcode != 0x0c || has_rewrite_barrier(op) ||
+        op.meta.manual_interaction || !op.meta.roles.empty() ||
+        !op.meta.semantic_call_origins.empty())
+      return false;
+  }
+  return true;
+}
+
 std::vector<SelectedGadget> select_body_calls(
     const std::map<std::string, std::vector<BodyTarget>>& targets,
     const std::map<std::string, std::vector<BodyOccurrence>>& occurrences, LabelAllocator& labels,
-    std::set<int>& protected_indexes) {
+    std::set<int>& protected_indexes, const std::vector<IrOp>* nested_ops = nullptr,
+    bool* added_entry = nullptr) {
   std::vector<SelectedGadget> selected;
   std::vector<std::string> keys;
   keys.reserve(targets.size());
@@ -454,21 +484,36 @@ std::vector<SelectedGadget> select_body_calls(
   for (const std::string& key : keys) {
     std::vector<BodyTarget> available_targets;
     for (const BodyTarget& target : targets.at(key)) {
-      if (!range_intersects(protected_indexes, target.start, target.end))
+      const bool inside_retained_body = nested_ops && std::any_of(
+          selected.begin(), selected.end(), [&](const SelectedGadget& existing) {
+            return existing.body_target && existing.body_target->end == target.end &&
+                   existing.body_target->start < target.start;
+          });
+      if (!range_intersects(protected_indexes, target.start, target.end) ||
+          (inside_retained_body && nested_entry_body(*nested_ops, target.start, target.body_end)))
         available_targets.push_back(target);
     }
     if (available_targets.empty())
       continue;
     const BodyTarget target = available_targets.front();
+    const bool nested = range_intersects(protected_indexes, target.start, target.end);
 
     std::vector<BodyOccurrence> replacements;
     const auto occurrences_for_key = occurrences.find(key);
     if (occurrences_for_key != occurrences.end()) {
       for (const BodyOccurrence& occurrence : occurrences_for_key->second) {
-        if (!same_target_body(occurrence, target) &&
-            !range_intersects(protected_indexes, occurrence.start, occurrence.end)) {
-          replacements.push_back(occurrence);
+        if (same_target_body(occurrence, target) ||
+            range_intersects(protected_indexes, occurrence.start, occurrence.end))
+          continue;
+        if (nested) {
+          const auto next = static_cast<std::size_t>(occurrence.end) + 1U;
+          if (!nested_ops || next >= nested_ops->size() ||
+              !nested_entry_body(*nested_ops, occurrence.start, occurrence.end) ||
+              !plain_stack_command(nested_ops->at(next)) ||
+              (!replacements.empty() && occurrence.start <= replacements.back().end))
+            continue;
         }
+        replacements.push_back(occurrence);
       }
     }
     if (replacements.empty())
@@ -488,6 +533,8 @@ std::vector<SelectedGadget> select_body_calls(
         .body_replacements = replacements,
     });
 
+    if (nested && added_entry)
+      *added_entry = true;
     mark_range(protected_indexes, target.start, target.end);
     for (const BodyOccurrence& occurrence : replacements)
       mark_range(protected_indexes, occurrence.start, occurrence.end);
@@ -496,7 +543,8 @@ std::vector<SelectedGadget> select_body_calls(
 }
 
 std::vector<SelectedGadget> select_gadgets(const std::vector<OutlineCandidate>& candidates,
-                                           const std::vector<IrOp>& ops) {
+                                           const std::vector<IrOp>& ops,
+                                           bool allow_nested, bool& added_entry) {
   LabelAllocator labels(ops, "__return_suffix_gadget_");
   std::set<int> protected_indexes;
   std::vector<SelectedGadget> selected;
@@ -519,7 +567,7 @@ std::vector<SelectedGadget> select_gadgets(const std::vector<OutlineCandidate>& 
   }
   std::vector<SelectedGadget> body_calls =
       select_body_calls(body_targets, collect_body_occurrences(ops, body_keys), labels,
-                        protected_indexes);
+                        protected_indexes, allow_nested ? &ops : nullptr, &added_entry);
   selected.insert(selected.end(), body_calls.begin(), body_calls.end());
 
   const std::map<std::string, std::vector<BodyTarget>> tail_call_targets =
@@ -627,7 +675,8 @@ std::vector<IrOp> canonicalize_outlining_arithmetic_tails(
   return canonicalize_sum_difference_tails(ops, groups, accepts_continuation);
 }
 
-PassResult return_suffix_gadget(const std::vector<IrOp>& ops, const PassContext& context) {
+static PassResult outline_return_suffixes(const std::vector<IrOp>& ops,
+                                          const PassContext& context, bool allow_nested) {
   if (context.options.disable_return_suffix_gadget)
     return PassResult{.ops = ops, .applied = 0, .optimizations = {}};
   if (context.options.defer_return_suffix_until_callee_hole &&
@@ -649,7 +698,8 @@ PassResult return_suffix_gadget(const std::vector<IrOp>& ops, const PassContext&
                .is_body_op = is_shareable_body_op,
                .op_key = op_key,
            });
-  const std::vector<SelectedGadget> selected = select_gadgets(candidates, working_ops);
+  bool added_entry = false;
+  const auto selected = select_gadgets(candidates, working_ops, allow_nested, added_entry);
   if (selected.empty())
     return PassResult{.ops = ops, .applied = 0, .optimizations = {}};
 
@@ -752,6 +802,18 @@ PassResult return_suffix_gadget(const std::vector<IrOp>& ops, const PassContext&
     result.push_back(merged_ops.at(static_cast<std::size_t>(index)));
   }
 
+  if (added_entry) {
+    // A caller can itself be in the routine whose tail it uses. Resolve
+    // the actual matched continuations after all replacements, rejecting
+    // recursion, unknown entries and overflow of the five hardware frames.
+    PostLayoutControlFlowOptions config;
+    config.address_space_model = address_space_model_for_feature_profile(
+        effective_optimizer_feature_profile(context.options));
+    if (!build_post_layout_control_flow(lower_ir_to_machine(ops), config).proved ||
+        !build_post_layout_control_flow(lower_ir_to_machine(result), config).proved)
+      return outline_return_suffixes(ops, context, false);
+  }
+
   if (canonicalized_groups > 0 && total_cells(result) >= total_cells(ops))
     return PassResult{.ops = ops, .applied = 0, .optimizations = {}};
 
@@ -785,6 +847,10 @@ PassResult return_suffix_gadget(const std::vector<IrOp>& ops, const PassContext&
       .applied = applied + canonicalized_groups,
       .optimizations = std::move(optimizations),
   };
+}
+
+PassResult return_suffix_gadget(const std::vector<IrOp>& ops, const PassContext& context) {
+  return outline_return_suffixes(ops, context, context.options.exact_terminal_dead_code_elimination);
 }
 
 IrPass return_suffix_gadget_pass() {

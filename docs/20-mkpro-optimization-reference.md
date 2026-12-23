@@ -788,6 +788,21 @@ the same generalized lowering strategy.
   an indexed update whose continuation replaces the stack before use.
   A multi-digit literal counts once. Arithmetic, stops, jumps and manual
   entries block the fresh-push proof.
+- `bounded-indicator` shortens `abs(sign(x))` using independent proofs
+  of nonnegativity and an integral range contained in [-1, 1]. For a
+  scalar recurrence the setup seed and every write must preserve the
+  proposed interval. Decimal endpoints round outwards at each operation.
+  In particular, `frac` of a value with an integer part has at most seven
+  fractional digits. Without that proof twice the fraction may round to
+  2 before truncation, so the sign operation is still required.
+- With exact terminal analysis, `tail-branch-inversion` can replace a
+  guarded return with the complementary branch to another plain return.
+  It keeps fallthrough aliases and checks X2 as well as the relocation
+  of all matched call/return paths. A separately entered return stays put.
+- `return-suffix-gadget` may give a retained stack-only return body
+  multiple entry labels. Only read-only target ranges may overlap.
+  If the new matched-call graph cannot be proved, including the five-frame
+  hardware limit, it retries with disjoint entries.
 - With exact terminal reachability, `jump-thread` can redirect the taken
   edge of an FL loop through an ordinary symbolic jump. Its counter and exit
   edge stay intact; only the CFG pass may remove an unreachable trampoline.
