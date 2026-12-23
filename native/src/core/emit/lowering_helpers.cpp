@@ -734,10 +734,22 @@ Expression comparison_value_expression(const Expression& comparison, const Lower
   // sign, abs or frac, and those functions must not intercept a comparison.
   Expression difference = test_zero ? left : binary_expression(left, "-", right);
   if (op == "==" || op == "!=") {
+    const auto in_x = [&](const Expression& operand) {
+      return context && operand.kind == "identifier" &&
+             (context->emitter.current_x_variable == operand.name ||
+              context->emitter.current_x_aliases.contains(operand.name));
+    };
+    // Equality is symmetric. Consume a live call result before entering
+    // any constants, since a stack-only temporary has no register to recall.
+    if (!test_zero && in_x(right))
+      difference = binary_expression(right, "-", left);
     if (test_zero && left.kind == "binary" && left.op == "%" &&
         numeric_literal_value(*left.right) != 0)
       difference = remainder_zero_test(left, context);
     auto different = unary_expression("sign", unary_expression("abs", std::move(difference)));
+    if (op == "==" && (in_x(left) || in_x(right)))
+      return unary_expression("abs",
+                              subtract_expression(std::move(different), number_expression("1")));
     return op == "==" ? one_minus_expression(std::move(different)) : std::move(different);
   }
 

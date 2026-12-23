@@ -1662,6 +1662,13 @@ void pass_pipeline_matches_initial_typescript_contract() {
   }
 
   {
+    const auto result = run_flow_x_reuse(
+        {call_to("one"), store("0"), plain(0x01), recall("0"), plain(0x01), plain(0x11),
+         plain(0x31), plain(0x32), plain(0x11), stop("halt"), label("one"), plain(0x01), ret()});
+    require(result.applied == 0, "a duplicate recall can separate two number entries");
+  }
+
+  {
     const core::passes::PassResult result = run_flow_x_reuse(
         {recall("4"), jump_to("tail"), plain(0x00), label("tail"), recall("4"), store("5")});
     require(result.applied == 1, "flow-x-reuse did not drop recall reached through direct jump");

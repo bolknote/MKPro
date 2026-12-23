@@ -57,10 +57,19 @@ void emulator_display_formats() {
     check_screen("halt(" + fields + ")", expected);
     check_screen("pause(" + fields + ")\nhalt(7)", expected, 20, true);
   }
-  for (const std::string field : {"b/1", "abs(b)", "int(b)", "min(b,99)", "b%1000",
-                                  "b%1000:02", "100/5", "-(-b)", "b^1", "(b>0)*20"}) {
+  for (const std::string field : {"b/1", "abs(b)", "int(b)", "min(b,99)", "b%1000", "b%1000:02",
+                                  "100/5", "-(-b)", "b^1", "(b>0)*20", "sum(b,0)", "b/2*2",
+                                  "2*(b/2)", "int(b+0.5)", "int(0.5+b)", "int(random(20,21))"}) {
     check_screen("halt(a," + field + ")", "120,");
   }
+  for (const std::string field : {"b+b", "sum(b,b)", "sum(b,b,0)", "sum(b,b):03", "b/0.5"}) {
+    check_screen("pause(a," + field + ")\nhalt(7)", "1040,", 20, true);
+    check_screen("halt(a," + field + ")", "1198,", 99);
+  }
+  check_screen("preview(a,sum(b,b))\npause()\nhalt(7)", "1004,", 2, true);
+  check_screen("halt(a,b/2*2)", "199,", 99);
+  check_screen("halt(a,int(b+0.5))", "199,", 99);
+  check_screen("halt(sqrt(0.25))", "5,       -01");
   check_screen("pause(a,b/1)\nhalt(7)", "102,", 2, true);
   check_screen("preview(a,abs(b))\npause()\nhalt(7)", "120,", 20, true);
   check_screen("halt(a,b-b+3:01)", "13,");
@@ -157,6 +166,14 @@ void compiler_display_contract() {
                            "halt(a,b:09)",
                            "pause(a,-1)",
                            "halt(a,2.5)",
+                           "halt(a,1/3)",
+                           "pause(a,1/3:02)",
+                           "preview(a,sqrt(0.25))",
+                           "halt(a,sum(b,b):02)",
+                           "halt(a,b/2*2:01)",
+                           "pause(a,b/0.5:02)",
+                           "halt(a,int(b+0.5):01)",
+                           "preview(a,int(random(20,21)):01)",
                            "preview(a,-b)",
                            "pause(a,random(20..20):01)",
                            "pause(a,random(10..99):01)",

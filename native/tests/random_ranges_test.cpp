@@ -154,7 +154,8 @@ void emulator_random_ranges() {
   compare("random(-5..-1)", "int(random(5)) - 5");
   compare("random(4..4)", "int(random()) + 4");
   for (const std::string expr :
-       {"a,random(20..20)", "min(random(20..20),0)", "random(20..20) == 20"}) {
+       {"a,random(20..20)", "a,int(random(20,21))", "min(random(20..20),0)", "random(20..20) == 20",
+        "random(20..20) % 1", "random(20..20) && 0"}) {
     const auto test =
         compile_probe("program Draw {\nstate { a: counter 1..9 = 1 }\nhalt(" + expr + ")\n}");
     check_single_draw(opcodes(test.steps));

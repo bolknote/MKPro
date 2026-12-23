@@ -57,21 +57,39 @@ static IntegerBounds square_bounds(IntegerBounds a) {
   return {a.first <= 0 && a.second >= 0 ? 0 : low, high};
 }
 
+bool exact_decimal_division(long long magnitude, double divisor) {
+  if (!std::isfinite(divisor) || divisor == 0 || std::trunc(divisor) != divisor)
+    return false;
+  double n = std::abs(divisor);
+  while (std::fmod(n, 10) == 0)
+    n /= 10;
+  double scaled = static_cast<double>(magnitude);
+  for (const int factor : {2, 5}) {
+    while (std::fmod(n, factor) == 0) {
+      n /= factor;
+      scaled *= 10 / factor;
+    }
+  }
+  return n == 1 && scaled < 1e8;
+}
+
 // Evaluate the endpoints in decimal arithmetic. Binary floating point
 // would give the wrong truncation for e.g. int(100 * 0.29).
 static std::optional<IntegerBounds>
-truncated_product(IntegerBounds range, const Expression& factor,
-                  const std::map<std::string, Expression>& constants) {
-  const auto scale = fold_numeric_constant(factor, constants);
-  if (!scale)
+truncated_binary(IntegerBounds range, const Expression& operand, const std::string& op,
+                 bool reversed, const std::map<std::string, Expression>& constants) {
+  const auto literal = fold_numeric_constant(operand, constants);
+  if (!literal)
     return std::nullopt;
   const auto at = [&](long long value) -> std::optional<long long> {
-    const Expression product{
+    Expression calculation{
         .kind = "binary",
-        .op = "*",
+        .op = op,
         .left = std::make_shared<Expression>(number_expression(std::to_string(value))),
-        .right = std::make_shared<Expression>(*scale)};
-    const auto exact = fold_numeric_constant(product, constants);
+        .right = std::make_shared<Expression>(*literal)};
+    if (reversed)
+      std::swap(calculation.left, calculation.right);
+    const auto exact = fold_numeric_constant(calculation, constants);
     if (!exact)
       return std::nullopt;
     const auto n = numeric_value_of_expression(*exact, constants);
@@ -130,6 +148,19 @@ std::optional<IntegerBounds> integer_bounds(const Expression& e,
     std::transform(name.begin(), name.end(), name.begin(),
                    [](unsigned char ch) { return std::tolower(ch); });
     const auto& arg = e.args.front();
+    if (name == "sum") {
+      IntegerBounds result{0, 0};
+      for (const auto& term : e.args) {
+        const auto part = bounds(term);
+        if (!part)
+          return std::nullopt;
+        result.first += part->first;
+        result.second += part->second;
+        if (result.first < -99999999 || result.second > 99999999)
+          return std::nullopt;
+      }
+      return result;
+    }
     // The parser represents random(lo..hi) as int(random(width)) + lo.
     // A one-element range still draws once, as int(random()) + lo.
     if (name == "int" && arg.kind == "call" && arg.callee == "random") {
@@ -140,13 +171,22 @@ std::optional<IntegerBounds> integer_bounds(const Expression& e,
         if (width && width->first > 0 && width->second <= 100000000)
           return IntegerBounds{0, width->second - 1};
       }
+      if (arg.args.size() == 2 || arg.args.size() == 3) {
+        const auto lo = bounds(arg.args[0]), hi = bounds(arg.args[1]);
+        if (lo && hi && lo->second < hi->first && lo->first >= -99999999 &&
+            hi->second <= 100000000) {
+          // The upper endpoint is open. Negative fractions truncate toward zero.
+          return IntegerBounds{lo->first, hi->second - (hi->second > 0 ? 1 : 0)};
+        }
+      }
     }
-    if (name == "int" && arg.kind == "binary" && arg.op == "*" && arg.left && arg.right) {
+    if (name == "int" && arg.kind == "binary" && arg.left && arg.right &&
+        (arg.op == "*" || arg.op == "+" || arg.op == "-")) {
       if (const auto a = bounds(*arg.left))
-        if (const auto result = truncated_product(*a, *arg.right, constants))
+        if (const auto result = truncated_binary(*a, *arg.right, arg.op, false, constants))
           return result;
       if (const auto b = bounds(*arg.right))
-        if (const auto result = truncated_product(*b, *arg.left, constants))
+        if (const auto result = truncated_binary(*b, *arg.left, arg.op, true, constants))
           return result;
     }
     if (name == "int" && arg.kind == "binary" && arg.op == "/" && arg.left && arg.right) {
@@ -214,6 +254,31 @@ std::optional<IntegerBounds> integer_bounds(const Expression& e,
   if (e.kind != "binary" || !e.left || !e.right)
     return std::nullopt;
   auto a = bounds(*e.left), b = bounds(*e.right);
+  // Division by a fractional literal can be integer scaling, as in b / 0.5.
+  if (e.op == "/" && a && !b) {
+    const Expression reciprocal{.kind = "call", .callee = "inv", .args = {*e.right}};
+    if (const auto inverse = fold_numeric_constant(reciprocal, constants)) {
+      const auto factor = bounds(*inverse);
+      if (factor) {
+        const auto k = factor->first;
+        const auto result = std::minmax({a->first * k, a->second * k});
+        if (result.first >= -99999999 && result.second <= 99999999)
+          return result;
+      }
+    }
+  }
+  if (e.op == "*" && (!a || !b)) {
+    const auto& quotient = a ? *e.right : *e.left;
+    const auto& scale = a ? a : b;
+    if (scale && scale->first == scale->second && quotient.kind == "binary" && quotient.op == "/" &&
+        quotient.left && quotient.right && bounds(*quotient.right) == scale) {
+      const auto original = bounds(*quotient.left);
+      if (original &&
+          exact_decimal_division(std::max(std::abs(original->first), std::abs(original->second)),
+                                 static_cast<double>(scale->first)))
+        return original;
+    }
+  }
   if (!a || !b)
     return std::nullopt;
   if (e.op == "+")

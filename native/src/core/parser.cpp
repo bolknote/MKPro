@@ -1908,12 +1908,13 @@ class ValueExpressions {
       const auto bounds = core::integer_bounds(e, constants, fields);
       // The packer shifts the preceding fields by a power of ten and adds
       // this field. Even an implicit width requires unsigned integer digits.
-      if (const auto literal = core::fold_numeric_constant(e, constants)) {
-        const auto number = core::numeric_value_of_expression(*literal, constants);
-        if (number && (*number < 0 || std::trunc(*number) != *number))
+      const auto literal = core::fold_numeric_constant(e, constants);
+      if (const auto number =
+              core::numeric_value_of_expression(literal ? *literal : e, constants)) {
+        if (!std::isfinite(*number) || *number < 0 || std::trunc(*number) != *number)
           throw ParseError("Display value '" + item.name + "' must be a nonnegative integer",
                            item.line);
-        if (number && item.width && *number >= std::pow(10, *item.width))
+        if (item.width && *number >= std::pow(10, *item.width))
           throw ParseError("Display value '" + item.name + "' does not fit in " +
                                std::to_string(*item.width) + " unsigned digits",
                            item.line);

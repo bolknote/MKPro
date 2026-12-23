@@ -1391,10 +1391,8 @@ std::optional<bool> lower_basic_expression_to_x(ExpressionEmitApi& api, Lowering
       api.emit_number_or_preload(value, std::nullopt, std::nullopt, std::nullopt);
       return true;
     }
-    if (const std::optional<double> folded =
-            numeric_value_of_expression(expression, context.constants);
-        folded.has_value()) {
-      api.emitter.emit_number(format_number_literal(*folded));
+    if (const auto folded = folded_number_for_emission(expression, context.constants)) {
+      api.emitter.emit_number(*folded);
       return true;
     }
     if (!api.lower_expression_to_x(*expression.expr))
@@ -1420,10 +1418,8 @@ std::optional<bool> lower_basic_expression_to_x(ExpressionEmitApi& api, Lowering
 bool lower_binary_expression_to_x(ExpressionEmitApi& api, LoweringContext& context,
                                   const Expression& expression, bool allow_constant_fold) {
   if (allow_constant_fold) {
-    if (const std::optional<double> folded =
-            numeric_value_of_expression(expression, context.constants);
-        folded.has_value()) {
-      api.emitter.emit_number(format_number_literal(*folded));
+    if (const auto folded = folded_number_for_emission(expression, context.constants)) {
+      api.emitter.emit_number(*folded);
       return true;
     }
   }
@@ -1666,18 +1662,25 @@ bool lower_binary_expression_to_x(ExpressionEmitApi& api, LoweringContext& conte
     }
     if (!api.lower_expression_to_x(*expression.left))
       return false;
+    const auto lower_right = [&] { return api.lower_expression_to_x(*expression.right); };
     bool preserved_dependent_current_x = false;
     if (expression.left->kind == "identifier" &&
         (current_x_holds_name(api, expression.left->name) ||
          api.x_holds_expression(*expression.left)) &&
         api.expression_contains_identifier(*expression.right, expression.left->name)) {
       preserve_dependent_operand(api, context, expression.left->name);
+      if (!lower_right())
+        return false;
       preserved_dependent_current_x = true;
-    }
-    const auto lower_right = [&] { return api.lower_expression_to_x(*expression.right); };
-    if (!(preserved_dependent_current_x ? lower_right()
-                                       : lower_preserving_x_before_random(api.emitter, lower_right)))
+    } else if (expression_contains_current_x_name(api, *expression.right)) {
+      // After a pause a literal on the left can be loaded from an immutable
+      // field. The right operand may read that field under its original name.
+      if (!lower_binary_operand_above_x(api, context, *expression.right))
+        return false;
+      preserved_dependent_current_x = true;
+    } else if (!lower_preserving_x_before_random(api.emitter, lower_right)) {
       return false;
+    }
     api.emitter.emit_op(opcode_it->second, expression.op, "expr " + expression.op);
     api.emitter.current_x_variable.reset();
     api.emitter.current_x_aliases.clear();

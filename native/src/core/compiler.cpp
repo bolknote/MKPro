@@ -25875,13 +25875,13 @@ bool lower_expression_to_x(LoweringContext& context, const Expression& expressio
   if (lower_logical_packed_field_extract_to_x(context, expression))
     return true;
 
-  if (allow_constant_fold && expression.kind != "number" && expression.kind != "identifier") {
-    const std::optional<double> folded = numeric_value_of_expression(context, expression);
-    if (folded.has_value() && std::isfinite(*folded)) {
-      emit_number_or_preload(context, format_number_literal(*folded));
+  if (allow_constant_fold && expression.kind != "number" && expression.kind != "identifier" &&
+      !core::expression_calls_any(expression, context.rules)) {
+    if (const auto folded = core::folded_number_for_emission(expression, context.constants)) {
+      emit_number_or_preload(context, *folded);
       context.optimizations.push_back(OptimizationReport{
           .name = "expression-constant-folder",
-          .detail = "Folded a compile-time expression to " + format_number_literal(*folded) + ".",
+          .detail = "Folded a compile-time expression to " + *folded + ".",
       });
       return true;
     }
@@ -47776,6 +47776,7 @@ std::string expression_to_source(const Expression& expression) {
 
 struct FunctionCallLiftState {
   std::set<std::string> functions;
+  std::map<std::string, std::size_t> returned_parameters;
   std::set<std::string> trig_near_value_function_names;
   std::optional<std::string> x_param_value_scratch;
   std::set<std::string> x_param_value_proc_names;
@@ -47784,6 +47785,7 @@ struct FunctionCallLiftState {
   bool preserve_stack_entry_value_calls = false;
   bool in_stack_entry_return_expression = false;
   int lifted = 0;
+  int forwarded_arguments = 0;
   int reused_x_param_value_scratch = 0;
   int preserved_stack_entry_value_calls = 0;
   int counter = 0;
@@ -47804,6 +47806,13 @@ FunctionCallLiftState make_function_call_lift_state(const V2Program& program,
   state.preserve_stack_entry_value_calls = preserve_stack_entry_value_calls;
   for (const V2Rule& rule : program.rules) {
     state.functions.insert(rule.name);
+    if (rule.params.size() > 1 && rule.body.size() == 1 && rule.body.front().kind == "v2_return" &&
+        rule.body.front().expr) {
+      const auto param = std::find(rule.params.begin(), rule.params.end(), *rule.body.front().expr);
+      if (param != rule.params.end())
+        state.returned_parameters.emplace(rule.name,
+                                          static_cast<std::size_t>(param - rule.params.begin()));
+    }
     if (match_trig_near_rule(rule).has_value())
       state.trig_near_value_function_names.insert(rule.name);
     if (reuse_x_param_value_scratch && match_x_param_value_function(rule).has_value())
@@ -48608,6 +48617,29 @@ Expression lift_function_calls_in_expression(const Expression& expression,
     for (const Expression& arg : expression.args)
       result.args.push_back(lift_function_calls_in_expression(arg, prelude, false, line, state));
 
+    // Arguments have been ordered and earlier reads saved by ValueExpressions.
+    // Forward a parameter only when every other argument is a literal or
+    // a call already evaluated in the prelude. Never drop an unevaluated
+    // draw, indexed access, or arithmetic expression.
+    if (const auto param = state.returned_parameters.find(expression.callee);
+        param != state.returned_parameters.end() && param->second < result.args.size()) {
+      bool ready = true;
+      for (std::size_t i = 0; i < result.args.size(); ++i) {
+        const auto& value = result.args[i];
+        if (value.kind == "number")
+          continue;
+        if (value.kind != "identifier" ||
+            (i != param->second && expression.args[i].kind != "call")) {
+          ready = false;
+          break;
+        }
+      }
+      if (ready) {
+        ++state.forwarded_arguments;
+        return result.args[param->second];
+      }
+    }
+
     if (!state.functions.contains(expression.callee) || allow_root_call)
       return result;
 
@@ -48786,6 +48818,13 @@ void lift_function_calls_in_expressions(V2Program& program,
         .name = "function-call-lifting",
         .detail = "Hoisted " + std::to_string(state.lifted) +
                   " nested function call(s) into temporaries to preserve the working stack.",
+    });
+  }
+  if (state.forwarded_arguments > 0) {
+    optimizations.push_back(OptimizationReport{
+        .name = "return-parameter-forwarding",
+        .detail = "Forwarded " + std::to_string(state.forwarded_arguments) +
+                  " argument(s) after preserving all argument evaluations.",
     });
   }
   if (state.reused_x_param_value_scratch > 0 && state.x_param_value_scratch.has_value()) {
