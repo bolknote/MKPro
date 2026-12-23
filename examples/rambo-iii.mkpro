@@ -22,10 +22,6 @@ program RamboIII {
     scratch: packed
   }
 
-  fn lost() {
-    halt("ЕГГОГ")
-  }
-
   fn won() {
     halt(VICTORY)
   }
@@ -50,7 +46,7 @@ program RamboIII {
   won()
 
   fn random_92() {
-    random_state = random()
+    random_state = random(0, 1, random_state)  // Steps 92..95 pass the previous draw in Y.
   }
 
   fn front_stop(target) {
@@ -61,12 +57,12 @@ program RamboIII {
     cells[7] -= scratch
 
     if cells[7] < 0 {
-      lost()
+      halt("ЕГГОГ")
     }
     else {
       cells[event_target] += scratch
       if cells[event_target] < 0 {
-        lost()
+        halt("ЕГГОГ")
       }
       else {
         resolve_front()
@@ -93,7 +89,7 @@ program RamboIII {
     scratch = int((scratch + random_state + 1) * 20 * cells[slot] / cells[event_target]) / 1000
 
     if frac(cells[slot]) - scratch <= 0 {
-      lost()
+      halt("ЕГГОГ")
     }
     else {
       cells[slot] -= scratch

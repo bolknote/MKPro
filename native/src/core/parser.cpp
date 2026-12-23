@@ -1506,39 +1506,132 @@ void rewrite_v2_spatial_expressions(V2Program& program) {
   }
 }
 
-void visit_statements(auto& statements, const auto& visit) {
-  const auto walk = [&](auto& statement, const auto& self) -> void {
-    visit(statement);
-    for (auto* body : {&statement.body, &statement.then_body, &statement.else_body}) {
-      for (auto& child : *body)
-        self(child, self);
-    }
-    for (auto& branch : statement.cases) {
-      if (branch.action)
-        self(*branch.action, self);
-    }
-    if (statement.otherwise)
-      self(*statement.otherwise, self);
-  };
-  for (auto& statement : statements)
-    walk(statement, walk);
-}
+using core::visit_statements;
 
 using NamesByFunction = std::map<std::string, std::set<std::string>>;
 
+void visit_field_initializers(const V2StateField& field, const auto& visit) {
+  if (!field.initial)
+    return;
+  const auto& text = *field.initial;
+  if (text.starts_with('[') && text.ends_with(']')) {
+    for (const auto& item : split_args(text.substr(1, text.size() - 2)))
+      visit(item);
+  } else {
+    visit(text);
+  }
+}
+
+// Keep source bindings separate from the flattened register names of bank
+// elements. Retain the usual names in listings whenever they are unambiguous.
+void bind_state_banks(V2Program& program, const std::map<std::string, Expression>& constants,
+                      const std::set<std::string>& functions) {
+  std::map<std::string, V2StateField*> banks;
+  std::set<std::string> names;
+  for (auto& field : program.state) {
+    if (field.bank)
+      banks.emplace(core::state_bank_key(field), &field);
+    names.insert(field.name);
+  }
+  if (banks.empty())
+    return;
+  for (const auto& c : program.consts)
+    names.insert(c.name);
+  const auto inspect = [&](const std::string& text, int line) {
+    const auto expr = parse_expression(text, line);
+    core::visit_expression_nodes(expr, [&](const Expression& node) {
+      if (node.kind == "identifier")
+        names.insert(node.name);
+      if (node.kind != "indexed" || !node.index)
+        return;
+      const auto key = core::bank_member_key(node.base, node.field);
+      const auto it = banks.find(key);
+      if (it == banks.end() || core::expression_calls_any(*node.index, functions))
+        return;
+      const auto literal = core::fold_numeric_constant(*node.index, constants);
+      if (!literal)
+        return;
+      const auto value = core::numeric_value_of_expression(*literal, constants);
+      const auto& bank = *it->second->bank;
+      if (value && (std::trunc(*value) != *value || *value < bank.min || *value > bank.max))
+        throw ParseError("Index '" + core::expression_source(*node.index) + "' for '" + key +
+                             "' must be an integer in " + std::to_string(bank.min) + ".." +
+                             std::to_string(bank.max),
+                         line);
+    });
+  };
+  for (const auto& field : program.state)
+    visit_field_initializers(field, [&](const std::string& item) {
+      if (!item.starts_with("stack."))
+        inspect(item, field.line);
+    });
+  const auto scan = [&](const auto& statements) {
+    visit_statements(statements,
+                     [&](const V2Statement& s) { core::visit_statement_expressions(s, inspect); });
+  };
+  scan(program.body);
+  for (const auto& rule : program.rules) {
+    names.insert(rule.params.begin(), rule.params.end());
+    scan(rule.body);
+  }
+  for (auto& [key, field] : banks) {
+    const auto start = field->name + "_";
+    for (auto it = names.lower_bound(start); it != names.end() && it->starts_with(start); ++it) {
+      int index;
+      const auto end = it->data() + it->size();
+      const auto parsed = std::from_chars(it->data() + start.size(), end, index);
+      if (parsed.ec != std::errc{} || parsed.ptr != end || index < field->bank->min ||
+          index > field->bank->max || *it != core::state_bank_element_name(*field, index))
+        continue;
+      auto& prefix = field->bank->storage_prefix;
+      prefix = "__mkpro_bank_" + field->name;
+      while (std::any_of(names.begin(), names.end(),
+                         [&](const auto& name) { return name.starts_with(prefix); }))
+        prefix += "_";
+      names.insert(prefix);
+      break;
+    }
+  }
+}
+
 // The backend allocates by name. Give overlapping bindings distinct names
 // and record which state each call (including nested calls) can modify.
-NamesByFunction bind_parameters(V2Program& program, const std::vector<SourceLine>& lines) {
+NamesByFunction bind_parameters(V2Program& program, const std::vector<SourceLine>& lines,
+                                const std::map<std::string, std::string>& source_names) {
   if (program.rules.empty())
     return {};
   NamesByFunction owners, calls, writes;
   std::map<std::string, const V2Rule*> same_arguments;
+  std::map<std::string, std::size_t> arity;
+  std::set<std::string> returns_value;
   for (const auto& rule : program.rules) {
+    arity.emplace(rule.name, rule.params.size());
+    visit_statements(rule.body, [&](const V2Statement& s) {
+      if (s.kind == "v2_return")
+        returns_value.insert(rule.name);
+    });
     for (const auto& param : rule.params)
       owners[param].insert(rule.name);
     if (rule.body.size() == 1 && rule.body.front().kind == "v2_return")
       same_arguments.emplace(rule.name, &rule);
   }
+  // Check all call sites before inlining, constant folding or removing dead code.
+  const auto check_call = [&](const std::string& name, std::size_t count, bool value, int line) {
+    const auto it = arity.find(name);
+    if (it == arity.end())
+      return;
+    const auto original = source_names.find(name);
+    const auto& display = original == source_names.end() ? name : original->second;
+    if (it->second != count)
+      throw ParseError("Function '" + display + "' expects " + std::to_string(it->second) +
+                           (it->second == 1 ? " argument, got " : " arguments, got ") +
+                           std::to_string(count),
+                       line);
+    if (value && !returns_value.contains(name))
+      throw ParseError("Function '" + display +
+                           "' has no return value and cannot be used in an expression",
+                       line);
+  };
   std::set<std::string> names;
   for (const auto& field : program.state) {
     names.insert(field.name);
@@ -1550,6 +1643,7 @@ NamesByFunction bind_parameters(V2Program& program, const std::vector<SourceLine
   const auto collect_free = [&](const auto& body, const V2Rule* rule) {
     visit_statements(body, [&](const V2Statement& s) {
       if (s.kind == "v2_invoke" && s.name) {
+        check_call(*s.name, s.args.size(), false, s.line);
         same_arguments.erase(*s.name);
         if (rule)
           calls[rule->name].insert(*s.name);
@@ -1570,6 +1664,7 @@ NamesByFunction bind_parameters(V2Program& program, const std::vector<SourceLine
         core::visit_expression_nodes(expr, [&](const Expression& node) {
           if (node.kind != "call")
             return;
+          check_call(node.callee, node.args.size(), true, line);
           if (rule)
             calls[rule->name].insert(node.callee);
           const auto it = same_arguments.find(node.callee);
@@ -1590,8 +1685,7 @@ NamesByFunction bind_parameters(V2Program& program, const std::vector<SourceLine
       });
     });
   };
-  if (!owners.empty())
-    collect_free(program.body, nullptr);
+  collect_free(program.body, nullptr);
   for (const auto& rule : program.rules)
     collect_free(rule.body, &rule);
   for (auto& rule : program.rules) {
@@ -2097,10 +2191,12 @@ public:
   ValueExpressions(V2Program& program, const std::vector<SourceLine>& lines)
       : program_(program), lines_(lines) {}
 
-  void run(const std::map<std::string, Expression>& constants) {
-    writes_ = bind_parameters(program_, lines_);
+  void run(const std::map<std::string, Expression>& constants,
+           const std::map<std::string, std::string>& source_names) {
+    writes_ = bind_parameters(program_, lines_, source_names);
     for (const auto& rule : program_.rules)
       observable_calls_.insert(rule.name);
+    bind_state_banks(program_, constants, observable_calls_);
     // Neither compile-time constants nor the standalone installer can call
     // a program routine, even when it happens to share a builtin's name.
     const auto check_initializer = [&](const std::string& text, int line) {
@@ -2134,19 +2230,10 @@ public:
     for (const auto& field : program_.state) {
       if (field.type == "counter" || field.type == "flag")
         bounded.emplace(core::state_bank_key(field), &field);
-      if (!field.initial)
-        continue;
-      const auto check = [&](const std::string& item) {
+      visit_field_initializers(field, [&](const std::string& item) {
         check_initializer(item, field.line);
         check_value(field, item, field.line);
-      };
-      const auto& text = *field.initial;
-      if (text.starts_with('[') && text.ends_with(']')) {
-        for (const auto& item : split_args(text.substr(1, text.size() - 2)))
-          check(item);
-      } else {
-        check(text);
-      }
+      });
     }
     const auto check_assignments = [&](const Statements& body) {
       if (bounded.empty())
@@ -2299,6 +2386,7 @@ private:
           std::string internal = "__mkpro_user_" + match[1].str();
           while (source.find(internal) != std::string::npos)
             internal += "_";
+          source_function_names_.emplace(internal, match[1].str());
           functions[match[1].str()] = std::move(internal);
         }
       } else if (starts_with(line.text, "const ")) {
@@ -2374,7 +2462,7 @@ private:
           declare(boards, world);
         for (const auto& rule : program.rules)
           declare(functions, rule);
-        ValueExpressions(program, lines_).run(constants_);
+        ValueExpressions(program, lines_).run(constants_, source_function_names_);
         append_implicit_read_state_fields(program);
         collect_inline_screens(program);
         rewrite_v2_spatial_expressions(program);
@@ -3382,6 +3470,7 @@ private:
 
   std::vector<SourceLine> lines_;
   std::set<std::string> state_names_;
+  std::map<std::string, std::string> source_function_names_;
   std::map<std::string, Expression> constants_;
   std::vector<bool> loop_transfers_;
   ParseOptions options_;

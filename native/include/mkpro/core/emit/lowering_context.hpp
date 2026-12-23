@@ -257,6 +257,8 @@ struct LoweringContext {
   std::map<std::string, const V2Board*> boards;
   std::map<std::string, const V2World*> worlds;
   std::map<std::string, const V2StateField*> state_banks;
+  std::set<std::string> random_values;
+  std::set<std::string> random_results;
   std::map<std::string, BankSelectorCacheEntry> bank_selector_cache;
   std::map<std::string, std::vector<std::string>> segmented_cells;
   std::set<std::string> scaled_coord_lists;

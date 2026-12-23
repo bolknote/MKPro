@@ -63,6 +63,8 @@ struct V2StateBankField {
   std::optional<std::string> member;
   int min = 0;
   int max = 0;
+  // Only needed when the usual flattened storage names collide with a binding.
+  std::string storage_prefix;
 };
 
 struct V2StateField {

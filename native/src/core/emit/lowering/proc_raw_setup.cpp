@@ -1512,28 +1512,6 @@ void collect_setup_expression_identifiers(const Expression& expression,
   }
 }
 
-bool setup_expression_contains_valid_random(const Expression& expression) {
-  if (expression.kind == "number" || expression.kind == "string" || expression.kind == "identifier")
-    return false;
-  if (expression.kind == "indexed")
-    return expression.index != nullptr && setup_expression_contains_valid_random(*expression.index);
-  if (expression.kind == "unary")
-    return expression.expr != nullptr && setup_expression_contains_valid_random(*expression.expr);
-  if (expression.kind == "binary") {
-    return (expression.left != nullptr &&
-            setup_expression_contains_valid_random(*expression.left)) ||
-           (expression.right != nullptr &&
-            setup_expression_contains_valid_random(*expression.right));
-  }
-  if (expression.kind == "call") {
-    const std::string callee = lower_ascii(expression.callee);
-    return (callee == "random" && expression.args.size() <= 3U) ||
-           std::any_of(expression.args.begin(), expression.args.end(),
-                       setup_expression_contains_valid_random);
-  }
-  return false;
-}
-
 bool lower_setup_random_call_to_x(MachineEmitter& setup, const Expression& expression,
                                   const std::vector<PreloadReport>& preloads,
                                   const std::set<int>& reserved) {
@@ -1730,7 +1708,7 @@ bool lower_setup_expression_to_x(MachineEmitter& setup, const Expression& expres
     if (callee == "random")
       return lower_setup_random_call_to_x(setup, expression, preloads, reserved);
     if (callee == "int" && expression.args.size() == 1U &&
-        setup_expression_contains_valid_random(expression.args.front())) {
+        random_setup_operand(expression.args.front(), preloads)) {
       if (!lower_setup_expression_to_x(setup, expression.args.front(), preloads, reserved))
         return false;
       emit_random_integer(setup, std::nullopt, true);

@@ -33,42 +33,39 @@
    29 |  00  | 0                       |
    30 |  00  | 0                       |
    31 |  47  | X→П 7                   | setup R7
-   32 |  01  | 1                       |
-   33 |  00  | 0                       |
+   32 |  08  | 8                       |
+   33 |  01  | 1                       |
    34 |  00  | 0                       |
-   35 |  00  | 0                       |
+   35 |  02  | 2                       |
    36 |  00  | 0                       |
-   37 |  4B  | X→П b                   | setup Rb
+   37 |  00  | 0                       |
    38 |  08  | 8                       |
-   39 |  01  | 1                       |
+   39 |  08  | 8                       |
    40 |  00  | 0                       |
-   41 |  02  | 2                       |
+   41 |  00  | 0                       |
    42 |  00  | 0                       |
    43 |  00  | 0                       |
-   44 |  08  | 8                       |
-   45 |  08  | 8                       |
+   44 |  00  | 0                       |
+   45 |  00  | 0                       |
    46 |  00  | 0                       |
-   47 |  00  | 0                       |
-   48 |  00  | 0                       |
-   49 |  00  | 0                       |
-   50 |  00  | 0                       |
-   51 |  00  | 0                       |
-   52 |  00  | 0                       |
-   53 |  4E  | X→П e                   | setup Re
-   54 |  09  | 9                       |
-   55 |  06  | 6                       |
-   56 |  49  | X→П 9                   | setup R9
-   57 |  03  | 3                       |
-   58 |  01  | 1                       |
-   59 |  4A  | X→П a                   | setup Ra
-   60 |  50  | С/П                     | setup complete
+   47 |  4E  | X→П e                   | setup Re
+   48 |  09  | 9                       |
+   49 |  05  | 5                       |
+   50 |  49  | X→П 9                   | setup R9
+   51 |  03  | 3                       |
+   52 |  06  | 6                       |
+   53 |  4A  | X→П a                   | setup Ra
+   54 |  03  | 3                       |
+   55 |  01  | 1                       |
+   56 |  4B  | X→П b                   | setup Rb
+   57 |  50  | С/П                     | setup complete
 
 # Main Listing
  Step | Code  | Command                 | Comment
 ------+-------+-------------------------+----------------
-   00 | 60    | П→X 0                   | display __inline_show_34_0 source
-   01 | 50    | С/П                     | show __inline_show_34_0
-   02 | 3B    | К СЧ                    | random()
+   00 | 60    | П→X 0                   | display __inline_show_30_0 source
+   01 | 50    | С/П                     | show __inline_show_30_0
+   02 | AB    | К ПП b                  | proc call random_92; reused preloaded Rb=31 indirect-target=31 direct flow
    03 | 01 03 | 13                      |
    05 | 12    | ×                       | expr *
    06 | 03    | 3                       |
@@ -78,88 +75,88 @@
    10 | 12    | 12                      | zero fallback event_target
    11 | 07    | 7                       |
    12 | 4D    | X→П d                   | set event_target
-   13 | 3B    | К СЧ                    | random()
-   14 | 48    | X→П 8                   | set random_state
-   15 | 6B    | П→X b                   | preload const 10000
+   13 | AB    | К ПП b                  | proc call random_92; reused preloaded Rb=31 indirect-target=31 direct flow
+   14 | 04    | 4                       |
+   15 | 15    | F 10ˣ                   | constant 10000
    16 | 12    | ×                       | expr *
    17 | 34    | К [x]                   | int()
    18 | DD    | К П→X d                 | indexed recall cells; indirect-memory-targets=1,2,3,4,5,6,7
    19 | 10    | +                       | expr +
    20 | BD    | К X→П d                 | indexed set cells; indirect-memory-targets=1,2,3,4,5,6,7
    21 | 04    | 4                       |
-   22 | AA    | К ПП a                  | proc call front_stop; preloaded Ra=31 indirect-target=31 shifted-forward indirect flow
+   22 | AA    | К ПП a                  | proc call front_stop; preloaded Ra=36 indirect-target=36 shifted-forward indirect flow
    23 | 05    | 5                       |
-   24 | AA    | К ПП a                  | proc call front_stop; preloaded Ra=31 indirect-target=31 shifted-forward indirect flow
+   24 | AA    | К ПП a                  | proc call front_stop; preloaded Ra=36 indirect-target=36 shifted-forward indirect flow
    25 | 06    | 6                       |
-   26 | AA    | К ПП a                  | proc call front_stop; preloaded Ra=31 indirect-target=31 shifted-forward indirect flow
+   26 | AA    | К ПП a                  | proc call front_stop; preloaded Ra=36 indirect-target=36 shifted-forward indirect flow
    27 | 5D    | F L0                    | setup-counted while time
    28 | 00    | 00                      | setup-counted while time
    29 | 6E    | П→X e                   | preload const 810200880000000
    30 | 50    | С/П                     | halt
-   31 | 4D    | X→П d                   | set event_target from X parameter
-   32 | 03    | 3                       |
-   33 | 11    | −                       | expr -
-   34 | 4C    | X→П c                   | set slot
-   35 | 50    | С/П                     | show __inline_show_59_1
-   36 | 34    | К [x]                   | int()
-   37 | 67    | П→X 7                   | decrement cells_7
-   38 | 14    | X↔Y                     | decrement input order
-   39 | 11    | −                       | decrement input
-   40 | 47    | X→П 7                   | set cells_7
-   41 | 59    | F x≥0                   | decrement negative trap
-   42 | 47    | 47                      | decrement negative trap
-   43 | 0F    | F Вx                    | restore decremented input
-   44 | DD    | К П→X d                 | indexed recall cells; indirect-memory-targets=1,2,3,4,5,6,7
-   45 | 10    | +                       | increment input
-   46 | BD    | К X→П d                 | indexed set cells; indirect-memory-targets=1,2,3,4,5,6,7
-   47 | 21    | F √                     | decrement/increment domain-error guard trap
-   48 | 68    | П→X 8                   | prior random random_state
-   49 | 0E    | В↑                      | prior random keep random_state
-   50 | 3B    | К СЧ                    | random()
-   51 | 48    | X→П 8                   | set random_state
-   52 | 11    | −                       | prior random compare
-   53 | 5C    | F x<0                   | false branch for prior random <
-   54 | 60    | 60                      | false branch for prior random <
-   55 | DC    | К П→X c                 | indexed recall cells; indirect-memory-targets=1,2,3,4,5,6,7
-   56 | A9    | К ПП 9                  | call function decay; preloaded R9=96 indirect-target=96 shifted-forward indirect flow
-   57 | BC    | К X→П c                 | indexed set cells; indirect-memory-targets=1,2,3,4,5,6,7
-   58 | 51    | БП                      | if end
-   59 | 63    | 63                      | if end
-   60 | DD    | К П→X d                 | indexed recall cells; indirect-memory-targets=1,2,3,4,5,6,7
-   61 | A9    | К ПП 9                  | call function decay; preloaded R9=96 indirect-target=96 shifted-forward indirect flow
-   62 | BD    | К X→П d                 | indexed set cells; indirect-memory-targets=1,2,3,4,5,6,7
-   63 | DD    | К П→X d                 | indexed recall cells; indirect-memory-targets=1,2,3,4,5,6,7
-   64 | A9    | К ПП 9                  | call function decay; preloaded R9=96 indirect-target=96 shifted-forward indirect flow
-   65 | BD    | К X→П d                 | indexed set cells; indirect-memory-targets=1,2,3,4,5,6,7
-   66 | DC    | К П→X c                 | indexed recall cells; indirect-memory-targets=1,2,3,4,5,6,7
-   67 | A9    | К ПП 9                  | call function decay; preloaded R9=96 indirect-target=96 shifted-forward indirect flow
-   68 | BC    | К X→П c                 | indexed set cells; indirect-memory-targets=1,2,3,4,5,6,7
-   69 | 35    | К {x}                   | fractional decrement amount frac
-   70 | 68    | П→X 8                   | prior random random_state
-   71 | 0E    | В↑                      | prior random keep random_state
-   72 | 3B    | К СЧ                    | random()
-   73 | 48    | X→П 8                   | set random_state
-   74 | 10    | +                       | prior random + random()
-   75 | 01    | 1                       |
-   76 | 10    | +                       | prior random additive term
-   77 | 02 00 | 20                      |
-   79 | 12    | ×                       | fractional decrement factor
-   80 | DD    | К П→X d                 | indexed recall cells; indirect-memory-targets=1,2,3,4,5,6,7
-   81 | DC    | К П→X c                 | indexed recall cells; indirect-memory-targets=1,2,3,4,5,6,7
-   82 | 13    | ÷                       | fractional decrement amount ratio
-   83 | 13    | ÷                       | fractional decrement scaled step
-   84 | 34    | К [x]                   | fractional decrement int step
-   85 | 03    | 3                       |
-   86 | 15    | F 10ˣ                   | constant 1000
-   87 | 13    | ÷                       | fractional decrement scale
-   88 | 11    | −                       | fractional decrement remaining amount
-   89 | 17    | F lg                    | fractional decrement domain-error guard trap
-   90 | 0F    | F Вx                    | fractional decrement restore remaining amount
-   91 | DC    | К П→X c                 | indexed recall cells; indirect-memory-targets=1,2,3,4,5,6,7
-   92 | 34    | К [x]                   | fractional decrement integer part
-   93 | 10    | +                       | fractional decrement rebuild value
-   94 | BC    | К X→П c                 | indexed set cells; indirect-memory-targets=1,2,3,4,5,6,7
-   95 | 52    | В/О                     | implicit return from proc
+   31 | 68    | П→X 8                   | recall random_state
+   32 | 0E    | В↑                      | explicit random seed in Y
+   33 | 3B    | К СЧ                    | random(min, max, seed)
+   34 | 48    | X→П 8                   | set random_state
+   35 | 52    | В/О                     | implicit return from proc
+   36 | 4D    | X→П d                   | set event_target from X parameter
+   37 | 03    | 3                       |
+   38 | 11    | −                       | expr -
+   39 | 4C    | X→П c                   | set slot
+   40 | 50    | С/П                     | show __inline_show_55_1
+   41 | 34    | К [x]                   | int()
+   42 | 67    | П→X 7                   | decrement cells_7
+   43 | 14    | X↔Y                     | decrement input order
+   44 | 11    | −                       | decrement input
+   45 | 47    | X→П 7                   | set cells_7
+   46 | 59    | F x≥0                   | decrement negative trap
+   47 | 52    | 52                      | decrement negative trap
+   48 | 0F    | F Вx                    | restore decremented input
+   49 | DD    | К П→X d                 | indexed recall cells; indirect-memory-targets=1,2,3,4,5,6,7
+   50 | 10    | +                       | increment input
+   51 | BD    | К X→П d                 | indexed set cells; indirect-memory-targets=1,2,3,4,5,6,7
+   52 | 21    | F √                     | decrement/increment domain-error guard trap
+   53 | AB    | К ПП b                  | proc call random_92; preloaded Rb=31 indirect-target=31 indirect flow
+   54 | 11    | −                       | prior random compare
+   55 | 5C    | F x<0                   | false branch for prior random <
+   56 | 62    | 62                      | false branch for prior random <
+   57 | DC    | К П→X c                 | indexed recall cells; indirect-memory-targets=1,2,3,4,5,6,7
+   58 | A9    | К ПП 9                  | call function decay; preloaded R9=95 indirect-target=95 shifted-forward indirect flow
+   59 | BC    | К X→П c                 | indexed set cells; indirect-memory-targets=1,2,3,4,5,6,7
+   60 | 51    | БП                      | if end
+   61 | 65    | 65                      | if end
+   62 | DD    | К П→X d                 | indexed recall cells; indirect-memory-targets=1,2,3,4,5,6,7
+   63 | A9    | К ПП 9                  | call function decay; preloaded R9=95 indirect-target=95 shifted-forward indirect flow
+   64 | BD    | К X→П d                 | indexed set cells; indirect-memory-targets=1,2,3,4,5,6,7
+   65 | DD    | К П→X d                 | indexed recall cells; indirect-memory-targets=1,2,3,4,5,6,7
+   66 | A9    | К ПП 9                  | call function decay; preloaded R9=95 indirect-target=95 shifted-forward indirect flow
+   67 | BD    | К X→П d                 | indexed set cells; indirect-memory-targets=1,2,3,4,5,6,7
+   68 | DC    | К П→X c                 | indexed recall cells; indirect-memory-targets=1,2,3,4,5,6,7
+   69 | A9    | К ПП 9                  | call function decay; preloaded R9=95 indirect-target=95 shifted-forward indirect flow
+   70 | BC    | К X→П c                 | indexed set cells; indirect-memory-targets=1,2,3,4,5,6,7
+   71 | 35    | К {x}                   | fractional decrement amount frac
+   72 | AB    | К ПП b                  | proc call random_92; preloaded Rb=31 indirect-target=31 indirect flow
+   73 | 10    | +                       | prior random + random()
+   74 | 01    | 1                       |
+   75 | 10    | +                       | prior random additive term
+   76 | 02 00 | 20                      |
+   78 | 12    | ×                       | fractional decrement factor
+   79 | DD    | К П→X d                 | indexed recall cells; indirect-memory-targets=1,2,3,4,5,6,7
+   80 | DC    | К П→X c                 | indexed recall cells; indirect-memory-targets=1,2,3,4,5,6,7
+   81 | 13    | ÷                       | fractional decrement amount ratio
+   82 | 13    | ÷                       | fractional decrement scaled step
+   83 | 34    | К [x]                   | fractional decrement int step
+   84 | 03    | 3                       |
+   85 | 15    | F 10ˣ                   | constant 1000
+   86 | 13    | ÷                       | fractional decrement scale
+   87 | 11    | −                       | fractional decrement remaining amount
+   88 | 17    | F lg                    | fractional decrement domain-error guard trap
+   89 | 0F    | F Вx                    | fractional decrement restore remaining amount
+   90 | DC    | К П→X c                 | indexed recall cells; indirect-memory-targets=1,2,3,4,5,6,7
+   91 | 34    | К [x]                   | fractional decrement integer part
+   92 | 10    | +                       | fractional decrement rebuild value
+   93 | BC    | К X→П c                 | indexed set cells; indirect-memory-targets=1,2,3,4,5,6,7
+   94 | 52    | В/О                     | implicit return from proc
+   95 | 0E    | В↑                      | x-param decay keep base
    96 | 68    | П→X 8                   | recall random_state
    97 | 12    | ×                       | x-param decay scale
    98 | 04    | 4                       |

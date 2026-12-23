@@ -72,6 +72,67 @@ void parser_random_ranges() {
   }
 }
 
+void emulator_random_origins() {
+  const auto compile = [](const std::string& body) {
+    return compile_probe("program Rolls {\nstate {\nx: packed\ny: packed\n}\n" + body + "\n}");
+  };
+  const auto sequence = [](const CompileResult& result) {
+    emulator::MK61 calc;
+    require(calc.load_program(opcodes(result.steps)).diagnostics.empty(), "load roll loop");
+    for (const auto& preload : result.preloads)
+      calc.set_register(preload.register_name, preload.value);
+    calc.press("В/О");
+    std::vector<std::string> draws;
+    for (int i = 0; i < 10; ++i) {
+      calc.press("С/П");
+      require(calc.run_until_stable(300, 6).stopped, "each roll must pause");
+      draws.push_back(calc.display_text());
+    }
+    return draws;
+  };
+  const auto direct = compile("loop { pause(random(1..9)) }");
+  const auto expected = sequence(direct);
+  require(expected ==
+              std::vector<std::string>{"4,", "6,", "9,", "1,", "8,", "9,", "4,", "6,", "4,", "1,"},
+          "the sequence should advance from a cold start");
+  for (const std::string body :
+       {"loop {\nx=random(9)\npause(int(x)+1)\n}", "loop {\nx=random()\ny=x*9\npause(int(y)+1)\n}",
+        "fn draw() { return random(9) }\nloop { pause(int(draw())+1) }",
+        "fn roll(v) { return int(v)+1 }\nloop { pause(roll(random(9))) }",
+        "fn draw() { x=random(9) }\nloop {\ndraw()\npause(int(x)+1)\n}"}) {
+    const auto test = compile(body);
+    check_single_draw(opcodes(test.steps));
+    require(sequence(test) == expected, "preserve all ten rolls through " + body);
+  }
+  const auto independent = opcodes(compile("x=random(9)\nhalt(x + int(y))").steps);
+  require(std::count(independent.begin(), independent.end(), 0x34) == 1,
+          "ordinary int must stay one cell in a program with random draws");
+  const std::string bank = "state {\na: packed[1..3]\ni: packed = 1\n}\n";
+  check_single_draw(opcodes(compile(bank + "a[1]=random(9)\nhalt(int(a[i]))").steps));
+  check_single_draw(opcodes(compile(bank + "a[i]=random(9)\nhalt(int(a[1]))").steps));
+  const auto separate = opcodes(compile(bank + "a[1]=random(9)\nhalt(int(a[2]))").steps);
+  require(std::count(separate.begin(), separate.end(), 0x34) == 1,
+          "static indices in different slots do not alias");
+  const auto setup = compile_probe("program Setup {\nstate {\nx: packed = random(9)\n"
+                                   "y: packed = int(x)+1\n}\nhalt(y)\n}");
+  require(setup.setup_program.has_value(), "stored draw in setup");
+  check_single_draw(opcodes(setup.setup_program->steps));
+  const auto feedback = compile_probe("program Feedback {\nstate { x: packed = 0.5 }\n"
+                                      "loop {\nx=random(0,1,x)\npause(int(x*9)+1)\n}\n}");
+  const auto rolls = sequence(feedback);
+  require(std::set<std::string>(rolls.begin(), rolls.end()).size() >= 4,
+          "feeding the previous fraction back through Y must keep the generator moving");
+  const auto compact = opcodes(feedback.steps);
+  require(std::count(compact.begin(), compact.end(), 0x34) == 1,
+          "uninterrupted feedback needs only one cell to truncate the draw");
+  const auto mixed = opcodes(compile("x=random(0,1,x)\ny=random(9)\nhalt(int(x*9))").steps);
+  require(std::count(mixed.begin(), mixed.end(), 0x3b) == 2 &&
+              std::count(mixed.begin(), mixed.end(), 0x34) == 0,
+          "an unseeded draw breaks feedback");
+  check_single_draw(opcodes(compile("x=random(0,1,x)\ny=x\nx=1\nhalt(int(y*9))").steps));
+  check_single_draw(opcodes(compile("loop {\nx=random(0,9,1)\npause(int(x)+1)\n}").steps));
+}
+
 void emulator_random_ranges() {
   const auto compare = [](const std::string& range, const std::string& expanded) {
     const auto codes = opcodes(formula(range).steps);

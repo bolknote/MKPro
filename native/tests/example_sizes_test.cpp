@@ -1,6 +1,7 @@
 #include "example_input_contract.hpp"
 #include "mkpro/compiler.hpp"
 #include "mkpro/core/opcodes.hpp"
+#include "mkpro/emulator/mk61.hpp"
 
 #include "test_support.hpp"
 #include "example_selection.hpp"
@@ -28,6 +29,33 @@ std::string read_file(const std::filesystem::path& path) {
   std::ostringstream buffer;
   buffer << input.rdbuf();
   return buffer.str();
+}
+
+// A shorter decay routine used to discard the original operand before the
+// final subtraction. Even a well-defended front would lose on the first turn.
+void require_first_round(const CompileResult& result) {
+  emulator::MK61 calc({.extended = true, .angle_mode = "grad"});
+  const auto load = [&](const std::vector<ResolvedStep>& steps) {
+    std::vector<int> codes;
+    for (const auto& step : steps)
+      codes.push_back(step.opcode);
+    require(calc.load_program(codes).diagnostics.empty(), "load Rambo III");
+    calc.press("В/О");
+  };
+  const auto resume = [&] {
+    calc.press("С/П");
+    require(calc.run_until_stable(5000, 6).stopped, "Rambo III must pause for input");
+    return calc.display_text();
+  };
+  require(result.setup_program.has_value(), "Rambo III needs its initial bank and seed");
+  load(result.setup_program->steps);
+  resume();
+  load(result.steps);
+  require(resume() == "25," && resume() == "1,", "show time and the first front");
+  for (const auto* expected : {"2,", "3,", "24,"}) {
+    calc.input_number("5000");
+    require(resume() == expected, "defend all three fronts and advance the turn");
+  }
 }
 
 bool has_error_diagnostic(const CompileResult& result) {
@@ -627,50 +655,39 @@ void example_sizes_match_typescript_baselines() {
     }
     if (name == "rambo-iii") {
       const CompileResult result = compile_example(path, /*analysis_budgeted=*/true);
-      const SizeHelperSummaryReport* front_stop = find_size_helper(result, "front_stop");
-      require(front_stop != nullptr &&
-                  !front_stop->details.contains("valueAwareMixedStateNames") &&
-                  front_stop->details.contains("valueAwareRegisterTrafficNames") &&
-                  front_stop->details.at("valueAwareRegisterTrafficNames") ==
-                      "cells_7,random_state" &&
-                  front_stop->details.contains("valueAwareSchedulerPlanStatus") &&
+      require_first_round(result);
+      // The out-of-line generator now owns the seed read and write. Charging
+      // either to front_stop would overstate what stack forwarding could save.
+      const auto* front_stop = find_size_helper(result, "front_stop");
+      const auto* draw = find_size_helper(result, "random_92");
+      require(front_stop && draw && !front_stop->details.contains("valueAwareMixedStateNames") &&
+                  front_stop->details.at("valueAwareRegisterTrafficNames") == "cells_7" &&
                   front_stop->details.at("valueAwareSchedulerPlanStatus") ==
                       "requires-persistent-state-store" &&
-                  front_stop->details.contains("valueAwareStateOutputNames") &&
                   front_stop->details.at("valueAwareStateOutputNames") == "cells_7" &&
-                  front_stop->details.contains("valueAwareNestedCallInputNames") &&
-                  front_stop->details.at("valueAwareNestedCallInputNames") == "random_state",
-              "rambo-iii front_stop attribution should exclude register traffic already removed "
-              "by generic forwarding and retain the persistent output/nested-input split");
-      const SizeOpportunityReport* front_stop_register_traffic =
-          find_size_opportunity_detail(result, "helper-register-traffic", "helperLabel",
-                                       "front_stop");
-      require(front_stop_register_traffic != nullptr &&
-                  front_stop_register_traffic->savings == 3 &&
-                  front_stop_register_traffic->candidate_steps + 3 ==
-                      static_cast<int>(result.steps.size()) &&
-                  front_stop_register_traffic->details.contains("savingsModel") &&
-                  front_stop_register_traffic->details.at("savingsModel") ==
-                      "gross-helper-register-traffic-before-callsite-proof" &&
-                  front_stop_register_traffic->details.contains("candidateStepsStatus") &&
-                  front_stop_register_traffic->details.at("candidateStepsStatus") ==
-                      "synthetic-upper-bound-not-compiled" &&
-                  front_stop_register_traffic->details.contains("sizeImpactStatus") &&
-                  front_stop_register_traffic->details.at("sizeImpactStatus") ==
-                      "blocked-unmeasured" &&
-                  front_stop_register_traffic->details.contains("netSavingsStatus") &&
-                  front_stop_register_traffic->details.at("netSavingsStatus") ==
-                      "unproved-before-callsite-stack-proof" &&
-                  front_stop_register_traffic->details.contains("trafficShapeAction") &&
-                  front_stop_register_traffic->details.at("trafficShapeAction") ==
-                      "split-stack-inputs-from-deferred-state-outputs",
-              "rambo-iii should keep the remaining front_stop traffic visible as a proof-gated "
-              "upper bound after generic forwarding");
-      const SizeNextActionSummaryReport* mixed_state_action = find_size_next_action(
-          result, "trafficShapeAction", "split-stack-inputs-from-deferred-state-outputs");
-      require(mixed_state_action != nullptr,
-              "rambo-iii should rank the remaining proof-gated stack/state split as the next "
-              "scheduler action");
+                  !front_stop->details.contains("valueAwareNestedCallInputNames") &&
+                  draw->details.at("valueAwareMixedStateRequiredUpdateNames") == "random_state",
+              "separate reserve stores from the generator's persistent seed");
+      for (const std::string helper : {"front_stop", "random_92"}) {
+        const auto* traffic =
+            find_size_opportunity_detail(result, "helper-register-traffic", "helperLabel", helper);
+        require(traffic && traffic->savings == 0 &&
+                    traffic->candidate_steps == static_cast<int>(result.steps.size()) &&
+                    traffic->details.at("savingsModel") ==
+                        "estimated-net-after-callsite-materialization" &&
+                    traffic->details.at("candidateStepsStatus") ==
+                        "synthetic-net-estimate-not-compiled" &&
+                    traffic->details.at("sizeImpactStatus") == "estimated-nonpositive-net" &&
+                    traffic->details.at("netSavingsStatus") ==
+                        "estimated-nonpositive-after-callsite-materialization" &&
+                    traffic->details.at("trafficShapeAction") ==
+                        (helper == "front_stop" ? "defer-helper-state-output-stores"
+                                                : "prove-local-mixed-state-stack-value-flow"),
+                helper + " should account for the cost of restoring state at the call site");
+        require(!find_size_next_action(result, "trafficShapeAction",
+                                       traffic->details.at("trafficShapeAction")),
+                helper + " should not be ranked as a saving without a net gain");
+      }
     }
   }
 

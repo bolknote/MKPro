@@ -422,6 +422,7 @@ const std::map<std::string, std::pair<int, std::string>>& current_x_unary_opcode
 struct CurrentXUnaryStep {
   int opcode = 0;
   std::string display;
+  const Expression* operand = nullptr;
 };
 
 struct CurrentXYBinaryReplacement {
@@ -453,8 +454,9 @@ std::optional<PeeledCurrentXUnaryChain> peel_current_x_unary_chain(
     const auto opcode = current_x_unary_opcodes().find(lower_ascii(cursor->callee));
     if (opcode == current_x_unary_opcodes().end())
       break;
-    steps.push_back(
-        CurrentXUnaryStep{.opcode = opcode->second.first, .display = opcode->second.second});
+    steps.push_back(CurrentXUnaryStep{.opcode = opcode->second.first,
+                                      .display = opcode->second.second,
+                                      .operand = &cursor->args.front()});
     cursor = &cursor->args.front();
   }
   std::reverse(steps.begin(), steps.end());
@@ -506,11 +508,15 @@ std::optional<CurrentXYBinaryReplacement> match_current_xy_binary_replacement(
   };
 }
 
-void emit_current_x_unary_steps(ExpressionEmitApi& api,
+void emit_current_x_unary_steps(LoweringContext& context,
                                 const std::vector<CurrentXUnaryStep>& steps,
                                 const std::string& purpose) {
-  for (const CurrentXUnaryStep& step : steps)
-    api.emitter.emit_op(step.opcode, step.display, purpose);
+  for (const CurrentXUnaryStep& step : steps) {
+    if (step.operand)
+      emit_unary_transform(context, *step.operand, step.opcode, step.display, purpose);
+    else
+      context.emitter.emit_op(step.opcode, step.display, purpose);
+  }
 }
 
 // A binary call still needs the old X as its first operand when the
@@ -525,7 +531,7 @@ bool lower_binary_operand_above_x(ExpressionEmitApi& api, LoweringContext& conte
 
   api.emitter.emit_op(0x0e, "В↑", "preserve shared binary operand");
   context.current_y_variable.reset();
-  emit_current_x_unary_steps(api, chain->steps, "shared binary operand transform");
+  emit_current_x_unary_steps(context, chain->steps, "shared binary operand transform");
   return true;
 }
 
@@ -603,10 +609,10 @@ std::optional<bool> lower_current_xy_leading_packed_digit_rmw_to_x_impl(
   context.current_x_memory_aliases.clear();
   context.current_y_variable = current_y_name;
 
-  emit_current_x_unary_steps(api, replacement_match->current_x_steps,
+  emit_current_x_unary_steps(context, replacement_match->current_x_steps,
                              "stack-SSA packed digit operand");
   api.emitter.emit_op(0x14, "<->", "stack-SSA expose deferred packed digit operand");
-  emit_current_x_unary_steps(api, replacement_match->current_y_steps,
+  emit_current_x_unary_steps(context, replacement_match->current_y_steps,
                              "stack-SSA deferred packed digit operand");
   if (!replacement_match->left_is_current_x &&
       (replacement_match->op == "-" || replacement_match->op == "/")) {
@@ -614,7 +620,7 @@ std::optional<bool> lower_current_xy_leading_packed_digit_rmw_to_x_impl(
   }
   api.emitter.emit_op(replacement_match->opcode, replacement_match->op,
                       "stack-SSA packed digit expression");
-  emit_current_x_unary_steps(api, replacement_match->result_steps,
+  emit_current_x_unary_steps(context, replacement_match->result_steps,
                              "stack-SSA packed digit result");
   context.current_y_variable.reset();
 
@@ -890,7 +896,8 @@ bool compile_current_x_derivation(
     return false;
   if (!compile_current_x_derivation(api, context, *arg, unary_opcodes))
     return false;
-  api.emitter.emit_op(opcode_it->second.first, opcode_it->second.second, "current-X " + fn);
+  emit_unary_transform(context, *arg, opcode_it->second.first, opcode_it->second.second,
+                       "current-X " + fn);
   if (expression.args.size() == 2U) {
     context.optimizations.push_back(OptimizationReport{
         .name = fn == "sqr" ? "pow-square-lowering" : "pow10-opcode-lowering",

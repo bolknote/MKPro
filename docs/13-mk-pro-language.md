@@ -115,6 +115,9 @@ promoted to scratch state fields without a warning. The `--strict` CLI flag
 (`strictAllocation` in the API) turns every implicit allocation into an error,
 including the silent `read()` promotion. This includes reads. If you declare
 only `score`, then `halt(socre)` reports the unknown name `socre` in strict mode.
+The same rule applies to names starting with two underscores. For example,
+`halt(__score)` requires a declaration of `__score`. Internal register names
+in a listing do not declare variables in the source.
 
 Field names must be unique across all `state` blocks in a program. Duplicate
 boards, functions and repeated parameters in one signature are errors.
@@ -350,6 +353,16 @@ front_line[2].robots = 0
 The group range is inclusive. All members in one group must use the same range.
 Nested groups are not supported, and a group member cannot also declare its own
 `[min..max]` index range.
+
+An array or group index must be an integer within its declared range.
+For `slots: packed[1..3]`, both `slots[1.0]` and `slots[1 + 2]` are valid.
+Reading `slots[3 / 2]` or writing `slots[0.9] = 8` is a compile-time error.
+This check includes expressions with `const`. For a variable index, the
+program must ensure the value is integral and in bounds. The compiler
+adds no run-time checks.
+
+`slots[1]` and a separately declared `slots_1` store independent values.
+The same applies to `front_line[2].robots` and `front_line_robots_2`.
 
 In `slots[next()] = n != 0`, the program calls `next()` once before testing
 the current value of `n`. If the right side changes the index, the result
@@ -627,6 +640,11 @@ A function without `return` can accept several arguments. For example,
 given `fn finish(a, b) { halt(a + b) }`, calling `finish(2, 3)` displays
 `5`. Arguments are evaluated once each, from left to right. A function
 can use a parameter several times, as in `fn square(a) { halt(a * a) }`.
+
+Each call must supply exactly one argument per parameter. The compiler
+rejects `finish(2)` and `finish(2, 3, 4)` even in an unreachable branch.
+Call a function without `return` as a statement. For `result = add(2, 3)`
+the function must produce a value, as in `fn add(a, b) { return a + b }`.
 
 Terminal outcomes are ordinary functions. Put the final display/halt sequence in
 a named function and call that function like any other action:
@@ -996,9 +1014,23 @@ does not affect the range form `random(a..b)`.
 The compiler calculates the width at compile time. `random(0..9)` emits the
 same code as `int(random(10))`. For `random(-2..2)` it evaluates
 `int(random(5)) - 2`. Ordinary `int(x)` takes one `К [x]` instruction.
-When the argument of `int` contains a random draw, both the main program
-and the installer truncate it with `x - frac(x)`. An MK-61 hardware bug
-can trap the generator in a short cycle if `К [x]` truncates a `К СЧ` draw.
+An MK-61 hardware bug can trap the generator in a short cycle if `К [x]`
+truncates a `К СЧ` draw. Both the main program and the installer use
+`x - frac(x)` for that operation. The compiler follows draws through
+variables, array elements, function arguments and return values. If an
+index is unknown, the compiler accounts for every slot it might select.
+This loop makes one draw per turn, just like `pause(random(1..9))`.
+
+```mkpro
+program Roll {
+  state { x: packed }
+  fn draw() { return random(9) }
+  loop {
+    x = draw()
+    pause(int(x) + 1)
+  }
+}
+```
 
 Even after `halt`, restarting with `В/О С/П` carries over the generator
 state. In the [emulator test](../native/tests/emulator_rom_test.cpp),
@@ -1030,11 +1062,18 @@ and post-layout proofs. Plain `entered()` remains valid, but deliberately has an
 unknown input domain and therefore cannot justify optimizations that require an
 exhaustive set of entered values.
 
-If source saves a random seed, updates the same seed with `random()`, and then
-uses both the previous and new seed in one pure expression, the compiler may keep
-the previous seed on the stack instead of storing and recalling it. This matches
-both a direct `seed = random()` update and a one-statement helper that performs
-that update; the helper name is irrelevant.
+When a computation uses the previous and current draws together, the compiler
+can keep the previous one on the stack. This works for `seed = random()` and
+`seed = random(0, 1, seed)`, including updates inside a one-statement helper.
+
+`random(min, max, seed)` evaluates the seed once and supplies it to the
+generator in Y before scaling the draw. Both bounds must be finite constants
+with `min <= max`. The compiler can keep the single `К [x]` instruction
+if every draw in the main program has the form `seed = random(0, n, seed)`
+with a positive integer literal `n`. The same field always feeds the
+previous untruncated sample back to Y. See [Rambo III](../examples/rambo-iii.mkpro).
+An intervening write, a constant seed or an unseeded draw prevents this
+optimization. The calculator also retains hidden generator state.
 
 `pow(base, exponent)` lowers to the MK-61 `F x^y` command. `bit_mask(index)`
 builds a zero-based packed bit mask: index `0` is `1`, `1` is `2`, `2` is `4`,
@@ -1362,6 +1401,12 @@ match key {
   suffice for `1..9`. For a `packed` field the compiler also checks
   `key % 1 == 0`, so `1.5` skips the case without testing all nine values.
   The program evaluates the selector expression once.
+
+  Combine ranges that share an action in one case. For example,
+  `1..9, 11..15 => halt(1)` tests the outer bounds and excludes 10.
+  A `packed` selector needs only one fractional check for the entire case.
+  The compiler applies this shortcut to scalar fields with numeric labels
+  and preserves single evaluation of computed selectors.
 
   Blocks stay in the enclosing function's scope, so `return` inside a block
   case returns from the surrounding `fn`. Single-action cases and helper

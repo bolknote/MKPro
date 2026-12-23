@@ -1,8 +1,8 @@
 // Demonstrates value-returning functions. An `fn` whose body contains a
 // `return` produces a value in X and can be called inside an expression,
 // including nested inside another function. Here `sum_of_squares` is composed
-// from the smaller `square` helper, and the working stack is kept intact
-// automatically when a call is nested inside a larger expression.
+// from the smaller `square` helper. Each call must supply both arguments
+// to sum_of_squares and one to square.
 program FunctionsDemo {
   state {
     expected_mode_only("grd")

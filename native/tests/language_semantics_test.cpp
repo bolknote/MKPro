@@ -261,6 +261,84 @@ void compiler_declaration_scopes() {
   }
 }
 
+void compiler_source_validation() {
+  const auto compile = [](const std::string& body, bool strict = true) {
+    return compile_source("program Validate {\n" + body + "\n}", CompileOptions{.strict = strict});
+  };
+  const auto rejected = [&](const std::string& body, const std::string& message,
+                            bool strict = true) {
+    const auto test = compile(body, strict);
+    require(!test.implemented && std::any_of(test.diagnostics.begin(), test.diagnostics.end(),
+                                             [&](const auto& d) {
+                                               return d.severity == DiagnosticSeverity::Error &&
+                                                      d.message.find(message) != std::string::npos;
+                                             }),
+            "expected " + message + " for " + body);
+  };
+  const std::string bank = "state {\na: packed[1..3] = [4,5,6]\nb: packed = 7\n}\n";
+  require(compile("state { a: packed[1..3] = [stack.Y, 4, 0] }\nhalt(a[2])").implemented,
+          "stack slots are valid initializers inside an array");
+  for (const std::string index : {"0.9", "1.5", "-0.1", "3 / 2", "1 + 3", "0", "1E20", "BAD"}) {
+    const auto source = bank + "const BAD = 1 / 2\n";
+    rejected(source + "halt(a[" + index + "])", "integer in 1..3");
+    rejected(source + "a[" + index + "] = 8\nhalt(b)", "integer in 1..3", false);
+  }
+  rejected("state { g: group(1..2) { x: packed } }\ng[0.5].x++\nhalt(0)", "integer in 1..2");
+  rejected(bank + "state { v: packed = a[1.5] }\nhalt(v)", "integer in 1..3");
+  rejected(bank + "halt(a_1)", "Undeclared variable 'a_1'");
+  rejected(bank + "if 0 { __typo++ }\nhalt(b)", "Undeclared variable '__typo'");
+  rejected("halt(__mkpro_call_1)", "Undeclared variable '__mkpro_call_1'");
+  rejected("halt(__typo)", "Undeclared variable '__typo'");
+  rejected("__typo = read()\nhalt(__typo)", "Undeclared variable '__typo'");
+  const auto good = [&](const std::string& body, int expected) {
+    const auto result = compile(body);
+    require(result.implemented && result.diagnostics.empty(), "clean compilation of " + body);
+    check_display(result, {}, expected, body);
+  };
+  good("state { __x: packed = 7 }\nhalt(__x)", 7);
+  good(bank + "halt(a[1.0] + a[1+2])", 10);
+  const std::string both = bank + "state { a_1: packed = 7 }\n";
+  good(both + "halt(a[1])", 4);
+  good(both + "a_1 = 8\nhalt(10*a_1 + a[1])", 84);
+  good(both + "a[1] = 8\nhalt(10*a_1 + a[1])", 78);
+  good(both + "state { i: packed = 1 }\na[i] = 9\nhalt(10*a_1 + a[i])", 79);
+  good(bank + "fn f(a_1) { return a[1] + a_1 }\nhalt(f(7))", 11);
+  good("state {\ng: group(1..2) { x: packed = [4,5] }\ng_x_1: packed = 7\n}\n"
+       "halt(g[1].x + g_x_1)",
+       11);
+  for (const bool strict : {false, true}) {
+    const std::string f = "fn f(a,b) { return a+b }\n";
+    rejected(f + "state { x: packed }\nx=f(3,4)\nhalt(f(2))", "got 1 at line 5", strict);
+    rejected("if 0 { halt(f()) }\n" + f, "got 0", strict);
+    rejected(f + "f(1,2,3)", "got 3", strict);
+    rejected("fn finish(a,b) { halt(a+b) }\nfinish(1)", "got 1", strict);
+    rejected("fn finish() { halt(1) }\nhalt(finish())", "has no return value", strict);
+    rejected("fn int(x) { return x }\nhalt(int(1,2))", "Function 'int' expects 1 argument, got 2",
+             strict);
+    rejected("fn f(a) { return f() }\nhalt(f(2))", "got 0", strict);
+  }
+}
+
+void emulator_disjoint_ranges() {
+  const auto select = [](const std::string& type, const std::string& labels) {
+    return compile_probe("program Ranges {\nstate { x: " + type + " }\nmatch x {\n" + labels +
+                         " => halt(1)\notherwise => halt(0)\n}\n}");
+  };
+  for (const std::string type : {"counter 0..99", "packed"}) {
+    const auto single = select(type, "1..9, 11..15");
+    const auto split = select(type, "1..9 => halt(1)\n11..15");
+    require(single.steps.size() <= split.steps.size(), "combining intervals must not cost cells");
+    for (const int n : {0, 1, 7, 9, 10, 11, 15, 16})
+      check_display(single, {{"x", n}}, (1 <= n && n <= 15 && n != 10), type);
+    const auto separate = select(type, "20..24, 2, 6..10");
+    for (const int n : {1, 2, 3, 5, 6, 10, 11, 19, 20, 24, 25})
+      check_display(separate, {{"x", n}}, n == 2 || (6 <= n && n <= 10) || (20 <= n && n <= 24),
+                    type);
+  }
+  for (const std::string x : {"-2.5", "1.5", "6.5", "10.5"})
+    check_display(select("packed = " + x, "-4..-1, 1..3, 6..9, 11..15"), {}, 0, x);
+}
+
 void compiler_compact_score_and_ranges() {
   const auto formula = [](const std::string& body) {
     return compile_probe("program Points {\nstate {\na: packed\nb: packed\nscore: packed\n}\n" +
