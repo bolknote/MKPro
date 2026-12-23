@@ -10049,7 +10049,7 @@ program GuardedSpacedDisplayStringDefault {
 
   loop {
     clue = "-"
-    if room < 0 {
+    if room < 2 {
       clue = 3
     }
     pause(room, " ", clue)
@@ -10081,7 +10081,7 @@ program GuardedDisplayStringHelper {
 
   fn sense() {
     clue = "-"
-    if room < 0 {
+    if room < 2 {
       clue = 3
     }
   }

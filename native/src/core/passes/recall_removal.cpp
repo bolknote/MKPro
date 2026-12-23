@@ -68,6 +68,23 @@ RecallRemovalEngine::plan(int recall_index, const RecallRemovalPlanOverrides& ov
   if (required_lifts_.contains(recall_index) ||
       !selector_writeback_liveness_.dead_after(recall_index))
     return std::nullopt;
+  // A recall also terminates number entry. Even a proven duplicate in X
+  // cannot disappear between two literals (1, recall, 1 would enter 11).
+  const auto neighbor = [&](int direction) -> const IrOp* {
+    for (int i = recall_index + direction; i >= 0 && i < static_cast<int>(ops_.size());
+         i += direction) {
+      const IrOp& op = ops_.at(static_cast<std::size_t>(i));
+      if (op.kind != IrKind::Label && !removed_.contains(i))
+        return &op;
+    }
+    return nullptr;
+  };
+  if (const auto* before = neighbor(-1);
+      before && before->kind == IrKind::Plain && before->opcode <= 0x0c) {
+    if (const auto* after = neighbor(1);
+        after && after->kind == IrKind::Plain && after->opcode <= 0x0a)
+      return std::nullopt;
+  }
   const DirectReturnAnalysisContext& context = direct_return_context();
   RecallRemovalStackSchedulerOptions options;
   options.removed_indexes = &removed_;

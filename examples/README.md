@@ -139,6 +139,24 @@ With `a: counter 0..99`, the compiler can replace `min(a, 99)` and
 `max(a, 0)` with `a`. It also knows that `a <= 99` is true. Use `packed`
 for unrestricted input and clamp it before assigning it to a counter.
 
+For the same counter, `a % 1` is zero. Both `min(a, a)` and `max(a, a)`
+read `a` once. When `a` stays in range, `min(a + 1, 100)` costs as much
+as `a + 1`. The [clock](clock.mkpro) illustrates a different case. After
+`minute++` the value can reach 60, so the rollover test must stay.
+
+The calculator evaluates `1 / 3` with its reciprocal instruction.
+The first screen shows zero and the second shows one. Both divisions
+produce the same eight-digit mantissa.
+
+```mkpro
+program Third {
+  const THIRD = 1 / 3
+  state { a: packed = 1 }
+  pause(a / 3 - THIRD)
+  halt(a / 3 == THIRD)
+}
+```
+
 ## Scoring a move
 
 This example gives 8 points for an integer from 1 through 15 except 10
@@ -217,6 +235,37 @@ program CountOnce {
 }
 ```
 
+Function arguments follow the same order. The first screen shows the
+saved value of `n + 1`, which is `3`. The second shows the new value of
+`n`, also `3`. Even though `first` ignores `b`, `tick()` runs once.
+
+```mkpro
+program First {
+  state { n: packed = 2 }
+  fn tick() {
+    n++
+    return n
+  }
+  fn first(a, b) { return a }
+  pause(first(n + 1, tick()))
+  halt(n)
+}
+```
+
+The next program saves a comparison in a flag and then displays another
+comparison directly. The screens show `1` and `0`. Reversing the operands
+in the assignment to `ok = 1 == get()` gives the same result.
+
+```mkpro
+program Equal {
+  state { ok: flag }
+  fn get() { return 1 }
+  ok = get() == 1
+  pause(ok)
+  halt(get() == 3)
+}
+```
+
 ## Display fields
 
 `pause`, `preview` and `halt` use the same fields. The two pauses here show
@@ -267,8 +316,26 @@ program Ranges {
 }
 ```
 
+The sum can reach 198, so `sum(b, b)`, `b + b` and `b / 0.5` each
+reserve three digits. Halving and doubling `b` is exact for this range.
+The three screens show `1040`, `120` and `120`. The last draw advances
+the generator once, just like `random(20..20)`.
+
+```mkpro
+program PackedSum {
+  state {
+    a: counter 1..9 = 1
+    b: counter 0..99 = 20
+  }
+  pause(a, sum(b, b))
+  pause(a, b / 2 * 2)
+  halt(a, int(random(20, 21)))
+}
+```
+
 Use nonnegative integers for combined fields. The compiler rejects
-`pause(a, -1)`, `pause(a, 2.5)` and `pause(a, sqr(b):02)` here.
+`pause(a, -1)`, `pause(a, 2.5)`, `pause(a, 1 / 3)`, `pause(a, sqrt(0.25))`,
+`pause(a, sum(b, b):02)` and `pause(a, sqr(b):02)` here.
 A single value such as `pause(2.5)` or `halt(-1)` needs no formatting.
 
 This program prepares `1-20` and continues immediately. The pause shows

@@ -192,6 +192,8 @@ std::optional<double> numeric_value_of_expression(
     }
     if (expression.callee == "sqr" && args.size() == 1)
       return args.at(0) * args.at(0);
+    if (expression.callee == "sqrt" && args.size() == 1 && args.at(0) >= 0)
+      return std::sqrt(args.at(0));
     if (expression.callee == "inv" && args.size() == 1 && args.at(0) != 0.0)
       return 1.0 / args.at(0);
     if (expression.callee == "pow10" && args.size() == 1)
@@ -215,6 +217,22 @@ std::optional<double> numeric_value_of_expression(
     if (expression.callee == "min" && args.size() == 2)
       return std::min(args.at(0), args.at(1));
   }
+  return std::nullopt;
+}
+
+std::optional<std::string>
+folded_number_for_emission(const Expression& expression,
+                           const std::map<std::string, Expression>& constants) {
+  const auto value = numeric_value_of_expression(expression, constants);
+  if (!value || !std::isfinite(*value))
+    return std::nullopt;
+  if (std::trunc(*value) == *value)
+    return format_number_literal(*value);
+  // Host floating point is useful for analysis, but typing its decimal
+  // approximation into the MK-61 can lose digits. Keep the arithmetic
+  // (including F 1/x) unless the decimal folder proves a compact literal.
+  if (const auto exact = fold_numeric_constant(expression, constants, ConstantFoldCost::Respect))
+    return exact->raw;
   return std::nullopt;
 }
 
@@ -254,6 +272,8 @@ void index_v2_constants(const V2Program& program, std::map<std::string, Expressi
     }
     if (auto folded = fold_numeric_constant(expression, constants))
       constants[constant.name] = std::move(*folded);
+    else if (std::isfinite(*value) && std::trunc(*value) != *value)
+      constants[constant.name] = std::move(expression);
     else
       constants[constant.name] = number_expression(format_number_literal(*value));
   }

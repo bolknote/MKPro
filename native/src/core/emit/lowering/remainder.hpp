@@ -34,14 +34,7 @@ inline bool fractional_remainder_safe(const Expression& dividend, std::optional<
   // than 1 / |d|, so a nonzero residue cannot disappear in a zero test.
   if (zero_test && magnitude < 10000000)
     return true;
-  double scaled = static_cast<double>(magnitude);
-  for (const int factor : {2, 5}) {
-    while (std::fmod(n, factor) == 0) {
-      n /= factor;
-      scaled *= 10 / factor;
-    }
-  }
-  return n == 1 && scaled < 1e8;
+  return exact_decimal_division(magnitude, n);
 }
 
 // The dividend is in X. Evaluate each operand exactly once, including calls.

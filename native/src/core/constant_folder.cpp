@@ -5,6 +5,7 @@
 #include "mkpro/core/integer_bounds.hpp"
 #include "mkpro/core/parser.hpp"
 #include "mkpro/core/rule_cfg.hpp"
+#include "mkpro/core/statement_expressions.hpp"
 
 #include <algorithm>
 #include <iterator>
@@ -1088,29 +1089,44 @@ class ConstantFolder {
         recognize_centered_packed_scores_(recognize_centered_packed_scores) {}
 
   ConstantFoldResult fold_program(V2Program& program) {
-    for (const auto& rule : program.rules)
+    for (const auto& rule : program.rules) {
       functions_.insert(rule.name);
+      if (mode_ == ConstantFoldMode::Full && rule.params.empty() && rule.body.size() == 1 &&
+          rule.body.front().kind == "v2_return" && rule.body.front().expr) {
+        auto value = parse_expression(*rule.body.front().expr, rule.line);
+        if (value.kind == "number")
+          literal_returns_.emplace(rule.name, std::move(value));
+      }
+    }
     for (const auto& field : program.state)
       if (!field.bank &&
           (field.type == "counter" || field.type == "flag" || field.type == "packed"))
         fields_.emplace(field.name, &field);
+    // A counter can momentarily cross its declared limit before the guard
+    // that resets it (e.g. minute++ followed by if minute >= 60).
+    const auto record_writes = [&](const V2Statement& s) {
+      if (s.target && (s.kind == "v2_assign" || s.kind == "v2_update" || s.kind == "v2_read"))
+        written_.insert(*s.target);
+      for (const auto& output : s.outputs)
+        written_.insert(output.target);
+    };
+    visit_statements(program.body, record_writes);
+    for (const auto& rule : program.rules)
+      visit_statements(rule.body, record_writes);
     for (V2StateField& field : program.state) {
       if (field.initial.has_value())
         fold_expression_text(*field.initial, field.line);
     }
-    for (V2Statement& statement : program.body)
-      fold_statement(statement);
-    for (V2Rule& rule : program.rules) {
-      for (V2Statement& statement : rule.body)
-        fold_statement(statement);
-    }
+    fold_statements(program.body);
+    for (auto& rule : program.rules)
+      fold_statements(rule.body);
     return result_;
   }
 
-  std::optional<Expression> numeric_constant(const Expression& expression) {
+  std::optional<Expression> numeric_constant(const Expression& expression, ConstantFoldCost cost) {
     // A named constant must become one literal even when its decimal spelling
     // costs more keystrokes than evaluating the original arithmetic.
-    evaluating_constant_ = true;
+    evaluating_constant_ = cost == ConstantFoldCost::Ignore;
     auto result = fold_expression(expression);
     if (result.kind == "number")
       return result;
@@ -1124,6 +1140,8 @@ class ConstantFolder {
   bool recognize_centered_packed_scores_ = false;
   bool evaluating_constant_ = false;
   std::set<std::string> functions_;
+  std::map<std::string, Expression> literal_returns_;
+  std::set<std::string> written_;
   BoundedFields fields_;
   ConstantFoldResult result_;
 
@@ -1132,14 +1150,25 @@ class ConstantFolder {
     return expression;
   }
 
-  // Only discard literal or declared scalar reads. Calls (including
-  // singleton random ranges), indexed reads and partial operations can
-  // have observable effects even if their result has a known range.
+  bool scalar_read(const Expression& e) const {
+    return e.kind == "number" || (e.kind == "identifier" && fields_.contains(e.name));
+  }
+
+  // Calls (including singleton random ranges), indexed reads and partial
+  // operations can have effects even if their result has a known range.
   std::optional<IntegerBounds> scalar_bounds(const Expression& e) const {
-    if (fields_.empty() ||
-        (e.kind != "number" && (e.kind != "identifier" || !fields_.contains(e.name))))
+    if (fields_.empty())
       return std::nullopt;
-    return integer_bounds(e, constants_, fields_);
+    if (scalar_read(e))
+      return integer_bounds(e, constants_, fields_);
+    if (e.kind != "binary" || (e.op != "+" && e.op != "-") || !e.left || !e.right ||
+        !scalar_read(*e.left) || !scalar_read(*e.right) || written_.contains(e.left->name) ||
+        written_.contains(e.right->name))
+      return std::nullopt;
+    const auto range = integer_bounds(e, constants_, fields_);
+    if (range && range->first >= -99999999 && range->second <= 99999999)
+      return range;
+    return std::nullopt;
   }
 
   std::optional<Expression> fold_bounded_call(const std::string& name,
@@ -1155,6 +1184,9 @@ class ConstantFolder {
     }
     if (args.size() != 2 || (name != "min" && name != "max"))
       return std::nullopt;
+    if (args[0].kind == "identifier" && args[1].kind == "identifier" &&
+        args[0].name == args[1].name && scalar_read(args[0]))
+      return args[0];
     const auto a = scalar_bounds(args[0]), b = scalar_bounds(args[1]);
     if (!a || !b)
       return std::nullopt;
@@ -1273,6 +1305,9 @@ class ConstantFolder {
       }
       for (Expression& arg : expression.args)
         arg = fold_expression(arg);
+      if (const auto it = literal_returns_.find(expression.callee);
+          it != literal_returns_.end() && expression.args.empty())
+        return folded(it->second);
       if (functions_.contains(expression.callee))
         return expression;
       const std::string callee = lower_ascii(expression.callee);
@@ -1325,6 +1360,8 @@ class ConstantFolder {
     }
     if (is_comparison_operator(op))
       return fold_bounded_comparison(op, left, right);
+    if (op == "%" && is_numeric_value(right, 1) && scalar_bounds(left))
+      return number_expression("0");
 
     if (op == "+") {
       if (is_numeric_value(left, 0))
@@ -1444,6 +1481,69 @@ class ConstantFolder {
     }
   }
 
+  // A leaf may have a prelude containing lifted calls. Only simple reads
+  // without a prelude can be dropped or coalesced across a short circuit.
+  bool simple_test(const V2Statement& s) const {
+    return s.body.empty() && s.predicate && s.predicate->kind == "v2_compare" &&
+           scalar_read(parse_expression(s.predicate->left, s.line)) &&
+           scalar_read(parse_expression(s.predicate->right, s.line));
+  }
+
+  void fold_logical_group(V2Statement& group) {
+    const bool conjunction = group.op == "&&";
+    if ((!conjunction && group.op != "||") || group.body.empty())
+      return;
+    std::vector<V2Statement> kept;
+    bool pure_prefix = true;
+    for (auto& child : group.body) {
+      if (simple_test(child)) {
+        const auto& p = *child.predicate;
+        if (p.op == "!=" && p.right == "0" && (p.left == "1" || p.left == "0")) {
+          const bool value = (p.left == "1") != child.negated;
+          if (value != conjunction) {
+            if (pure_prefix)
+              kept.clear();
+            kept.push_back(std::move(child));
+            break;
+          }
+          if (!kept.empty() || &child != &group.body.back())
+            continue;
+        }
+        if (!kept.empty() && simple_test(kept.back())) {
+          const auto& previous = *kept.back().predicate;
+          if (kept.back().negated == child.negated && previous.op == p.op &&
+              previous.left == p.left && previous.right == p.right)
+            continue;
+        }
+      } else {
+        pure_prefix = false;
+      }
+      kept.push_back(std::move(child));
+    }
+    if (kept.size() != group.body.size())
+      ++result_.applied;
+    if (kept.size() == 1) {
+      kept.front().negated = kept.front().negated != group.negated;
+      group = std::move(kept.front());
+    } else {
+      group.body = std::move(kept);
+    }
+  }
+
+  void fold_statements(std::vector<V2Statement>& statements) {
+    for (auto it = statements.begin(); it != statements.end(); ++it) {
+      const bool conditional = it->kind == "v2_if" || it->kind == "v2_logical_if";
+      fold_statement(*it);
+      // Selecting a branch with a terminal halt also makes the fallback
+      // after the original if unreachable. A resumable pause must keep it.
+      if (conditional && it->kind == "v2_block" && !it->body.empty() &&
+          it->body.back().kind == "v2_stop") {
+        statements.erase(std::next(it), statements.end());
+        break;
+      }
+    }
+  }
+
   void fold_statement(V2Statement& statement) {
     fold_expression_text(statement.target, statement.line);
     fold_expression_text(statement.expr, statement.line);
@@ -1459,12 +1559,9 @@ class ConstantFolder {
       fold_display_items(*statement.items);
     for (V2RawInput& input : statement.inputs)
       fold_expression_text(input.expr, input.line);
-    for (V2Statement& child : statement.body)
-      fold_statement(child);
-    for (V2Statement& child : statement.then_body)
-      fold_statement(child);
-    for (V2Statement& child : statement.else_body)
-      fold_statement(child);
+    fold_statements(statement.body);
+    fold_statements(statement.then_body);
+    fold_statements(statement.else_body);
     for (V2MatchCase& match_case : statement.cases) {
       for (std::string& value : match_case.values)
         fold_expression_text(value, match_case.line);
@@ -1473,25 +1570,37 @@ class ConstantFolder {
     }
     if (statement.otherwise != nullptr)
       fold_statement(*statement.otherwise);
-    if (mode_ == ConstantFoldMode::Full && statement.predicate &&
-        statement.predicate->kind == "v2_compare") {
+    if (mode_ != ConstantFoldMode::Full)
+      return;
+    if (statement.kind == "v2_condition" && !statement.predicate)
+      fold_logical_group(statement);
+    if (statement.kind == "v2_logical_if" && statement.body.size() == 1 &&
+        statement.body.front().predicate && statement.body.front().body.empty()) {
+      statement.kind = "v2_if";
+      statement.predicate = std::move(statement.body.front().predicate);
+      statement.negated = statement.body.front().negated;
+      statement.body.clear();
+      ++result_.applied;
+    }
+    if (statement.predicate && statement.predicate->kind == "v2_compare") {
       auto& p = *statement.predicate;
       const auto lhs = parse_expression(p.left, statement.line);
       const auto rhs = parse_expression(p.right, statement.line);
-      if (lhs.kind == "number" && rhs.kind == "number") {
-        if (const auto result = fold_numeric_binary(p.op, lhs, rhs)) {
-          ++result_.applied;
-          if (statement.kind == "v2_if") {
-            const bool take = (result->raw == "1") != statement.negated;
-            auto chosen = std::move(take ? statement.then_body : statement.else_body);
-            statement =
-                V2Statement{.kind = "v2_block", .body = std::move(chosen), .line = statement.line};
-          } else {
-            p.left = result->raw;
-            p.op = "!=";
-            p.right = "0";
-          }
-        }
+      auto result = fold_numeric_binary(p.op, lhs, rhs);
+      if (!result && !written_.contains(lhs.name) && !written_.contains(rhs.name))
+        result = fold_bounded_comparison(p.op, lhs, rhs);
+      if (!result)
+        return;
+      ++result_.applied;
+      if (statement.kind == "v2_if") {
+        const bool take = (result->raw == "1") != statement.negated;
+        auto chosen = std::move(take ? statement.then_body : statement.else_body);
+        statement =
+            V2Statement{.kind = "v2_block", .body = std::move(chosen), .line = statement.line};
+      } else {
+        p.left = result->raw;
+        p.op = "!=";
+        p.right = "0";
       }
     }
   }
@@ -1503,11 +1612,11 @@ std::string expression_source(const Expression& expression) {
   return expression_to_source(expression);
 }
 
-std::optional<Expression>
-fold_numeric_constant(const Expression& expression,
-                      const std::map<std::string, Expression>& constants) {
+std::optional<Expression> fold_numeric_constant(const Expression& expression,
+                                                const std::map<std::string, Expression>& constants,
+                                                ConstantFoldCost cost) {
   return ConstantFolder(false, constants, ConstantFoldMode::Full, false)
-      .numeric_constant(expression);
+      .numeric_constant(expression, cost);
 }
 
 ConstantFoldResult fold_program_constants(V2Program& program,

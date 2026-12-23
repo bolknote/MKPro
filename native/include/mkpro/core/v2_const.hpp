@@ -14,6 +14,9 @@ Expression number_expression(std::string raw);
 std::string format_number_literal(double value);
 std::optional<double> numeric_value_of_expression(
     const Expression& expression, const std::map<std::string, Expression>& constants);
+std::optional<std::string>
+folded_number_for_emission(const Expression& expression,
+                           const std::map<std::string, Expression>& constants);
 void index_v2_constants(const V2Program& program, std::map<std::string, Expression>& constants,
                         std::vector<Diagnostic>& diagnostics);
 

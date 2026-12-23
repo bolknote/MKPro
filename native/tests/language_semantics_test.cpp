@@ -36,6 +36,52 @@ void emulator_indexed_operand_order() {
 }
 
 void emulator_expression_effects() {
+  for (const bool search : {true, false}) {
+    const auto compile = [search](const std::string& body) {
+      CompileOptions options;
+      options.strict = true;
+      options.disable_candidate_search = !search;
+      const auto result = compile_source("program Call {\n" + body + "\n}", options);
+      require(result.implemented && result.diagnostics.empty(), "compile " + body);
+      return result;
+    };
+    for (const auto& [expr, expected] : std::map<std::string, int>{
+             {"get() == 1", 1}, {"get() == 3", 0}, {"1 == get()", 1}, {"get() != 1", 0}}) {
+      const std::string fn = "fn get() { return 1 }\n";
+      const auto constant = compile(fn + "halt(" + expr + ")");
+      require(constant.steps.size() == 2, "fold a call returning a literal in " + expr);
+      check_display(constant, {}, expected, expr);
+      for (const std::string type : {"packed", "flag"})
+        check_display(compile("state { ok: " + type + " }\n" + fn + "ok = " + expr + "\nhalt(ok)"),
+                      {}, expected, type + " assignment of " + expr);
+      const std::string dynamic = "state {\nn: packed = 1\nok: flag\n}\nfn get() { return n }\n";
+      check_display(compile(dynamic + "halt(" + expr + ")"), {}, expected, "live " + expr);
+      check_display(compile(dynamic + "ok = " + expr + "\nhalt(ok)"), {}, expected,
+                    "assign a live comparison " + expr);
+    }
+    const std::string prefix = "state { n: packed = 2 }\nfn tick() {\nn++\nreturn n\n}\n"
+                               "fn first(a,b) { return a }\n";
+    const auto first = compile(prefix + "halt(first(n + 1, tick()))");
+    const auto sum = compile(prefix + "halt(first(n + 1, tick()) + n)");
+    check_display(first, {}, 3, "return first argument");
+    check_display(sum, {}, 6, "use updated n");
+    check_display(compile(prefix + "halt(first(tick(), tick()) * 10 + n)"), {}, 34,
+                  "keep both argument calls even after forwarding the first");
+    check_display(compile(prefix + "halt(first(n * 2, tick()) + n)"), {}, 7,
+                  "the saved first argument can differ from the second");
+    const auto program = compile(prefix + "pause(first(n + 1, tick()))\nhalt(n)");
+    if (search)
+      require(first.steps.size() <= 6 && sum.steps.size() <= 9 && program.steps.size() <= 9,
+              "argument preservation must fit the original listings");
+    emulator::MK61 calc;
+    for (const auto& preload : program.preloads)
+      calc.set_register(preload.register_name, preload.value);
+    run_listing(calc, program.steps, "preserve a computed first argument across a call");
+    require(calc.display_text() == "3,", "restoring the first argument must not use stale X2");
+    calc.press("С/П");
+    require(calc.run_until_stable(1000, 6).stopped && calc.display_text() == "3,",
+            "the unused second argument must still run once");
+  }
   const auto calls = [](const std::string& action) {
     return compile_probe("program Calls {\nstate { n: packed = 0 }\n"
                          "fn tick() {\nn++\nreturn n\n}\n" +
@@ -45,6 +91,15 @@ void emulator_expression_effects() {
   check_display(calls("halt(10 * tick() + tick())"), {}, 12, "evaluate calls left to right");
   check_display(calls("halt(tick() - tick())"), {}, -1, "subtraction cannot cancel two calls");
   check_display(calls("halt(tick() == tick())"), {}, 0, "compare two successive results");
+  check_display(calls("ok = tick() == tick()\nhalt(n*10 + ok)"), {}, 20,
+                "comparison assignment must consume both call results");
+  for (const auto& [expr, count] : std::map<std::string, int>{{"tick() && 0", 1},
+                                                              {"tick() || 1", 1},
+                                                              {"tick() == 0 || tick() == 0", 2},
+                                                              {"tick() == 1 || tick() == 1", 1},
+                                                              {"max(tick(),tick())", 2},
+                                                              {"min(tick(),tick())", 2}})
+    check_display(calls("ok = " + expr + "\nhalt(n)"), {}, count, expr);
   check_display(calls("a = tick()\nb = tick()\nhalt(a == b)"), {}, 0,
                 "repeated assignments must call the function twice");
   check_display(calls("halt(10 * n + tick())"), {}, 1, "read state before a call changes it");
@@ -139,6 +194,35 @@ void compiler_compact_conditional_values() {
 }
 
 void emulator_scientific_constants() {
+  for (const auto& [expr, expected] :
+       std::map<std::string, std::string>{{"1/3", "3,3333333-01"},
+                                          {"inv(3)", "3,3333333-01"},
+                                          {"1/11", "9,090909 -02"},
+                                          {"2/3", "6,6666666-01"},
+                                          {"-(1/3)", "-3,3333333-01"}}) {
+    for (const auto& body : {"halt(" + expr + ")", "const C = " + expr + "\nhalt(C)"}) {
+      const auto test = compile_probe("program Fraction {\n" + body + "\n}");
+      check_display_text(test, {}, expected, body);
+      const std::size_t limit = expr == "2/3" ? 5 : expr == "1/11" || expr == "-(1/3)" ? 4 : 3;
+      require(test.steps.size() <= limit, "evaluate a repeating fraction in calculator precision");
+    }
+  }
+  const std::string third = "program Third {\nstate { a: packed = 1 }\n";
+  check_display(compile_probe(third + "halt(a/3 - 1/3)\n}"), {}, 0, "same quotient precision");
+  check_display(compile_probe(third + "halt(a/3 == 1/3)\n}"), {}, 1, "same quotient value");
+  {
+    const auto test = compile_probe("program Third {\nconst THIRD = 1 / 3\n"
+                                    "state { a: packed = 1 }\npause(a / 3 - THIRD)\n"
+                                    "halt(a / 3 == THIRD)\n}");
+    emulator::MK61 calc;
+    for (const auto& preload : test.preloads)
+      calc.set_register(preload.register_name, preload.value);
+    run_listing(calc, test.steps, "quotient difference");
+    require(calc.display_text() == "0,", "a named third must retain calculator precision");
+    calc.press("С/П");
+    require(calc.run_until_stable(1000, 6).stopped && calc.display_text() == "1,",
+            "a register reused for a literal after pause must survive the second operand");
+  }
   for (const auto& [expr, expected] :
        std::map<std::string, std::string>{{"1.2 / 1E10", "1,2      -10"},
                                           {"1.2 / 1E20", "1,2      -20"},
@@ -650,9 +734,35 @@ void compiler_bounded_values() {
               "expected the same codes for " + expr + " and " + expected);
     }
   };
-  same_codes("a", {"min(a,99)", "max(a,0)", "min(99,a)", "max(0,a)", "int(a)", "abs(a)"});
-  same_codes("0", {"frac(a)", "a != a", "a > 99", "0 > a", "99 < a"});
-  same_codes("1", {"a == a", "a <= 99", "a >= 0"});
+  same_codes("a", {"min(a,99)", "max(a,0)", "min(99,a)", "max(0,a)", "int(a)", "abs(a)", "max(a,a)",
+                   "min(a,a)", "a + (a > 99)"});
+  same_codes("0", {"frac(a)", "a % 1", "a != a", "a > 99", "0 > a", "99 < a", "a && 0"});
+  same_codes("1", {"a == a", "a <= 99", "a >= 0", "a || 1"});
+  require(formula("min(a+1, 100)").steps.size() == formula("a+1").steps.size(),
+          "the shifted counter stays in range");
+  const auto branch = [](const std::string& test) {
+    return compile_probe("program Range {\nstate { a: counter 0..99 = 6 }\nif " + test +
+                         " { halt(1) }\nhalt(0)\n}");
+  };
+  for (const std::string test : {"a <= 99", "a > 99", "a == a"}) {
+    const auto program = branch(test);
+    require(program.steps.size() == 2, "statically determined branch " + test);
+    check_display(program, {}, test == "a > 99" ? 0 : 1, test);
+  }
+  for (const std::string test : {"a == 6 || a == 6", "a == 6 && a == 6"}) {
+    const auto value = formula(test);
+    const auto condition = branch(test);
+    require(value.steps.size() <= formula("a == 6").steps.size() &&
+                condition.steps.size() <= branch("a == 6").steps.size(),
+            "a repeated pure test should be evaluated once");
+    for (const int input : {0, 6, 99}) {
+      check_display(value, {{"a", input}}, input == 6, test);
+      check_display(condition, {{"a", input}}, input == 6, test);
+    }
+  }
+  check_display(compile_probe("program Wrap {\nstate { a: counter 0..9 = 9 }\na++\n"
+                              "if a > 9 { a = 0 }\nhalt(a)\n}"),
+                {}, 0, "retain a rollover guard after an update");
   const auto below = formula("a < 99");
   const auto clamp = formula("min(a, 98)");
   for (const int input : {0, 98, 99}) {

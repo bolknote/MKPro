@@ -21,8 +21,10 @@ struct ConstantFoldResult {
 };
 
 // Use the same decimal operations for named constants and inline formulas.
+enum class ConstantFoldCost { Ignore, Respect };
 std::optional<Expression> fold_numeric_constant(const Expression& expression,
-                                                const std::map<std::string, Expression>& constants);
+                                                const std::map<std::string, Expression>& constants,
+                                                ConstantFoldCost cost = ConstantFoldCost::Ignore);
 
 std::string expression_source(const Expression& expression);
 
