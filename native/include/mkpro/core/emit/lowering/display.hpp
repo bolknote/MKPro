@@ -47,6 +47,16 @@ void emit_first_digit_splice(MachineEmitter& emitter, int source_line);
 bool emit_first_splice_display_literal_program(DisplayEmitApi& api, LoweringContext& context,
                                                const FirstSpliceDisplayLiteralProgram& program,
                                                const std::string& scratch, int source_line);
+// A followed by width-1 zeroes. An explicit exponent distinguishes A0 from
+// the formal address with the same spelling.
+inline std::optional<int> padding_word_width(std::string_view value) {
+  if (value.size() == 5 && value.starts_with("A.0E") && value[4] >= '1' && value[4] <= '7')
+    return value[4] - '0' + 1;
+  return std::nullopt;
+}
+
+bool emit_zero_padded_decimal_display(DisplayEmitApi& api, LoweringContext& context, int width,
+                                      const DisplayItem& first, int source_line);
 bool lower_decimal_point_display_statement(DisplayEmitApi& api, LoweringContext& context,
                                            const std::vector<DisplayItem>& items,
                                            const std::string& display_name, int source_line);

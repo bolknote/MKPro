@@ -177,6 +177,7 @@ void emulator_expression_operators();
 void emulator_comparison_expressions();
 void emulator_indexed_operand_order();
 void emulator_expression_effects();
+void emulator_scientific_constants();
 void compiler_compact_conditional_values();
 void parser_named_ranges_and_match_cases();
 void emulator_assignment_consumers();
@@ -496,6 +497,7 @@ int main(int argc, char** argv) {
       MKPRO_TEST(emulator_comparison_expressions),
       MKPRO_TEST(emulator_indexed_operand_order),
       MKPRO_TEST(emulator_expression_effects),
+      MKPRO_TEST(emulator_scientific_constants),
       MKPRO_TEST(compiler_compact_conditional_values),
       MKPRO_TEST(parser_named_ranges_and_match_cases),
       MKPRO_TEST(emulator_assignment_consumers),

@@ -19,8 +19,19 @@ inline CompileResult compile_probe(const std::string& source) {
   return result;
 }
 
-inline void check_display(const CompileResult& program, const std::map<std::string, int>& inputs,
-                          int expected, const std::string& description) {
+inline void run_listing(emulator::MK61& calc, const std::vector<ResolvedStep>& steps,
+                        const std::string& description) {
+  std::vector<int> codes;
+  for (const auto& step : steps)
+    codes.push_back(step.opcode);
+  require(calc.load_program(codes).diagnostics.empty(), description + " must fit in the MK-61");
+  calc.press_sequence({"В/О", "С/П"});
+  require(calc.run_until_stable(2000, 6).stopped, description + " did not stop");
+}
+
+inline void check_display_text(const CompileResult& program,
+                               const std::map<std::string, int>& inputs, const std::string& wanted,
+                               const std::string& description) {
   emulator::MK61 calc;
   std::vector<int> codes;
   for (const auto& step : program.steps)
@@ -32,9 +43,13 @@ inline void check_display(const CompileResult& program, const std::map<std::stri
     calc.set_register(program.registers.at(name), std::to_string(value));
   calc.press_sequence({"В/О", "С/П"});
   require(calc.run_until_stable(1000, 6).stopped, description + " did not stop");
-  const auto wanted = std::to_string(expected) + ",";
   require(calc.display_text() == wanted,
           description + " expected " + wanted + " got " + calc.display_text());
+}
+
+inline void check_display(const CompileResult& program, const std::map<std::string, int>& inputs,
+                          int expected, const std::string& description) {
+  check_display_text(program, inputs, std::to_string(expected) + ",", description);
 }
 
 } // namespace mkpro::tests::control_flow

@@ -708,8 +708,6 @@ bool expression_begins_with_number_entry(const Expression& expression) {
 
 std::optional<std::pair<Expression, bool>> signed_term_expression(const LinearTerm& term) {
   const DecimalValue coeff = normalize_decimal(term.coeff);
-  if (is_decimal_zero(coeff))
-    return std::nullopt;
   const bool negative = coeff.num < 0;
   const DecimalValue magnitude = abs_decimal(coeff);
   std::optional<Expression> coefficient = decimal_number_expression(magnitude);
@@ -724,8 +722,14 @@ std::optional<std::pair<Expression, bool>> signed_term_expression(const LinearTe
 std::optional<Expression> build_linear_expression(const LinearForm& form) {
   std::vector<std::pair<Expression, bool>> signed_terms;
   for (const auto& [_, term] : form.terms) {
-    if (std::optional<std::pair<Expression, bool>> signed_term = signed_term_expression(term))
-      signed_terms.push_back(std::move(*signed_term));
+    if (is_decimal_zero(term.coeff))
+      continue;
+    auto signed_term = signed_term_expression(term);
+    // An unrepresentable coefficient (e.g. 1E-13) is not a cancelled term.
+    // Keep the original expression if the rewrite would drop it.
+    if (!signed_term)
+      return std::nullopt;
+    signed_terms.push_back(std::move(*signed_term));
   }
 
   const DecimalValue constant = normalize_decimal(form.constant);

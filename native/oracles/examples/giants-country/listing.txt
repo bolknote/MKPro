@@ -60,15 +60,14 @@
    56 |  09  | 9                       |
    57 |  09  | 9                       |
    58 |  09  | 9                       |
-   59 |  09  | 9                       |
-   60 |  12  | ×                       | expr *
-   61 |  0E  | В↑                      | random int keep scaled draw
-   62 |  35  | К {x}                   | random int fractional part
-   63 |  11  | −                       | random int floor
-   64 |  01  | 1                       |
-   65 |  10  | +                       | expr +
-   66 |  40  | X→П 0                   | setup plans
-   67 |  50  | С/П                     | setup complete
+   59 |  12  | ×                       | expr *
+   60 |  0E  | В↑                      | random int keep scaled draw
+   61 |  35  | К {x}                   | random int fractional part
+   62 |  11  | −                       | random int floor
+   63 |  01  | 1                       |
+   64 |  10  | +                       | expr +
+   65 |  40  | X→П 0                   | setup plans
+   66 |  50  | С/П                     | setup complete
 
 # Main Listing
  Step | Code | Command                 | Comment

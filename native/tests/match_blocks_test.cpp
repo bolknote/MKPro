@@ -36,38 +36,6 @@ void require_parse_throws_contains(const std::string& source, const std::string&
   require(false, "parse_program should throw containing '" + fragment + "'");
 }
 
-std::vector<std::string> first_match_values(const std::vector<V2Statement>& statements) {
-  for (const V2Statement& statement : statements) {
-    if (statement.kind == "v2_match") {
-      std::vector<std::string> values;
-      for (const V2MatchCase& match_case : statement.cases) {
-        values.insert(values.end(), match_case.values.begin(), match_case.values.end());
-      }
-      return values;
-    }
-    if (statement.kind == "v2_loop" || statement.kind == "v2_while") {
-      std::vector<std::string> nested = first_match_values(statement.body);
-      if (!nested.empty())
-        return nested;
-    }
-    if (statement.kind == "v2_if") {
-      std::vector<V2Statement> branches = statement.then_body;
-      branches.insert(branches.end(), statement.else_body.begin(), statement.else_body.end());
-      std::vector<std::string> nested = first_match_values(branches);
-      if (!nested.empty())
-        return nested;
-    }
-  }
-  return {};
-}
-
-bool contains_all_values(const std::vector<std::string>& values,
-                         const std::vector<std::string>& expected) {
-  return std::all_of(expected.begin(), expected.end(), [&](const std::string& value) {
-    return std::find(values.begin(), values.end(), value) != values.end();
-  });
-}
-
 } // namespace
 
 void match_blocks_match_typescript_contract() {
@@ -211,9 +179,11 @@ program Test {
   pause(score)
 }
 )mkpro");
-  std::vector<std::string> values = first_match_values(range_program.v2->body);
-  require(contains_all_values(values, {"1", "2", "3", "4", "6", "7"}),
-          "match ranges should expand into explicit case values");
+  const auto& cases = range_program.v2->body.at(1).cases;
+  const auto& range = cases.at(0).ranges.at(0);
+  require(range.min == 1 && range.max == 3 &&
+              cases.at(1).values == std::vector<std::string>{"4", "6", "7"},
+          "keep interval bounds and use compact dispatch for pairs");
   require_clean_compile(compile_budget_999(R"mkpro(
 program Test {
   key = read()

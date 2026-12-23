@@ -359,9 +359,12 @@ std::vector<std::string> split_top_level(const std::string& text, std::string_vi
   return args;
 }
 
-std::vector<std::string> split_args(const std::string& text) {
+std::vector<std::string> split_args(const std::string& text, int line) {
+  if (trim(text).empty())
+    return {};
   auto args = split_top_level(text, ",");
-  std::erase(args, "");
+  if (std::ranges::find(args, "") != args.end())
+    throw ParseError("Empty item in comma-separated list", line);
   return args;
 }
 
@@ -513,16 +516,6 @@ std::string parse_quoted_text(const std::string& text, int line, std::string_vie
   if (escaped)
     throw ParseError("Invalid " + std::string(context) + " string literal '" + text + "'", line);
   return result;
-}
-
-std::vector<std::string> parse_identifier_list(const std::string& text) {
-  std::vector<std::string> values;
-  for (const auto& part : split_args(text)) {
-    const std::string value = trim(part);
-    if (!value.empty())
-      values.push_back(value);
-  }
-  return values;
 }
 
 std::vector<std::string> parse_comma_identifier_list(const std::string& text, int line) {
@@ -1416,7 +1409,7 @@ std::string rewrite_cell_at_calls(const std::string& text, const V2SpatialRewrit
     }
     const std::string raw_args = text.substr(span->first + 1, span->second - span->first - 1);
     const std::optional<std::string> replacement =
-        cell_at_expression_text(split_args(raw_args), context);
+        cell_at_expression_text(split_top_level(raw_args, ","), context);
     if (!replacement.has_value()) {
       search = span->second + 1;
       continue;
@@ -1515,7 +1508,7 @@ void visit_field_initializers(const V2StateField& field, const auto& visit) {
     return;
   const auto& text = *field.initial;
   if (text.starts_with('[') && text.ends_with(']')) {
-    for (const auto& item : split_args(text.substr(1, text.size() - 2)))
+    for (const auto& item : split_args(text.substr(1, text.size() - 2), field.line))
       visit(item);
   } else {
     visit(text);
@@ -1527,26 +1520,38 @@ void visit_field_initializers(const V2StateField& field, const auto& visit) {
 void bind_state_banks(V2Program& program, const std::map<std::string, Expression>& constants,
                       const std::set<std::string>& functions) {
   std::map<std::string, V2StateField*> banks;
+  std::set<std::string> bank_names;
   std::set<std::string> names;
   for (auto& field : program.state) {
-    if (field.bank)
+    if (field.bank) {
       banks.emplace(core::state_bank_key(field), &field);
+      bank_names.insert(field.bank->name);
+    }
     names.insert(field.name);
   }
-  if (banks.empty())
-    return;
   for (const auto& c : program.consts)
     names.insert(c.name);
+  // A standalone parse may contain unresolved names. Check declared storage
+  // here and leave unbound names to the compiler's normal scope checks.
+  const auto declared = names;
   const auto inspect = [&](const std::string& text, int line) {
     const auto expr = parse_expression(text, line);
     core::visit_expression_nodes(expr, [&](const Expression& node) {
-      if (node.kind == "identifier")
+      if (node.kind == "identifier") {
+        if (bank_names.contains(node.name))
+          throw ParseError("Indexed state '" + node.name + "' requires an index", line);
         names.insert(node.name);
+      }
       if (node.kind != "indexed" || !node.index)
         return;
       const auto key = core::bank_member_key(node.base, node.field);
       const auto it = banks.find(key);
-      if (it == banks.end() || core::expression_calls_any(*node.index, functions))
+      if (it == banks.end()) {
+        if (declared.contains(node.base) || bank_names.contains(node.base))
+          throw ParseError("Unknown indexed state '" + key + "'", line);
+        return;
+      }
+      if (core::expression_calls_any(*node.index, functions))
         return;
       const auto literal = core::fold_numeric_constant(*node.index, constants);
       if (!literal)
@@ -2157,6 +2162,25 @@ class ValueExpressions {
       rewrite(*s.target, before, s.line);
     if (s.expr)
       rewrite(*s.expr, before, s.line);
+    if (s.kind == "v2_match" &&
+        std::ranges::any_of(s.cases, [](const auto& branch) { return !branch.ranges.empty(); })) {
+      // Bounds and the integral check reuse the selector. Keep simple reads
+      // in place, but evaluate a computed selector only once, before any label.
+      auto selector = parse_expression(*s.expr, s.line);
+      const bool label_can_write = std::ranges::any_of(s.cases, [&](const auto& branch) {
+        return std::ranges::any_of(branch.values, [&](const auto& text) {
+          return text.find('(') != std::string::npos &&
+                 core::expression_calls_any(parse_expression(text, branch.line),
+                                            effectful_functions_);
+        });
+      });
+      const bool stable_read =
+          selector.kind == "identifier" ||
+          (selector.kind == "indexed" && selector.index && selector.index->kind == "number");
+      if (selector.kind != "number" && (!stable_read || label_can_write))
+        capture(selector, before, s.line);
+      s.expr = core::expression_source(selector);
+    }
     if (std::any_of(s.args.begin(), s.args.end(),
                     [&](const auto& arg) { return needs_ordering(arg); })) {
       std::vector<Expression> args;
@@ -2350,27 +2374,61 @@ private:
     return token.starts_with('-') ? -value : value;
   }
 
-  std::vector<std::string> expand_match_case_values(const std::string& left, int line) {
-    constexpr int kRangeLimit = 100;
-    std::vector<std::string> values;
-    for (const auto& part : split_args(left)) {
+  // Integer intervals are disjoint, so only the preceding and the next
+  // interval can conflict. A fractional label never belongs to an integer range.
+  struct MatchLabels {
+    std::map<double, std::pair<double, int>> integers;
+    std::map<double, int> fractions;
+
+    void add(double low, double high, const std::string& text, int line) {
+      const auto duplicate = [&](int first) {
+        throw ParseError("Duplicate match value '" + text + "' (first used on line " +
+                             std::to_string(first) + ")",
+                         line);
+      };
+      if (std::trunc(low) != low) {
+        const auto [first, fresh] = fractions.emplace(low, line);
+        if (!fresh)
+          duplicate(first->second);
+        return;
+      }
+      const auto next = integers.lower_bound(low);
+      if (next != integers.begin() && std::prev(next)->second.first >= low)
+        duplicate(std::prev(next)->second.second);
+      if (next != integers.end() && next->first <= high)
+        duplicate(next->second.second);
+      integers.emplace_hint(next, low, std::pair{high, line});
+    }
+  };
+
+  V2MatchCase parse_match_labels(const std::string& left, int line, MatchLabels& labels) {
+    V2MatchCase branch{.line = line};
+    for (const auto& part : split_args(left, line)) {
       static const std::regex range_regex(R"(^([+-]?\w+)\s*\.\.\s*([+-]?\w+)$)");
       std::smatch match;
       if (!std::regex_match(part, match, range_regex)) {
-        values.push_back(part);
+        const auto literal = core::fold_numeric_constant(parse_expression(part, line), constants_);
+        if (literal)
+          if (const auto number = core::numeric_value_of_expression(*literal, constants_))
+            labels.add(*number, *number, part, line);
+        branch.values.push_back(part);
         continue;
       }
       const int min = integer_bound(match[1].str(), line);
       const int max = integer_bound(match[2].str(), line);
       if (min > max)
         throw ParseError("Match range '" + part + "' must be ascending", line);
-      if (static_cast<long long>(max) - min + 1 > kRangeLimit) {
-        throw ParseError("Match range '" + part + "' expands to more than 100 values", line);
+      labels.add(min, max, part, line);
+      // One or two equalities can use the normal compact dispatch.
+      if (min + 2LL <= max) {
+        branch.ranges.push_back({branch.values.size(), min, max});
+      } else {
+        branch.values.push_back(std::to_string(min));
+        if (max != min)
+          branch.values.push_back(std::to_string(max));
       }
-      for (long long value = min; value <= max; ++value)
-        values.push_back(std::to_string(value));
     }
-    return values;
+    return branch;
   }
 
   // Bind explicit user calls before the parser inserts builtin calls for
@@ -2780,7 +2838,7 @@ private:
     }
 
     const std::string args = match[5].matched ? trim(match[5].str()) : "";
-    const auto arg_list = args.empty() ? std::vector<std::string>{} : split_args(args);
+    const auto arg_list = split_args(args, line.line);
     if (type == "cells" && arg_list.size() != 1) {
       throw ParseError("cells state must look like 'name: cells(domain) = random()'", line.line);
     }
@@ -3181,7 +3239,7 @@ private:
     statement.kind = "v2_match";
     statement.expr = trim(match[1].str());
     statement.line = line;
-    std::map<double, int> labels;
+    MatchLabels labels;
     while (!done()) {
       const SourceLine body_line = next();
       if (body_line.text == "}")
@@ -3203,25 +3261,9 @@ private:
           throw ParseError("Duplicate 'otherwise' in match", body_line.line);
         statement.otherwise = std::make_shared<V2Statement>(std::move(action));
       } else {
-        auto values = expand_match_case_values(left, body_line.line);
-        for (const auto& value : values) {
-          const auto literal =
-              core::fold_numeric_constant(parse_expression(value, body_line.line), constants_);
-          if (!literal)
-            continue;
-          if (const auto number = core::numeric_value_of_expression(*literal, constants_)) {
-            const auto [first, fresh] = labels.emplace(*number, body_line.line);
-            if (!fresh)
-              throw ParseError("Duplicate match value '" + value + "' (first used on line " +
-                                   std::to_string(first->second) + ")",
-                               body_line.line);
-          }
-        }
-        statement.cases.push_back(V2MatchCase{
-            .values = std::move(values),
-            .action = std::make_shared<V2Statement>(std::move(action)),
-            .line = body_line.line,
-        });
+        auto branch = parse_match_labels(left, body_line.line, labels);
+        branch.action = std::make_shared<V2Statement>(std::move(action));
+        statement.cases.push_back(std::move(branch));
       }
     }
     throw ParseError("Unclosed match block", line);
@@ -3307,7 +3349,7 @@ private:
       return V2Statement{
           .kind = "v2_invoke",
           .name = call->first,
-          .args = split_args(call->second),
+          .args = split_args(call->second, line),
           .line = line,
       };
     }
@@ -3334,7 +3376,8 @@ private:
       statement.target = "0";
       return statement;
     }
-    if (split_args(trimmed).size() == 1 && !starts_with(trimmed, "\"")) {
+    if (trimmed.find(':') == std::string::npos && split_top_level(trimmed, ",").size() == 1 &&
+        !starts_with(trimmed, "\"")) {
       statement.target = trimmed;
       return statement;
     }
@@ -3368,7 +3411,7 @@ private:
   std::vector<V2RawInput> parse_raw_inputs(const std::string& text, int line) {
     std::vector<V2RawInput> inputs;
     static const std::regex input_regex(R"(^\s*(X|Y|Z|T)\s*=\s*(.+)$)", std::regex::icase);
-    for (const auto& part : split_args(text)) {
+    for (const auto& part : split_args(text, line)) {
       std::smatch match;
       if (!std::regex_match(part, match, input_regex)) {
         throw ParseError("Raw input must look like 'takes X = expr'", line);
@@ -3396,7 +3439,7 @@ private:
 
   std::vector<std::string> parse_raw_contract_list(const std::string& text, int line) {
     std::vector<std::string> values;
-    for (const auto& item : parse_identifier_list(text))
+    for (const auto& item : split_args(text, line))
       values.push_back(normalize_raw_contract_item(item, line));
     if (values.empty())
       throw ParseError("Raw contract list must not be empty", line);
@@ -3526,7 +3569,7 @@ void expand_score_calls(V2Program& program) {
       }
       if (depth)
         throw ParseError("Unclosed packed_score call", line);
-      const auto args = split_args(text.substr(open + 1, close - open - 2));
+      const auto args = split_args(text.substr(open + 1, close - open - 2), line);
       if (args.size() != 3 || args[2].empty())
         throw ParseError("packed_score(value, index, center) requires an explicit center", line);
       for (const auto& rule : program.rules)
@@ -3556,8 +3599,12 @@ void expand_score_calls(V2Program& program) {
         }
     for (auto* children : {&s.body, &s.then_body, &s.else_body})
       for (auto& child : *children) self(self, child);
-    for (auto& [pattern, action, line] : s.cases)
-      if (action) self(self, *action);
+    for (auto& branch : s.cases) {
+      for (auto& label : branch.values)
+        expand(label, branch.line);
+      if (branch.action)
+        self(self, *branch.action);
+    }
     if (s.otherwise) self(self, *s.otherwise);
   };
   for (auto& constant : program.consts) expand(constant.expr, constant.line);

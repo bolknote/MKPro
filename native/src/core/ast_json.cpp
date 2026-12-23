@@ -137,6 +137,13 @@ std::string match_case_to_json(const V2MatchCase& match_case) {
   bool first = true;
   out << '{';
   add_field(out, first, "values", string_array_to_json(match_case.values));
+  if (!match_case.ranges.empty()) {
+    add_field(out, first, "ranges", json_array(match_case.ranges, [](const V2MatchRange& range) {
+                return "{\"beforeValue\":" + std::to_string(range.before_value) +
+                       ",\"min\":" + std::to_string(range.min) +
+                       ",\"max\":" + std::to_string(range.max) + "}";
+              }));
+  }
   add_field(out, first, "action",
             match_case.action == nullptr ? "null" : statement_to_json(*match_case.action));
   add_field(out, first, "line", std::to_string(match_case.line));
