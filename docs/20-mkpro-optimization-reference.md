@@ -766,6 +766,18 @@ the same generalized lowering strategy.
   assignments and fractional selectors keep their original policy. Generated
   neighbor offsets compete for preloads by magnitude and frequency, just like
   source literals. The final listing, not the number of preloads, decides.
+- `shared-fallthrough-tail` compares the code before a forward jump with
+  the linear predecessor of the same join, including adjacent labels. A
+  common suffix from a recall through a store can reuse the existing jump.
+  Calls must have the same symbolic destination and ABI. Interior labels,
+  raw operations, computed control transfers and protected entries block
+  the rewrite. The ordinary layout competes against the complete result.
+- `branch-y-payload-forwarding` can reuse a temporary with later readers if
+  matched-call liveness proves that its current definition dies at the join.
+  A read in a caller before the next write still requires materialization.
+- With exact terminal reachability, `jump-thread` can redirect the taken
+  edge of an FL loop through an ordinary symbolic jump. Its counter and exit
+  edge stay intact; only the CFG pass may remove an unreachable trampoline.
 - `cse-display-block` — merges identical display logic blocks.
 - `jump-thread` — rewires jump chains into one direct jump path.
 - `conditional-branch-trampoline` — retargets a conditional through a later identical conditional with the same destination when a size-rescue layout candidate enables it, exposing middle-entry addresses for selector packing without changing the final branch target.

@@ -30,7 +30,7 @@ struct ThreadedTarget {
 
 std::optional<ThreadedTarget> follow_label(const std::vector<IrOp>& ops,
                                            const std::map<std::string, std::size_t>& labels,
-                                           std::string start) {
+                                           std::string start, bool loop_path) {
   std::string current = std::move(start);
   std::vector<std::uint64_t> origins;
   std::set<std::string> seen;
@@ -53,7 +53,9 @@ std::optional<ThreadedTarget> follow_label(const std::vector<IrOp>& ops,
       return ThreadedTarget{.label = std::move(current),
                             .semantic_call_origins = std::move(origins)};
     const auto* target = std::get_if<std::string>(&next.target);
-    if (target == nullptr || has_rewrite_barrier(next))
+    if (target == nullptr || has_rewrite_barrier(next) ||
+        (loop_path && (next.target_meta.formal_opcode || !next.target_meta.roles.empty() ||
+                       !next.meta.roles.empty())))
       return ThreadedTarget{.label = std::move(current),
                             .semantic_call_origins = std::move(origins)};
     origins.insert(origins.end(), next.meta.semantic_call_origins.begin(),
@@ -66,8 +68,6 @@ std::optional<ThreadedTarget> follow_label(const std::vector<IrOp>& ops,
 } // namespace
 
 PassResult jump_thread(const std::vector<IrOp>& ops, const PassContext& context) {
-  (void)context;
-
   const std::map<std::string, std::size_t> labels = jump_thread_label_indexes(ops);
   std::vector<IrOp> result;
   result.reserve(ops.size());
@@ -75,9 +75,16 @@ PassResult jump_thread(const std::vector<IrOp>& ops, const PassContext& context)
 
   for (const IrOp& op : ops) {
     const auto* target = std::get_if<std::string>(&op.target);
-    if ((op.kind == IrKind::Jump || op.kind == IrKind::CondJump || op.kind == IrKind::Call) &&
-        target != nullptr && !has_rewrite_barrier(op)) {
-      const std::optional<ThreadedTarget> final = follow_label(ops, labels, *target);
+    // FL updates its counter at the source, not at the destination. Only
+    // thread the taken edge; a resumable stop may still enter the trampoline.
+    // Let exact CFG reachability decide whether its cell can disappear.
+    const bool loop_path = op.kind == IrKind::Loop &&
+        context.options.exact_terminal_dead_code_elimination &&
+        !op.target_meta.formal_opcode && op.target_meta.roles.empty() && op.meta.roles.empty();
+    if ((op.kind == IrKind::Jump || op.kind == IrKind::CondJump || op.kind == IrKind::Call ||
+         loop_path) && target != nullptr && !has_rewrite_barrier(op)) {
+      const std::optional<ThreadedTarget> final =
+          follow_label(ops, labels, *target, loop_path);
       if (final.has_value() && final->label != *target) {
         IrOp threaded = op;
         threaded.target = final->label;

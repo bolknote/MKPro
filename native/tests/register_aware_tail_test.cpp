@@ -1,4 +1,5 @@
 #include "mkpro/core/emit/machine_emitter.hpp"
+#include "mkpro/core/passes/jump_thread.hpp"
 #include "mkpro/core/passes/register_coalesce.hpp"
 #include "mkpro/core/passes/shared_call_tail.hpp"
 #include "mkpro/core/passes/shared_terminal_tail.hpp"
@@ -193,6 +194,61 @@ void register_aware_tail_sharing_preserves_web_contracts() {
 }
 
 void emulator_register_aware_tail_sharing_matches_original() {
+  // One arm jumps over the other. The common suffix on the second arm
+  // has no terminating jump, and two labels alias the same continuation.
+  const std::vector<IrOp> join{
+      recall("e"), cjump("other"),
+      operation(3), recall("b"), call("scale"), store("d"), jump("done"),
+      label("other"), operation(7), recall("b"), call("scale"), store("d"),
+      label("alias"), label("done"),
+      stop(false), operation(0x0c), operation(2), stop(false),
+      recall("d"), stop(false), recall("c"), stop(true),
+      label("scale"), operation(0x12), ret()};
+  const auto fold = [](const auto& ops) {
+    return core::passes::shared_terminal_tail(ops, {sharing_options()});
+  };
+  const auto folded = fold(join);
+  require(folded.applied == 1 && cells(folded.ops) == cells(join) - 4,
+          "share recall/call/store at a fallthrough join without an extra jump");
+  for (const char* guard : {"0", "-2", "7.125"})
+    require(observe(join, guard, "13") == observe(folded.ops, guard, "13"),
+            "both incoming paths must preserve stack, VP and the callee continuation");
+  auto different = join;
+  different[11] = store("c");
+  require(fold(different).applied == 0, "unequal destination must remain separate");
+  auto protected_call = join;
+  protected_call[4].meta.manual_interaction.emplace();
+  require(fold(protected_call).applied == 0, "never move a manual call");
+  auto entered = join;
+  entered.insert(entered.begin() + 4, label("middle"));
+  require(fold(entered).applied == 0, "do not erase an independently entered suffix");
+  auto incompatible = join;
+  incompatible[10].meta.roles.push_back("stack-argument-function-call");
+  require(fold(incompatible).applied == 0, "the stack ABI must agree on both calls");
+
+  const std::vector<IrOp> countdown{
+      recall("e"), store("0"), label("again"), recall("b"), operation(1),
+      operation(0x10), store("b"), loop("back"),
+      recall("b"), stop(false), operation(0x0c), operation(2), stop(false),
+      recall("0"), stop(false), recall("d"), stop(true), label("back"), jump("again")};
+  CompileOptions exact;
+  exact.exact_terminal_dead_code_elimination = true;
+  const auto thread = [&](const auto& ops) { return core::passes::jump_thread(ops, {exact}); };
+  const auto threaded = thread(countdown);
+  require(threaded.applied == 1 && threaded.ops[7].kind == IrKind::Loop &&
+              threaded.ops[7].counter == "L0" &&
+              std::get<std::string>(threaded.ops[7].target) == "again",
+          "thread only the taken loop edge, preserving its counter");
+  for (const char* count : {"1", "3"})
+    require(observe(countdown, count, "12") == observe(threaded.ops, count, "12"),
+            "threading a loop must preserve both exit and backedge on ROM");
+  auto formal = countdown;
+  formal[7].target_meta.formal_opcode = 0xeb;
+  require(thread(formal).applied == 0, "do not relocate formal entries");
+  auto fenced = countdown;
+  fenced.back().meta.raw = true;
+  require(thread(fenced).applied == 0, "do not bypass raw trampolines");
+
   const auto original = region_fixture();
   const auto optimized = core::passes::shared_terminal_tail(original, {sharing_options()});
   require(shared_after_recoloring(optimized), "ROM regression must exercise the new optimization");

@@ -4429,7 +4429,14 @@ optimize_post_layout_address_code_overlay(const std::vector<MachineItem>& items,
     ++applied;
   }
 
-  if (applied == 0) {
+  // Exact terminal erasure requires a decodable final image. An executable
+  // address word can only be committed once the whole overlay transaction
+  // fits that model. Keep the pre-overlay code AND its original preloads on
+  // failure; the normal final CFG and selector proofs still apply.
+  if (applied == 0 ||
+      (options.exact_terminal_dead_code_elimination &&
+       !materialize_post_layout_byte_image(current, {.address_space_model = model,
+                                                     .empty_return_target = 1}))) {
     return PostLayoutIndirectFlowResult{
         .items = items,
         .preloads = preloads,

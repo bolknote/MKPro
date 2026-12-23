@@ -1952,6 +1952,43 @@ program BranchCarriedPayloadNonCommutativeNegative {
   }
 
   {
+    CompileOptions options;
+    options.budget = 999999;
+    options.disable_candidate_search = true;
+    options.branch_y_payload_forwarding = true;
+    const std::string distribution = R"mkpro(
+program PayloadLifetime {
+  state {
+    left: packed = 2
+    right: packed = 4
+    payload: packed = 0
+    guard: packed = 0
+  }
+  fn distribute() {
+    guard = random()
+    payload = random()
+    if guard == 0 {
+      left += payload
+    } else {
+      right += payload
+    }
+  }
+  loop {
+    distribute()
+)mkpro";
+    const std::string observe = "    halt(payload)\n  }\n}\n";
+    const auto reused = compile_source(
+        distribution + "    payload = left + right\n" + observe, options);
+    const auto live = compile_source(distribution + observe, options);
+    require_clean_compile(reused, "caller overwrites the payload");
+    require_clean_compile(live, "caller observes the payload");
+    require(has_optimization(reused, "branch-y-payload-forwarding"),
+            "a read of the next definition must not force a spill in the callee");
+    require(!has_optimization(live, "branch-y-payload-forwarding"),
+            "a caller read of the reaching definition must keep the store");
+  }
+
+  {
     const std::string source = R"mkpro(
 program StackSsaThreeParameterNegativeProbe {
   state {

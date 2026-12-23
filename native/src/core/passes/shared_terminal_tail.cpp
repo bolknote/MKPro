@@ -176,11 +176,116 @@ static PassResult share_identical_terminal_tails(const std::vector<IrOp>& ops,
   };
 }
 
+// A forward jump and the linear predecessor of its target have the same
+// continuation, even through consecutive labels. Move the jump before an
+// identical suffix, never into a literal or through a separately entered op.
+static bool share_join_suffix(PassResult& result, LabelAllocator& labels) {
+  auto& ops = result.ops;
+  const auto entries = label_indexes(ops);
+  // An empty hardware return may enter physical cell 01 without a label.
+  std::size_t prefix = 0;
+  for (int cells = 0; cells < 2 && prefix < ops.size(); ++prefix)
+    cells += cells_per_op(ops[prefix]);
+  const auto movable = [](const IrOp& op) {
+    return !has_rewrite_barrier(op) && !is_display_focus_sensitive(op) &&
+           !op.procedure_boundary && !op.target_meta.formal_opcode &&
+           op.target_meta.roles.empty() && !op.meta.logical_register_analysis &&
+           !op.meta.logical_register_name && !op.meta.logical_indirect_memory_targets &&
+           !op.meta.borrowed_entry_phase_selector && !op.meta.discarded_indirect_recall_value;
+  };
+  const auto same_command = [&](const IrOp& a, const IrOp& b) {
+    if (a.kind != b.kind || a.opcode != b.opcode || !movable(a) || !movable(b) ||
+        a.meta.semantic_call_origins != b.meta.semantic_call_origins ||
+        a.meta.roles != b.meta.roles || a.semantic != b.semantic)
+      return false;
+    // The calling convention belongs to the instruction, not the label.
+    // Keep the entire ABI and decline any non-call hardware/proof roles.
+    if (a.kind == IrKind::Call)
+      return a.target == b.target && std::holds_alternative<std::string>(a.target) &&
+             std::all_of(a.meta.roles.begin(), a.meta.roles.end(), [](const auto& role) {
+               return role == "stack-argument-function-call" ||
+                      role == "stack-ssa-function-call" ||
+                      role == "stack-through-function-call" ||
+                      role == "function-call-preserves-caller-y";
+             });
+    if (!a.meta.roles.empty())
+      return false;
+    if (a.kind == IrKind::Recall || a.kind == IrKind::Store)
+      return a.register_name == b.register_name;
+    return a.kind == IrKind::Plain && a.opcode >= 0x10 && a.opcode <= 0x13;
+  };
+  std::size_t best_start = 0, best_jump = 0, best_entry = 0;
+  int saved = 0;
+  for (std::size_t j = 1; j < ops.size(); ++j) {
+    const auto& jump = ops[j];
+    if (jump.kind != IrKind::Jump || !movable(jump) || !jump.meta.roles.empty() ||
+        !jump.meta.semantic_call_origins.empty() || ops[j - 1].kind != IrKind::Store)
+      continue;
+    const auto* name = std::get_if<std::string>(&jump.target);
+    if (!name || !entries.contains(*name))
+      continue;
+    std::size_t join = static_cast<std::size_t>(entries.at(*name));
+    if (!movable(ops[join]))
+      continue;
+    while (join > j + 1 && ops[join - 1].kind == IrKind::Label &&
+           movable(ops[join - 1]))
+      --join;
+    int cells = 0;
+    for (std::size_t a = j, b = join; a > prefix && b > j + 1;) {
+      --a;
+      --b;
+      if (!same_command(ops[a], ops[b]))
+        break;
+      cells += cells_per_op(ops[a]);
+      // Recall opens a fresh operand; store closes entry before the join.
+      // Moving the branch across digits would change entry mode.
+      if (ops[a].kind == IrKind::Recall && cells > saved) {
+        best_start = a;
+        best_jump = j;
+        best_entry = b;
+        saved = cells;
+      }
+    }
+  }
+  if (saved == 0)
+    return false;
+  IrOp entry;
+  entry.kind = IrKind::Label;
+  entry.hidden = true;
+  entry.name = labels.next();
+  ops[best_jump].target = entry.name;
+  ops.insert(ops.begin() + static_cast<std::ptrdiff_t>(best_entry), std::move(entry));
+  ops.erase(ops.begin() + static_cast<std::ptrdiff_t>(best_start),
+            ops.begin() + static_cast<std::ptrdiff_t>(best_jump));
+  ++result.applied;
+  result.optimizations.push_back({"shared-fallthrough-tail",
+      "Shared a single-entry suffix at a symbolic join (" + std::to_string(saved) +
+      " cells saved)."});
+  return true;
+}
+
+static void share_join_suffixes(PassResult& result) {
+  // A raw or computed PC may address the middle of a physically moved run.
+  if (std::any_of(result.ops.begin(), result.ops.end(), [](const IrOp& op) {
+        return op.meta.raw || op.target_meta.formal_opcode || op.kind == IrKind::OrphanAddress ||
+               op.kind == IrKind::IndirectCall || op.kind == IrKind::IndirectJump ||
+               op.kind == IrKind::IndirectCondJump;
+      }))
+    return;
+  LabelAllocator labels(result.ops, "__shared_join_");
+  while (share_join_suffix(result, labels)) {
+    // Each rewrite removes at least one instruction. Rebuild label positions
+    // because several incoming edges can share overlapping suffixes.
+  }
+}
+
 PassResult shared_terminal_tail(const std::vector<IrOp>& ops, const PassContext& context) {
   PassResult best = share_identical_terminal_tails(ops, context);
   if (!context.options.register_aware_tail_sharing || !context.options.coalesce_copies ||
       context.options.disable_interprocedural_opts || has_numeric_outline_flow_target(ops))
     return best;
+
+  share_join_suffixes(best);
 
   // Abstract direct operands only. Calls, indirect selectors and terminal
   // destinations must still match exactly; protected observations stay out.
@@ -266,6 +371,7 @@ PassResult shared_terminal_tail(const std::vector<IrOp>& ops, const PassContext&
     if (!seen_inputs.insert(std::move(fingerprint)).second)
       return;
     PassResult candidate = share_identical_terminal_tails(recolored, context);
+    share_join_suffixes(candidate);
     const int cells = cell_count(candidate.ops);
     if (candidate.applied <= 0 || cells >= best_cells)
       return;

@@ -182,6 +182,21 @@ void resumable_overlay_return_contract() {
   terminal.at(prompt) = terminal_stop();
   require(core::optimize_post_layout_address_code_overlay(terminal).applied == 1,
           "a genuinely terminal callee may still admit its proved address/code overlay");
+  // The shortened image, not its input, must fit before a physical operand
+  // may double as code in the exact terminal-reachability candidate.
+  CompileOptions exact;
+  exact.exact_terminal_dead_code_elimination = true;
+  auto boundary = terminal;
+  while (core::machine_cell_count(boundary) < 106)
+    boundary.push_back(MachineItem::op(0x54, "nop"));
+  const auto fits = core::optimize_post_layout_address_code_overlay(boundary, {}, exact);
+  require(fits.applied == 1 && core::machine_cell_count(fits.items) == 105,
+          "an overlay that brings the whole program into memory is legal");
+  boundary.push_back(MachineItem::op(0x54, "nop"));
+  const auto oversized = core::optimize_post_layout_address_code_overlay(boundary, {}, exact);
+  require(oversized.applied == 0 && core::machine_cell_count(oversized.items) == 107 &&
+              oversized.optimizations.empty(),
+          "a logical image must retain its independent executable instruction");
   auto unknown = items;
   unknown.at(prompt).stop_disposition = StopDisposition::Unknown;
   require(core::optimize_post_layout_address_code_overlay(unknown).applied == 0,

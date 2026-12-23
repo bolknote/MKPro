@@ -43231,8 +43231,13 @@ bool lower_branch_carried_payload_run(LoweringContext& context,
       match_branch_carried_payload_update(context, branch.then_body.front(), payload, guard);
   const std::optional<BranchCarriedPayloadUpdate> else_update =
       match_branch_carried_payload_update(context, branch.else_body.front(), payload, guard);
-  if (!then_update.has_value() || !else_update.has_value() ||
-      count_identifier_reads_in_program(*context.program, payload) != 2) {
+  if (!then_update.has_value() || !else_update.has_value())
+    return false;
+  // A later definition may have its own readers. Only the version reaching
+  // these two mutually exclusive consumers needs to be dead at the join.
+  // Use the matched-call continuation, not a local scan of the callee.
+  if (count_identifier_reads_in_program(*context.program, payload) != 2 &&
+      !source_values_dead_after_statement(*context.program, branch, {payload})) {
     return false;
   }
   const std::vector<V2Statement> tail(
@@ -81104,7 +81109,8 @@ CompileResult compile_source_for_optimizer_profile(
       sharing_options.register_aware_tail_sharing = true;
       sharing_options.coalesce_copies = true;
       const CompileResult ordinary = cached_compile_source_once(sharing_options);
-      if (has_optimization_named(ordinary.optimizations, "register-aware-tail-sharing")) {
+      if (has_optimization_named(ordinary.optimizations, "register-aware-tail-sharing") ||
+          has_optimization_named(ordinary.optimizations, "shared-fallthrough-tail")) {
         CompileOptions compile_options = sharing_options;
         CompileResult candidate = compile_source_once(
             source, compile_options, source_has_entered,
@@ -81130,7 +81136,7 @@ CompileResult compile_source_for_optimizer_profile(
         if (proved && candidate_beats_best(candidate, best, options)) {
           candidate.optimizations.push_back(OptimizationReport{
               .name = "register-aware-tail-sharing-final-selection",
-              .detail = "Selected a jointly recolored/shared region only after complete "
+              .detail = "Selected a shared continuation only after complete "
                         "proof-valid layout: " + std::to_string(best.steps.size()) + " -> " +
                         std::to_string(candidate.steps.size()) + " cells.",
           });

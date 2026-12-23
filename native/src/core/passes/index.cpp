@@ -253,6 +253,12 @@ RunOnIrResult run_passes_on_ir(std::vector<IrOp> initial, const CompileOptions& 
     }
   };
 
+  // Resolve symbolic trampolines before flow selectors encode their targets.
+  // Keep the ordinary order as a separate competitor; later cleanup still
+  // sees new dead code introduced by inlining and by helper extraction.
+  if (!layout_only && options.exact_terminal_dead_code_elimination)
+    run_pipeline({jump_thread_pass(), dead_code_after_halt_pass()}, 1);
+
   if (!layout_only && options.defer_return_suffix_until_callee_hole) {
     int cells = 0;
     for (const auto& op : current)
