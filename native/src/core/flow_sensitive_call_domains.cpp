@@ -322,6 +322,30 @@ public:
   }
 
 private:
+ public:
+  ScalarSiteDomains scalar_sites() {
+    track_sites_ = true;
+    (void)run();
+    ScalarSiteDomains result;
+    if (!sound_)
+      return result;
+    for (const auto& [statement, input] : inputs_) {
+      auto& facts = result[statement];
+      for (const auto& [name, value] : input.domains) {
+        if (value.decimal_derivation_exact &&
+            within_exact_eight_digit_integer_range(value.domain))
+          facts.integers.emplace(name, value.domain);
+      }
+      for (const auto& [name, value] : input.truncated)
+        facts.nonnegative_truncations.emplace(name, ExactIntegralDomain{value.first, value.second, true});
+    }
+    return result;
+  }
+
+ private:
+  bool track_sites_ = false;
+  std::map<const V2Statement*, AbstractState> inputs_;
+
   static constexpr int kMaximumLoopIterations = 64;
   static constexpr int kMaximumCallDepth = 64;
 
@@ -901,7 +925,20 @@ private:
 
     std::vector<std::optional<AbstractValue>> saved;
     AbstractState entry = input;
-    entry.truncated.clear();
+    if (!track_sites_) {
+      entry.truncated.clear();
+    } else {
+      // Parameters shadow globals. Forward only projections known on entry;
+      // callers with different arguments are joined at the callee's sites.
+      for (std::size_t i = 0; i < rule.params.size(); ++i) {
+        const auto& param = rule.params.at(i);
+        entry.truncated.erase(param);
+        const auto& text = statement.args.at(i);
+        if (text.starts_with("0.") && text.size() > 2 && text.size() <= 10 &&
+            text.find_first_not_of("0123456789", 2) == std::string::npos)
+          entry.truncated[param] = {0, 0};
+      }
+    }
     saved.reserve(rule.params.size());
     for (std::size_t index = 0; index < rule.params.size(); ++index) {
       const auto old = entry.domains.find(rule.params.at(index));
@@ -959,6 +996,12 @@ private:
                                std::vector<std::string>& call_stack) {
     if (!input.reachable)
       return FlowResult{.fallthrough = input};
+    if (track_sites_ && (statement.kind == "v2_assign" || statement.is_if() ||
+                         statement.kind == "v2_logical_if")) {
+      const auto [it, inserted] = inputs_.try_emplace(&statement, input);
+      if (!inserted)
+        it->second = join(it->second, input);
+    }
     if (statement.is_if()) {
       const auto states = analyze_condition(statement, input);
       const FlowResult then_result =
@@ -1104,6 +1147,11 @@ prove_finite_expression_domains(
     const V2Program& program, const std::vector<FlowSensitiveExpressionCallTarget>& targets,
     const std::map<std::string, ExactIntegralDomain>& pure_results) {
   return Analyzer(program, {}, targets, &pure_results).run();
+}
+
+ScalarSiteDomains prove_scalar_site_domains(const V2Program& program) {
+  const std::map<std::string, ExactIntegralDomain> pure;
+  return Analyzer(program, {}, {}, &pure).scalar_sites();
 }
 
 } // namespace mkpro::core

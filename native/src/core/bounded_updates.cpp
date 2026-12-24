@@ -1,0 +1,361 @@
+#include "mkpro/core/bounded_updates.hpp"
+
+#include "mkpro/core/constant_folder.hpp"
+#include "mkpro/core/flow_sensitive_call_domains.hpp"
+#include "mkpro/core/integer_bounds.hpp"
+#include "mkpro/core/parser.hpp"
+
+#include <algorithm>
+#include <charconv>
+#include <cstdint>
+#include <exception>
+#include <optional>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace mkpro::core {
+namespace {
+
+using Block = std::vector<V2Statement>;
+
+std::optional<Expression> scalar(const std::string& text, int line) {
+  try {
+    return parse_expression(text, line);
+  } catch (const std::exception&) {
+    return std::nullopt;
+  }
+}
+
+std::optional<int> small_integer(const std::string& text) {
+  int value = 0;
+  const auto end = text.data() + text.size();
+  const auto parsed = std::from_chars(text.data(), end, value);
+  if (parsed.ec != std::errc{} || parsed.ptr != end || value < -9999999 || value > 9999999)
+    return std::nullopt;
+  return value;
+}
+
+std::string reversed(const std::string& op) {
+  if (op == "<" || op == "<=")
+    return op == "<" ? ">" : ">=";
+  if (op == ">" || op == ">=")
+    return op == ">" ? "<" : "<=";
+  return op;
+}
+
+std::optional<V2Predicate> comparison(const V2Statement& s) {
+  if (!s.predicate || !s.body.empty() || s.predicate->kind != "v2_compare")
+    return std::nullopt; // Never skip or speculate a condition prelude.
+  auto p = *s.predicate;
+  if (small_integer(p.left) && !small_integer(p.right)) {
+    std::swap(p.left, p.right);
+    p.op = reversed(p.op);
+  }
+  if (s.negated) {
+    if (p.op == "==" || p.op == "!=")
+      p.op = p.op == "==" ? "!=" : "==";
+    else if (p.op == ">" || p.op == "<")
+      p.op = reversed(p.op) + "=";
+    else if (p.op == ">=" || p.op == "<=")
+      p.op = reversed(p.op).substr(0, 1);
+    else
+      return std::nullopt;
+  }
+  return p;
+}
+
+struct Limit {
+  int value;
+  bool lower;
+};
+
+std::optional<Limit> clamp(const V2Statement& s, const std::string& target) {
+  if (s.kind != "v2_if" || !s.else_body.empty() || s.then_body.size() != 1)
+    return std::nullopt;
+  const auto p = comparison(s);
+  const auto& store = s.then_body.front();
+  if (!p || p->left != target || store.kind != "v2_assign" || store.target != target ||
+      !store.expr || (*store.expr != p->right))
+    return std::nullopt;
+  const auto value = small_integer(p->right);
+  if (!value || (p->op != "<" && p->op != ">" && p->op != "<=" && p->op != ">="))
+    return std::nullopt;
+  return Limit{*value, p->op.front() == '<'};
+}
+
+bool unit_step(const Expression& e, const ScalarSiteBounds& bounds) {
+  if (e.kind == "call" && e.callee == "sign" && e.args.size() == 1)
+    return true;
+  if (e.kind == "identifier") {
+    const auto it = bounds.integers.find(e.name);
+    return it != bounds.integers.end() && it->second.minimum >= -1 && it->second.maximum <= 1;
+  }
+  const auto n = small_integer(expression_source(e));
+  return n && *n >= -1 && *n <= 1;
+}
+
+// A value clamped after a unit step, and its actual displacement. For b in
+// [L,H] and s in {-1,0,1}, t = b + s - L + 1 lies in [0,H-L+2]. Only
+// the two overshoots have an integral quotient. Keep the step in its own
+// destination, evaluating it once even when it depends on the angle mode.
+bool fold_step(Block& block, std::size_t i, const ScalarSiteBounds& bounds) {
+  auto& update = block[i];
+  auto& delta = block[i + 3];
+  if (update.kind != "v2_assign" || !update.target || !update.expr ||
+      delta.kind != "v2_assign" || !delta.target || !delta.expr || delta.target == update.target)
+    return false;
+  const auto destination = scalar(*delta.target, delta.line);
+  if (!destination || destination->kind != "identifier")
+    return false;
+  auto lo = clamp(block[i + 1], *update.target);
+  auto hi = clamp(block[i + 2], *update.target);
+  if (!lo || !hi || lo->lower == hi->lower)
+    return false;
+  if (!lo->lower)
+    std::swap(lo, hi);
+  const int span = hi->value - lo->value + 2;
+  if (span < 3 || !exact_decimal_division(span, static_cast<double>(span)))
+    return false;
+  const auto change = scalar(*delta.expr, delta.line);
+  const auto sum = scalar(*update.expr, update.line);
+  if (!change || change->kind != "binary" || change->op != "-" ||
+      !change->left || !change->right || change->left->kind != "identifier" ||
+      change->left->name != update.target || change->right->kind != "identifier" ||
+      !sum || sum->kind != "binary" || (sum->op != "+" && sum->op != "-") ||
+      !sum->left || !sum->right)
+    return false;
+  const auto& base = change->right->name;
+  auto range = bounds.integers.find(base);
+  if (range == bounds.integers.end() || base == *delta.target || base == *update.target ||
+      range->second.minimum < lo->value || range->second.maximum > hi->value)
+    return false;
+  const Expression* operand = sum->left.get();
+  const Expression* step = sum->right.get();
+  if (sum->op == "+" && step->kind == "identifier" && step->name == base)
+    std::swap(operand, step);
+  if (operand->kind != "identifier" || operand->name != base || !unit_step(*step, bounds))
+    return false;
+  const auto& diff = *delta.target;
+  const int offset = 1 - lo->value;
+  const std::string shift = offset == 0 ? "" : (offset > 0 ? " + " : " - ") +
+                                                  std::to_string(offset > 0 ? offset : -offset);
+  V2Statement initial = delta;
+  initial.line = update.line;
+  initial.expr = sum->op == "+" ? expression_source(*step) : "-(" + expression_source(*step) + ")";
+  V2Statement mask = delta;
+  mask.kind = "v2_update";
+  mask.op = "*=";
+  mask.expr = "sign(frac((" + diff + " + " + base + shift + ") / " + std::to_string(span) + "))";
+  update.expr = base + " + " + diff;
+  block[i + 2] = std::move(update);
+  block[i + 1] = std::move(mask);
+  block[i] = std::move(initial);
+  return true;
+}
+
+// Exact, common fixed-point units. The two endpoints and their difference
+// must all fit in eight digits, without any floating-point conversion.
+std::optional<int> fraction_units(const std::string& text) {
+  if (text == "0")
+    return 0;
+  if (!text.starts_with("0.") || text.size() < 3 || text.size() > 10 ||
+      text.find_first_not_of("0123456789", 2) != std::string::npos)
+    return std::nullopt;
+  int units = 0;
+  for (std::size_t i = 2; i < 10; ++i)
+    units = units * 10 + (i < text.size() ? text[i] - '0' : 0);
+  return units;
+}
+
+std::string format_fraction(int n) {
+  std::string digits = std::to_string(100000000 + n);
+  digits[0] = '0';
+  digits.insert(1, ".");
+  while (digits.back() == '0')
+    digits.pop_back();
+  return digits;
+}
+
+bool single_call(const Block& block) {
+  return block.size() == 1 && block.front().kind == "v2_invoke" && block.front().name &&
+         block.front().args.size() == 1;
+}
+
+// P ? f(a) : (Q ? f(b) : skip) can share the entire continuation. The
+// nonzero selector is a proved numeric field, not a second evaluation of P.
+// Q stays short-circuited; its evaluation must not change the selector.
+bool share_guarded_call(V2Statement& s, const ScalarSiteBounds& bounds) {
+  if (s.kind != "v2_if" || s.then_body.size() != 1 || s.else_body.size() != 1)
+    return false;
+  const auto p = comparison(s);
+  if (!p || p->right != "0" || (p->op != "==" && p->op != "!="))
+    return false;
+  const auto it = bounds.integers.find(p->left);
+  if (it == bounds.integers.end())
+    return false;
+  const bool direct = single_call(s.then_body);
+  const auto& first = direct ? s.then_body : s.else_body;
+  const auto& nested = (direct ? s.else_body : s.then_body).front();
+  if (!single_call(first) || nested.kind != "v2_if" || !nested.else_body.empty() ||
+      !single_call(nested.then_body) || first.front().name != nested.then_body.front().name)
+    return false;
+  const auto q = comparison(nested);
+  if (!q || !bounds.integers.contains(q->left) ||
+      (!small_integer(q->right) && !bounds.integers.contains(q->right)))
+    return false;
+  const bool nonzero = direct == (p->op == "!=");
+  const auto& a = first.front().args.front();
+  const auto& b = nested.then_body.front().args.front();
+  const auto at_zero = fraction_units(nonzero ? b : a);
+  const auto at_nonzero = fraction_units(nonzero ? a : b);
+  if (!at_zero || !at_nonzero)
+    return false;
+  V2Statement shared = first.front();
+  const int difference = *at_nonzero - *at_zero;
+  if (difference != 0) {
+    const auto& x = p->left;
+    std::string select = it->second.minimum >= -1 && it->second.maximum <= 1 ? x : "sign(" + x + ")";
+    if (it->second.minimum < 0)
+      select = "abs(" + select + ")";
+    const auto coefficient = format_fraction(difference < 0 ? -difference : difference);
+    const auto op = difference < 0 ? " - " : " + ";
+    const int magnitude = difference < 0 ? -difference : difference;
+    // A one-digit multiplier can share the scale for both endpoints.
+    // The integer quotient is exact, as are both possible products.
+    if (*at_zero % magnitude == 0 && *at_zero / magnitude <= 9 && *at_zero != 0) {
+      shared.args.front() = coefficient + " * (" + std::to_string(*at_zero / magnitude) +
+                            op + select + ")";
+    } else {
+      shared.args.front() = (nonzero ? b : a) + op + coefficient + " * " + select;
+    }
+  }
+  V2Statement lhs;
+  lhs.kind = "v2_condition";
+  lhs.predicate = s.predicate;
+  lhs.negated = s.negated != !direct;
+  lhs.line = s.line;
+  V2Statement rhs;
+  rhs.kind = "v2_condition";
+  rhs.predicate = nested.predicate;
+  rhs.negated = nested.negated;
+  rhs.line = nested.line;
+  V2Statement either;
+  either.kind = "v2_condition";
+  either.line = s.line;
+  either.op = "||";
+  either.body = {std::move(lhs), std::move(rhs)};
+  s.kind = "v2_logical_if";
+  s.predicate.reset();
+  s.negated = false;
+  s.body = {std::move(either)};
+  s.then_body = {std::move(shared)};
+  s.else_body.clear();
+  s.has_else_body = false;
+  return true;
+}
+
+bool proper_fraction(const std::string& text, int line, const ScalarSiteBounds& bounds) {
+  if (fraction_units(text))
+    return true;
+  const auto& truncated = bounds.nonnegative_truncations;
+  if (const auto it = truncated.find(text); it != truncated.end())
+    return it->second.valid() && it->second.minimum == 0 && it->second.maximum == 0;
+  auto e = scalar(text, line);
+  if (!e || e->kind != "call" || e->callee != "frac" || e->args.size() != 1 ||
+      e->args.front().kind != "identifier")
+    return false;
+  const auto& name = e->args.front().name;
+  if (const auto it = bounds.integers.find(name); it != bounds.integers.end())
+    return it->second.minimum >= 0;
+  const auto it = truncated.find(name);
+  return it != truncated.end() && it->second.valid() && it->second.minimum >= 0;
+}
+
+// A lexicographic comparison has a unit gap away from its tie. Comparing
+// differences, rather than adding the fractional key to a large integer,
+// preserves *all* its digits at equality.
+bool fold_order(V2Statement& s, const ScalarSiteBounds& bounds) {
+  if (s.kind != "v2_logical_if" || s.negated || s.body.size() != 1)
+    return false;
+  const auto& either = s.body.front();
+  if (either.op != "||" || either.negated || either.body.size() != 2)
+    return false;
+  const auto& both = either.body[either.body.front().op == "&&" ? 0U : 1U];
+  const auto& strict = either.body[either.body.front().op == "&&" ? 1U : 0U];
+  if (both.op != "&&" || both.negated || both.body.size() != 2)
+    return false;
+  auto main = comparison(strict);
+  auto equal = comparison(both.body.front());
+  auto tie = comparison(both.body.back());
+  if (!main || !equal || !tie)
+    return false;
+  if (tie->op == "==")
+    std::swap(tie, equal);
+  if (equal->op != "==" || main->left != equal->left ||
+      !bounds.integers.contains(main->left))
+    return false;
+  const auto k = small_integer(equal->right);
+  const auto bound = small_integer(main->right);
+  if (!k || !bound)
+    return false;
+  const bool above = (main->op == ">" && *bound == *k) ||
+                     (main->op == ">=" && *bound == *k + 1);
+  const bool below = (main->op == "<" && *bound == *k) ||
+                     (main->op == "<=" && *bound == *k - 1);
+  if ((!above && !below) || !proper_fraction(tie->left, s.line, bounds) ||
+      !proper_fraction(tie->right, s.line, bounds))
+    return false;
+  if (tie->op == ">" || tie->op == ">=") {
+    std::swap(tie->left, tie->right);
+    tie->op = reversed(tie->op);
+  }
+  if (tie->op != "<" && tie->op != "<=")
+    return false;
+  tie->left = "(" + tie->left + " - " + tie->right + ")";
+  tie->right = above ? "(" + equal->left + " - " + equal->right + ")"
+                     : "(" + equal->right + " - " + equal->left + ")";
+  s.kind = "v2_if";
+  s.body.clear();
+  s.predicate = std::move(tie);
+  return true;
+}
+
+void rewrite(Block& block, const ScalarSiteDomains& sites, std::vector<OptimizationReport>& reports) {
+  // Process children first. Erasing a tail statement cannot invalidate the
+  // identities of the remaining prefix for the next (earlier) proof.
+  for (std::size_t n = block.size(); n > 0; --n) {
+    const auto i = n - 1;
+    auto& s = block[i];
+    rewrite(s.body, sites, reports);
+    rewrite(s.then_body, sites, reports);
+    rewrite(s.else_body, sites, reports);
+    const auto facts = sites.find(&s);
+    if (facts == sites.end())
+      continue;
+    if (i + 3 < block.size() && fold_step(block, i, facts->second)) {
+      block.erase(block.begin() + static_cast<std::ptrdiff_t>(i + 3));
+      reports.push_back({"bounded-unit-step",
+                         "Computed the actual displacement with one exact endpoint test."});
+    } else if (share_guarded_call(s, facts->second)) {
+      reports.push_back({"guarded-call-selection",
+                         "Shared mutually exclusive calls using an exact scalar selector."});
+    } else if (fold_order(s, facts->second)) {
+      reports.push_back({"fractional-tie-break",
+                         "Compared a unit-bounded residual with the signed integer distance."});
+    }
+  }
+}
+
+} // namespace
+
+void fold_bounded_updates(V2Program& program, std::vector<OptimizationReport>& reports) {
+  const auto facts = prove_scalar_site_domains(program);
+  if (facts.empty())
+    return;
+  for (auto& rule : program.rules)
+    rewrite(rule.body, facts, reports);
+  rewrite(program.body, facts, reports);
+}
+
+} // namespace mkpro::core

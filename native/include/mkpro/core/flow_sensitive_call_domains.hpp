@@ -64,4 +64,13 @@ prove_finite_expression_domains(
 using FrameFieldDomains = std::map<std::pair<std::string, std::string>, std::pair<int, int>>;
 int fold_finite_return_tables(V2Program& program, bool frames, FrameFieldDomains& fields);
 
+// Valid until the next AST mutation. Keys are statement identities, not line
+// numbers: several statements and even several calls can share a source line.
+struct ScalarSiteBounds {
+  std::map<std::string, ExactIntegralDomain> integers;
+  std::map<std::string, ExactIntegralDomain> nonnegative_truncations;
+};
+using ScalarSiteDomains = std::map<const V2Statement*, ScalarSiteBounds>;
+ScalarSiteDomains prove_scalar_site_domains(const V2Program& program);
+
 } // namespace mkpro::core

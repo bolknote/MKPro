@@ -51,6 +51,7 @@ add_library(mkpro_core STATIC
   src/core/dark_side_suffix_helper.cpp
   src/core/flow_sensitive_call_domains.cpp
   src/core/finite_return_tables.cpp
+  src/core/bounded_updates.cpp
   src/core/helper_invariant_recall_hoist.cpp
   src/core/helper_semantic_alias.cpp
   src/core/emit/lowering/coord_list.cpp
@@ -194,6 +195,7 @@ add_executable(mkpro_tests
   tests/compiler_display_test.cpp
   tests/display_fields_test.cpp
   tests/finite_return_table_test.cpp
+  tests/bounded_updates_test.cpp
   tests/compiler_test.cpp
   tests/logical_conditions_test.cpp
   tests/loop_control_test.cpp
@@ -553,6 +555,7 @@ set(MKPRO_NATIVE_TEST_NAMES
   emulator_display_field_order
   emulator_display_formats
   emulator_finite_return_tables
+  emulator_bounded_updates
   compiler_display_contract
   emulator_clock_optimized_source_preserves_tick
   compiler_bounded_values

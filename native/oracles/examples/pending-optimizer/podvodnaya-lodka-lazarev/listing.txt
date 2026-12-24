@@ -22,56 +22,69 @@
    18 |  45  | X→П 5                   | setup R5
    19 |  4A  | X→П a                   | setup Ra
    20 |  48  | X→П 8                   | setup R8
-   21 |  49  | X→П 9                   | setup R9
-   22 |  01  | 1                       |
+   21 |  01  | 1                       |
+   22 |  05  | 5                       |
    23 |  05  | 5                       |
    24 |  05  | 5                       |
    25 |  05  | 5                       |
    26 |  05  | 5                       |
    27 |  05  | 5                       |
    28 |  05  | 5                       |
-   29 |  05  | 5                       |
-   30 |  3A  | К ИНВ                   | setup Re body
-   31 |  4E  | X→П e                   | setup Re body scratch
-   32 |  6E  | П→X e                   | setup Re body scratch
-   33 |  54  | К НОП                   | setup Re first digit reuse
-   34 |  0C  | ВП                      | setup Re first digit reuse
-   35 |  0C  | ВП                      | setup Re exponent
-   36 |  00  | 0                       | setup Re exponent
-   37 |  4E  | X→П e                   | setup Re
-   38 |  00  | 0                       |
-   39 |  0A  | .                       |
-   40 |  01  | 1                       |
-   41 |  02  | 2                       |
-   42 |  00  | 0                       |
-   43 |  08  | 8                       |
-   44 |  00  | 0                       |
-   45 |  05  | 5                       |
-   46 |  4D  | X→П d                   | setup Rd
-   47 |  00  | 0                       |
-   48 |  0A  | .                       |
-   49 |  02  | 2                       |
-   50 |  05  | 5                       |
-   51 |  4C  | X→П c                   | setup Rc
-   52 |  01  | 1                       |
+   29 |  3A  | К ИНВ                   | setup Re body
+   30 |  4E  | X→П e                   | setup Re body scratch
+   31 |  6E  | П→X e                   | setup Re body scratch
+   32 |  54  | К НОП                   | setup Re first digit reuse
+   33 |  0C  | ВП                      | setup Re first digit reuse
+   34 |  0C  | ВП                      | setup Re exponent
+   35 |  00  | 0                       | setup Re exponent
+   36 |  4E  | X→П e                   | setup Re
+   37 |  00  | 0                       |
+   38 |  0A  | .                       |
+   39 |  01  | 1                       |
+   40 |  02  | 2                       |
+   41 |  00  | 0                       |
+   42 |  08  | 8                       |
+   43 |  00  | 0                       |
+   44 |  05  | 5                       |
+   45 |  4D  | X→П d                   | setup Rd
+   46 |  00  | 0                       |
+   47 |  0A  | .                       |
+   48 |  02  | 2                       |
+   49 |  05  | 5                       |
+   50 |  4C  | X→П c                   | setup Rc
+   51 |  01  | 1                       |
+   52 |  05  | 5                       |
    53 |  05  | 5                       |
    54 |  05  | 5                       |
    55 |  05  | 5                       |
    56 |  05  | 5                       |
-   57 |  05  | 5                       |
-   58 |  07  | 7                       |
-   59 |  05  | 5                       |
-   60 |  3A  | К ИНВ                   | setup Rb body
-   61 |  4B  | X→П b                   | setup Rb body scratch
-   62 |  6B  | П→X b                   | setup Rb body scratch
-   63 |  54  | К НОП                   | setup Rb first digit reuse
-   64 |  0C  | ВП                      | setup Rb first digit reuse
-   65 |  0C  | ВП                      | setup Rb exponent
-   66 |  00  | 0                       | setup Rb exponent
-   67 |  4B  | X→П b                   | setup Rb
-   68 |  00  | 0                       |
-   69 |  47  | X→П 7                   | setup R7
-   70 |  50  | С/П                     | setup complete
+   57 |  07  | 7                       |
+   58 |  05  | 5                       |
+   59 |  3A  | К ИНВ                   | setup Rb body
+   60 |  4B  | X→П b                   | setup Rb body scratch
+   61 |  6B  | П→X b                   | setup Rb body scratch
+   62 |  54  | К НОП                   | setup Rb first digit reuse
+   63 |  0C  | ВП                      | setup Rb first digit reuse
+   64 |  0C  | ВП                      | setup Rb exponent
+   65 |  00  | 0                       | setup Rb exponent
+   66 |  4B  | X→П b                   | setup Rb
+   67 |  00  | 0                       |
+   68 |  47  | X→П 7                   | setup R7
+   69 |  01  | 1                       |
+   70 |  02  | 2                       |
+   71 |  00  | 0                       |
+   72 |  0E  | В↑                      | setup R9 body split
+   73 |  09  | 9                       |
+   74 |  08  | 8                       |
+   75 |  39  | К ⊕                     | setup R9 body
+   76 |  0E  | В↑                      | setup R9 keep body
+   77 |  0E  | В↑                      | setup R9 keep body
+   78 |  35  | К {x}                   | setup R9 selector digits
+   79 |  49  | X→П 9                   | setup R9 selector fraction
+   80 |  0C  | ВП                      | setup R9 exponent
+   81 |  02  | 2                       | setup R9 exponent
+   82 |  49  | X→П 9                   | setup R9
+   83 |  50  | С/П                     | setup complete
 
 # Main Listing
  Step | Code     | Command                 | Comment
@@ -127,117 +140,101 @@
    51 | 0E       | В↑                      | running frame presentation
    52 | 0E       | В↑                      | running frame presentation
    53 | 0E       | В↑                      | running frame presentation
-   54 | 65       | П→X 5                   | recall depth
-   55 | 02       | 2                       |
-   56 | 15       | F 10ˣ                   | constant 100
-   57 | 1D       | F cos                   | cos()
-   58 | 32       | К ЗН                    | sign()
-   59 | 10       | +                       | expr +
-   60 | 49       | X→П 9                   | set next_depth
-   61 | 5C       | F x<0                   | false branch for <
-   62 | 65       | 65                      | false branch for <
-   63 | 00       | 0                       | set next_depth
-   64 | 49       | X→П 9                   | set next_depth
-   65 | 03       | 3                       |
-   66 | 69       | П→X 9                   | recall next_depth
-   67 | 11       | −                       | condition compare
-   68 | 5C       | F x<0                   | false branch for >
-   69 | 72       | 72                      | false branch for >
-   70 | 03       | 3                       |
-   71 | 49       | X→П 9                   | set next_depth
-   72 | 69       | П→X 9                   | recall next_depth
-   73 | 65       | П→X 5                   | recall depth
-   74 | 11       | −                       | expr -
-   75 | 48       | X→П 8                   | set movement
-   76 | 69       | П→X 9                   | recall next_depth
-   77 | 45       | X→П 5                   | set depth
-   78 | 63       | П→X 3                   | recall air
-   79 | 6D       | П→X d                   | preload const 0.120805
-   80 | 65       | П→X 5                   | recall depth
+   54 | 02       | 2                       |
+   55 | 15       | F 10ˣ                   | constant 100
+   56 | 1D       | F cos                   | cos()
+   57 | 32       | К ЗН                    | sign()
+   58 | 48       | X→П 8                   | materialize deferred movement
+   59 | 65       | П→X 5                   | recall depth
+   60 | 10       | +                       | expr +
+   61 | 01       | 1                       |
+   62 | 10       | +                       | expr +
+   63 | 05       | 5                       |
+   64 | 13       | ÷                       | expr /
+   65 | 35       | К {x}                   | frac()
+   66 | 32       | К ЗН                    | sign()
+   67 | 68       | П→X 8                   | recall movement
+   68 | 12       | ×                       | expr *
+   69 | 48       | X→П 8                   | set movement
+   70 | 65       | П→X 5                   | recall depth
+   71 | 10       | +                       | expr +
+   72 | 45       | X→П 5                   | set depth
+   73 | 63       | П→X 3                   | recall air
+   74 | 6D       | П→X d                   | preload const 0.120805
+   75 | 65       | П→X 5                   | recall depth
+   76 | 02       | 2                       |
+   77 | 12       | ×                       | expr *
+   78 | 15       | F 10ˣ                   | pow10()
+   79 | 12       | ×                       | expr *
+   80 | 35       | К {x}                   | frac()
    81 | 02       | 2                       |
-   82 | 12       | ×                       | expr *
-   83 | 15       | F 10ˣ                   | pow10()
-   84 | 12       | ×                       | expr *
-   85 | 35       | К {x}                   | frac()
-   86 | 02       | 2                       |
-   87 | 15       | F 10ˣ                   | constant 100
-   88 | 12       | ×                       | expr *
-   89 | 34       | К [x]                   | int()
-   90 | 10       | +                       | expr +
-   91 | 01 00    | 10                      |
-   93 | 11       | −                       | expr -
-   94 | 0B       | /-/                     | current-X unary minus
-   95 | 0E       | В↑                      | separate adjacent number entry
-   96 | 05 00 0B | -50                     | negative number
-   99 | 36       | К max                   | max0()
-   A0 | 0B       | /-/                     | unary minus
-   A1 | 43       | X→П 3                   | arithmetic-if-min air
-   A2 | 0B       | /-/                     | negate air for zero test
-   A3 | 59       | F x≥0                   | false branch for <=
-   A4 | @106     | @106                    | false branch for <=; logical address; requires final physical layout
-  >69 | 29       | К ÷                     | halt literal ЕГГ0Г
-  >6A | 66       | П→X 6                   | recall draw
-  >6B | 0E       | В↑                      | explicit random seed in Y
-  >6C | 3B       | К СЧ                    | random(min, max, seed)
-  >6D | 02       | 2                       | random range
-  >6E | 12       | ×                       | random range
-  >6F | 46       | X→П 6                   | set draw
-  >70 | 6A       | П→X a                   | recall ship
-  >71 | 5E       | F x=0                   | false branch for ==
-  >72 | @124     | @124                    | false branch for ==; logical address; requires final physical layout
-  >73 | 66       | П→X 6                   | recall draw
-  >74 | 00 0A 05 | 0.5                     |
-  >77 | 11       | −                       | condition compare
-  >78 | C7       | К x<0 7                 | false branch for <; preloaded R7=B2 indirect-target=0 indirect flow
-  >79 | 01       | 1                       |
-  >7A | 4A       | X→П a                   | set ship
-  >7B | 87       | К БП 7                  | if end; preloaded R7=B2 indirect-target=0 indirect flow
-  >7C | 01       | 1                       |
-  >7D | 66       | П→X 6                   | recall draw
-  >7E | 34       | К [x]                   | int()
-  >7F | 10       | +                       | expr +
-  >80 | 10       | +                       | expr +
-  >81 | 4A       | X→П a                   | set ship
-  >82 | 08       | 8                       |
-  >83 | 6A       | П→X a                   | recall ship
-  >84 | 11       | −                       | condition compare
-  >85 | 5C       | F x<0                   | false branch for >
-  >86 | @138     | @138                    | false branch for >; logical address; requires final physical layout
-  >87 | 00       | 0                       | set ship
-  >88 | 4A       | X→П a                   | set ship
-  >89 | 87       | К БП 7                  | if end; preloaded R7=B2 indirect-target=0 indirect flow
-  >8A | 68       | П→X 8                   | recall movement
-  >8B | 57       | F x≠0                   | false branch for !=
-  >8C | @146     | @146                    | false branch for !=; logical address; requires final physical layout
-  >8D | 6C       | П→X c                   | preload const 0.25
-  >8E | 44       | X→П 4                   | arg chance for detect
-  >8F | 53       | ПП                      | proc call detect
-  >90 | @157     | @157                    | proc call detect; logical address; requires final physical layout
-  >91 | 87       | К БП 7                  | if end; preloaded R7=B2 indirect-target=0 indirect flow
-  >92 | 65       | П→X 5                   | recall depth
-  >93 | 02       | 2                       |
-  >94 | 11       | −                       | condition compare
-  >95 | C7       | К x<0 7                 | false branch for <; preloaded R7=B2 indirect-target=0 indirect flow
-  >96 | 00 0A 05 | 0.5                     |
-  >99 | 44       | X→П 4                   | arg chance for detect
-  >9A | 53       | ПП                      | proc call detect
-  >9B | @157     | @157                    | proc call detect; logical address; requires final physical layout
+   82 | 15       | F 10ˣ                   | constant 100
+   83 | 12       | ×                       | expr *
+   84 | 34       | К [x]                   | int()
+   85 | 10       | +                       | expr +
+   86 | 01 00    | 10                      |
+   88 | 11       | −                       | expr -
+   89 | 0B       | /-/                     | current-X unary minus
+   90 | 0E       | В↑                      | separate adjacent number entry
+   91 | 05 00 0B | -50                     | negative number
+   94 | 36       | К max                   | max0()
+   95 | 0B       | /-/                     | unary minus
+   96 | 43       | X→П 3                   | arithmetic-if-min air
+   97 | 0B       | /-/                     | negate air for zero test
+   98 | 99       | К x≥0 9                 | false branch for <=; preloaded R9=A0 indirect-target=100 shifted-forward indirect flow
+   99 | 29       | К ÷                     | halt literal ЕГГ0Г
+   A0 | 66       | П→X 6                   | recall draw
+   A1 | 0E       | В↑                      | explicit random seed in Y
+   A2 | 3B       | К СЧ                    | random(min, max, seed)
+   A3 | 02       | 2                       | random range
+   A4 | 12       | ×                       | random range
+  >69 | 46       | X→П 6                   | set draw
+  >6A | 6A       | П→X a                   | recall ship
+  >6B | 5E       | F x=0                   | false branch for ==
+  >6C | @118     | @118                    | false branch for ==; logical address; requires final physical layout
+  >6D | 66       | П→X 6                   | recall draw
+  >6E | 00 0A 05 | 0.5                     |
+  >71 | 11       | −                       | condition compare
+  >72 | C7       | К x<0 7                 | false branch for <; preloaded R7=B2 indirect-target=0 indirect flow
+  >73 | 01       | 1                       |
+  >74 | 4A       | X→П a                   | set ship
+  >75 | 87       | К БП 7                  | if end; preloaded R7=B2 indirect-target=0 indirect flow
+  >76 | 01       | 1                       |
+  >77 | 66       | П→X 6                   | recall draw
+  >78 | 34       | К [x]                   | int()
+  >79 | 10       | +                       | expr +
+  >7A | 10       | +                       | expr +
+  >7B | 4A       | X→П a                   | set ship
+  >7C | 08       | 8                       |
+  >7D | 6A       | П→X a                   | recall ship
+  >7E | 11       | −                       | condition compare
+  >7F | 5C       | F x<0                   | false branch for >
+  >80 | @132     | @132                    | false branch for >; logical address; requires final physical layout
+  >81 | 00       | 0                       | set ship
+  >82 | 4A       | X→П a                   | set ship
+  >83 | 87       | К БП 7                  | if end; preloaded R7=B2 indirect-target=0 indirect flow
+  >84 | 68       | П→X 8                   | recall movement
+  >85 | 5E       | F x=0                   | false branch for ==
+  >86 | @139     | @139                    | false branch for ==; logical address; requires final physical layout
+  >87 | 65       | П→X 5                   | recall depth
+  >88 | 02       | 2                       |
+  >89 | 11       | −                       | condition compare
+  >8A | C7       | К x<0 7                 | false branch for <; preloaded R7=B2 indirect-target=0 indirect flow
+  >8B | 6C       | П→X c                   | preload const 0.25
+  >8C | 02       | 2                       |
+  >8D | 68       | П→X 8                   | recall movement
+  >8E | 32       | К ЗН                    | sign()
+  >8F | 31       | К |x|                   | abs()
+  >90 | 11       | −                       | expr -
+  >91 | 12       | ×                       | expr *
+  >92 | 66       | П→X 6                   | recall draw
+  >93 | 35       | К {x}                   | frac()
+  >94 | 14       | ↔                       | current-X operand order
+  >95 | 11       | −                       | expr -
+  >96 | 6A       | П→X a                   | recall ship
+  >97 | 05       | 5                       |
+  >98 | 11       | −                       | expr -
+  >99 | 11       | −                       | expr -
+  >9A | C7       | К x<0 7                 | false branch for <; preloaded R7=B2 indirect-target=0 indirect flow
+  >9B | 29       | К ÷                     | halt literal ЕГГ0Г
   >9C | 87       | К БП 7                  | loop back; preloaded R7=B2 indirect-target=0 indirect flow
-  >9D | 6A       | П→X a                   | recall ship
-  >9E | 06       | 6                       |
-  >9F | 11       | −                       | condition compare
-  >A0 | 5C       | F x<0                   | false branch for <
-  >A1 | @173     | @173                    | false branch for <; logical address; requires final physical layout
-  >A2 | 6A       | П→X a                   | recall ship
-  >A3 | 05       | 5                       |
-  >A4 | 11       | −                       | condition compare
-  >A5 | 5E       | F x=0                   | false branch for ==
-  >A6 | @174     | @174                    | false branch for ==; logical address; requires final physical layout
-  >A7 | 66       | П→X 6                   | recall draw
-  >A8 | 35       | К {x}                   | frac()
-  >A9 | 64       | П→X 4                   | recall chance
-  >AA | 11       | −                       | condition compare
-  >AB | 5C       | F x<0                   | false branch for <
-  >AC | @174     | @174                    | false branch for <; logical address; requires final physical layout
-  >AD | 29       | К ÷                     | halt literal ЕГГ0Г
-  >AE | 52       | В/О                     | implicit return from proc

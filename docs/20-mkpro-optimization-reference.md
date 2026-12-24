@@ -839,6 +839,18 @@ the same generalized lowering strategy.
     overlapping writes or a missing proof keep the original branches.
     The emitter uses the function's normal stack entry and can reuse a
     selector after its indirect update has finished.
+- `bounded-unit-step` replaces two clamps and a displacement subtraction
+  when a loop-invariant range proof keeps the old value in [L, H] and the
+  proposed step is integral and in [-1, 1]. Only the two overshoots make
+  (old + step - L + 1) / (H - L + 2) integral. The divisor must give exact
+  decimal arithmetic across the whole interval. The step is evaluated once.
+- `guarded-call-selection` joins mutually exclusive calls of one procedure
+  with fixed-point arguments. The second guard stays short-circuited. A
+  proved integer selector chooses between the two exact argument values.
+- `fractional-tie-break` compares a residual in (-1, 1) with the signed
+  distance from an integer pivot. The fractional comparison decides only
+  ties. Keep the two keys separate to avoid rounding a near-tie after adding
+  the integer part. All reaching calls must prove the fractional bounds.
 - `finite-return-table` evaluates pure scalar decision trees over the proved
   union of every integral call domain. Biasing by the smallest return value
   permits signed data. Each result gets a fixed-width decimal slot; the

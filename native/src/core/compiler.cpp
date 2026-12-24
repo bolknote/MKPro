@@ -14,6 +14,7 @@
 #include "mkpro/core/constant_folder.hpp"
 #include "mkpro/core/cyclic_end_return.hpp"
 #include "mkpro/core/dark_side_suffix_helper.hpp"
+#include "mkpro/core/bounded_updates.hpp"
 #include "mkpro/core/flow_sensitive_call_domains.hpp"
 #include "mkpro/core/helper_invariant_recall_hoist.hpp"
 #include "mkpro/core/helper_semantic_alias.hpp"
@@ -34564,8 +34565,13 @@ bool lower_update_statement(LoweringContext& context, const V2Statement& stateme
     emit_store(context, *statement.target, "set " + *statement.target);
     return true;
   }
+  // This shortcut holds the accumulator under the left operand, then
+  // holds their sum under the right. If either operand can evict T, keep
+  // the original expression and use normal full-stack operand scheduling.
   if (statement.op == "+=" && delta.kind == "binary" && delta.op == "-" && delta.left != nullptr &&
-      delta.right != nullptr && common_branch_expression_is_deterministic(*delta.left) &&
+      delta.right != nullptr && core::emit::pure_numeric_stack_peak(*delta.left).value_or(4U) < 4U &&
+      core::emit::pure_numeric_stack_peak(*delta.right).value_or(4U) < 4U &&
+      common_branch_expression_is_deterministic(*delta.left) &&
       common_branch_expression_is_deterministic(*delta.right)) {
     const bool numeric_left = delta.left->kind == "number";
     if (!lower_expression_to_x(context, numeric_left ? *delta.left : target))
@@ -55115,6 +55121,7 @@ CompileResult compile_source_once(std::string source, const CompileOptions& requ
                       " pure integer decision tables using proved all-call input domains.",
         });
       }
+      core::fold_bounded_updates(*ast.v2, context.optimizations);
       eliminate_unobserved_state(*ast.v2, context.optimizations);
       eliminate_identity_assignments(*ast.v2, context.optimizations);
       run_interprocedural_ast_passes(options, *ast.v2, context.optimizations);
