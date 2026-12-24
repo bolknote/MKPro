@@ -23,6 +23,7 @@ program Minesweeper9x9 {
   }
 
   loop {
+    pause(clue)
     probe = read()
 
     if probe in mines {
@@ -38,6 +39,5 @@ program Minesweeper9x9 {
     // cells. Tracking opened cells or a victory counter is left to the player,
     // just as in the original paper-board game.
     clue = neighbor_count(mines, probe)
-    pause(clue)
   }
 }

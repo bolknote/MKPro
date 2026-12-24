@@ -7314,31 +7314,23 @@ program CellsLineCountPreloads {
           "native compiler should lower 10x10 cells line_count");
   require(cells_line_count_preloads.diagnostics.empty(),
           "10x10 cells line_count compile should not report diagnostics");
-  require(cells_line_count_preloads.steps.size() == 90,
-          "10x10 cells line_count should match the current TS 90-cell contract, got " +
-              std::to_string(cells_line_count_preloads.steps.size()));
-  require(std::any_of(cells_line_count_preloads.optimizations.begin(),
-                      cells_line_count_preloads.optimizations.end(),
-                      [](const OptimizationReport& optimization) {
-                        return optimization.name == "spatial-sum-hit-stack-restore";
-                      }),
-          "line_count helper should report TS stack-carried hit-count restoration");
-  require(has_optimization(cells_line_count_preloads, "reclaim-coalesced-preloads"),
-          "line_count helper should reclaim coalesced R2 for the TS preloaded constant contract");
-  require(has_optimization(cells_line_count_preloads, "preloaded-stack-constant"),
-          "shared bit-mask helper should report stack-only constant preloads");
+  require(cells_line_count_preloads.steps.size() <= 90,
+          "a 100-square scan must fit the old single-word size budget");
+  require(has_optimization(cells_line_count_preloads, "segmented-bitplane-line-count-scan"),
+          "all 100 cells must participate in the line scan");
   require(!cells_line_count_preloads.setup_program.has_value(),
-          "numeric preloaded line_count programs should match TS setup-block-only contract");
-  require(cells_line_count_preloads.listing.find("# Setup Listing") != std::string::npos,
-          "line_count executable preload listing should include setup listing rows");
-  require(cells_line_count_preloads.listing.find("# Main Listing") != std::string::npos,
-          "line_count executable preload listing should include main listing rows");
-  bool found_four_preload = false;
-  for (const PreloadReport& preload : cells_line_count_preloads.preloads) {
-    if (preload.register_name == "2" && preload.value == "4")
-      found_four_preload = true;
+          "a cleared board only needs numeric preloads");
+  require(cells_line_count_preloads.listing.find("# Setup Listing") != std::string::npos &&
+              cells_line_count_preloads.listing.find("# Main Listing") != std::string::npos,
+          "the listing must include preloads and main code");
+  for (int i = 0; i < 4; ++i) {
+    const auto& reg = cells_line_count_preloads.registers.at("__seg_bitplane_marks_" + std::to_string(i));
+    require(std::any_of(cells_line_count_preloads.preloads.begin(), cells_line_count_preloads.preloads.end(),
+                        [&](const auto& preload) {
+                          return preload.register_name == reg && preload.value == "0";
+                        }),
+            "all four words of an empty board must be zeroed");
   }
-  require(found_four_preload, "preload report should reclaim R2 for stack literal 4");
 
   const CompileResult stack_setup = compile_source(R"mkpro(
 program StackSetup {
@@ -7544,16 +7536,16 @@ program CellsRandomSetup {
   bool found_cells_random_preload = false;
   int cells_random_ops = 0;
   for (const PreloadReport& preload : cells_random_setup.preloads) {
-    found_cells_random_preload = found_cells_random_preload || preload.value == "random()";
+    found_cells_random_preload = found_cells_random_preload || preload.value == "random() + 8";
   }
   for (const ResolvedStep& step : cells_random_setup.setup_program->steps) {
     if (step.hex == "3B" && step.comment.has_value() && *step.comment == "random()")
       ++cells_random_ops;
   }
   require(found_cells_random_preload, "preload report should include cells random initializer");
-  require(cells_random_ops == 1, "single cells random setup should draw exactly one random value");
-  require(cells_random_setup.setup_listing.find("random int floor") != std::string::npos,
-          "cells random setup should lower int(random() * 999) without K [x]");
+  require(cells_random_ops == 4, "a 100-cell board needs one draw per register");
+  require(cells_random_setup.setup_listing.find("random int floor") == std::string::npos,
+          "board setup must retain the full fractional mantissa");
 
   const CompileResult two_cells_random_setup = compile_source(R"mkpro(
 program TwoCellsRandomSetup {
@@ -7587,7 +7579,7 @@ program TwoCellsRandomSetup {
     if (step.hex == "3B" && step.comment.has_value() && *step.comment == "random()")
       ++two_cells_random_ops;
   }
-  require(two_cells_random_ops == 2,
+  require(two_cells_random_ops == 8,
           "multiple cells random setup should draw independent random values");
 
   const CompileResult coord_random_setup = compile_source(R"mkpro(

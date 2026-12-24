@@ -617,7 +617,11 @@ bool lower_binary_operand_above_x(ExpressionEmitApi& api, LoweringContext& conte
 std::optional<bool> lower_full_stack_binary(ExpressionEmitApi& api, LoweringContext& context,
                                             const Expression& first, const Expression& second,
                                             int opcode, const std::string& display) {
-  const bool clobbers = BuiltinStackEffects(&context).clobbers_pending_operands(second);
+  // A direct bitwise operand leaves its first argument in Y. Evaluate it
+  // before a reloadable left operand, or preserve the latter in a register.
+  const auto callee = second.kind == "call" ? lower_ascii(second.callee) : std::string{};
+  const bool clobbers = callee == "bit_and" || callee == "bit_or" || callee == "bit_xor" ||
+                        BuiltinStackEffects(&context).clobbers_pending_operands(second);
   if (!clobbers && (pure_numeric_stack_peak(second).value_or(0) < 4U ||
                     numeric_value_of_expression(second, context.constants).has_value()))
     return std::nullopt;
@@ -640,7 +644,7 @@ std::optional<bool> lower_full_stack_binary(ExpressionEmitApi& api, LoweringCont
     return lower_isolated_binary(api, context, first, second, opcode, display);
   if (!api.lower_expression_to_x(second) || !lower_binary_operand_above_x(api, context, first))
     return false;
-  if (opcode != 0x10 && opcode != 0x12)
+  if (opcode != 0x10 && opcode != 0x12 && opcode != 0x37 && opcode != 0x38 && opcode != 0x39)
     api.emitter.emit_op(0x14, "<->", "restore operands after full-stack expression");
   api.emitter.emit_op(opcode, display, "expression " + display);
   api.emitter.current_x_variable.reset();

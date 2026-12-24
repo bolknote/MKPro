@@ -12,138 +12,177 @@
    07 |  01  | 1                       |
    08 |  00  | 0                       |
    09 |  4C  | X→П c                   | setup Rc
-   10 |  01  | 1                       |
-   11 |  01  | 1                       |
-   12 |  47  | X→П 7                   | setup R7
-   13 |  01  | 1                       |
-   14 |  09  | 9                       |
-   15 |  41  | X→П 1                   | setup R1
+   10 |  02  | 2                       |
+   11 |  05  | 5                       |
+   12 |  48  | X→П 8                   | setup R8
+   13 |  6C  | П→X c                   | setup constant 100 base 10
+   14 |  22  | F x²                    | setup constant 100
+   15 |  49  | X→П 9                   | setup R9
    16 |  00  | 0                       |
    17 |  0A  | .                       |
    18 |  05  | 5                       |
    19 |  4B  | X→П b                   | setup Rb
-   20 |  09  | 9                       |
-   21 |  09  | 9                       |
-   22 |  0B  | /-/                     | negative number
-   23 |  4A  | X→П a                   | setup Ra
-   24 |  08  | 8                       |
-   25 |  01  | 1                       |
-   26 |  0B  | /-/                     | negative number
-   27 |  49  | X→П 9                   | setup R9
-   28 |  06  | 6                       |
-   29 |  00  | 0                       |
-   30 |  4E  | X→П e                   | setup Re
-   31 |  3B  | К СЧ                    | random()
-   32 |  09  | 9                       |
-   33 |  09  | 9                       |
-   34 |  09  | 9                       |
-   35 |  12  | ×                       | expr *
-   36 |  0E  | В↑                      | random int keep scaled draw
-   37 |  35  | К {x}                   | random int fractional part
-   38 |  11  | −                       | random int floor
-   39 |  46  | X→П 6                   | setup foxes
-   40 |  50  | С/П                     | setup complete
+   20 |  06  | 6                       |
+   21 |  0A  | .                       |
+   22 |  02  | 2                       |
+   23 |  05  | 5                       |
+   24 |  4A  | X→П a                   | setup Ra
+   25 |  00  | 0                       |
+   26 |  43  | X→П 3                   | clear board
+   27 |  44  | X→П 4                   | clear board
+   28 |  45  | X→П 5                   | clear board
+   29 |  46  | X→П 6                   | clear board
+   30 |  62  | П→X 2                   | board population
+   31 |  41  | X→П 1                   | board remaining placements
+   32 |  01  | 1                       |
+   33 |  00  | 0                       |
+   34 |  00  | 0                       |
+   35 |  40  | X→П 0                   | board squares left
+   36 |  3B  | К СЧ                    | random board draw
+   37 |  60  | П→X 0                   | board squares left
+   38 |  12  | ×                       | scale board draw
+   39 |  61  | П→X 1                   | board remaining placements
+   40 |  11  | −                       | select board cell
+   41 |  5C  | F x<0                   | skip empty cell
+   42 |  82  | 82                      | skip empty cell
+   43 |  60  | П→X 0                   | board square
+   44 |  01  | 1                       |
+   45 |  11  | −                       | zero-based board square
+   46 |  02  | 2                       |
+   47 |  05  | 5                       |
+   48 |  13  | ÷                       | board register offset
+   49 |  03  | 3                       |
+   50 |  10  | +                       | board register base
+   51 |  4E  | X→П e                   | board register selector
+   52 |  35  | К {x}                   | board local coordinate
+   53 |  06  | 6                       |
+   54 |  0A  | .                       |
+   55 |  02  | 2                       |
+   56 |  05  | 5                       |
+   57 |  12  | ×                       | board digit and bit
+   58 |  0E  | В↑                      | keep board bit
+   59 |  0E  | В↑                      | random int keep scaled draw
+   60 |  35  | К {x}                   | random int fractional part
+   61 |  11  | −                       | random int floor
+   62 |  01  | 1                       |
+   63 |  10  | +                       | board digit
+   64 |  15  | F 10ˣ                   | board digit anchor
+   65 |  14  | ↔                       | board bit
+   66 |  35  | К {x}                   | board bit fraction
+   67 |  01  | 1                       |
+   68 |  06  | 6                       |
+   69 |  24  | F xʸ                    | board bit value
+   70 |  10  | +                       | round board bit with retained exponent
+   71 |  0E  | В↑                      | random int keep scaled draw
+   72 |  35  | К {x}                   | random int fractional part
+   73 |  11  | −                       | random int floor
+   74 |  10  | +                       | board cell mask
+   75 |  DE  | К П→X e                 | board bank
+   76 |  38  | К ∨                     | place board cell
+   77 |  BE  | К X→П e                 | store board bank
+   78 |  61  | П→X 1                   | board remaining placements
+   79 |  01  | 1                       |
+   80 |  11  | −                       | count placement
+   81 |  41  | X→П 1                   | board remaining placements
+   82 |  5D  | F L0                    | next board cell
+   83 |  36  | 36                      | next board cell
+   84 |  50  | С/П                     | setup complete
 
 # Main Listing
- Step | Code     | Command                 | Comment
-------+----------+-------------------------+----------------
-   00 | 50       | С/П                     | read cell
-   01 | 45       | X→П 5                   | read cell
-   02 | 53       | ПП                      | bit_mask helper
-   03 | 81       | 81                      | bit_mask helper
-   04 | 66       | П→X 6                   | recall foxes
-   05 | 37       | К ∧                     | bit membership test
-   06 | 35       | К {x}                   | bit membership fraction
-   07 | 57       | F x≠0                   | false branch for !=
-   08 | 22       | 22                      | false branch for !=
-   09 | 14       | X↔Y                     | reuse membership mask for clear
-   10 | 66       | П→X 6                   | recall foxes
-   11 | 39       | К ⊕                     | clear matched cell with reused mask
-   12 | 46       | X→П 6                   | set foxes
-   13 | 58       | F L2                    | decrement/test remaining_foxes
-   14 | 18       | 18                      | decrement/test remaining_foxes
-   15 | 08 0B    | -8                      | negative number
-   17 | 50       | С/П                     | halt
-   18 | 62       | П→X 2                   | recall remaining_foxes
-   19 | 0B       | /-/                     | unary minus
-   20 | 51       | БП                      | if end
-   21 | 57       | 57                      | if end
-   22 | 4D       | X→П d                   | line_count total
-   23 | 65       | П→X 5                   | recall cell
-   24 | 6C       | П→X c                   | preload const 10
-   25 | 13       | ÷                       | expr /
-   26 | 35       | К {x}                   | frac()
-   27 | 6C       | П→X c                   | preload const 10
-   28 | 12       | ×                       | expr *
-   29 | 0B       | /-/                     | unary minus
-   30 | 48       | X→П 8                   | line_count offset
-   31 | 01       | 1                       |
-   32 | 44       | X→П 4                   | line_count step
-   33 | 6C       | П→X c                   | preload const 10
-   34 | AE       | К ПП e                  | line_count progression; preloaded Re=60 indirect-target=60 shifted-forward indirect flow
-   35 | 65       | П→X 5                   | recall cell
-   36 | 6C       | П→X c                   | preload const 10
-   37 | 13       | ÷                       | expr /
-   38 | 34       | К [x]                   | int()
-   39 | 0B       | /-/                     | unary minus
-   40 | 12       | ×                       | expr *
-   41 | 48       | X→П 8                   | line_count offset
-   42 | 6C       | П→X c                   | preload const 10
-   43 | 44       | X→П 4                   | line_count step
-   44 | AE       | К ПП e                  | line_count progression; preloaded Re=60 indirect-target=60 shifted-forward indirect flow
-   45 | 6A       | П→X a                   | preload const -99
-   46 | 48       | X→П 8                   | line_count offset
-   47 | 67       | П→X 7                   | preload const 11
-   48 | 44       | X→П 4                   | line_count step
-   49 | 61       | П→X 1                   | preload const 19
-   50 | AE       | К ПП e                  | line_count progression; preloaded Re=60 indirect-target=60 shifted-forward indirect flow
-   51 | 69       | П→X 9                   | preload const -81
-   52 | 48       | X→П 8                   | line_count offset
-   53 | 09       | 9                       |
-   54 | 44       | X→П 4                   | line_count step
-   55 | 61       | П→X 1                   | preload const 19
-   56 | AE       | К ПП e                  | line_count progression; preloaded Re=60 indirect-target=60 shifted-forward indirect flow
-   57 | 50       | С/П                     | show __inline_show_35_0
-   58 | 51       | БП                      | loop back
-   59 | 00       | 00                      | loop back
-   60 | 43       | X→П 3                   | line_count counter
-   61 | 65       | П→X 5                   | recall cell
-   62 | 68       | П→X 8                   | recall __spatial_count_offset
-   63 | 10       | +                       | expr +
-   64 | 53       | ПП                      | bit_mask helper
-   65 | 81       | 81                      | bit_mask helper
-   66 | 66       | П→X 6                   | spatial hit mask
-   67 | 37       | К ∧                     | spatial hit test
-   68 | 35       | К {x}                   | spatial hit membership fraction
-   69 | 32       | К ЗН                    | spatial hit to count
-   70 | 68       | П→X 8                   | line_count offset
-   71 | 64       | П→X 4                   | line_count step
-   72 | 10       | +                       | line_count next offset
-   73 | 48       | X→П 8                   | line_count offset
-   74 | 14       | X↔Y                     | line_count restore hit count
-   75 | 6D       | П→X d                   | line_count accumulator
-   76 | 10       | +                       | line_count add hit
-   77 | 4D       | X→П d                   | line_count accumulator
-   78 | 5A       | F L3                    | line_count loop
-   79 | 61       | 61                      | line_count loop
-   80 | 52       | В/О                     | line_count progression return
-   81 | 04       | 4                       |
-   82 | 13       | ÷                       | bit mask quotient
-   83 | 40       | X→П 0                   | bit mask quotient
-   84 | 35       | К {x}                   | bit mask remainder fraction
-   85 | 04       | 4                       |
-   86 | 12       | ×                       | bit mask remainder scale
-   87 | 02       | 2                       |
-   88 | 24       | F xʸ                    | bit mask power
-   89 | 00 0A 05 | 0.5                     |
-   92 | 10       | +                       | bit mask round bias
-   93 | 34       | К [x]                   | bit mask round
-   94 | 60       | П→X 0                   | bit mask quotient
-   95 | 34       | К [x]                   | bit mask digit index
-   96 | 01       | 1                       |
-   97 | 10       | +                       | bit mask decade index
-   98 | 15       | F 10ˣ                   | bit mask decade
-   99 | 13       | ÷                       | bit mask fractional place
-   A0 | 08       | 8                       |
-   A1 | 10       | +                       | bit mask anchor
-   A2 | 52       | В/О                     | bit_mask return
+ Step | Code  | Command                 | Comment
+------+-------+-------------------------+----------------
+   00 | 00    | 0                       | initial prompt bearing
+   01 | 50    | С/П                     | show __inline_show_24_0
+   02 | 47    | X→П 7                   | read cell
+   03 | 53    | ПП                      | board cell mask
+   04 | 75    | 75                      | board cell mask
+   05 | 41    | X→П 1                   | save board mask for hit and clear
+   06 | DE    | К П→X e                 | segmented bitplane selected plane
+   07 | 37    | К ∧                     | segmented bitplane probe
+   08 | 35    | К {x}                   | segmented bitplane hit fraction
+   09 | 57    | F x≠0                   | false branch for segmented hit
+   10 | 24    | 24                      | false branch for segmented hit
+   11 | 61    | П→X 1                   | recall __seg_bitplane_index
+   12 | DE    | К П→X e                 | segmented bitplane clear selected plane
+   13 | 39    | К ⊕                     | segmented bitplane clear matched bit
+   14 | BE    | К X→П e                 | segmented bitplane store selected plane
+   15 | 58    | F L2                    | decrement/test remaining_foxes
+   16 | 20    | 20                      | decrement/test remaining_foxes
+   17 | 08 0B | -8                      | negative number
+   19 | 50    | С/П                     | halt
+   20 | 62    | П→X 2                   | recall remaining_foxes
+   21 | 0B    | /-/                     | unary minus
+   22 | 51    | БП                      | if end
+   23 | 01    | 01                      | if end
+   24 | 4D    | X→П d                   | line_count scan total
+   25 | 69    | П→X 9                   | line_count scan counter
+   26 | 40    | X→П 0                   | line_count scan counter
+   27 | 60    | П→X 0                   | line_count scan counter
+   28 | 01    | 1                       | line_count scan candidate index
+   29 | 11    | −                       | line_count scan candidate index
+   30 | 41    | X→П 1                   | line_count scan candidate
+   31 | 6C    | П→X c                   | line_count scan candidate x /10
+   32 | 13    | ÷                       | line_count scan candidate x /10
+   33 | 35    | К {x}                   | line_count scan candidate x fraction
+   34 | 67    | П→X 7                   | recall cell
+   35 | 6C    | П→X c                   | line_count scan cell x /10
+   36 | 13    | ÷                       | line_count scan cell x /10
+   37 | 35    | К {x}                   | line_count scan cell x fraction
+   38 | 11    | −                       | line_count scan dx
+   39 | 57    | F x≠0                   | line_count scan same column
+   40 | 60    | 60                      | line_count scan same column
+   41 | 6C    | П→X c                   | preload const 10
+   42 | 12    | ×                       | line_count scan dx digit
+   43 | 61    | П→X 1                   | recall __seg_bitplane_index
+   44 | 6C    | П→X c                   | line_count scan candidate y /10
+   45 | 13    | ÷                       | line_count scan candidate y /10
+   46 | 34    | К [x]                   | line_count scan candidate y
+   47 | 67    | П→X 7                   | recall cell
+   48 | 6C    | П→X c                   | line_count scan cell y /10
+   49 | 13    | ÷                       | line_count scan cell y /10
+   50 | 34    | К [x]                   | line_count scan cell y
+   51 | 11    | −                       | line_count scan dy
+   52 | 57    | F x≠0                   | line_count scan same row
+   53 | 60    | 60                      | line_count scan same row
+   54 | 31    | К |x|                   | line_count scan |dy|
+   55 | 14    | ↔                       | line_count scan dx
+   56 | 31    | К |x|                   | line_count scan |dx|
+   57 | 11    | −                       | line_count scan diagonal compare
+   58 | 5E    | F x=0                   | line_count scan not diagonal
+   59 | 70    | 70                      | line_count scan not diagonal
+   60 | 61    | П→X 1                   | recall __seg_bitplane_index
+   61 | 53    | ПП                      | board cell mask
+   62 | 75    | 75                      | board cell mask
+   63 | DE    | К П→X e                 | segmented bitplane selected plane
+   64 | 37    | К ∧                     | segmented bitplane hit test
+   65 | 35    | К {x}                   | segmented bitplane hit fraction
+   66 | 32    | К ЗН                    | segmented bitplane hit to count
+   67 | 6D    | П→X d                   | line_count scan total
+   68 | 10    | +                       | line_count scan add hit
+   69 | 4D    | X→П d                   | line_count scan total
+   70 | 5D    | F L0                    | line_count scan loop
+   71 | 27    | 27                      | line_count scan loop
+   72 | 6D    | П→X d                   | line_count scan result
+   73 | 51    | БП                      | loop-carried prompt back
+   74 | 01    | 01                      | loop-carried prompt back
+   75 | 68    | П→X 8                   | board mask constant
+   76 | 13    | ÷                       | board register offset
+   77 | 03    | 3                       | board mask constant
+   78 | 10    | +                       | board register base
+   79 | 4E    | X→П e                   | board register selector
+   80 | 35    | К {x}                   | board local coordinate
+   81 | 6A    | П→X a                   | board mask constant
+   82 | 12    | ×                       | board digit and bit
+   83 | 0E    | В↑                      | keep board bit
+   84 | 34    | К [x]                   | board mask integer part
+   85 | 01    | 1                       | board mask constant
+   86 | 10    | +                       | board digit
+   87 | 15    | F 10ˣ                   | board digit anchor
+   88 | 14    | ↔                       | board bit
+   89 | 35    | К {x}                   | board bit fraction
+   90 | 01 06 | 16                      | board mask constant
+   92 | 24    | F xʸ                    | board bit value
+   93 | 10    | +                       | round board bit with retained exponent
+   94 | 34    | К [x]                   | board mask integer part
+   95 | 10    | +                       | board cell mask
+   96 | 52    | В/О                     | segmented bitplane hit return

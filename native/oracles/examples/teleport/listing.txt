@@ -70,20 +70,20 @@
 # Main Listing
  Step | Code | Command                 | Comment
 ------+------+-------------------------+----------------
-   00 |  67  | П→X 7                   | recall empty_row
-   01 |  DD  | К П→X d                 | indexed recall floors; indirect-memory-targets=1,2,3,4
-   02 |  04  | 4                       |
-   03 |  DD  | К П→X d                 | indexed recall floors; indirect-memory-targets=1,2,3,4
-   04 |  34  | К [x]                   | int()
-   05 |  15  | F 10ˣ                   | pow10()
-   06 |  13  | ÷                       | expr /
-   07 |  10  | +                       | expr +
-   08 |  02  | 2                       |
-   09 |  68  | П→X 8                   | recall room
-   10 |  15  | F 10ˣ                   | pow10()
-   11 |  10  | +                       | expr +
-   12 |  38  | К ∨                     | bit_or()
-   13 |  39  | К ⊕                     | bit_xor()
+   00 |  DD  | К П→X d                 | indexed recall floors; indirect-memory-targets=1,2,3,4
+   01 |  04  | 4                       |
+   02 |  DD  | К П→X d                 | indexed recall floors; indirect-memory-targets=1,2,3,4
+   03 |  34  | К [x]                   | int()
+   04 |  15  | F 10ˣ                   | pow10()
+   05 |  13  | ÷                       | expr /
+   06 |  10  | +                       | expr +
+   07 |  02  | 2                       |
+   08 |  68  | П→X 8                   | recall room
+   09 |  15  | F 10ˣ                   | pow10()
+   10 |  10  | +                       | expr +
+   11 |  38  | К ∨                     | bit_or()
+   12 |  67  | П→X 7                   | recall empty_row
+   13 |  39  | К ⊕                     | expression К ⊕
    14 |  49  | X→П 9                   | set row
    15 |  6D  | П→X d                   | display __inline_show_38_0 floor
    16 |  69  | П→X 9                   | display __inline_show_38_0 packed row

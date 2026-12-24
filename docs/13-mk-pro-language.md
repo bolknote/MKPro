@@ -239,6 +239,26 @@ pause(score:03)
 move_number = read()
 ```
 
+A function that ends in `pause` supplies the stop for a following `read()`.
+Enter `3` and `7` in this example. The calculator shows `42` twice, then `37`.
+Press `С/П` once for each reply. A function ending in an `if` must pause on
+both paths. A `preview` keeps running and cannot supply an input stop.
+
+```mkpro
+program Ask {
+  state {
+    a: packed
+    b: packed
+  }
+  fn ask() { pause(42) }
+  ask()
+  a = read()
+  ask()
+  b = read()
+  halt(a * 10 + b)
+}
+```
+
 Use `halt(...)` for the final screen. To update the display while the program
 keeps running, use `preview(...)`.
 
@@ -868,8 +888,8 @@ board ocean(0..9, 0..9)
 
 state {
   player_shot: coord(ocean)
-  enemy_fleet: cells(ocean) = random()
-  enemy_ships: counter 0..99 = stack.X
+  enemy_ships: counter 1..99 = stack.X
+  enemy_fleet: cells(ocean) = random_unique(enemy_ships)
 }
 ```
 
@@ -877,8 +897,27 @@ state {
 in `player_shot`, the occupied cells in `enemy_fleet`, and the number of ships
 left in `enemy_ships`. Those values can change while the board stays fixed.
 
-Use `coord_list(domain, count)` when a game needs an exact number of distinct
-board coordinates, not a bitmask. Fox Hunt on the MK-61 is the reference shape:
+On a two-dimensional board enter `10 * y + x`. Cell `32` has `x = 2` and
+`y = 3`. On a single row or column enter just the varying coordinate.
+For `board river(0..9, 1..1)` the input is a digit from `0` to `9`.
+
+Adding a cell with `enemy_fleet += player_shot`, testing `player_shot in
+enemy_fleet`, and removing it with `enemy_fleet -= player_shot` all address
+the same square. Repeated additions or removals have no further effect.
+A 10×10 set uses four consecutive registers of 25 squares each. Other
+two-dimensional boards use the same representation when their coordinates
+outgrow a single register. Both coordinates must be decimal digits.
+
+Use `0` for an empty set. With `random()` the population can vary.
+On `(0..9, 0..9)`, `random_unique(count)` places exactly `count` pieces.
+Declare a counter with bounds inside `1..100` initialized from `stack.X`
+or `stack.Y`. Supply a count in that range before starting setup.
+Setup visits each square once. With `k` pieces and `n` squares left, it
+occupies the next square if `random() * n < k`. The counter retains its
+initial value. Decrement it separately after a hit.
+
+For a short list with a fixed number of coordinates use
+`coord_list(domain, count)`. This example always places nine foxes.
 
 ```mkpro
 board field(0..9, 0..9)
@@ -901,16 +940,11 @@ loop {
 }
 ```
 
-The list name is game-facing state. The compiler lowers it to contiguous
-coordinate registers and uses `coord_list_has(...)` and
-`coord_list_line_count(...)` internally for membership and fox-hunt-style
-row/column/diagonal scans. Initial values are `random_unique()` or `0`.
-`random_unique()` is a startup initializer, not a call to `random()`: the
-compiler fills the list with `count` unique coordinates on the board domain,
-retrying draws until there are no collisions. Prefer it over
-`cells(domain) = random()` when the game needs a known piece count without
-overlap. See `examples/fox-hunt-mk61.mkpro` and contrast with
-`examples/fox-hunt-100.mkpro`, which uses a random cell-set mask instead.
+Each coordinate occupies a register. Use `0` to clear the registers.
+For a list, write `random_unique()` with no argument. Setup takes the count
+from the declaration and retries collisions. The number of foxes is fixed
+in `examples/fox-hunt-mk61.mkpro`. The player supplies the count at
+startup in `examples/fox-hunt-100.mkpro`.
 
 Board queries should name the geometric operation directly:
 
@@ -1178,12 +1212,12 @@ previous untruncated sample back to Y. See [Rambo III](../examples/rambo-iii.mkp
 An intervening write, a constant seed or an unseeded draw prevents this
 optimization. The calculator also retains hidden generator state.
 
-`pow(base, exponent)` lowers to the MK-61 `F x^y` command. `bit_mask(index)`
-builds a zero-based packed bit mask: index `0` is `1`, `1` is `2`, `2` is `4`,
-`3` is `8`, and `4` starts the next mantissa digit as `10`. `bit_has`,
-`cell_has`, and the corresponding `clear`, `set`, and `toggle` helpers lower to
-the blue logical operations where profitable. The `has` helpers return zero or
-the matching mask, so tests should compare them with zero.
+`pow(base, exponent)` lowers to the MK-61 `F x^y` command.
+`bit_mask(index)` addresses 28 bits in the seven fractional mantissa digits.
+Indices `0`, `1`, `2`, `3` and `4` yield `8.1`, `8.2`, `8.4`, `8.8`
+and `8.01` respectively. The leading `8` anchors the digits. The last valid
+index is `27`. The call `bit_has(bit_mask(4), 4)` returns `1` and
+`bit_has(bit_mask(4), 0)` returns `0`. For board cells use `in`, `+=` and `-=`.
 `bit_and(left, right)` and `bit_not(value)` are also supported and lower to the
 bitwise logical operations (`К ∧`, `К ИНВ`) in the same expression family.
 `bit_or(left, right)` and `bit_xor(left, right)` are supported as well.

@@ -118,32 +118,126 @@ void require_raja_yoga_moves(const CompileResult& result) {
   require(play({-1}) == "-999,", "the next move must lose when Old Age leaves the board");
 }
 
-// The mask for a cell at the start of a nibble needs 2^0. The MK-61's
-// general power instruction leaves its exponent in Y. Adding that zero
-// instead of the pending mask prefix used to turn these hits into misses.
+emulator::MK61 start_board_game(const CompileResult& result, const std::string& game,
+                                const std::string& count = {}) {
+  emulator::MK61 calc({.extended = true, .angle_mode = "grad"});
+  require(result.setup_program.has_value(), game + " needs setup");
+  if (!count.empty())
+    calc.input_number(count, true);
+  control_flow::run_listing(calc, result.setup_program->steps, game + " setup");
+  control_flow::run_listing(calc, result.steps, game + " first turn");
+  return calc;
+}
+
+std::string play_board_turn(emulator::MK61& calc, int key) {
+  calc.input_number(std::to_string(std::abs(key)), true);
+  if (key < 0)
+    calc.press("/-/");
+  calc.press("С/П");
+  require(calc.run_until_stable(2000, 6).stopped, "board game must stop after each reply");
+  return calc.display_text();
+}
+
 void require_sea_battle_shots(const CompileResult& result) {
-  for (const int cell : {0, 4}) {
-    for (const int offset : {0, 1}) {
-      emulator::MK61 calc({.extended = true, .angle_mode = "grad"});
-      if (result.setup_program)
-        control_flow::run_listing(calc, result.setup_program->steps, "Sea Battle setup");
-      else
-        for (const auto& preload : result.preloads)
-          calc.set_register(preload.register_name, preload.value);
-      calc.set_register(result.registers.at("own_ships"), "3");
-      calc.set_register(result.registers.at("enemy_ships"), "4");
-      calc.set_register(result.registers.at("enemy_fleet"), cell == 0 ? "8.1" : "8.01");
-      control_flow::run_listing(calc, result.steps, "Sea Battle opening shot");
-      calc.press("С/П");
-      require(calc.run_until_stable(1000, 6).stopped, "Sea Battle response prompt");
-      calc.input_number(std::to_string(cell + offset));
-      calc.press("С/П");
-      require(calc.run_until_stable(1000, 6).stopped &&
-                  calc.read_register(result.registers.at("enemy_ships")) ==
-                      (offset == 0 ? "3," : "4,"),
-              "only the occupied cell should sink a ship");
+  // Exercise setup and the actual keyboard protocol. Patching the fleet
+  // register here used to hide a game that started without any targets.
+  auto calc = start_board_game(result, "Sea Battle", "3");
+  const auto shot = [](const std::string& text) {
+    return text.size() >= 2 && text.size() <= 3 && text.back() == ',' &&
+           text.find_first_not_of("0123456789") == text.size() - 1;
+  };
+  require(shot(calc.display_text()), "the calculator must open with a square in 00..99");
+  int left = 3;
+  for (int cell = 0; cell < 100; ++cell) {
+    const auto report = play_board_turn(calc, cell);
+    if (shot(report))
+      continue;
+    if (--left == 0) {
+      require(report == "-8,СЕС6-L-", "the third hit must win the game");
+      break;
+    }
+    require(report == "-" + std::to_string(left) + ",", "a hit must show the remaining fleet");
+    require(shot(play_board_turn(calc, cell)), "a repeated shot must miss the cleared square");
+  }
+  require(left == 0, "all ships must be reachable on the keyboard");
+  calc = start_board_game(result, "Sea Battle", "3");
+  require(shot(play_board_turn(calc, -1)) && shot(play_board_turn(calc, -1)) &&
+              play_board_turn(calc, -1) == "33333331,",
+          "three negative replies must win for the calculator");
+  calc = start_board_game(result, "Sea Battle", "99");
+  require(shot(calc.display_text()), "the largest fleet must finish setup");
+}
+
+void require_river_battle_shots(const CompileResult& result) {
+  auto calc = start_board_game(result, "River Battle");
+  require(calc.display_text() == "70,", "seven shells and no previous hit");
+  std::vector<int> fleet;
+  for (int i = 0; i < 5; ++i) {
+    const auto value = calc.read_register(result.registers.at("__coord_list_fleet_" + std::to_string(i)));
+    const int cell = std::stoi(value);
+    require(cell >= 0 && cell <= 9 && std::find(fleet.begin(), fleet.end(), cell) == fleet.end(),
+            "a one-row random_unique fleet needs five distinct single digits");
+    fleet.push_back(cell);
+  }
+  int miss = 0;
+  while (std::find(fleet.begin(), fleet.end(), miss) != fleet.end())
+    ++miss;
+  const auto fire = [&](int cell, int shells, int hit) {
+    const auto reply = play_board_turn(calc, cell);
+    require(reply.size() == 2 && reply.back() == ',', "a return shot must be a single digit");
+    require(play_board_turn(calc, 0) == std::to_string(10 * shells + hit) + ",",
+            "the report must reflect the shot that was just resolved");
+  };
+  fire(miss, 6, 0);
+  fire(miss, 5, 0);
+  for (int i = 0; i < 4; ++i)
+    fire(fleet.at(static_cast<std::size_t>(i)), 4 - i, 1);
+  require(play_board_turn(calc, fleet.back()) == "9,", "the seventh shell can win");
+  calc = start_board_game(result, "River Battle");
+  for (int remaining = 6; remaining > 0; --remaining)
+    fire(miss, remaining, 0);
+  require(play_board_turn(calc, miss) == "-7,", "a seventh miss must end the game");
+}
+
+void require_mine_clues(const CompileResult& result, int first_y, int last_y) {
+  auto calc = start_board_game(result, "Minesweeper");
+  // Decode the four words independently of the compiler's address arithmetic.
+  std::array<bool, 100> occupied{};
+  for (int bank = 0; bank < 4; ++bank) {
+    const auto word = calc.read_register(result.registers.at("__seg_bitplane_mines_" +
+                                                            std::to_string(bank)));
+    require(word.starts_with("8,") || word == "0,", "a mine bank needs an anchored mantissa");
+    for (int bit = 0; bit < 25; ++bit) {
+      const auto digit = static_cast<std::size_t>(2 + bit / 4);
+      const int value = digit < word.size() ? word[digit] - '0' : 0;
+      const int cell = 25 * bank + bit;
+      const bool mine = (value & (1 << (bit % 4))) != 0;
+      if (cell % 10 == 0 || cell / 10 < first_y || cell / 10 > last_y)
+        require(!mine, "no mine may be placed in row padding");
+      occupied.at(static_cast<std::size_t>(cell)) = mine;
     }
   }
+  int checked = 0;
+  int exploded = -1;
+  for (const int y : {first_y, (first_y + last_y) / 2, last_y}) {
+    for (const int x : {1, 2, 5, 8, 9}) {
+      const int cell = 10 * y + x;
+      if (occupied.at(static_cast<std::size_t>(cell))) {
+        exploded = cell;
+        continue;
+      }
+      int count = 0;
+      for (int j = std::max(first_y, y - 1); j <= std::min(last_y, y + 1); ++j)
+        for (int i = std::max(1, x - 1); i <= std::min(9, x + 1); ++i)
+          if ((i != x || j != y) && occupied.at(static_cast<std::size_t>(10 * j + i)))
+            ++count;
+      require(play_board_turn(calc, cell) == std::to_string(count) + ",",
+              "wrong number of neighbors at " + std::to_string(cell));
+      ++checked;
+    }
+  }
+  require(checked > 0 && exploded >= 0 && play_board_turn(calc, exploded) == "ЕГГ0Г",
+          "a mine must end the game after safe probes");
 }
 
 bool has_error_diagnostic(const CompileResult& result) {
@@ -342,7 +436,7 @@ void example_sizes_match_typescript_baselines() {
       {"dungeon", 75},
       {"e-94-digits", 64},
       {"functions-demo", 12},
-      {"fox-hunt-100", 103},
+      {"fox-hunt-100", 97},
       {"fox-hunt-mk61", 65},
       {"game-100-pig", 103},
       {"giants-country", 103}, // Preserve the same indirect-counter value contract.
@@ -350,20 +444,20 @@ void example_sizes_match_typescript_baselines() {
       {"jack-pot", 94},
       {"labyrinth777", 102},
       {"lunar", 43},
-      {"minesweeper-9x7", 72},
-      {"minesweeper-9x9", 72},
+      {"minesweeper-9x7", 66},
+      {"minesweeper-9x9", 70},
       {"nekromant", 104},
       {"raja-yoga", 97},
       {"rambo-iii", 103},
       {"river-battle", 90},
-      {"sea-battle", 66},
+      {"sea-battle", 63},
       {"teleport", 96},
       {"tic-tac-toe", 105},
       {"tic-tac-toe-4x4", 105},
       {"tiny-game", 23},
       {"treasure-hunter-2", 103},
       {"wumpus", 105},
-      {"zagaday-tsifru", 105},
+      {"zagaday-tsifru", 104},
   };
   struct PendingSizeBaseline {
     std::size_t cells;
@@ -454,6 +548,12 @@ void example_sizes_match_typescript_baselines() {
       require_4x4_openings_on_rom(measured);
     if (name == "sea-battle")
       require_sea_battle_shots(measured);
+    if (name == "river-battle")
+      require_river_battle_shots(measured);
+    if (name == "minesweeper-9x7")
+      require_mine_clues(measured, 0, 6);
+    if (name == "minesweeper-9x9")
+      require_mine_clues(measured, 1, 9);
     if (name == "raja-yoga")
       require_raja_yoga_moves(measured);
     if (!size_only && name == "tic-tac-toe-4x4") {
@@ -576,7 +676,7 @@ void example_sizes_match_typescript_baselines() {
       continue;
     if (name == "zagaday-tsifru") {
       const CompileResult result = compile_example(path, /*analysis_budgeted=*/true);
-      require(result.steps.size() == 105U,
+      require(result.steps.size() == 104U,
               "corrected zagaday-tsifru semantic source should fit in addresses 00..A4");
       require(!has_optimization(result, "borrowed-entry-phase-selector"),
               "zagaday-tsifru must not borrow R9 only for its first iteration: input overwrites "

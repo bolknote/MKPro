@@ -33,46 +33,29 @@
    29 |  6E  | П→X e                   | preload const 10
    30 |  12  | ×                       | random coord scaled seed
    31 |  34  | К [x]                   | random coord flat index
-   32 |  40  | X→П 0                   | random coord flat index
-   33 |  60  | П→X 0                   | recall __coord_list_current
-   34 |  6E  | П→X e                   | preload const 10
-   35 |  13  | ÷                       | expr /
-   36 |  34  | К [x]                   | int()
-   37 |  41  | X→П 1                   | random coord row
-   38 |  60  | П→X 0                   | recall __coord_list_current
-   39 |  6E  | П→X e                   | preload const 10
-   40 |  61  | П→X 1                   | recall __coord_list_dx
-   41 |  12  | ×                       | expr *
-   42 |  11  | −                       | expr -
-   43 |  6E  | П→X e                   | preload const 10
-   44 |  01  | 1                       |
-   45 |  61  | П→X 1                   | recall __coord_list_dx
-   46 |  10  | +                       | expr +
-   47 |  12  | ×                       | expr *
-   48 |  10  | +                       | expr +
-   49 |  40  | X→П 0                   | random coord candidate
-   50 |  05  | 5                       |
-   51 |  62  | П→X 2                   | random coord remaining
-   52 |  11  | −                       | random coord previous count
-   53 |  41  | X→П 1                   | random coord previous count
-   54 |  06  | 6                       |
-   55 |  46  | X→П 6                   | random coord pointer
-   56 |  61  | П→X 1                   | random coord previous count
-   57 |  57  | F x≠0                   | random coord first item
-   58 |  66  | 66                      | random coord first item
-   59 |  60  | П→X 0                   | random coord candidate
-   60 |  D6  | К П→X 6                 | random coord previous
-   61 |  11  | −                       | random coord uniqueness
-   62 |  57  | F x≠0                   | random coord collision
-   63 |  23  | 23                      | random coord collision
-   64 |  5B  | F L1                    | random coord previous loop
-   65 |  59  | 59                      | random coord previous loop
-   66 |  60  | П→X 0                   | random coord candidate
-   67 |  B6  | К X→П 6                 | random coord store
-   68 |  58  | F L2                    | random coord outer loop
-   69 |  23  | 23                      | random coord outer loop
-   70 |  07  | 7                       |
-   71 |  50  | С/П                     | setup complete
+   32 |  40  | X→П 0                   | random coord candidate
+   33 |  05  | 5                       |
+   34 |  62  | П→X 2                   | random coord remaining
+   35 |  11  | −                       | random coord previous count
+   36 |  41  | X→П 1                   | random coord previous count
+   37 |  06  | 6                       |
+   38 |  46  | X→П 6                   | random coord pointer
+   39 |  61  | П→X 1                   | random coord previous count
+   40 |  57  | F x≠0                   | random coord first item
+   41 |  49  | 49                      | random coord first item
+   42 |  60  | П→X 0                   | random coord candidate
+   43 |  D6  | К П→X 6                 | random coord previous
+   44 |  11  | −                       | random coord uniqueness
+   45 |  57  | F x≠0                   | random coord collision
+   46 |  23  | 23                      | random coord collision
+   47 |  5B  | F L1                    | random coord previous loop
+   48 |  42  | 42                      | random coord previous loop
+   49 |  60  | П→X 0                   | random coord candidate
+   50 |  B6  | К X→П 6                 | random coord store
+   51 |  58  | F L2                    | random coord outer loop
+   52 |  23  | 23                      | random coord outer loop
+   53 |  07  | 7                       |
+   54 |  50  | С/П                     | setup complete
 
 # Main Listing
  Step | Code  | Command                 | Comment
@@ -84,10 +67,10 @@
    04 | 10    | +                       | packed display field append
    05 | 50    | С/П                     | show __inline_show_36_0
    06 | 45    | X→П 5                   | read shot
-   07 | 5A    | F L3                    | decrement/test shells
-   08 | 11    | 11                      | decrement/test shells
-   09 | 51    | БП                      | terminal rule lost
-   10 | 87    | 87                      | terminal rule lost
+   07 | 63    | П→X 3                   | recall shells
+   08 | 01    | 1                       |
+   09 | 11    | −                       | expr -
+   10 | 43    | X→П 3                   | set shells
    11 | 06    | 6                       |
    12 | 46    | X→П 6                   | coord_list pointer
    13 | 05    | 5                       |
@@ -148,7 +131,7 @@
    69 | 0E    | В↑                      | random int keep scaled draw
    70 | 35    | К {x}                   | random int fractional part
    71 | 11    | −                       | random int floor
-   72 | 50    | С/П                     | show __inline_show_70_1
+   72 | 50    | С/П                     | show __inline_show_68_1
    73 | 0B    | /-/                     | negate response for zero test
    74 | 5C    | F x<0                   | false branch for >
    75 | 00    | 00                      | false branch for >

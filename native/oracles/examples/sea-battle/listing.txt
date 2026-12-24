@@ -1,128 +1,171 @@
 # Setup Listing
  Step | Code | Command                 | Comment
 ------+------+-------------------------+----------------
-   -- |   -  | enter own_ships         | enter any value 0..99 in X
-   -- |   -  | enter enemy_ships       | enter any value 0..99 in X
+   -- |   -  | enter own_ships         | enter any value 1..99 in X
+   -- |   -  | enter enemy_ships       | enter any value 1..99 in X
    00 |  42  | X→П 2                   | setup own_ships
    01 |  43  | X→П 3                   | setup enemy_ships
    02 |  09  | 9                       |
    03 |  01  | 1                       |
    04 |  1D  | F cos                   | expected_mode("grd") cosine
    05 |  18  | F ln                    | expected_mode("grd") domain guard
-   06 |  00  | 0                       |
-   07 |  40  | X→П 0                   | setup R0
-   08 |  44  | X→П 4                   | setup R4
-   09 |  01  | 1                       |
-   10 |  49  | X→П 9                   | setup R9
-   11 |  02  | 2                       |
-   12 |  48  | X→П 8                   | setup R8
-   13 |  04  | 4                       |
-   14 |  47  | X→П 7                   | setup R7
-   15 |  02  | 2                       |
-   16 |  15  | F 10ˣ                   | setup constant 100
-   17 |  4A  | X→П a                   | setup Ra
-   18 |  01  | 1                       |
+   06 |  01  | 1                       |
+   07 |  03  | 3                       |
+   08 |  01  | 1                       |
+   09 |  03  | 3                       |
+   10 |  09  | 9                       |
+   11 |  05  | 5                       |
+   12 |  04  | 4                       |
+   13 |  05  | 5                       |
+   14 |  4C  | X→П c                   | setup Rc
+   15 |  03  | 3                       |
+   16 |  03  | 3                       |
+   17 |  03  | 3                       |
+   18 |  03  | 3                       |
    19 |  03  | 3                       |
-   20 |  01  | 1                       |
+   20 |  03  | 3                       |
    21 |  03  | 3                       |
-   22 |  09  | 9                       |
-   23 |  05  | 5                       |
-   24 |  04  | 4                       |
-   25 |  05  | 5                       |
-   26 |  4D  | X→П d                   | setup Rd
-   27 |  03  | 3                       |
-   28 |  03  | 3                       |
-   29 |  03  | 3                       |
-   30 |  03  | 3                       |
-   31 |  03  | 3                       |
-   32 |  03  | 3                       |
-   33 |  03  | 3                       |
-   34 |  01  | 1                       |
-   35 |  4C  | X→П c                   | setup Rc
-   36 |  00  | 0                       |
-   37 |  0A  | .                       |
-   38 |  05  | 5                       |
-   39 |  4B  | X→П b                   | setup Rb
-   40 |  05  | 5                       |
-   41 |  08  | 8                       |
-   42 |  4E  | X→П e                   | setup Re
-   43 |  3B  | К СЧ                    | random()
-   44 |  09  | 9                       |
-   45 |  09  | 9                       |
-   46 |  09  | 9                       |
-   47 |  12  | ×                       | expr *
-   48 |  0E  | В↑                      | random int keep scaled draw
-   49 |  35  | К {x}                   | random int fractional part
-   50 |  11  | −                       | random int floor
-   51 |  41  | X→П 1                   | setup enemy_fleet
-   52 |  50  | С/П                     | setup complete
+   22 |  01  | 1                       |
+   23 |  4D  | X→П d                   | setup Rd
+   24 |  00  | 0                       |
+   25 |  0A  | .                       |
+   26 |  05  | 5                       |
+   27 |  4B  | X→П b                   | setup Rb
+   28 |  06  | 6                       |
+   29 |  0A  | .                       |
+   30 |  02  | 2                       |
+   31 |  05  | 5                       |
+   32 |  4A  | X→П a                   | setup Ra
+   33 |  00  | 0                       |
+   34 |  44  | X→П 4                   | clear board
+   35 |  45  | X→П 5                   | clear board
+   36 |  46  | X→П 6                   | clear board
+   37 |  47  | X→П 7                   | clear board
+   38 |  63  | П→X 3                   | board population
+   39 |  41  | X→П 1                   | board remaining placements
+   40 |  01  | 1                       |
+   41 |  00  | 0                       |
+   42 |  00  | 0                       |
+   43 |  40  | X→П 0                   | board squares left
+   44 |  3B  | К СЧ                    | random board draw
+   45 |  60  | П→X 0                   | board squares left
+   46 |  12  | ×                       | scale board draw
+   47 |  61  | П→X 1                   | board remaining placements
+   48 |  11  | −                       | select board cell
+   49 |  5C  | F x<0                   | skip empty cell
+   50 |  90  | 90                      | skip empty cell
+   51 |  60  | П→X 0                   | board square
+   52 |  01  | 1                       |
+   53 |  11  | −                       | zero-based board square
+   54 |  02  | 2                       |
+   55 |  05  | 5                       |
+   56 |  13  | ÷                       | board register offset
+   57 |  04  | 4                       |
+   58 |  10  | +                       | board register base
+   59 |  4E  | X→П e                   | board register selector
+   60 |  35  | К {x}                   | board local coordinate
+   61 |  06  | 6                       |
+   62 |  0A  | .                       |
+   63 |  02  | 2                       |
+   64 |  05  | 5                       |
+   65 |  12  | ×                       | board digit and bit
+   66 |  0E  | В↑                      | keep board bit
+   67 |  0E  | В↑                      | random int keep scaled draw
+   68 |  35  | К {x}                   | random int fractional part
+   69 |  11  | −                       | random int floor
+   70 |  01  | 1                       |
+   71 |  10  | +                       | board digit
+   72 |  15  | F 10ˣ                   | board digit anchor
+   73 |  14  | ↔                       | board bit
+   74 |  35  | К {x}                   | board bit fraction
+   75 |  01  | 1                       |
+   76 |  06  | 6                       |
+   77 |  24  | F xʸ                    | board bit value
+   78 |  10  | +                       | round board bit with retained exponent
+   79 |  0E  | В↑                      | random int keep scaled draw
+   80 |  35  | К {x}                   | random int fractional part
+   81 |  11  | −                       | random int floor
+   82 |  10  | +                       | board cell mask
+   83 |  DE  | К П→X e                 | board bank
+   84 |  38  | К ∨                     | place board cell
+   85 |  BE  | К X→П e                 | store board bank
+   86 |  61  | П→X 1                   | board remaining placements
+   87 |  01  | 1                       |
+   88 |  11  | −                       | count placement
+   89 |  41  | X→П 1                   | board remaining placements
+   90 |  5D  | F L0                    | next board cell
+   91 |  44  | 44                      | next board cell
+   92 |  3B  | К СЧ                    | random()
+   93 |  02  | 2                       |
+   94 |  15  | F 10ˣ                   | constant 100
+   95 |  12  | ×                       | expr *
+   96 |  0E  | В↑                      | random int keep scaled draw
+   97 |  35  | К {x}                   | random int fractional part
+   98 |  11  | −                       | random int floor
+   99 |  49  | X→П 9                   | setup turn
+   A0 |  50  | С/П                     | setup complete
 
 # Main Listing
- Step | Code | Command                 | Comment
-------+------+-------------------------+----------------
-   00 |  AE  | К ПП e                  | proc call calculator_turn; preloaded Re=58 indirect-target=58 shifted-forward indirect flow
-   01 |  50  | С/П                     | read response
-   02 |  5C  | F x<0                   | false branch for <
-   03 |  15  | 15                      | false branch for <
-   04 |  62  | П→X 2                   | recall own_ships
-   05 |  01  | 1                       |
-   06 |  11  | −                       | expr -
-   07 |  42  | X→П 2                   | set own_ships
-   08 |  0B  | /-/                     | negate own_ships for zero test
-   09 |  59  | F x≥0                   | false branch for <=
-   10 |  13  | 13                      | false branch for <=
-   11 |  6C  | П→X c                   | preload const 33333331
-   12 |  50  | С/П                     | halt
-   13 |  AE  | К ПП e                  | proc call calculator_turn; preloaded Re=58 indirect-target=58 shifted-forward indirect flow
-   14 |  8A  | К БП a                  | continue; preloaded Ra=100 indirect-target=0 indirect flow
-   15 |  45  | X→П 5                   | set player_shot
-   16 |  04  | 4                       |
-   17 |  13  | ÷                       | remainder quotient
-   18 |  35  | К {x}                   | remainder fractional part
-   19 |  04  | 4                       |
-   20 |  12  | ×                       | remainder scale
-   21 |  02  | 2                       |
-   22 |  24  | F xʸ                    | pow()
-   23 |  6B  | П→X b                   | preload const 0.5
-   24 |  10  | +                       | expr +
-   25 |  34  | К [x]                   | int()
-   26 |  65  | П→X 5                   | recall player_shot
-   27 |  04  | 4                       |
-   28 |  13  | ÷                       | expr /
-   29 |  34  | К [x]                   | int()
-   30 |  01  | 1                       |
-   31 |  10  | +                       | expr +
-   32 |  15  | F 10ˣ                   | pow10()
-   33 |  13  | ÷                       | expr /
-   34 |  08  | 8                       |
-   35 |  10  | +                       | expression +
-   36 |  61  | П→X 1                   | recall enemy_fleet
-   37 |  37  | К ∧                     | bit_and()
-   38 |  35  | К {x}                   | frac()
-   39 |  7A  | К x≠0 a                 | false branch for !=; preloaded Ra=100 indirect-target=0 indirect flow
-   40 |  14  | X↔Y                     | reuse membership mask for clear
-   41 |  61  | П→X 1                   | recall enemy_fleet
-   42 |  39  | К ⊕                     | clear matched cell with reused mask
-   43 |  41  | X→П 1                   | set enemy_fleet
-   44 |  63  | П→X 3                   | recall enemy_ships
-   45 |  01  | 1                       |
-   46 |  11  | −                       | expr -
-   47 |  43  | X→П 3                   | set enemy_ships
-   48 |  0B  | /-/                     | negate enemy_ships for zero test
-   49 |  59  | F x≥0                   | false branch for <=
-   50 |  56  | 56                      | false branch for <=
-   51 |  6D  | П→X d                   | preload const 13139545
-   52 |  3A  | К ИНВ                   | display literal video bytes
-   53 |  0B  | /-/                     | display literal sign
-   54 |  50  | С/П                     | show __inline_show_32_0
-   55 |  8A  | К БП a                  | if end; preloaded Ra=100 indirect-target=0 indirect flow
-   56 |  50  | С/П                     | show __inline_show_78_2
-   57 |  8A  | К БП a                  | loop back; preloaded Ra=100 indirect-target=0 indirect flow
-   58 |  3B  | К СЧ                    | random()
-   59 |  6A  | П→X a                   | preload const 100
-   60 |  12  | ×                       | expr *
-   61 |  0E  | В↑                      | random int keep scaled draw
-   62 |  35  | К {x}                   | random int fractional part
-   63 |  11  | −                       | random int floor
-   64 |  50  | С/П                     | show __inline_show_50_1
-   65 |  52  | В/О                     | implicit return from proc
+ Step | Code  | Command                 | Comment
+------+-------+-------------------------+----------------
+   00 | 69    | П→X 9                   | display __inline_show_18_0 source
+   01 | 50    | С/П                     | show __inline_show_18_0
+   02 | 48    | X→П 8                   | read response
+   03 | 5C    | F x<0                   | false branch for <
+   04 | 11    | 11                      | false branch for <
+   05 | 58    | F L2                    | decrement/test own_ships
+   06 | 09    | 09                      | decrement/test own_ships
+   07 | 6D    | П→X d                   | preload const 33333331
+   08 | 50    | С/П                     | halt
+   09 | 51    | БП                      | if end
+   10 | 54    | 54                      | if end
+   11 | 02 05 | 25                      | board mask constant
+   13 | 13    | ÷                       | board register offset
+   14 | 04    | 4                       | board mask constant
+   15 | 10    | +                       | board register base
+   16 | 4E    | X→П e                   | board register selector
+   17 | 35    | К {x}                   | board local coordinate
+   18 | 6A    | П→X a                   | board mask constant
+   19 | 12    | ×                       | board digit and bit
+   20 | 0E    | В↑                      | keep board bit
+   21 | 34    | К [x]                   | board mask integer part
+   22 | 01    | 1                       | board mask constant
+   23 | 10    | +                       | board digit
+   24 | 15    | F 10ˣ                   | board digit anchor
+   25 | 14    | ↔                       | board bit
+   26 | 35    | К {x}                   | board bit fraction
+   27 | 01 06 | 16                      | board mask constant
+   29 | 24    | F xʸ                    | board bit value
+   30 | 10    | +                       | round board bit with retained exponent
+   31 | 34    | К [x]                   | board mask integer part
+   32 | 10    | +                       | board cell mask
+   33 | 41    | X→П 1                   | save board mask for hit and clear
+   34 | DE    | К П→X e                 | segmented bitplane selected plane
+   35 | 37    | К ∧                     | segmented bitplane probe
+   36 | 35    | К {x}                   | segmented bitplane hit fraction
+   37 | 57    | F x≠0                   | false branch for segmented hit
+   38 | 54    | 54                      | false branch for segmented hit
+   39 | 61    | П→X 1                   | recall __seg_bitplane_index
+   40 | DE    | К П→X e                 | segmented bitplane clear selected plane
+   41 | 39    | К ⊕                     | segmented bitplane clear matched bit
+   42 | BE    | К X→П e                 | segmented bitplane store selected plane
+   43 | 5A    | F L3                    | decrement/test enemy_ships
+   44 | 49    | 49                      | decrement/test enemy_ships
+   45 | 6C    | П→X c                   | preload const 13139545
+   46 | 3A    | К ИНВ                   | display literal video bytes
+   47 | 0B    | /-/                     | display literal sign
+   48 | 50    | С/П                     | show __halt_literal_31
+   49 | 63    | П→X 3                   | recall enemy_ships
+   50 | 0B    | /-/                     | unary minus
+   51 | 49    | X→П 9                   | set turn
+   52 | 51    | БП                      | continue
+   53 | 00    | 00                      | continue
+   54 | 3B    | К СЧ                    | random()
+   55 | 02    | 2                       |
+   56 | 15    | F 10ˣ                   | constant 100
+   57 | 12    | ×                       | expr *
+   58 | 0E    | В↑                      | random int keep scaled draw
+   59 | 35    | К {x}                   | random int fractional part
+   60 | 11    | −                       | random int floor
+   61 | 51    | БП                      | shared terminal tail
+   62 | 51    | 51                      | shared terminal tail

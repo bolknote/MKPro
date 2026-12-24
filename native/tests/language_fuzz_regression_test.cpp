@@ -67,9 +67,118 @@ void check_example(const Example& example, bool disable_search) {
           label + " lost a side effect or continuation\n" + compiled.listing);
 }
 
+void check_board_and_prompt(bool disable_search) {
+  CompileOptions options;
+  options.strict = true;
+  options.disable_candidate_search = disable_search;
+  const auto compile = [&](const std::string& source) {
+    const auto result = compile_source(source, options);
+    for (const auto& issue : result.diagnostics)
+      require(issue.severity != DiagnosticSeverity::Error, issue.message);
+    require(result.implemented, "board or prompt probe did not compile");
+    return result;
+  };
+  const auto run = [](emulator::MK61& calc, const CompileResult& result) {
+    if (result.setup_program)
+      control_flow::run_listing(calc, result.setup_program->steps, "probe setup");
+    else
+      for (const auto& preload : result.preloads)
+        calc.set_register(preload.register_name, preload.value);
+    control_flow::run_listing(calc, result.steps, "probe");
+  };
+  const auto resume = [](emulator::MK61& calc, int key, int expected, const std::string& label) {
+    if (key >= 0)
+      calc.input_number(std::to_string(key), true);
+    calc.press("С/П");
+    require(calc.run_until_stable(2000, 6).stopped, label + " did not stop");
+    if (expected >= 0)
+      require(calc.display_text() == std::to_string(expected) + ",",
+              label + " got " + calc.display_text() + " expected " + std::to_string(expected));
+  };
+  for (const std::string op : {"bit_and", "bit_or", "bit_xor"}) {
+    // The leading digit of every bitwise result is 8. The MK-61 retains
+    // b in Y, so an unprotected addition would produce 4 + 8 instead.
+    const auto bits = compile("program Bits {\n  state {\n    a: packed = 3\n"
+                              "    b: packed = 4\n    c: packed = 5\n  }\n"
+                              "  halt(a + " + op + "(b, c))\n}\n");
+    control_flow::check_display(bits, {}, 11, op + " must preserve the left operand");
+  }
+  const auto prompt = compile(R"mkpro(
+program Prompts {
+  state {
+    a: packed
+    b: packed
+  }
+  fn ask() { pause(42) }
+  fn again() { ask() }
+  again()
+  a = read()
+  ask()
+  b = read()
+  halt(a * 10 + b)
+}
+)mkpro");
+  emulator::MK61 calc;
+  run(calc, prompt);
+  require(calc.display_text() == "42,", "missing initial prompt");
+  resume(calc, 3, 42, "nested prompt");
+  resume(calc, 7, 37, "prompt inputs");
+  const auto grid = compile(R"mkpro(
+program Marked {
+  board field(1..9, 0..6)
+  state {
+    marks: cells(field) = 0
+    mark: coord(field) = 59
+    probe: coord(field) = 59
+  }
+  marks += mark
+  halt(1 + (probe in marks))
+}
+)mkpro");
+  emulator::MK61 marked;
+  run(marked, grid);
+  require(marked.display_text() == "2,", "membership must not join adjacent digits");
+  for (bool small : {false, true}) {
+    const auto board = compile(std::string("program Board {\n  board field(") +
+                               (small ? "1..3, 1..3" : "0..9, 0..9") + R"mkpro()
+  state {
+    marks: cells(field) = 0
+    p: coord(field)
+    q: coord(field)
+  }
+  p = read()
+  marks += p
+  q = read()
+  pause(q in marks)
+  marks += q
+  marks -= p
+  pause(p in marks)
+  halt(q in marks)
+}
+)mkpro");
+    const auto check = [&](int p, int q) {
+      emulator::MK61 test;
+      const auto label = "cells " + std::to_string(p) + " and " + std::to_string(q);
+      run(test, board);
+      resume(test, p, -1, label);
+      resume(test, q, 0, label);
+      resume(test, -1, 0, label);
+      resume(test, -1, 1, label);
+    };
+    check(11, 12);
+    if (!small) {
+      check(0, 99);
+      for (int end : {24, 49, 74})
+        check(end, end + 1);
+    }
+  }
+}
+
 } // namespace
 
 void language_expression_regressions_match_rom() {
+  check_board_and_prompt(false);
+  check_board_and_prompt(true);
   const auto tail = control_flow::compile_probe(R"mkpro(
 program Continuation {
   state {

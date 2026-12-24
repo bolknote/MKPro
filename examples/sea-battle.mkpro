@@ -1,82 +1,39 @@
 reference anvarov_sea_battle
 
-// Based on Serge Anvarov's "Sea Battle": a 10x10 one-deck fleet duel.
-// The player and the calculator start with the same ship count.
-
+// Serge Anvarov's Sea Battle. Enter 1..99 before starting setup.
+// A negative reply reports a hit on your fleet. Otherwise enter your shot.
+// After a hit the negative count invites another shot, without an extra С/П.
 program SeaBattle {
-  const LAST = 9
-  board ocean(0..LAST, 0..LAST)
+  board ocean(0..9, 0..9)
   state {
     expected_mode_only("grd")
-
-    // Shots are flat two-digit cells. The player's own fleet is not modeled as a
-    // hidden cell set: the human reports calculator hits with a negative response.
-    calculator_shot: coord(ocean) = 0
-    player_shot: coord(ocean)
-    // own_ships is a trust boundary between human and calculator. The source
-    // records ship count only; the player's private layout stays off-machine.
-    own_ships: counter 0..99 = stack.X
-
-    // The calculator's fleet is the only hidden fleet the program can actually
-    // test and clear.
-    enemy_fleet: cells(ocean) = random()
-    enemy_ships: counter 0..99 = stack.X
-    enemy_report: counter -99..0 = 0
-  }
-
-  fn enemy_win() {
-    halt(33333331)
-  }
-
-  fn player_win() {
-    pause("-8CEC6-L-")
+    own_ships: counter 1..99 = stack.X
+    enemy_ships: counter 1..99 = stack.X
+    enemy_fleet: cells(ocean) = random_unique(enemy_ships)
+    response: packed
+    turn: packed = random(0..99)
   }
 
   loop {
-    calculator_turn()
+    pause(turn)
     response = read()
-
     if response < 0 {
-      calculator_hit()
-      continue
-    }
-    player_fire()
-  }
-
-  fn calculator_turn() {
-    // The calculator reveals a target cell, then waits for the player to report
-    // whether that shot hit.
-    calculator_shot = random(0..99)
-    pause(calculator_shot)
-  }
-
-  fn calculator_hit() {
-    own_ships--
-
-    if own_ships <= 0 {
-      enemy_win()
+      own_ships--
+      if own_ships <= 0 {
+        halt(33333331)
+      }
     }
     else {
-      calculator_turn()
-    }
-  }
-
-  fn player_fire() {
-    player_shot = response
-
-    if player_shot in enemy_fleet {
-      // Player hits are verifiable because enemy_fleet is stored by the program;
-      // a hit removes exactly that cell from future play.
-      enemy_fleet -= player_shot
-      enemy_ships--
-
-      if enemy_ships <= 0 {
-        player_win()
-      }
-      else {
-        enemy_report = -enemy_ships
-        pause(enemy_report)
+      if response in enemy_fleet {
+        enemy_fleet -= response
+        enemy_ships--
+        if enemy_ships <= 0 {
+          halt("-8CEC6-L-")
+        }
+        turn = -enemy_ships
+        continue
       }
     }
+    turn = random(0..99)
   }
 }

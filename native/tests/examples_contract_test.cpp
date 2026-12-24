@@ -172,46 +172,72 @@ void compiler_examples_match_typescript_contract() {
             codes.push_back(step.opcode);
           return codes;
         };
-        const auto run = [&](const CompileResult& program, const std::string& up) {
+        const auto run = [&](const CompileResult& program, const std::string& up,
+                             const std::string& down) {
           require(program.implemented && program.diagnostics.empty() &&
-                      program.setup_program.has_value() && program.steps.size() <= 105,
-                  "corridor rules must compile on a stock calculator");
+                      program.setup_program && program.steps.size() <= 75,
+                  "corridor rules must fit the original port");
           emulator::MK61 calc({.extended = true, .angle_mode = "grad"});
-          require(calc.command_limit() == 105, "stock ROM required");
-          require(calc.load_program(bytes(program.setup_program->steps)).diagnostics.empty(),
-                  "corridor setup load");
-          calc.press_sequence({"В/О", "С/П"});
-          require(calc.run_until_stable(3000, 6).stopped, "corridor setup");
-          require(calc.load_program(bytes(program.steps)).diagnostics.empty(), "corridor load");
-          calc.press("В/О");
+          const auto start = [&] {
+            calc.reset();
+            require(calc.load_program(bytes(program.setup_program->steps)).diagnostics.empty(),
+                    "corridor setup load");
+            calc.press_sequence({"В/О", "С/П"});
+            require(calc.run_until_stable(3000, 6).stopped, "corridor setup");
+            require(calc.load_program(bytes(program.steps)).diagnostics.empty(), "corridor load");
+            calc.press("В/О");
+          };
           const auto screen = [&](const std::string& expected) {
             calc.press("С/П");
-            require(calc.run_until_stable(12000, 6).stopped, "corridor program did not stop");
-            require(calc.display_text() == expected,
-                    "expected " + expected + ", got " + calc.display_text());
+            require(calc.run_until_stable(2000, 6).stopped && calc.display_text() == expected,
+                    "expected " + expected + " at corridor stop");
           };
-          const auto turn = [&](const std::string& position) {
+          const auto turn = [&](const std::string& key, const std::string& position,
+                                const std::string& plan = "42134124,") {
+            if (!key.empty())
+              calc.input_number(key, true);
             screen(position);
-            screen("42134124,");
+            screen(plan);
           };
-          turn("82,");
-          calc.input_number(up);
-          turn("83,");
-          calc.input_number("4");
-          turn("73,");
-          for (int errors = 1; errors <= 2; ++errors) {
-            calc.input_number("5");
-            turn("73,");
-          }
-          calc.input_number("5");
+          start();
+          turn("", "12,");
+          turn(down, "11,");
+          turn(down, "11,");
+          turn(down, "11,");
+          calc.input_number(down, true);
           screen("ЕГГ0Г");
+
+          start();
+          turn("", "12,");
+          turn("6", "12,"); // room 2 has a wall at height 2
+          turn("4", "12,"); // the left edge costs just one life
+          turn(up, "13,");
+          calc.input_number("5", true);
+          screen("ЕГГ0Г");
+
+          start();
+          turn("", "12,");
+          turn(up, "13,");
+          turn("6", "23,");
+          turn("6", "33,");
+          turn(down, "32,");
+          turn("6", "42,");
+          turn("6", "52,");
+          turn("6", "62,");
+          turn(up, "63,");
+          turn("6", "13,", "24144421,");
+          for (int position = 2; position <= 6; ++position)
+            turn("6", std::to_string(position) + "3,", "24144421,");
+          turn("6", "13,", "21144411,");
         };
-        run(original, "8");
+        run(original, "8", "2");
         auto changed = source;
-        changed.replace(changed.find("8 => climb()"), 1, "9");
+        const std::string moves = "[-0.5, -0.1, -1, 1, 0.1]";
+        changed.replace(changed.find(moves), moves.size(), "[-0.5, 0.1, -1, 1, -0.1]");
         const auto remapped = compile_source(changed);
-        require(remapped.hex != original.hex, "changed dispatch key must change the listing");
-        run(remapped, "9");
+        require(remapped.setup_listing != original.setup_listing,
+                "changing direction keys must change the move table");
+        run(remapped, "2", "8");
       }
       if (name == "tiny-game") {
         auto changed = source;

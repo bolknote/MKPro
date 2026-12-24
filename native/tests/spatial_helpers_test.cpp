@@ -1,5 +1,6 @@
 #include "mkpro/compiler.hpp"
 
+#include "control_flow_test_support.hpp"
 #include "test_support.hpp"
 
 #include <algorithm>
@@ -49,12 +50,10 @@ program SpatialSumLoopHelperReports {
 )mkpro",
                                                    options);
   require_clean_compile(spatial_sum, "ordinary spatial sum-loop helper");
-  require(has_optimization(spatial_sum, "spatial-sum-loop-helper-call"),
-          "ordinary line_count should report the TS spatial sum-loop helper call");
-  require(has_optimization(spatial_sum, "spatial-sum-loop-helper"),
-          "ordinary line_count should emit the TS spatial sum-loop helper");
-  require(has_optimization(spatial_sum, "spatial-hit-inline"),
-          "ordinary sum-loop helper should report inline spatial hit tests");
+  require(has_optimization(spatial_sum, "segmented-bitplane-line-count-scan"),
+          "a decimal 10x10 board needs a scan across all four registers");
+  require(has_optimization(spatial_sum, "segmented-bitplane-hit-indirect-helper"),
+          "the scan should select the active register indirectly");
 
   const CompileResult line_progression = compile_source(R"mkpro(
 program SpatialLineProgressionHelperReports {
@@ -164,6 +163,20 @@ program SpatialCountHitHelperFallback {
   require(expression_mask_count.listing.find("spatial hit test") != std::string::npos ||
               expression_mask_count.listing.find("bit membership to count") != std::string::npos,
           "expression-mask neighbor_count should lower through spatial hit membership tests");
+  // Cell 1 is in a and cell 2 in b. Neither may wrap into column 9.
+  for (const auto& [cell, expected] : std::map<int, int>{{0, 1}, {1, 1}, {9, 0}, {11, 2}, {99, 0}}) {
+    emulator::MK61 calc({.extended = true, .angle_mode = "grad"});
+    for (const auto& preload : expression_mask_count.preloads)
+      calc.set_register(preload.register_name, preload.value);
+    calc.set_register(expression_mask_count.registers.at("__seg_bitplane_a_0"), "8.2");
+    calc.set_register(expression_mask_count.registers.at("__seg_bitplane_b_0"), "8.4");
+    control_flow::run_listing(calc, expression_mask_count.steps, "combined board");
+    calc.input_number(std::to_string(cell), true);
+    calc.press("С/П");
+    require(calc.run_until_stable(2000, 6).stopped &&
+                calc.display_text() == std::to_string(expected) + ",",
+            "wrong combined neighbor count at " + std::to_string(cell) + " got " + calc.display_text());
+  }
 }
 
 } // namespace mkpro::tests
