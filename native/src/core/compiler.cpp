@@ -12209,6 +12209,32 @@ std::set<std::string> deferred_inline_parameters(LoweringContext& context,
   return result;
 }
 
+core::BoundedUpdateOptions bounded_update_options(const V2Program& program,
+                                                   const CompileOptions& options) {
+  core::BoundedUpdateOptions result;
+  if (!options.defer_temporary_registers)
+    return result;
+  result.sink_accumulators = true;
+  const auto owners = proc_param_owners_by_name(program);
+  const auto calls = collect_rule_call_counts(program);
+  for (const auto& rule : program.rules) {
+    if (rule.params.size() != 1U || !calls.contains(rule.name) || calls.at(rule.name) < 2)
+      continue;
+    const auto& param = rule.params.front();
+    const auto owner = owners.find(param);
+    if (owner == owners.end() || owner->second.size() != 1U ||
+        identifier_read_outside_proc(program, rule.name, param))
+      continue;
+    const auto slot = std::find_if(program.state.begin(), program.state.end(),
+                                   [&](const auto& field) { return field.name == param; });
+    if (slot == program.state.end() || slot->bank || slot->initial || slot->type != "packed")
+      continue;
+    result.private_arguments.emplace(
+        rule.name, core::BoundedUpdateOptions::Argument{param, calls.at(rule.name)});
+  }
+  return result;
+}
+
 void collect_registers(LoweringContext& context, const V2Program& program) {
   context.uses_formatted_coord_report = core::emit::program_uses_formatted_coord_report(program);
   const int packed_score_calls = count_expression_calls_in_program(program, "packed_score");
@@ -55126,7 +55152,8 @@ CompileResult compile_source_once(std::string source, const CompileOptions& requ
                       " pure integer decision tables using proved all-call input domains.",
         });
       }
-      core::fold_bounded_updates(*ast.v2, context.optimizations);
+      core::fold_bounded_updates(*ast.v2, context.optimizations,
+                                 bounded_update_options(*ast.v2, options));
       eliminate_unobserved_state(*ast.v2, context.optimizations);
       eliminate_identity_assignments(*ast.v2, context.optimizations);
       run_interprocedural_ast_passes(options, *ast.v2, context.optimizations);
@@ -78293,6 +78320,7 @@ CompileResult compile_source_for_optimizer_profile(
   const bool has_deferred_storage = std::any_of(
       best.optimizations.begin(), best.optimizations.end(), [&](const auto& opt) {
         return opt.name == "running-frame-stack-pair" ||
+               opt.name == "guarded-call-selection" ||
                (needs_size_rescue && (opt.name == "dead-proc-elimination" ||
                                       opt.name == "single-use-rule-inline" ||
                                       opt.name == "size-model-rule-inline"));

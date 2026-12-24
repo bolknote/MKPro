@@ -857,6 +857,24 @@ the same generalized lowering strategy.
   `deferred-temporary-selectors` also tries using the freed registers
   for indirect branches and calls. Both variants compete with the original
   register map on final code size, subject to the normal proof checks.
+- `neutral-frame-mask-anchor` searches the decimal anchor digits for a
+  bitwise overlay. Positions 2 through 8 update the same nibble for every
+  anchor. For a clipped or leading position, a two-digit mask can spill
+  into the first body nibble. Omit the fractional-part operation only
+  when that spill is an identity for every reachable prior value.
+  A spliced leading glyph can also use the second mantissa digit of
+  `F pi` instead of entering a two-digit seed for the complement.
+- `late-accumulator-load` starts a pure scalar chain at the preceding
+  assignment and delays the accumulator until the last commutative
+  operation. Only literal siblings of additions and multiplications can
+  change sides; grouping and noncommutative operations are preserved.
+- `guarded-argument-staging` prepares the two literal alternatives in
+  a private formal parameter as the corresponding short-circuit guards
+  run. The slot must have a unique owner and no outside readers.
+  `staged-argument-elision` removes the redundant argument transfer only
+  when every original call site participates, including the census of
+  calls from expressions. The arithmetic selector remains a competing
+  implementation.
 - `bounded-unit-step` replaces two clamps and a displacement subtraction
   when a loop-invariant range proof keeps the old value in [L, H] and the
   proposed step is integral and in [-1, 1]. Only the two overshoots make

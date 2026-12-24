@@ -44,7 +44,7 @@ bool stack_frame(const CompileResult& program) {
 
 void check_stack_frames() {
   const auto compile = [](const std::string& order, const std::string& layers,
-                          bool defer = false) {
+                          bool defer = false, const std::string& background = "LLLLLLLL") {
     const std::string source = R"mkpro(
 program Lights {
   state {
@@ -52,7 +52,7 @@ program Lights {
     right: counter 0..8 = 6
     ticks: counter 1..99 = 20
   }
-  preview(frame("LLLLLLLL", )mkpro" + order + ", " + layers + R"mkpro())
+  preview(frame(")mkpro" + background + R"mkpro(", )mkpro" + order + ", " + layers + R"mkpro())
   pause()
   halt(7)
 }
@@ -102,6 +102,31 @@ program Lights {
   initialize(single, lead, "stack leader");
   control_flow::run_listing(single, lead.steps, "stack leader");
   require(single.display_text() == "7,LLLLLLL 20", "leader-only frame must preserve the body");
+  // A carry into the leading digit can be harmless (6 OR 2 == 6),
+  // but no anchor is neutral for both clipped positions on the second row.
+  for (const char digit : {'6', '8'}) {
+    const std::string base(8, digit);
+    const auto overlay = compile("20", R"(at(left, "E"))", true, base);
+    const bool folded = std::any_of(overlay.optimizations.begin(), overlay.optimizations.end(),
+        [](const auto& opt) { return opt.name == "neutral-frame-mask-anchor"; });
+    require(stack_frame(overlay) && folded == (digit == '6'),
+            "mask spill proof must include the first body cell");
+    for (int position = 0; position <= 8; ++position) {
+      emulator::MK61 screen;
+      initialize(screen, overlay, "mask spill");
+      screen.set_register(overlay.registers.at("left"), std::to_string(position));
+      control_flow::run_listing(screen, overlay.steps, "mask spill");
+      std::string expected;
+      for (int cell = 1; cell <= 8; ++cell) {
+        expected += position == cell ? "Е" : std::string(1, digit);
+        if (cell == 1)
+          expected += ",";
+      }
+      require(screen.display_text() == expected + " 20",
+              "mask spill at " + std::to_string(position) + ": " + screen.display_text());
+    }
+  }
+
   const auto incompatible = compile("20", R"(at(left, "8"), at(right, "5"))");
   require(!stack_frame(incompatible), "a non-nested nibble set needs both clear and paint");
   const auto fallback = compile("20", R"(at(left, "8"), at(right, "5"))", true);

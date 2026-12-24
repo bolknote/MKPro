@@ -17,11 +17,12 @@ bool applied(const Result& program, const std::string& pass) {
                      [&](const auto& opt) { return opt.name == pass; });
 }
 
-auto compile_case(const std::string& source) {
+auto compile_case(const std::string& source, bool defer = false) {
   CompileOptions options;
   options.analysis = true;
   options.budget = 999999;
   options.disable_candidate_search = true;
+  options.defer_temporary_registers = defer;
   return compile_source(source, options);
 }
 
@@ -81,6 +82,54 @@ std::string threshold(const std::string& value, const std::string& limit) {
 } // namespace
 
 void emulator_bounded_updates() {
+  const auto staged = [](const std::string& otherwise) {
+    return compile_case(R"(program Routes {
+  state {
+    direction: counter -1..1 = 0
+  }
+  loop {
+    direction = sign(cos(100))
+    if direction == 0 { emit_quota(0.75) }
+    else { if direction < 0 { emit_quota(0.5) } }
+    )" + otherwise + R"(
+  }
+  fn emit_quota(quota) { halt(quota * 100) }
+})", true);
+  };
+  const auto both = staged("halt(9)");
+  require(applied(both, "guarded-argument-staging") && applied(both, "staged-argument-elision"),
+          "all callers prepare the private argument");
+  expect_display(both, "grad", 75);
+  expect_display(both, "deg", 50);
+  expect_display(both, "rad", 9);
+  const auto extra = staged("emit_quota(0.25)");
+  require(applied(extra, "guarded-argument-staging") && !applied(extra, "staged-argument-elision"),
+          "an ordinary caller still needs the original argument");
+  expect_display(extra, "rad", 25);
+  expect_display(extra, "grad", 75);
+  expect_display(extra, "deg", 50);
+
+  const auto accumulate = [](const std::string& value) {
+    return compile_case(R"(program Scale {
+  state {
+    n: counter 0..2 = 1
+    sum_value: counter 0..250 = 20
+  }
+  loop {
+    n = 1 + sign(cos(100))
+    sum_value += )" + value + R"(
+    halt(sum_value + n)
+  }
+})", true);
+  };
+  const auto chain = accumulate("int(0.125 * pow10(1 + n))");
+  require(applied(chain, "late-accumulator-load"), "literal siblings may commute");
+  expect_display(chain, "deg", 21);
+  expect_display(chain, "grad", 33);
+  expect_display(chain, "rad", 147);
+  require(!applied(accumulate("2 - n"), "late-accumulator-load"),
+          "a noncommutative right operand cannot cross its sibling");
+
   // Keep the index live so the RHS is evaluated as an independent
   // full-stack expression rather than folded into a stack-only producer.
   const auto pressure = compile_case(R"(program Pressure {

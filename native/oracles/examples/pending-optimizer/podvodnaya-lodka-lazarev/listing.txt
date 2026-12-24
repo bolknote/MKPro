@@ -72,11 +72,11 @@
    68 |  4C  | X→П c                   | setup Rc
    69 |  00  | 0                       |
    70 |  0A  | .                       |
-   71 |  02  | 2                       |
-   72 |  05  | 5                       |
-   73 |  4A  | X→П a                   | setup Ra
-   74 |  00  | 0                       |
-   75 |  0A  | .                       |
+   71 |  05  | 5                       |
+   72 |  4A  | X→П a                   | setup Ra
+   73 |  00  | 0                       |
+   74 |  0A  | .                       |
+   75 |  02  | 2                       |
    76 |  05  | 5                       |
    77 |  49  | X→П 9                   | setup R9
    78 |  50  | С/П                     | setup complete
@@ -99,126 +99,121 @@
    12 | 67    | П→X 7                   | recall ship
    13 | 11    | −                       | frame position exponent
    14 | 5E    | F x=0                   | keep existing frame leader
-   15 | 23    | 23                      | keep existing frame leader
+   15 | 22    | 22                      | keep existing frame leader
    16 | 25    | F ↻                     | rotate frame stack
-   17 | 01 01 | 11                      |
-   19 | 3A    | К ИНВ                   | frame overlay first cell
-   20 | 35    | К {x}                   | frame overlay first cell
-   21 | 14    | ↔                       | exchange frame operands
-   22 | 00    | 0                       |
-   23 | 15    | F 10ˣ                   | frame position scale
-   24 | 35    | К {x}                   | exclude non-body positions
-   25 | 06    | 6                       |
-   26 | 12    | ×                       | frame bit offset
-   27 | 08    | 8                       |
-   28 | 10    | +                       | frame mask anchor
-   29 | 38    | К ∨                     | replace frame cell using known bits
-   30 | 0E    | В↑                      | commit frame body to X2
-   31 | 0C 01 | 0E1                     | frame order entry
-   33 | 5B    | F L1                    | frame order loop
-   34 | 31    | 31                      | frame order loop
+   17 | 20    | F π                     | frame overlay first cell
+   18 | 3A    | К ИНВ                   | frame overlay first cell
+   19 | 35    | К {x}                   | frame overlay first cell
+   20 | 14    | ↔                       | exchange frame operands
+   21 | 00    | 0                       |
+   22 | 15    | F 10ˣ                   | frame position scale
+   23 | 06    | 6                       |
+   24 | 12    | ×                       | frame bit offset
+   25 | 02    | 2                       |
+   26 | 10    | +                       | frame mask anchor
+   27 | 38    | К ∨                     | replace frame cell using known bits
+   28 | 0E    | В↑                      | commit frame body to X2
+   29 | 0C 01 | 0E1                     | frame order entry
+   31 | 5B    | F L1                    | frame order loop
+   32 | 29    | 29                      | frame order loop
+   33 | 25    | F ↻                     | rotate frame stack
+   34 | 25    | F ↻                     | rotate frame stack
    35 | 25    | F ↻                     | rotate frame stack
-   36 | 25    | F ↻                     | rotate frame stack
-   37 | 25    | F ↻                     | rotate frame stack
-   38 | 54    | К НОП                   | display first-cell splice
-   39 | 0C    | ВП                      | display first-cell splice
+   36 | 54    | К НОП                   | display first-cell splice
+   37 | 0C    | ВП                      | display first-cell splice
+   38 | 0E    | В↑                      | running frame presentation
+   39 | 0E    | В↑                      | running frame presentation
    40 | 0E    | В↑                      | running frame presentation
-   41 | 0E    | В↑                      | running frame presentation
-   42 | 0E    | В↑                      | running frame presentation
-   43 | 6B    | П→X b                   | preload const 100
-   44 | 1D    | F cos                   | cos()
-   45 | 32    | К ЗН                    | sign()
-   46 | 45    | X→П 5                   | materialize deferred movement
-   47 | 63    | П→X 3                   | recall depth
+   41 | 6B    | П→X b                   | preload const 100
+   42 | 1D    | F cos                   | cos()
+   43 | 32    | К ЗН                    | sign()
+   44 | 45    | X→П 5                   | materialize deferred movement
+   45 | 63    | П→X 3                   | recall depth
+   46 | 10    | +                       | expr +
+   47 | 01    | 1                       |
    48 | 10    | +                       | expr +
-   49 | 01    | 1                       |
-   50 | 10    | +                       | expr +
-   51 | 05    | 5                       |
-   52 | 13    | ÷                       | expr /
-   53 | 35    | К {x}                   | frac()
-   54 | 32    | К ЗН                    | sign()
-   55 | 65    | П→X 5                   | recall movement
-   56 | 12    | ×                       | expr *
-   57 | 45    | X→П 5                   | set movement
-   58 | 63    | П→X 3                   | recall depth
-   59 | 10    | +                       | expr +
-   60 | 43    | X→П 3                   | set depth
-   61 | 60    | П→X 0                   | recall air
+   49 | 05    | 5                       |
+   50 | 13    | ÷                       | expr /
+   51 | 35    | К {x}                   | frac()
+   52 | 32    | К ЗН                    | sign()
+   53 | 65    | П→X 5                   | recall movement
+   54 | 12    | ×                       | expr *
+   55 | 45    | X→П 5                   | set movement
+   56 | 63    | П→X 3                   | recall depth
+   57 | 10    | +                       | expr +
+   58 | 43    | X→П 3                   | set depth
+   59 | 02    | 2                       |
+   60 | 12    | ×                       | expr *
+   61 | 15    | F 10ˣ                   | pow10()
    62 | 6C    | П→X c                   | preload const 0.120805
-   63 | 63    | П→X 3                   | recall depth
-   64 | 02    | 2                       |
-   65 | 12    | ×                       | expr *
-   66 | 15    | F 10ˣ                   | pow10()
-   67 | 12    | ×                       | expr *
-   68 | 35    | К {x}                   | frac()
-   69 | 6B    | П→X b                   | preload const 100
-   70 | 12    | ×                       | expr *
-   71 | 34    | К [x]                   | int()
+   63 | 12    | ×                       | expr *
+   64 | 35    | К {x}                   | frac()
+   65 | 6B    | П→X b                   | preload const 100
+   66 | 12    | ×                       | expr *
+   67 | 34    | К [x]                   | int()
+   68 | 01 00 | 10                      |
+   70 | 11    | −                       | expr -
+   71 | 60    | П→X 0                   | recall air
    72 | 10    | +                       | expr +
-   73 | 01 00 | 10                      |
-   75 | 11    | −                       | expr -
-   76 | 0B    | /-/                     | current-X unary minus
-   77 | 68    | П→X 8                   | constant -50 base 50
-   78 | 0B    | /-/                     | constant -50
-   79 | 36    | К max                   | max0()
-   80 | 0B    | /-/                     | unary minus
-   81 | 40    | X→П 0                   | arithmetic-if-min air
-   82 | 0B    | /-/                     | negate air for zero test
-   83 | 59    | F x≥0                   | false branch for <=
-   84 | 86    | 86                      | false branch for <=
-   85 | 29    | К ÷                     | halt literal ЕГГ0Г
-   86 | 64    | П→X 4                   | recall draw
-   87 | 0E    | В↑                      | explicit random seed in Y
-   88 | 3B    | К СЧ                    | random(min, max, seed)
-   89 | 02    | 2                       | random range
-   90 | 12    | ×                       | random range
-   91 | 44    | X→П 4                   | set draw
-   92 | 67    | П→X 7                   | recall ship
-   93 | 5E    | F x=0                   | false branch for ==
-   94 | A2    | A2                      | false branch for ==
-   95 | 64    | П→X 4                   | recall draw
-   96 | 69    | П→X 9                   | preload const 0.5
-   97 | 11    | −                       | condition compare
-   98 | CB    | К x<0 b                 | false branch for <; preloaded Rb=100 indirect-target=0 shifted-forward indirect flow
+   73 | 0B    | /-/                     | current-X unary minus
+   74 | 68    | П→X 8                   | constant -50 base 50
+   75 | 0B    | /-/                     | constant -50
+   76 | 36    | К max                   | max0()
+   77 | 0B    | /-/                     | unary minus
+   78 | 40    | X→П 0                   | arithmetic-if-min air
+   79 | 0B    | /-/                     | negate air for zero test
+   80 | 59    | F x≥0                   | false branch for <=
+   81 | 83    | 83                      | false branch for <=
+   82 | 29    | К ÷                     | halt literal ЕГГ0Г
+   83 | 64    | П→X 4                   | recall draw
+   84 | 0E    | В↑                      | explicit random seed in Y
+   85 | 3B    | К СЧ                    | random(min, max, seed)
+   86 | 02    | 2                       | random range
+   87 | 12    | ×                       | random range
+   88 | 44    | X→П 4                   | set draw
+   89 | 67    | П→X 7                   | recall ship
+   90 | 5E    | F x=0                   | false branch for ==
+   91 | 99    | 99                      | false branch for ==
+   92 | 64    | П→X 4                   | recall draw
+   93 | 6A    | П→X a                   | preload const 0.5
+   94 | 11    | −                       | condition compare
+   95 | CB    | К x<0 b                 | false branch for <; preloaded Rb=100 indirect-target=0 shifted-forward indirect flow
+   96 | 01    | 1                       |
+   97 | 47    | X→П 7                   | set ship
+   98 | 8B    | К БП b                  | if end; preloaded Rb=100 indirect-target=0 shifted-forward indirect flow
    99 | 01    | 1                       |
-   A0 | 47    | X→П 7                   | set ship
-   A1 | 8B    | К БП b                  | if end; preloaded Rb=100 indirect-target=0 shifted-forward indirect flow
-   A2 | 01    | 1                       |
-   A3 | 64    | П→X 4                   | recall draw
-   A4 | 34    | К [x]                   | int()
-  >69 | 10    | +                       | expr +
-  >6A | 10    | +                       | expr +
-  >6B | 47    | X→П 7                   | set ship
-  >6C | 08    | 8                       |
-  >6D | 67    | П→X 7                   | recall ship
-  >6E | 11    | −                       | condition compare
-  >6F | 5C    | F x<0                   | false branch for >
-  >70 | @116  | @116                    | false branch for >; logical address; requires final physical layout
-  >71 | 00    | 0                       | set ship
-  >72 | 47    | X→П 7                   | set ship
-  >73 | 8B    | К БП b                  | if end; preloaded Rb=100 indirect-target=0 shifted-forward indirect flow
-  >74 | 65    | П→X 5                   | recall movement
-  >75 | 5E    | F x=0                   | false branch for ==
-  >76 | @123  | @123                    | false branch for ==; logical address; requires final physical layout
-  >77 | 63    | П→X 3                   | recall depth
-  >78 | 02    | 2                       |
-  >79 | 11    | −                       | condition compare
-  >7A | CB    | К x<0 b                 | false branch for <; preloaded Rb=100 indirect-target=0 shifted-forward indirect flow
-  >7B | 6A    | П→X a                   | preload const 0.25
-  >7C | 02    | 2                       |
-  >7D | 65    | П→X 5                   | recall movement
-  >7E | 32    | К ЗН                    | sign()
-  >7F | 31    | К |x|                   | abs()
-  >80 | 11    | −                       | expr -
-  >81 | 12    | ×                       | expr *
-  >82 | 64    | П→X 4                   | recall draw
-  >83 | 35    | К {x}                   | frac()
-  >84 | 14    | ↔                       | current-X operand order
-  >85 | 11    | −                       | expr -
-  >86 | 67    | П→X 7                   | recall ship
-  >87 | 05    | 5                       |
-  >88 | 11    | −                       | expr -
-  >89 | 11    | −                       | expr -
-  >8A | CB    | К x<0 b                 | false branch for <; preloaded Rb=100 indirect-target=0 shifted-forward indirect flow
-  >8B | 29    | К ÷                     | halt literal ЕГГ0Г
-  >8C | 8B    | К БП b                  | loop back; preloaded Rb=100 indirect-target=0 shifted-forward indirect flow
+   A0 | 64    | П→X 4                   | recall draw
+   A1 | 34    | К [x]                   | int()
+   A2 | 10    | +                       | expr +
+   A3 | 10    | +                       | expr +
+   A4 | 47    | X→П 7                   | set ship
+  >69 | 08    | 8                       |
+  >6A | 67    | П→X 7                   | recall ship
+  >6B | 11    | −                       | condition compare
+  >6C | 5C    | F x<0                   | false branch for >
+  >6D | @113  | @113                    | false branch for >; logical address; requires final physical layout
+  >6E | 00    | 0                       | set ship
+  >6F | 47    | X→П 7                   | set ship
+  >70 | 8B    | К БП b                  | if end; preloaded Rb=100 indirect-target=0 shifted-forward indirect flow
+  >71 | 69    | П→X 9                   | preload const 0.25
+  >72 | 42    | X→П 2                   | set chance
+  >73 | 65    | П→X 5                   | recall movement
+  >74 | 5E    | F x=0                   | false branch for ==
+  >75 | @124  | @124                    | false branch for ==; logical address; requires final physical layout
+  >76 | 6A    | П→X a                   | preload const 0.5
+  >77 | 42    | X→П 2                   | set chance
+  >78 | 63    | П→X 3                   | recall depth
+  >79 | 02    | 2                       |
+  >7A | 11    | −                       | condition compare
+  >7B | CB    | К x<0 b                 | false branch for <; preloaded Rb=100 indirect-target=0 shifted-forward indirect flow
+  >7C | 64    | П→X 4                   | recall draw
+  >7D | 35    | К {x}                   | frac()
+  >7E | 62    | П→X 2                   | recall chance
+  >7F | 11    | −                       | expr -
+  >80 | 67    | П→X 7                   | recall ship
+  >81 | 05    | 5                       |
+  >82 | 11    | −                       | expr -
+  >83 | 11    | −                       | expr -
+  >84 | CB    | К x<0 b                 | false branch for <; preloaded Rb=100 indirect-target=0 shifted-forward indirect flow
+  >85 | 29    | К ÷                     | halt literal ЕГГ0Г
+  >86 | 8B    | К БП b                  | loop back; preloaded Rb=100 indirect-target=0 shifted-forward indirect flow

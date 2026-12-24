@@ -1273,7 +1273,13 @@ bool emit_display_first_digit(LoweringContext& context, int cell, int source_lin
     return true;
   }
   if (cell >= 10 && cell <= 14) {
-    context.emitter.emit_number("1" + std::to_string(15 - cell));
+    // Only the second mantissa digit survives INV, fractional part and
+    // the first-digit splice. Pi supplies a 1 there in a single cell.
+    const int seed = 15 - cell;
+    if (seed == 1)
+      context.emitter.emit_op(0x20, "F π", comment, source_line);
+    else
+      context.emitter.emit_number("1" + std::to_string(seed));
     context.emitter.emit_op(0x3a, "К ИНВ", comment, source_line);
     context.emitter.emit_op(0x35, "К {x}", std::move(comment), source_line);
     return true;
@@ -2427,11 +2433,36 @@ void paint_frame_cells(FrameCells& cells, const std::set<int>& positions, bool d
   }
 }
 
+// The bitwise ops consume the seven digits after the leading digit.
+// For p=2..8, a + m*10^(1-p) puts the one-digit mask at p for any
+// a=1..9. For p=0 and p=1, normalization of the two-digit integer can
+// only spill into cell 2. Accept that spill only if it is an identity
+// on every possible prior glyph there, including preceding overlays.
+std::optional<int> neutral_frame_anchor(const FrameCells& cells, const std::set<int>& positions,
+                                        FrameMask mask) {
+  const auto [opcode, bits] = mask;
+  if (!bits || (!positions.contains(0) && !positions.contains(1)))
+    return std::nullopt;
+  const auto harmless = [&](int value) {
+    const int spill = value < 10 ? 0 : value % 10;
+    return std::all_of(cells[1].begin(), cells[1].end(), [&](int old) {
+      return opcode == 0x37 ? (old & spill) == 0 : (old | spill) == old;
+    });
+  };
+  for (int anchor = 1; anchor <= 9; ++anchor) {
+    if ((!positions.contains(0) || harmless(anchor + 10 * bits)) &&
+        (!positions.contains(1) || harmless(anchor + bits)))
+      return anchor;
+  }
+  return std::nullopt;
+}
+
 struct StackLayer {
   const Expression* selector;
   std::set<int> positions;
   int glyph;
   FrameMask mask;
+  std::optional<int> neutral_anchor;
 };
 
 bool frame_register(const LoweringContext& context, const Expression& e) {
@@ -2467,20 +2498,22 @@ std::optional<std::vector<StackLayer>> stack_layers(const LoweringContext& conte
     auto mask = frame_mask(cells, *positions, glyph);
     if (*positions->rbegin() >= 2 && (!mask || mask->second > 9))
       return std::nullopt;
+    const auto anchor = mask ? neutral_frame_anchor(cells, *positions, *mask) : std::nullopt;
     paint_frame_cells(cells, *positions, positions->size() == 1, {glyph});
     if (positions->contains(1) || (mask && mask->second != 0))
-      layers.push_back({&selector, std::move(*positions), glyph, mask.value_or(FrameMask{})});
+      layers.push_back({&selector, std::move(*positions), glyph, mask.value_or(FrameMask{}), anchor});
   }
   return layers;
 }
 
-void emit_frame_mask(MachineEmitter& emitter, const FrameMask& mask, int line) {
+void emit_frame_mask(MachineEmitter& emitter, const FrameMask& mask, int line,
+                     std::optional<int> anchor = std::nullopt) {
   const auto [opcode, bits] = mask;
   if (bits != 1) {
     emitter.emit_number(std::to_string(bits));
     emitter.emit_op(0x12, "*", "frame bit offset", line);
   }
-  emitter.emit_number(opcode == 0x37 ? "7" : "8");
+  emitter.emit_number(std::to_string(anchor.value_or(opcode == 0x37 ? 7 : 8)));
   emitter.emit_op(0x10, "+", "frame mask anchor", line);
   if (opcode == 0x37)
     emitter.emit_op(0x3a, "К ИНВ", "frame clear mask", line);
@@ -2540,11 +2573,15 @@ bool emit_stack_layers(DisplayEmitApi& api, LoweringContext& context,
     if (!dynamic)
       out.emit_number(std::to_string(1 - *positions.begin()));
     out.emit_op(0x15, "F 10^x", "frame position scale", line);
-    // frac(10^(1-p)) is zero for both the clipped p=0 and the separately
-    // painted p=1. For 2..8 the entire one-digit mask survives unchanged.
-    if (leader || positions.contains(0))
+    if (layer.neutral_anchor) {
+      context.optimizations.push_back(OptimizationReport{
+          .name = "neutral-frame-mask-anchor",
+          .detail = "Proved a neutral mask spill for every clipped or leading position.",
+      });
+    } else if (leader || positions.contains(0)) {
       out.emit_op(0x35, "К {x}", "exclude non-body positions", line);
-    emit_frame_mask(out, layer.mask, line);
+    }
+    emit_frame_mask(out, layer.mask, line, layer.neutral_anchor);
     out.emit_op(layer.mask.first, layer.mask.first == 0x37 ? "К ∧" : "К ∨",
                 "replace frame cell using known bits", line);
     retained_body = &layer == &layers.back();

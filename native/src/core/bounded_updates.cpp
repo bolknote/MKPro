@@ -182,10 +182,16 @@ bool single_call(const Block& block) {
          block.front().args.size() == 1;
 }
 
+struct UpdatePlan {
+  const BoundedUpdateOptions& options;
+  std::map<std::string, int> staged_calls;
+};
+
 // P ? f(a) : (Q ? f(b) : skip) can share the entire continuation. The
 // nonzero selector is a proved numeric field, not a second evaluation of P.
 // Q stays short-circuited; its evaluation must not change the selector.
-bool share_guarded_call(V2Statement& s, const ScalarSiteBounds& bounds) {
+bool share_guarded_call(V2Statement& s, const ScalarSiteBounds& bounds, UpdatePlan& plan,
+                        const std::string& caller) {
   if (s.kind != "v2_if" || s.then_body.size() != 1 || s.else_body.size() != 1)
     return false;
   const auto p = comparison(s);
@@ -213,7 +219,11 @@ bool share_guarded_call(V2Statement& s, const ScalarSiteBounds& bounds) {
     return false;
   V2Statement shared = first.front();
   const int difference = *at_nonzero - *at_zero;
-  if (difference != 0) {
+  const auto& callee = *shared.name;
+  const auto slot = plan.options.private_arguments.find(callee);
+  const bool stage = difference != 0 && callee != caller &&
+                     slot != plan.options.private_arguments.end();
+  if (difference != 0 && !stage) {
     const auto& x = p->left;
     std::string select = it->second.minimum >= -1 && it->second.maximum <= 1 ? x : "sign(" + x + ")";
     if (it->second.minimum < 0)
@@ -240,6 +250,23 @@ bool share_guarded_call(V2Statement& s, const ScalarSiteBounds& bounds) {
   rhs.predicate = nested.predicate;
   rhs.negated = nested.negated;
   rhs.line = nested.line;
+  if (stage) {
+    // The first guard always runs. Only its false edge can execute the
+    // second prelude. If both guards fail, the unused store is private.
+    const auto& param = slot->second.slot;
+    const auto assignment = [&](const std::string& literal, int line) {
+      V2Statement store;
+      store.kind = "v2_assign";
+      store.target = param;
+      store.expr = literal;
+      store.line = line;
+      return store;
+    };
+    lhs.body.push_back(assignment(a, lhs.line));
+    rhs.body.push_back(assignment(b, rhs.line));
+    shared.args.front() = param;
+    plan.staged_calls[callee] += 2;
+  }
   V2Statement either;
   either.kind = "v2_condition";
   either.line = s.line;
@@ -321,15 +348,65 @@ bool fold_order(V2Statement& s, const ScalarSiteBounds& bounds) {
   return true;
 }
 
-void rewrite(Block& block, const ScalarSiteDomains& sites, std::vector<OptimizationReport>& reports) {
+// Follow one dependency without reassociating arithmetic. Only literal
+// siblings may move, and only across commutative operators. No second
+// state read, callback, indexed operand or implicit stack access is allowed.
+bool start_with(Expression& value, const std::string& name) {
+  if (value.kind == "identifier")
+    return value.name == name;
+  if (value.kind == "unary" && value.op == "-" && value.expr)
+    return start_with(*value.expr, name);
+  if (value.kind == "call" && value.args.size() == 1) {
+    if (value.callee != "int" && value.callee != "frac" && value.callee != "abs" &&
+        value.callee != "sign" && value.callee != "pow10" && value.callee != "sqr")
+      return false;
+    return start_with(value.args.front(), name);
+  }
+  if (value.kind != "binary" || !value.left || !value.right)
+    return false;
+  const bool commutative = value.op == "+" || value.op == "*";
+  if (!commutative && value.op != "-" && value.op != "/")
+    return false;
+  if (value.right->kind == "number")
+    return start_with(*value.left, name);
+  if (!commutative || value.left->kind != "number" || !start_with(*value.right, name))
+    return false;
+  std::swap(value.left, value.right);
+  return true;
+}
+
+bool sink_accumulator(const V2Statement& producer, V2Statement& update) {
+  if (producer.kind != "v2_assign" || !producer.target || update.kind != "v2_update" ||
+      !update.expr || !update.target || producer.target == update.target ||
+      (update.op != "+=" && update.op != "*="))
+    return false;
+  const auto target = scalar(*update.target, update.line);
+  auto rhs = scalar(*update.expr, update.line);
+  if (!target || target->kind != "identifier" || !rhs || rhs->kind == "identifier" ||
+      !start_with(*rhs, *producer.target))
+    return false;
+  update.expr = "(" + expression_source(*rhs) + ") " +
+                (*update.op == "+=" ? "+" : "*") + " " + *update.target;
+  update.kind = "v2_assign";
+  update.op.reset();
+  return true;
+}
+
+void rewrite(Block& block, const ScalarSiteDomains& sites, std::vector<OptimizationReport>& reports,
+             UpdatePlan& plan, const std::string& caller) {
   // Process children first. Erasing a tail statement cannot invalidate the
   // identities of the remaining prefix for the next (earlier) proof.
   for (std::size_t n = block.size(); n > 0; --n) {
     const auto i = n - 1;
     auto& s = block[i];
-    rewrite(s.body, sites, reports);
-    rewrite(s.then_body, sites, reports);
-    rewrite(s.else_body, sites, reports);
+    rewrite(s.body, sites, reports, plan, caller);
+    rewrite(s.then_body, sites, reports, plan, caller);
+    rewrite(s.else_body, sites, reports, plan, caller);
+    if (plan.options.sink_accumulators && i > 0 && sink_accumulator(block[i - 1], s)) {
+      reports.push_back({"late-accumulator-load",
+                         "Evaluated the previous scalar's arithmetic chain before loading the accumulator."});
+      continue;
+    }
     const auto facts = sites.find(&s);
     if (facts == sites.end())
       continue;
@@ -337,9 +414,9 @@ void rewrite(Block& block, const ScalarSiteDomains& sites, std::vector<Optimizat
       block.erase(block.begin() + static_cast<std::ptrdiff_t>(i + 3));
       reports.push_back({"bounded-unit-step",
                          "Computed the actual displacement with one exact endpoint test."});
-    } else if (share_guarded_call(s, facts->second)) {
+    } else if (share_guarded_call(s, facts->second, plan, caller)) {
       reports.push_back({"guarded-call-selection",
-                         "Shared mutually exclusive calls using an exact scalar selector."});
+                         "Shared mutually exclusive calls with an exact argument selection."});
     } else if (fold_order(s, facts->second)) {
       reports.push_back({"fractional-tie-break",
                          "Compared a unit-bounded residual with the signed integer distance."});
@@ -347,15 +424,45 @@ void rewrite(Block& block, const ScalarSiteDomains& sites, std::vector<Optimizat
   }
 }
 
+// Walk the same blocks as rewrite. No pointers into the original vectors
+// survive its erasures. Calls from expressions and match actions are counted
+// by the caller census but cannot be staged, so they block signature changes.
+void drop_staged_arguments(Block& block, const std::string& callee) {
+  for (auto& s : block) {
+    if (s.kind == "v2_invoke" && s.name == callee)
+      s.args.clear();
+    drop_staged_arguments(s.body, callee);
+    drop_staged_arguments(s.then_body, callee);
+    drop_staged_arguments(s.else_body, callee);
+  }
+}
+
 } // namespace
 
-void fold_bounded_updates(V2Program& program, std::vector<OptimizationReport>& reports) {
+void fold_bounded_updates(V2Program& program, std::vector<OptimizationReport>& reports,
+                          const BoundedUpdateOptions& options) {
   const auto facts = prove_scalar_site_domains(program);
   if (facts.empty())
     return;
+  UpdatePlan plan{options, {}};
   for (auto& rule : program.rules)
-    rewrite(rule.body, facts, reports);
-  rewrite(program.body, facts, reports);
+    rewrite(rule.body, facts, reports, plan, rule.name);
+  rewrite(program.body, facts, reports, plan, {});
+  for (auto& rule : program.rules) {
+    const auto staged = plan.staged_calls.find(rule.name);
+    if (staged == plan.staged_calls.end())
+      continue;
+    reports.push_back({"guarded-argument-staging",
+                       "Staged literal arguments in the private parameter of " + rule.name + "."});
+    if (staged->second != options.private_arguments.at(rule.name).calls)
+      continue;
+    rule.params.clear();
+    drop_staged_arguments(program.body, rule.name);
+    for (auto& caller : program.rules)
+      drop_staged_arguments(caller.body, rule.name);
+    reports.push_back({"staged-argument-elision",
+                       "All calls prepare the argument before entering " + rule.name + "."});
+  }
 }
 
 } // namespace mkpro::core
