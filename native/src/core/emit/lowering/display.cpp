@@ -2426,12 +2426,22 @@ bool lower_running_frame(DisplayEmitApi& api, LoweringContext& context,
       return std::nullopt;
     return integer_bounds(e, context.constants, context.state_fields, &context);
   };
+  const auto proved_field = [&](const std::string& operation, const Expression& e)
+      -> std::optional<std::pair<int, int>> {
+    if (e.kind != "identifier" || context.scaled_coord_variables.contains(e.name))
+      return std::nullopt;
+    const auto it = context.frame_field_domains.find({operation, e.name});
+    if (it == context.frame_field_domains.end())
+      return std::nullopt;
+    return it->second;
+  };
   const auto load_integer = [&](const Expression& expression, const std::string& target) {
     if (!api.lower_expression_to_x(expression))
       return false;
     if (!field_bounds(expression))
       api.emitter.emit_op(0x34, "К [x]", "frame integer field", source_line);
-    api.emit_store(target, "frame field");
+    if (!target.empty())
+      api.emit_store(target, "frame field");
     return true;
   };
   const auto upper_guard = [&](const std::string& name, int exclusive) {
@@ -2457,7 +2467,13 @@ bool lower_running_frame(DisplayEmitApi& api, LoweringContext& context,
     const Expression& glyph = overlay.args.at(1);
     const std::string skip = api.emitter.fresh_label("frame_overlay_skip");
     const std::string first = api.emitter.fresh_label("frame_overlay_first");
-    const auto positions = frame_integer_values(context, overlay.args.front());
+    auto positions = frame_integer_values(context, overlay.args.front());
+    if (const auto range = proved_field("at", overlay.args.front());
+        positions && range && range->first >= *positions->begin() &&
+        range->second <= *positions->rbegin()) {
+      positions->erase(positions->begin(), positions->lower_bound(range->first));
+      positions->erase(positions->upper_bound(range->second), positions->end());
+    }
     std::set<int> visible_positions;
     if (positions.has_value()) {
       for (const int cell : *positions) {
@@ -2470,7 +2486,11 @@ bool lower_running_frame(DisplayEmitApi& api, LoweringContext& context,
     }
     const std::optional<int> fixed_cell = visible_positions.size() == 1U
         ? std::optional<int>(*visible_positions.begin()) : std::nullopt;
-    if (!load_integer(overlay.args.front(), position))
+    // A literal glyph never consumes X between clipping and the position
+    // calculation. A computed glyph still needs its separate position home.
+    const bool carry_position = glyph.kind == "string" && !fixed_cell;
+    const bool upper_clip = !positions || *positions->rbegin() > 8;
+    if (!load_integer(overlay.args.front(), carry_position ? std::string{} : position))
       return false;
     if (positions.has_value() && visible_positions.empty()) {
       // Even an invisible overlay can have an effectful position expression.
@@ -2493,7 +2513,7 @@ bool lower_running_frame(DisplayEmitApi& api, LoweringContext& context,
         api.emitter.emit_jump(0x57, "F x!=0", skip, "off-screen overlay", source_line);
       if (!positions || *positions->begin() < 0)
         api.emitter.emit_jump(0x59, "F x>=0", skip, "off-screen overlay", source_line);
-      if (!positions || *positions->rbegin() > 8) {
+      if (upper_clip) {
         api.emitter.emit_number("9");
         api.emitter.emit_op(0x11, "-", "frame position bound", source_line);
         api.emitter.emit_jump(0x5c, "F x<0", skip, "off-screen overlay", source_line);
@@ -2566,9 +2586,23 @@ bool lower_running_frame(DisplayEmitApi& api, LoweringContext& context,
     if (fixed_cell.has_value()) {
       api.emitter.emit_number(std::to_string(1 - *fixed_cell));
     } else {
-      api.emit_recall(position);
-      api.emitter.emit_number("1");
-      api.emitter.emit_op(0x11, "-", "frame first-cell test", source_line);
+      if (!carry_position)
+        api.emit_recall(position);
+      if (carry_position && upper_clip) {
+        // The fallthrough of the upper clip holds p-9. Recover p-1
+        // exactly in place, without a second evaluation of p.
+        api.emitter.emit_number("8");
+        api.emitter.emit_op(0x10, "+", "frame first-cell test", source_line);
+      } else {
+        api.emitter.emit_number("1");
+        api.emitter.emit_op(0x11, "-", "frame first-cell test", source_line);
+      }
+      if (carry_position) {
+        context.optimizations.push_back(OptimizationReport{
+            .name = "running-frame-position-forwarding",
+            .detail = "Kept the clipped position in X through a literal overlay.",
+        });
+      }
       api.emitter.emit_jump(0x57, "F x!=0", first, "frame first-cell overlay", source_line);
       api.emitter.emit_op(0x0b, "/-/", "frame position scale", source_line);
     }
@@ -2656,7 +2690,17 @@ bool lower_running_frame(DisplayEmitApi& api, LoweringContext& context,
     emit_display_exponent(api.emitter, *fixed_order, source_line, "frame literal order");
     api.emit_store(body, "frame body with order");
   } else {
-    const auto order = field_bounds(frame.args.at(1));
+    auto order = field_bounds(frame.args.at(1));
+    if (const auto range = proved_field("frame", frame.args.at(1)); range && order &&
+        range->first >= order->first && range->second <= order->second &&
+        (range->first > order->first || range->second < order->second)) {
+      order = *range;
+      context.optimizations.push_back(OptimizationReport{
+          .name = "running-frame-order-domain",
+          .detail = "Proved the order interval [" + std::to_string(range->first) + ", " +
+                    std::to_string(range->second) + "] on every path to the running display.",
+      });
+    }
     if (!load_integer(frame.args.at(1), counter))
       return false;
     if (!order || order->first < 0) {

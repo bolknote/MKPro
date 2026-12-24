@@ -32,6 +32,9 @@ using Domains = std::map<std::string, AbstractValue>;
 struct AbstractState {
   bool reachable = false;
   Domains domains;
+  // A bounded real sample is NOT an integer fact. Only a subsequent
+  // truncation may observe this projection.
+  std::map<std::string, std::pair<std::int64_t, std::int64_t>> truncated;
 };
 
 struct FlowResult {
@@ -103,7 +106,7 @@ AbstractValue unite(const AbstractValue& left, const AbstractValue& right) {
 }
 
 std::optional<AbstractValue> arithmetic_value(const AbstractValue& left, const AbstractValue& right,
-                                              const std::string& op) {
+                                              const std::string& op, bool exact_cancellation = false) {
   ExactIntegralDomain domain;
   if (op == "+" || op == "-") {
     const Int128 minimum = op == "+" ? Int128{left.domain.minimum} + Int128{right.domain.minimum}
@@ -133,6 +136,12 @@ std::optional<AbstractValue> arithmetic_value(const AbstractValue& left, const A
   }
 
   bool zero_canonical_positive = !contains_zero(domain);
+  // For exact integral addition, a strictly positive operand makes zero
+  // possible only by cancellation with its opposite. Both operand orders
+  // produce canonical +0 on the ROM. Do not extend this to 0 + (-0).
+  if (exact_cancellation && op == "+" &&
+      (left.domain.minimum > 0 || right.domain.minimum > 0))
+    zero_canonical_positive = true;
   if (!zero_canonical_positive && op == "-") {
     // Emulator-pinned premise: subtracting equal strictly-positive operands
     // produces canonical +0. Other zero-producing shapes remain unknown.
@@ -151,6 +160,12 @@ AbstractState join(const AbstractState& left, const AbstractState& right) {
   if (!right.reachable)
     return left;
   AbstractState result{.reachable = true};
+  for (const auto& [name, bounds] : left.truncated) {
+    const auto other = right.truncated.find(name);
+    if (other != right.truncated.end())
+      result.truncated.emplace(name, std::pair{std::min(bounds.first, other->second.first),
+                                               std::max(bounds.second, other->second.second)});
+  }
   // Missing means Unknown (top), so a name remains finite only when both
   // incoming paths prove it finite.
   for (const auto& [name, domain] : left.domains) {
@@ -162,7 +177,8 @@ AbstractState join(const AbstractState& left, const AbstractState& right) {
 }
 
 bool same_state(const AbstractState& left, const AbstractState& right) {
-  if (left.reachable != right.reachable || left.domains.size() != right.domains.size())
+  if (left.reachable != right.reachable || left.domains.size() != right.domains.size() ||
+      left.truncated != right.truncated)
     return false;
   if (!left.reachable)
     return true;
@@ -211,9 +227,11 @@ std::string swap_comparison(std::string op) {
 class Analyzer {
 public:
   Analyzer(const V2Program& program, std::set<std::string> direct_targets,
-           std::vector<FlowSensitiveExpressionCallTarget> expression_targets = {})
+           std::vector<FlowSensitiveExpressionCallTarget> expression_targets = {},
+           const std::map<std::string, ExactIntegralDomain>* pure_results = nullptr)
       : program_(program), direct_targets_(std::move(direct_targets)),
-        expression_targets_(std::move(expression_targets)), targets_(direct_targets_) {
+        expression_targets_(std::move(expression_targets)), targets_(direct_targets_),
+        pure_results_(pure_results) {
     for (const FlowSensitiveExpressionCallTarget& target : expression_targets_)
       targets_.insert(target.proof_key);
     for (const V2Rule& rule : program_.rules)
@@ -316,6 +334,7 @@ private:
   std::map<std::string, int> syntactic_calls_;
   std::map<std::string, std::map<const V2Statement*, SiteFact>> facts_;
   std::map<std::string, std::map<const V2Statement*, std::vector<SiteFact>>> expression_facts_;
+  const std::map<std::string, ExactIntegralDomain>* pure_results_;
   bool sound_ = true;
   struct LoopTransfers {
     AbstractState exits;
@@ -324,7 +343,9 @@ private:
   std::vector<LoopTransfers> loop_transfers_;
 
   bool expression_invokes_rule(const Expression& expression) const {
-    if (expression.kind == "call" && rules_.contains(expression.callee))
+    if (expression.kind == "call" && rules_.contains(expression.callee) &&
+        (!pure_results_ || expression.args.size() != 1U ||
+         !pure_results_->contains(expression.callee)))
       return true;
     if (expression.index != nullptr && expression_invokes_rule(*expression.index))
       return true;
@@ -415,6 +436,11 @@ private:
     if (expression.kind != "call" || expression.callee != target.callee ||
         expression.args.size() <= target.argument_index) {
       return false;
+    }
+    if (target.argument_name) {
+      const auto& argument = expression.args.at(target.argument_index);
+      if (argument.kind != "identifier" || argument.name != *target.argument_name)
+        return false;
     }
     if (!target.literal_argument_index.has_value())
       return true;
@@ -582,11 +608,35 @@ private:
       const auto right = expression_domain(*expression.right, state);
       if (!left.has_value() || !right.has_value())
         return std::nullopt;
-      return arithmetic_value(*left, *right, expression.op);
+      return arithmetic_value(*left, *right, expression.op, pure_results_ != nullptr);
     }
     if (expression.kind != "call")
       return std::nullopt;
 
+    if (pure_results_ && expression.args.size() == 1U) {
+      const auto pure = pure_results_->find(expression.callee);
+      if (pure != pure_results_->end())
+        return abstract_value(pure->second, true, true);
+      const auto& arg = expression.args.front();
+      if (!rules_.contains(expression.callee)) {
+        if (expression.callee == "sign") {
+          // A finite trigonometric argument is enough: the angle switch
+          // can change at runtime, so do not fold any particular mode.
+          if (expression_domain(arg, state) ||
+              (arg.kind == "call" && (arg.callee == "cos" || arg.callee == "sin") &&
+               !rules_.contains(arg.callee) && arg.args.size() == 1U &&
+               expression_domain(arg.args.front(), state)))
+            return abstract_value({-1, 1, true}, true, false);
+        }
+        if ((expression.callee == "int" || expression.callee == "trunc") &&
+            arg.kind == "identifier") {
+          const auto projected = state.truncated.find(arg.name);
+          if (projected != state.truncated.end())
+            return abstract_value({projected->second.first, projected->second.second, true},
+                                  true, false);
+        }
+      }
+    }
     if (expression.callee == "grid_norm" || expression.callee == "grid_wrap") {
       const std::optional<int> width = emit::grid_norm_call_width(expression.args);
       if (!width || !within_exact_eight_digit_integer_range({1, *width, true}))
@@ -701,10 +751,12 @@ private:
       const bool ordered = op == "<" || op == "<=" || op == ">" || op == ">=";
       if (ordered && value == 0 && contains_zero(current->second.domain) &&
           (!current->second.zero_canonical_positive || !boundary->zero_canonical_positive)) {
-        // F x>=0/F x<0 distinguish -0 from +0. A plain numeric interval
-        // cannot soundly split a possibly noncanonical zero across the two
-        // sign branches, especially when one side assigns a new exact value.
-        return result;
+        // Keep both signs of zero on BOTH edges, but still exclude
+        // strictly positive/negative values from the opposite edge.
+        if (!pure_results_)
+          return result;
+        if (op == "<") op = "<=";
+        if (op == ">") op = ">=";
       }
       ExactIntegralDomain domain = current->second.domain;
       if (op == "==") {
@@ -849,6 +901,7 @@ private:
 
     std::vector<std::optional<AbstractValue>> saved;
     AbstractState entry = input;
+    entry.truncated.clear();
     saved.reserve(rule.params.size());
     for (std::size_t index = 0; index < rule.params.size(); ++index) {
       const auto old = entry.domains.find(rule.params.at(index));
@@ -866,6 +919,7 @@ private:
     const FlowResult body = analyze_block(rule.body, entry, call_stack);
     call_stack.pop_back();
     AbstractState output = join(body.fallthrough, body.returned);
+    output.truncated.clear();
     for (std::size_t index = 0; index < rule.params.size(); ++index) {
       if (saved.at(index).has_value())
         output.domains[rule.params.at(index)] = *saved.at(index);
@@ -877,6 +931,28 @@ private:
 
   AbstractState unknown_state(const AbstractState& input) const {
     return AbstractState{.reachable = input.reachable};
+  }
+
+  void track_truncation(AbstractState& output, const AbstractState& input,
+                        const V2Statement& statement, const std::string& target) const {
+    output.truncated.erase(target);
+    if (statement.kind != "v2_assign" || !statement.expr)
+      return;
+    try {
+      const auto value = parse_expression(*statement.expr, statement.line);
+      if (value.kind != "call" || value.callee != "random" || rules_.contains(value.callee) ||
+          (value.args.size() != 2U && value.args.size() != 3U))
+        return;
+      const auto low = expression_domain(value.args.front(), input);
+      const auto high = expression_domain(value.args.at(1), input);
+      // Include the upper endpoint even if a rounded sample reaches it.
+      if (low && high && low->decimal_derivation_exact && high->decimal_derivation_exact &&
+          low->domain.minimum >= 0 && low->domain.maximum <= high->domain.minimum &&
+          high->domain.maximum <= kExactEightDigitInteger)
+        output.truncated.emplace(target, std::pair{low->domain.minimum, high->domain.maximum});
+    } catch (const std::exception&) {
+      // Unparsed expressions provide no bound.
+    }
   }
 
   FlowResult analyze_statement(const V2Statement& statement, const AbstractState& input,
@@ -914,6 +990,7 @@ private:
         const Expression parsed_target = parse_expression(*statement.target, statement.line);
         if (parsed_target.kind == "indexed") {
           output.domains.erase(parsed_target.base);
+          output.truncated.clear();
           return FlowResult{.fallthrough = output};
         }
         if (parsed_target.kind != "identifier") {
@@ -926,6 +1003,8 @@ private:
         return FlowResult{.fallthrough = unknown_state(input)};
       }
       std::optional<AbstractValue> value;
+      if (pure_results_)
+        track_truncation(output, input, statement, target);
       if (statement.kind != "v2_read" && statement.expr.has_value())
         value = parse_domain(*statement.expr, statement.line, input);
       if (statement.kind == "v2_update" && value.has_value()) {
@@ -936,7 +1015,7 @@ private:
         } else {
           const std::string op =
               *statement.op == "+=" ? "+" : (*statement.op == "-=" ? "-" : "*");
-          value = arithmetic_value(previous->second, *value, op);
+          value = arithmetic_value(previous->second, *value, op, pure_results_ != nullptr);
         }
       }
       if (value.has_value())
@@ -970,6 +1049,7 @@ private:
     }
     if (statement.kind == "v2_raw") {
       AbstractState output = input;
+      output.truncated.clear();
       for (const V2RawOutput& raw_output : statement.outputs)
         output.domains.erase(raw_output.target);
       for (const std::string& clobber : statement.clobbers)
@@ -1017,6 +1097,13 @@ prove_flow_sensitive_expression_call_domains(
     const V2Program& program,
     const std::vector<FlowSensitiveExpressionCallTarget>& targets) {
   return Analyzer(program, {}, targets).run();
+}
+
+std::map<std::string, FlowSensitiveCallDomainProof>
+prove_finite_expression_domains(
+    const V2Program& program, const std::vector<FlowSensitiveExpressionCallTarget>& targets,
+    const std::map<std::string, ExactIntegralDomain>& pure_results) {
+  return Analyzer(program, {}, targets, &pure_results).run();
 }
 
 } // namespace mkpro::core

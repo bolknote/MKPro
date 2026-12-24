@@ -349,6 +349,8 @@ struct LoweringContext {
   std::vector<OptimizationReport> optimizations;
   std::optional<OptimizationReport> pending_coord_list_line_count_formatted_report_fusion;
   int constant_indexed_state_resolutions = 0;
+  // All-sites integral ranges keyed by (display operation, scalar field).
+  std::map<std::pair<std::string, std::string>, std::pair<int, int>> frame_field_domains;
   std::optional<std::string> current_rule_name;
   std::optional<std::string> current_loop_label;
   struct LoopTargets {

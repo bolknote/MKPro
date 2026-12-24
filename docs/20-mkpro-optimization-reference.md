@@ -839,6 +839,19 @@ the same generalized lowering strategy.
     overlapping writes or a missing proof keep the original branches.
     The emitter uses the function's normal stack entry and can reuse a
     selector after its indirect update has finished.
+- `finite-return-table` evaluates pure scalar decision trees over the proved
+  union of every integral call domain. Biasing by the smallest return value
+  permits signed data. Each result gets a fixed-width decimal slot; the
+  whole table must fit eight digits. An integral power of ten shifts the
+  selected slot into the fractional part without rounding. Unknown sites,
+  effects, uncertain zero signs at ordered tests and unprofitable tables
+  leave the original function alone.
+- `running-frame-order-domain` uses all paths to the display, including loop
+  backedges. Intermediate counter overshoot is distinct from a value that
+  reaches a frame. A bounded real sample supplies an integral range only
+  after truncation. `running-frame-position-forwarding` keeps a literal
+  overlay's position in X, accounting for the subtraction in the upper
+  clip. Off-screen positions must not round into the last visible digit.
 - `running-frame-plane-selection` evaluates an ordered prefix of display
   layers over the entire finite domain of one field (at most 32 values).
   Each side of an equality or threshold test must have one constant

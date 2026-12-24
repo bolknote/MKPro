@@ -9,6 +9,7 @@
 #include <optional>
 #include <set>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace mkpro::core {
@@ -45,11 +46,22 @@ struct FlowSensitiveExpressionCallTarget {
   std::optional<std::size_t> literal_argument_index;
   std::optional<std::int64_t> literal_argument_value;
   bool accept_missing_literal_argument = false;
+  std::optional<std::string> argument_name;
 };
 
 std::map<std::string, FlowSensitiveCallDomainProof>
 prove_flow_sensitive_expression_call_domains(
     const V2Program& program,
     const std::vector<FlowSensitiveExpressionCallTarget>& targets);
+
+// The value-lowering client has validated each function summary against
+// every path through a side-effect-free tree of literal returns.
+std::map<std::string, FlowSensitiveCallDomainProof>
+prove_finite_expression_domains(
+    const V2Program& program, const std::vector<FlowSensitiveExpressionCallTarget>& targets,
+    const std::map<std::string, ExactIntegralDomain>& pure_results);
+
+using FrameFieldDomains = std::map<std::pair<std::string, std::string>, std::pair<int, int>>;
+int fold_finite_return_tables(V2Program& program, bool frames, FrameFieldDomains& fields);
 
 } // namespace mkpro::core

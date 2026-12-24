@@ -54705,6 +54705,15 @@ CompileResult compile_source_once(std::string source, const CompileOptions& requ
         reuse_dead_source_residual_temps(*ast.v2, context.optimizations);
       inline_indexed_bit_report_branch_temps(*ast.v2, context.optimizations);
       resolve_constant_indexed_state(*ast.v2, context.optimizations);
+      const int packed_returns = core::fold_finite_return_tables(
+          *ast.v2, source.find("frame") != std::string::npos, context.frame_field_domains);
+      if (packed_returns > 0) {
+        context.optimizations.push_back(OptimizationReport{
+            .name = "finite-return-table",
+            .detail = "Packed " + std::to_string(packed_returns) +
+                      " pure integer decision tables using proved all-call input domains.",
+        });
+      }
       eliminate_unobserved_state(*ast.v2, context.optimizations);
       eliminate_identity_assignments(*ast.v2, context.optimizations);
       run_interprocedural_ast_passes(options, *ast.v2, context.optimizations);
