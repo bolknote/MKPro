@@ -273,6 +273,83 @@ void emulator_expression_effects() {
   check_display(rounded("a + (b - c)"), {}, 1, "parentheses protect the subtraction");
   check_display(rounded("a + (b - c) + 1"), {}, 2, "outer sum must preserve parentheses");
   check_display(rounded("a + b - c"), {}, 0, "left associative rounding");
+  check_display(rounded("a + b - b"), {}, 0, "equal registers still round at the addition");
+  check_display(rounded("a + 1E12 - 1E12"), {}, 0, "large literals still round at the addition");
+  check_display(rounded("(1 + 1E12) - 1E12"), {}, 0, "constant folding respects precision");
+  check_display(rounded("a + (b - b)"), {}, 1, "an exact inner difference may cancel");
+  check_display(compile_probe("program Precision {\nconst C = 1 + 1E12 - 1E12\nhalt(C)\n}"),
+                {}, 0, "an integer-valued const also observes the intermediate precision");
+  check_display_text(rounded("1 / 7 * 7"), {}, "9,9999998-01",
+                     "a repeating quotient cannot cancel its divisor");
+  const auto truncated = rounded("int(5 / 6)");
+  check_display(truncated, {}, 0, "a small non-integral quotient truncates safely");
+  require(truncated.steps.size() == 2, "truncating 5/6 needs only zero and stop");
+  check_display(rounded("int(-8 / 3)"), {}, -2, "truncate signed quotients toward zero");
+
+  const auto opening = compile_probe(R"mkpro(program Opening {
+    state {
+      y: packed = stack.X in {0, 4}
+      bank: packed = 44444.4 + 250 * y
+    }
+    pause(y)
+    halt(bank)
+  })mkpro");
+  require(opening.setup_program &&
+              std::ranges::none_of(opening.setup_program->steps,
+                                   [](const auto& step) { return step.opcode == 0x0e; }),
+          "commuting the constant and intact product avoids a digit separator in setup");
+  for (const int first : {0, 4}) {
+    emulator::MK61 calc;
+    calc.input_number(std::to_string(first), true);
+    run_listing(calc, opening.setup_program->steps, "opening installer");
+    run_listing(calc, opening.steps, "opening input");
+    require(calc.display_text() == std::to_string(first) + ",", "preserve setup input");
+    calc.press("С/П");
+    require(calc.run_until_stable(1000, 6).stopped &&
+                calc.display_text() == (first == 0 ? "44444,4" : "45444,4"),
+            "opening keeps the product intact");
+  }
+
+  // No packed-word pattern here. Keep both operands live when entering a
+  // literal after В↑ and reuse the saved subtrahend in the second term.
+  for (const std::string half : {"int(d / 2)", "int(d * 0.5)"}) {
+    const auto bits = compile_probe(
+        "program Digit {\nstate {\na: packed = 7.7\nd: counter 0..7 = 0\n"
+        "h: counter 0..3 = 0\nt: counter 0..21 = 0\n}\nd = int(a)\nh = " +
+        half + "\nt += d - h - int(h/2)\nhalt(t)\n}");
+    for (int digit = 0; digit < 8; ++digit)
+      check_display(bits, {{"a", digit}}, digit - digit / 2 - digit / 4,
+                    "stack-resident shared operand in " + half);
+  }
+
+  for (const std::string declaration : {"", "fn sign(x) { return 2 }", "fn frac(x) { return 0 }"}) {
+    const std::string source = R"mkpro(program Clamp {
+      state {
+        index: counter 2..4 = 3
+        stride: counter -1..1 = 1
+        offset: counter -2..2 = 0
+        proposed: counter 0..6 = 0
+      }
+)mkpro" + declaration + R"mkpro(
+      proposed = 1 + index
+      if 4 < proposed { proposed = 4 }
+      if proposed < 2 { proposed = 2 }
+      offset = proposed - index
+      halt(proposed * 10 + offset)
+    })mkpro";
+    for (const bool fixed : {true, false}) {
+      auto text = source;
+      if (!fixed)
+        text.replace(text.find("1 + index"), 1, "stride");
+      const auto clamped = compile_probe(text);
+      check_display(clamped, {}, 41, "generated sign/frac calls retain builtin meaning");
+      require(std::ranges::any_of(clamped.optimizations, [](const auto& opt) {
+                return opt.name == "bounded-unit-step";
+              }), "an unused declaration should not prevent step folding");
+      if (fixed)
+        require(clamped.steps.size() <= 12, "one known direction needs only one endpoint");
+    }
+  }
 }
 
 void compiler_compact_conditional_values() {

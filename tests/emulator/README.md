@@ -68,6 +68,12 @@ determines the original target first and checks the final call count. The
 decimal cases use quarters and small powers that fit the eight-digit mantissa.
 Scientific notation is compared exactly, including values below one.
 
+Precision cases add a small integer to a power of ten large enough to
+discard it on the MK-61. The expected result follows from the grouping.
+Other cases declare unused functions named `sign` or `frac` around a bounded
+move, or count bits in masked decimal words. The bit oracle works on the
+original digits and includes 8, 9, leading zeroes and partial masks.
+
 The expanded generator also produces pairs of equivalent programs. Each one
 is checked against the evaluator independently. The pairs compare computed
 `match` labels with a saved selector and an `if`, a `flag` or `counter 0..1`

@@ -1,7 +1,7 @@
 // Demonstrates value-returning functions. An `fn` whose body contains a
 // `return` produces a value in X and can be called inside an expression,
 // including nested inside another function. Here `sum_of_squares` is composed
-// from the smaller `square` helper. Arguments are evaluated left to right.
+// from the smaller `sqr` helper. Arguments are evaluated left to right.
 // With inputs 3 and 4, `sum_of_squares(x, y) == 25` would give 1.
 program FunctionsDemo {
   state {
@@ -11,12 +11,14 @@ program FunctionsDemo {
     result: counter 0..99 = 0
   }
 
-  fn square(n) {
-    return n ^ 2 // Same single MK-61 operation as sqr(n) or n * n.
+  // This declaration shadows the builtin sqr. Try returning 7 here.
+  // The result for inputs 3 and 4 will change from 25 to 14.
+  fn sqr(n) {
+    return n ^ 2
   }
 
   fn sum_of_squares(x, y) { // These parameters are local copies of the inputs.
-    return square(x) + square(y)
+    return sqr(x) + sqr(y)
   }
 
   loop {

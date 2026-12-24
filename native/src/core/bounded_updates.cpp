@@ -114,8 +114,7 @@ bool fold_step(Block& block, std::size_t i, const ScalarSiteBounds& bounds) {
     return false;
   if (!lo->lower)
     std::swap(lo, hi);
-  const int span = hi->value - lo->value + 2;
-  if (span < 3 || !exact_decimal_division(span, static_cast<double>(span)))
+  if (lo->value >= hi->value)
     return false;
   const auto change = scalar(*delta.expr, delta.line);
   const auto sum = scalar(*update.expr, update.line);
@@ -137,6 +136,23 @@ bool fold_step(Block& block, std::size_t i, const ScalarSiteBounds& bounds) {
   if (operand->kind != "identifier" || operand->name != base || !unit_step(*step, bounds))
     return false;
   const auto& diff = *delta.target;
+  const auto tail = block.begin() + static_cast<std::ptrdiff_t>(i + 4);
+  if (const auto literal = small_integer(expression_source(*step))) {
+    // A known direction can only cross one endpoint. Its signed distance
+    // gives the displacement directly, including zero at that endpoint.
+    const int direction = sum->op == "+" ? *literal : -*literal;
+    const int endpoint = direction > 0 ? hi->value : lo->value;
+    delta.expr = direction == 0 ? "0" : "sign(" + std::to_string(endpoint) + " - " + base + ")";
+    delta.line = update.line;
+    update.expr = base + " + " + diff;
+    block[i + 1] = std::move(update);
+    block[i] = std::move(delta);
+    block.erase(tail - 2, tail);
+    return true;
+  }
+  const int span = hi->value - lo->value + 2;
+  if (!exact_decimal_division(span, static_cast<double>(span)))
+    return false;
   const int offset = 1 - lo->value;
   const std::string shift = offset == 0 ? "" : (offset > 0 ? " + " : " - ") +
                                                   std::to_string(offset > 0 ? offset : -offset);
@@ -151,6 +167,7 @@ bool fold_step(Block& block, std::size_t i, const ScalarSiteBounds& bounds) {
   block[i + 2] = std::move(update);
   block[i + 1] = std::move(mask);
   block[i] = std::move(initial);
+  block.erase(tail - 1);
   return true;
 }
 
@@ -334,7 +351,6 @@ void rewrite(Block& block, const ScalarSiteDomains& sites, std::vector<Optimizat
     if (facts == sites.end())
       continue;
     if (i + 3 < block.size() && fold_step(block, i, facts->second)) {
-      block.erase(block.begin() + static_cast<std::ptrdiff_t>(i + 3));
       reports.push_back({"bounded-unit-step",
                          "Computed the actual displacement with one exact endpoint test."});
     } else if (share_guarded_call(s, facts->second)) {

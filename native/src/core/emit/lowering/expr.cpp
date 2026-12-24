@@ -1638,6 +1638,19 @@ bool lower_binary_expression_to_x(ExpressionEmitApi& api, LoweringContext& conte
 
   const auto opcode_it = arithmetic_opcodes.find(expression.op);
   if (opcode_it != arithmetic_opcodes.end()) {
+    // In 5 * (1 + x), typing 1 immediately after 5 would require В↑.
+    // Recall x before 1 to separate the literals without distributing the
+    // product across a potentially rounded sum.
+    if (api.emitter.machine_entry_open && (expression.op == "+" || expression.op == "*") &&
+        expression.left->kind == "number" && expression.right->kind == "identifier" &&
+        context.register_index_by_name.contains(expression.right->name) &&
+        !current_x_holds_name(api, expression.right->name)) {
+      if (!api.lower_expression_to_x(*expression.right) ||
+          !api.lower_expression_to_x(*expression.left))
+        return false;
+      api.emitter.emit_op(opcode_it->second, expression.op, "expr " + expression.op);
+      return true;
+    }
     if ((expression.op == "+" || expression.op == "*") &&
         expression.left->kind == "identifier" &&
         api.expression_contains_identifier(*expression.right, expression.left->name) &&

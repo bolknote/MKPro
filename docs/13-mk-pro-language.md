@@ -807,12 +807,12 @@ expression position, including nested inside larger expressions and inside other
 functions.
 
 ```mkpro
-fn square(n) {
+fn sqr(n) {
   return n ^ 2
 }
 
 fn sum_of_squares(x, y) {
-  return square(x) + square(y)
+  return sqr(x) + sqr(y)
 }
 
 loop {
@@ -874,6 +874,10 @@ program Calls {
 When a function shares a name with a builtin, explicit calls use the
 user definition for both literal and variable arguments. With
 `fn abs(x) { return 7 }`, both `abs(-3)` and `abs(n)` give `7`.
+The same rule applies inside loops. In the example above, both calls to
+`sqr` use the declared function and `^` retains its usual meaning. Changing
+the body of `sqr` to `return 7` gives 14 for inputs 3 and 4. An unused
+function declaration has no effect on a program's result.
 User functions are unavailable in `const` expressions and `state`
 initializers. Assign the result of a call in the program body instead.
 
@@ -1071,6 +1075,8 @@ Parentheses control the order of operations, which matters for rounding
 on the MK-61. With `a` set to `1` and both `b` and `c` set to `1E12`,
 `a + (b - c)` gives `1`.
 In `a + b - c`, the first addition loses the unit and the result is `0`.
+Both `a + b - b` and `a + 1E12 - 1E12` also give `0`. Use `a + (b - b)`
+to subtract the equal values first and obtain `1`.
 The table lists operators from highest to lowest precedence.
 
 | Operators | Grouping | Example |
@@ -1107,6 +1113,14 @@ mantissa digits after the leading digit. Both `bit_and(1, 1)` and
 `bit_and(0, 1)` give `8`. For an octal digit, use `int(n / mask) % 2`
 with `mask` set to `1`, `2` or `4`, as in the training loop in
 [Guess the digit](../examples/zagaday-tsifru.mkpro).
+
+For seven packed digits, apply the mask before taking the fractional part.
+For example, `frac(bit_and(8.0000777, 7.7777777))` gives `0.0000777`.
+The leading 8 keeps the digit positions fixed until the mask is applied.
+Each digit retains its three low bits, so 8 becomes 0 and 9 becomes 1.
+Seven sevens contain 21 set bits, while seven nines leave 7 set bits.
+Try the [bit counting example](../examples/README.md#counting-packed-bits)
+on the calculator.
 
 Formula helpers expose useful calculator-shaped operations without requiring
 raw opcodes:
@@ -1269,6 +1283,13 @@ in `1..7` by one cell. The expression `min(max(room + delta, 1), SIDE)` keeps
 the player in place at either edge. For an integer candidate in `0..8`, the
 compiler uses the compact correction from the
 [original MK-61 listing](../games/adventure/labyrinth777.txt#L81-L86).
+
+Sometimes you also need to know how far the player actually moved. Suppose
+`index` is in `2..4`. After adding one and clamping the proposed position
+to that range, `proposed - index` is 1 at positions 2 and 3 and 0 at
+position 4. The compiler can compute this displacement as `sign(4 - index)`.
+For a step of `-1`, it can use `sign(2 - index)`. A user function named
+`sign` only affects explicit calls in your source.
 
 `pi()` is a zero-argument helper (`F pi`). `e()` emits `1; F e^x`, the shortest
 dedicated MK-61 path for Euler's number.

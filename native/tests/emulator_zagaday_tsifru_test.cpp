@@ -223,8 +223,7 @@ std::vector<int> step_opcodes(const CompileResult& result) {
   return step_opcodes(result.steps);
 }
 
-void check_packed_threshold(const CompileResult& compiled, const std::vector<unsigned>& masks) {
-  emulator::MK61 calculator;
+void start_packed_input(emulator::MK61& calculator, const CompileResult& compiled) {
   if (compiled.setup_program.has_value()) {
     require(calculator.load_program(step_opcodes(compiled.setup_program->steps))
                 .diagnostics.empty(),
@@ -253,7 +252,11 @@ void check_packed_threshold(const CompileResult& compiled, const std::vector<uns
           "standalone packed threshold must load without truncation");
   calculator.press_sequence({"В/О", "С/П"});
   require_stop(calculator, "standalone packed threshold input");
+}
 
+void check_packed_threshold(const CompileResult& compiled, const std::vector<unsigned>& masks) {
+  emulator::MK61 calculator;
+  start_packed_input(calculator, compiled);
   std::vector<std::string> histories;
   for (int ones = 0; ones <= 21; ++ones) {
     int remaining_bits = ones;
@@ -267,12 +270,15 @@ void check_packed_threshold(const CompileResult& compiled, const std::vector<uns
   }
   histories.push_back("8.7654321");
   histories.push_back("8.1234567");
+  histories.push_back("8.8888888");
+  histories.push_back("8.9999999");
+  histories.push_back("8.0000777");
   for (const std::string& history : histories) {
     int expected = 0;
     for (const unsigned mask : masks) {
       int ones = 0;
       for (std::size_t index = 2U; index < history.size(); ++index)
-        ones += std::popcount(static_cast<unsigned>(history.at(index) - '0') ^ mask);
+        ones += std::popcount((static_cast<unsigned>(history.at(index) - '0') ^ mask) & 7U);
       expected = expected * 2 + (ones + 8) / 19;
     }
     calculator.input_number(history, true);
@@ -344,6 +350,48 @@ program IndependentPackedThreshold {
               !reports(compiled, "packed-bcd-one-hot-bitplane-loop"),
           "the test must exercise partial Horner folding without a companion update kernel");
   check_packed_threshold(compiled, {7U, 1U, 0U});
+
+  const auto replace = [](std::string& text, std::string_view from, std::string_view to) {
+    const auto offset = text.find(from);
+    require(offset != std::string::npos, "missing fixture fragment " + std::string(from));
+    text.replace(offset, from.size(), to);
+  };
+  std::string addition = source;
+  replace(addition, "answer * 2", "answer + answer");
+  const auto repeated = compile_source(addition, options);
+  require(step_opcodes(repeated) == step_opcodes(compiled),
+          "the equivalent Horner addition must select the same compact code");
+  check_packed_threshold(repeated, {7U, 1U, 0U});
+
+  const auto check_results = [&](const std::string& text,
+                                 const std::vector<std::pair<std::string, int>>& cases) {
+    const auto result = compile_source(text, options);
+    require(result.implemented && result.diagnostics.empty() && result.steps.size() <= 105U,
+            "standalone count or extra call must fit on the MK-61");
+    for (const auto& [input, expected] : cases) {
+      emulator::MK61 machine;
+      start_packed_input(machine, result);
+      machine.input_number(input, true);
+      machine.press("С/П");
+      require_stop(machine, "packed count " + input);
+      require(trim_ascii(machine.display_text()) == std::to_string(expected) + ",",
+              "wrong count for " + input + " got " + machine.display_text());
+    }
+  };
+  std::string extra = source;
+  replace(extra, "pause(answer)", "halt(answer + classify(0))");
+  check_results(extra, {{"8.7777777", 4}, {"8.8888888", 4}});
+
+  std::string standalone = source;
+  replace(standalone, "return int((total + 8) / 19)", "return total");
+  standalone.erase(standalone.find("answer = 0"));
+  standalone += "halt(classify(0))\n  }\n}";
+  check_results(standalone, {{"8.7777777", 21}, {"8.0000777", 9}, {"8.8888888", 0}});
+  replace(standalone, "remaining >= 1", "remaining > 0");
+  check_results(standalone, {{"8.1111111", 7}, {"8.9999999", 7}});
+  replace(standalone, "remaining = 7", "remaining = 3");
+  replace(standalone, "7.7777777", "7.777");
+  check_results(standalone, {{"8.7777777", 9}, {"8.0007777", 0}});
 
   // Unlike the game, this ascending loop cannot borrow the input register.
   // It must initialize the advancing selector on each new sample.
@@ -535,6 +583,29 @@ void emulator_zagaday_tsifru_corrected_revision_preserves_history_and_ui() {
   compare_turns("1111");
   compare_turns("000000000123456701234567");
   compare_turns("7744112255663300");
+
+  auto custom = semantic_source;
+  custom.insert(custom.find("  loop {"), "  fn sin(x) { return 0 }\n");
+  const auto frozen = compile_source(custom);
+  require(frozen.implemented && frozen.diagnostics.empty() && frozen.setup_program &&
+              frozen.steps.size() <= semantic.steps.size(),
+          "constant user mask should fit without a sine instruction");
+  const auto frozen_codes = step_opcodes(frozen);
+  require(std::ranges::count(frozen_codes, 0x1c) == 0,
+          "a user-defined sin must not emit hardware sine");
+  emulator::MK61 machine({.extended = true, .angle_mode = "grad"});
+  start(machine, step_opcodes(frozen.setup_program->steps), "constant mask setup");
+  start(machine, frozen_codes, "constant mask score");
+  for (int turn = 1; turn <= 2; ++turn) {
+    machine.input_number("1", true);
+    machine.press("С/П");
+    require_stop(machine, "constant mask prediction");
+    require(trim_ascii(machine.display_text()) == "0,", "a zero mask cannot train a bit");
+    machine.press("С/П");
+    require_stop(machine, "constant mask score");
+    require(trim_ascii(machine.display_text()) == std::to_string(turn) + ",",
+            "an untrained predictor should miss both ones");
+  }
 
   for (int ones = 0; ones <= 21; ++ones) {
     const int published = static_cast<int>(std::floor((ones + 8) * 0.054000098));

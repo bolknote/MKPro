@@ -50,8 +50,10 @@ void emulator_teleport_dependent_floor_update_preserves_value() {
           "optimized teleport source should compile without diagnostics");
   require(compiled.steps.size() == 96U,
           "dependent commutative scheduling should keep teleport at 96 program cells");
-  require(teleport_count_opcode(compiled.steps, 0x36) == 1U,
-          "teleport main program should retain its ordinary K max command");
+  // Only the random floor initializer uses max0. The turn itself clamps
+  // negative rooms with a branch, including room zero in the storage logic.
+  require(teleport_count_opcode(compiled.steps, 0x36) == 0U,
+          "the floor initialization must stay in setup");
   require(compiled.setup_program.has_value(),
           "teleport should provide executable setup for its random floors");
   require(teleport_count_opcode(compiled.setup_program->steps, 0x36) == 1U,
