@@ -6,123 +6,122 @@
    02 |  1D  | F cos                   | expected_mode("grd") cosine
    03 |  18  | F ln                    | expected_mode("grd") domain guard
    04 |  04  | 4                       |
-   05 |  40  | X→П 0                   | setup R0
+   05 |  41  | X→П 1                   | setup R1
    06 |  01  | 1                       |
-   07 |  46  | X→П 6                   | setup R6
+   07 |  44  | X→П 4                   | setup R4
    08 |  45  | X→П 5                   | setup R5
    09 |  00  | 0                       |
-   10 |  41  | X→П 1                   | setup R1
-   11 |  44  | X→П 4                   | setup R4
-   12 |  01  | 1                       |
-   13 |  00  | 0                       |
-   14 |  4C  | X→П c                   | setup Rc
-   15 |  09  | 9                       |
-   16 |  09  | 9                       |
-   17 |  4B  | X→П b                   | setup Rb
+   10 |  43  | X→П 3                   | setup R3
+   11 |  09  | 9                       |
+   12 |  09  | 9                       |
+   13 |  42  | X→П 2                   | setup R2
+   14 |  01  | 1                       |
+   15 |  00  | 0                       |
+   16 |  4C  | X→П c                   | setup Rc
+   17 |  08  | 8                       |
    18 |  08  | 8                       |
    19 |  08  | 8                       |
-   20 |  08  | 8                       |
-   21 |  4D  | X→П d                   | setup Rd
+   20 |  4D  | X→П d                   | setup Rd
+   21 |  09  | 9                       |
    22 |  09  | 9                       |
    23 |  09  | 9                       |
-   24 |  09  | 9                       |
-   25 |  0B  | /-/                     | negative number
-   26 |  4E  | X→П e                   | setup Re
-   27 |  3B  | К СЧ                    | random()
-   28 |  07  | 7                       |
-   29 |  12  | ×                       | expr *
-   30 |  0E  | В↑                      | random int keep scaled draw
-   31 |  35  | К {x}                   | random int fractional part
-   32 |  11  | −                       | random int floor
-   33 |  01  | 1                       |
-   34 |  10  | +                       | expr +
-   35 |  42  | X→П 2                   | setup goal
-   36 |  3B  | К СЧ                    | random()
-   37 |  6E  | П→X e                   | constant 999 base -999
-   38 |  0B  | /-/                     | constant 999
-   39 |  12  | ×                       | expr *
-   40 |  0E  | В↑                      | random int keep scaled draw
-   41 |  35  | К {x}                   | random int fractional part
-   42 |  11  | −                       | random int floor
-   43 |  43  | X→П 3                   | setup obstacles
-   44 |  50  | С/П                     | setup complete
+   24 |  0B  | /-/                     | negative number
+   25 |  4E  | X→П e                   | setup Re
+   26 |  3B  | К СЧ                    | random()
+   27 |  07  | 7                       |
+   28 |  12  | ×                       | expr *
+   29 |  0E  | В↑                      | random int keep scaled draw
+   30 |  35  | К {x}                   | random int fractional part
+   31 |  11  | −                       | random int floor
+   32 |  01  | 1                       |
+   33 |  10  | +                       | expr +
+   34 |  46  | X→П 6                   | setup goal
+   35 |  3B  | К СЧ                    | random()
+   36 |  6E  | П→X e                   | constant 999 base -999
+   37 |  0B  | /-/                     | constant 999
+   38 |  12  | ×                       | expr *
+   39 |  0E  | В↑                      | random int keep scaled draw
+   40 |  35  | К {x}                   | random int fractional part
+   41 |  11  | −                       | random int floor
+   42 |  47  | X→П 7                   | setup obstacles
+   43 |  50  | С/П                     | setup complete
 
 # Main Listing
  Step | Code | Command                 | Comment
 ------+------+-------------------------+----------------
-   00 |  53  | ПП                      | proc call await_effort
-   01 |  04  | 04                      | proc call await_effort
-   02 |  6E  | П→X e                   | preload const -999
-   03 |  50  | С/П                     | halt
-   04 |  65  | П→X 5                   | display __inline_show_36_0 source
+   00 |  65  | П→X 5                   | display __inline_show_34_0 source
+   01 |  6C  | П→X c                   | preload const 10
+   02 |  12  | ×                       | packed display field shift
+   03 |  61  | П→X 1                   | display __inline_show_34_0 source
+   04 |  10  | +                       | packed display field append
    05 |  6C  | П→X c                   | preload const 10
    06 |  12  | ×                       | packed display field shift
-   07 |  60  | П→X 0                   | display __inline_show_36_0 source
+   07 |  66  | П→X 6                   | display __inline_show_34_0 source
    08 |  10  | +                       | packed display field append
    09 |  6C  | П→X c                   | preload const 10
    10 |  12  | ×                       | packed display field shift
-   11 |  62  | П→X 2                   | display __inline_show_36_0 source
+   11 |  64  | П→X 4                   | display __inline_show_34_0 source
    12 |  10  | +                       | packed display field append
-   13 |  6C  | П→X c                   | preload const 10
-   14 |  12  | ×                       | packed display field shift
-   15 |  66  | П→X 6                   | display __inline_show_36_0 source
-   16 |  10  | +                       | packed display field append
-   17 |  50  | С/П                     | show __inline_show_36_0
-   18 |  41  | X→П 1                   | read effort
-   19 |  D4  | К П→X 4                 | increment steps
-   20 |  64  | П→X 4                   | recall steps
-   21 |  6B  | П→X b                   | preload const 99
-   22 |  11  | −                       | condition compare
-   23 |  5C  | F x<0                   | false branch for <
-   24 |  02  | 02                      | false branch for <
-   25 |  03  | 3                       |
-   26 |  61  | П→X 1                   | recall effort
-   27 |  31  | К |x|                   | abs()
-   28 |  11  | −                       | condition compare
-   29 |  59  | F x≥0                   | direct tail branch for >
-   30 |  04  | 04                      | proc call await_effort
-   31 |  60  | П→X 0                   | recall adept
-   32 |  61  | П→X 1                   | recall effort
-   33 |  10  | +                       | expr +
-   34 |  40  | X→П 0                   | set adept
-   35 |  01  | 1                       |
-   36 |  66  | П→X 6                   | recall old_age
+   13 |  50  | С/П                     | show __inline_show_34_0
+   14 |  40  | X→П 0                   | read effort
+   15 |  58  | F L2                    | decrement/test remaining
+   16 |  19  | 19                      | decrement/test remaining
+   17 |  51  | БП                      | terminal rule failed
+   18 |  72  | 72                      | terminal rule failed
+   19 |  03  | 3                       |
+   20 |  60  | П→X 0                   | recall effort
+   21 |  31  | К |x|                   | abs()
+   22 |  11  | −                       | expr -
+   23 |  59  | F x≥0                   | false branch for <=
+   24 |  00  | 00                      | false branch for <=
+   25 |  61  | П→X 1                   | recall adept
+   26 |  60  | П→X 0                   | recall effort
+   27 |  10  | +                       | expr +
+   28 |  41  | X→П 1                   | set adept
+   29 |  D4  | К П→X 4                 | increment old_age
+   30 |  53  | ПП                      | call function draw
+   31 |  74  | 74                      | call function draw
+   32 |  40  | X→П 0                   | set __mkpro_call_1
+   33 |  67  | П→X 7                   | recall obstacles
+   34 |  60  | П→X 0                   | recall __mkpro_call_1
+   35 |  15  | F 10ˣ                   | pow10()
+   36 |  01  | 1                       |
    37 |  10  | +                       | expr +
-   38 |  46  | X→П 6                   | set old_age
-   39 |  3B  | К СЧ                    | random()
-   40 |  07  | 7                       |
-   41 |  12  | ×                       | expr *
-   42 |  0E  | В↑                      | random int keep scaled draw
-   43 |  35  | К {x}                   | random int fractional part
-   44 |  11  | −                       | random int floor
-   45 |  01  | 1                       |
-   46 |  10  | +                       | expr +
-   47 |  15  | F 10ˣ                   | pow10()
-   48 |  63  | П→X 3                   | recall obstacles
-   49 |  38  | К ∨                     | bit_or()
-   50 |  43  | X→П 3                   | set obstacles
-   51 |  60  | П→X 0                   | recall adept
-   52 |  15  | F 10ˣ                   | pow10()
-   53 |  37  | К ∧                     | bit_and()
-   54 |  5E  | F x=0                   | false branch for ==
-   55 |  02  | 02                      | false branch for ==
-   56 |  07  | 7                       |
-   57 |  66  | П→X 6                   | recall old_age
-   58 |  11  | −                       | condition compare
-   59 |  59  | F x≥0                   | false branch for <=
-   60 |  02  | 02                      | false branch for <=
-   61 |  60  | П→X 0                   | recall adept
-   62 |  62  | П→X 2                   | recall goal
-   63 |  11  | −                       | condition compare
-   64 |  5E  | F x=0                   | false branch for ==
-   65 |  04  | 04                      | false branch for ==
+   38 |  38  | К ∨                     | bit_or()
+   39 |  47  | X→П 7                   | set obstacles
+   40 |  61  | П→X 1                   | recall adept
+   41 |  15  | F 10ˣ                   | pow10()
+   42 |  01  | 1                       |
+   43 |  10  | +                       | expr +
+   44 |  67  | П→X 7                   | recall obstacles
+   45 |  37  | К ∧                     | bit_and()
+   46 |  35  | К {x}                   | bit membership fraction
+   47 |  5E  | F x=0                   | false branch for ==
+   48 |  72  | 72                      | false branch for ==
+   49 |  07  | 7                       |
+   50 |  64  | П→X 4                   | recall old_age
+   51 |  11  | −                       | condition compare
+   52 |  59  | F x≥0                   | false branch for <=
+   53 |  72  | 72                      | false branch for <=
+   54 |  61  | П→X 1                   | recall adept
+   55 |  66  | П→X 6                   | recall goal
+   56 |  11  | −                       | condition compare
+   57 |  5E  | F x=0                   | false branch for ==
+   58 |  00  | 00                      | false branch for ==
+   59 |  65  | П→X 5                   | recall stage
+   60 |  08  | 8                       |
+   61 |  11  | −                       | condition compare
+   62 |  5E  | F x=0                   | false branch for ==
+   63 |  66  | 66                      | false branch for ==
+   64 |  6D  | П→X d                   | preload const 888
+   65 |  50  | С/П                     | halt
    66 |  D5  | К П→X 5                 | increment stage
-   67 |  08  | 8                       |
-   68 |  65  | П→X 5                   | recall stage
-   69 |  11  | −                       | condition compare
-   70 |  5C  | F x<0                   | false branch for >
-   71 |  74  | 74                      | false branch for >
-   72 |  6D  | П→X d                   | preload const 888
+   67 |  53  | ПП                      | call function draw
+   68 |  74  | 74                      | call function draw
+   69 |  46  | X→П 6                   | set goal
+   70 |  51  | БП                      | loop back
+   71 |  00  | 00                      | loop back
+   72 |  6E  | П→X e                   | preload const -999
    73 |  50  | С/П                     | halt
    74 |  3B  | К СЧ                    | random()
    75 |  07  | 7                       |
@@ -132,6 +131,4 @@
    79 |  11  | −                       | random int floor
    80 |  01  | 1                       |
    81 |  10  | +                       | expr +
-   82 |  42  | X→П 2                   | set goal
-   83 |  51  | БП                      | tail call await_effort
-   84 |  04  | 04                      | proc call await_effort
+   82 |  52  | В/О                     | return value

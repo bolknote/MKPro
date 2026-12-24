@@ -2,7 +2,7 @@
 
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
-const { generate, program, execute, reductions, sameFailure, compare, corpus,
+const { generate, program, execute, reductions, smallerTests, sameFailure, compare, corpus,
   matchesDisplay, recordSizes } = require('./mkpro-fuzz.cjs');
 
 test('each index reproduces the same program in isolation', () => {
@@ -41,9 +41,71 @@ test('expanded corpus includes distinct deep, indexed, fractional and loop progr
     fractional ||= expected.some(value => !Number.isInteger(value));
   }
   assert.equal(inputs.size, 10000);
-  for (const target of ['array', 'group', 'nested', 'loop', 'if', 'assign', 'update'])
+  for (const target of ['array', 'group', 'nested', 'loop', 'if', 'assign', 'update',
+    'match', 'typed', 'bank', 'while', 'board', 'read'])
     assert.ok(forms.has(target));
   assert.ok(deep && power && variableDivisor && fractional);
+});
+
+test('paired sources use the same inputs and independent replay indices', () => {
+  const types = new Set();
+  for (let block = 0; block < 1000; block += 20) {
+    for (const offset of [0, 2, 4]) {
+      const a = generate(61, block + offset, true);
+      const b = generate(61, block + offset + 1, true);
+      const first = program(a), second = program(b);
+      assert.notEqual(first.source, second.source);
+      assert.deepEqual(first.expected, second.expected);
+      assert.equal(first.ticks, second.ticks);
+      if (a.form === 'typed') {
+        types.add(a.type);
+        assert.deepEqual({ ...a, type: 'packed' }, b);
+      } else if (a.form === 'match') {
+        assert.deepEqual({ ...a, asIf: true }, b);
+      } else {
+        assert.deepEqual({ ...a, list: true }, b);
+      }
+    }
+  }
+  assert.deepEqual(types, new Set(['counter 0..1', 'flag']));
+});
+
+test('computed labels observe a saved selector and skip later calls', () => {
+  const test = { form: 'match', n: 0, selector: 'n', label: 'tick()', extra: 3, a: 5, b: 7 };
+  assert.deepEqual(program(test).expected, [7, 1]);
+  assert.deepEqual(program({ ...test, label: ['&&', 'n', 'tick()'], extra: 'tick()' }).expected,
+    [5, 0]);
+  assert.deepEqual(program({ ...test, selector: 'tick()', extra: ['||', 'n', 'tick()'] }).expected,
+    [5, 2]);
+});
+
+test('while conditions, bank copies and board membership have independent oracles', () => {
+  const loop = { form: 'while', n: 1, limit: 6, skip: 1, stop: 5, step: 2, sentinel: 5 };
+  assert.deepEqual(program(loop).expected, [5, 3]);
+  assert.deepEqual(program({ ...loop, sentinel: 11 }).expected, [7, 5]);
+  assert.deepEqual(program({ form: 'bank', slots: [0, 7, 3], index: 2 }).expected, [7, 0, 7, 3]);
+  const board = { form: 'board', n: 1, mark: 0, probe: 6, scale: 8 };
+  assert.deepEqual(program(board).expected, [1, 0]);
+  assert.deepEqual(program({ ...board, probe: 0 }).expected, [9, 0]);
+});
+
+test('reducing non-expression programs removes transfers and simplifies indexed updates', () => {
+  const cases = [...corpus({ seed: 61, start: 0, count: 100, expanded: true })];
+  for (const form of ['loop', 'nested', 'while', 'array', 'group', 'match', 'read', 'board', 'bank', 'typed']) {
+    const example = cases.find(({ test }) => test.form === form && test.factor !== 1);
+    const reduced = [...smallerTests(example.test)];
+    assert.ok(reduced.length, form);
+    for (const item of reduced) {
+      const probe = program(item);
+      assert.ok(probe.expected.every(Number.isFinite));
+      const original = program(example.test);
+      assert.notDeepEqual([probe.source, probe.inputs], [original.source, original.inputs]);
+    }
+    if (['loop', 'nested', 'while'].includes(form))
+      assert.ok(reduced.some(item => !program(item).source.includes('break')));
+    if (['array', 'group'].includes(form))
+      assert.ok(reduced.some(item => !program(item).source.includes(' * ')));
+  }
 });
 
 test('indexed updates bind the target once before any reads on the right', () => {
@@ -77,6 +139,11 @@ test('size comparisons use the same source and each mode independently', () => {
   assert.equal(report.normal.previousCells, 4);
   assert.equal(report.noSearch.status, 'pass');
   assert.throws(() => recordSizes({ ...report, source: 'changed' }, baseline), /source/);
+  const keyed = { ...report, inputs: [0, 3] };
+  const withInputs = recordSizes(keyed);
+  assert.deepEqual(withInputs.inputs, [0, 3]);
+  assert.throws(() => recordSizes(keyed, baseline), /inputs/);
+  assert.throws(() => recordSizes({ ...keyed, inputs: [3, 0] }, withInputs), /inputs/);
 });
 
 test('for retains the index at break and steps on continue', () => {
@@ -138,5 +205,7 @@ test('ROM runner loads either the installer or preloads and resumes the same mac
   const setupProgram = { steps: steps(0x04, 0x40, 0x50) };
   assert.deepEqual(execute({ steps: main, preloads }, 2), ['3,', '4,']);
   assert.deepEqual(execute({ steps: main, preloads, setupProgram }, 2), ['4,', '5,']);
+  const reads = steps(0x50, 0x40, 0x50, 0x60, 0x11, 0x50);
+  assert.deepEqual(execute({ steps: reads, preloads: [] }, 1, [2, 9]), ['7,']);
   assert.throws(() => execute({ steps: steps(...Array(106).fill(0)), preloads }, 1), /truncated/);
 });

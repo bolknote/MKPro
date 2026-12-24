@@ -12,6 +12,15 @@ using control_flow::compile_probe;
 using control_flow::run_listing;
 
 void emulator_indexed_operand_order() {
+  for (const std::string initial : {"0", "[0, 0, 0]", "[-4, 8, 1]"}) {
+    const auto test =
+        compile_probe("program Init {\nstate {\ni: packed\nslots: packed[1..3] = " + initial +
+                      "\n}\nslots[2] = 7\nslots[3] = 3\nhalt(slots[i])\n}");
+    require(test.steps.size() == 2, "literal stores belong in the bank preload for " + initial);
+    check_display(test, {{"i", 1}}, initial.starts_with("[-") ? -4 : 0, "untouched slot");
+    check_display(test, {{"i", 2}}, 7, "first literal store");
+    check_display(test, {{"i", 3}}, 3, "second literal store");
+  }
   for (const bool group : {false, true}) {
     const std::string declaration = group ? "slots: group(1..3) {\nvalue: packed = -4\n}"
                                           : "slots: packed[1..3] = -4";
@@ -51,6 +60,88 @@ void emulator_indexed_operand_order() {
   check_display(bank("10 + slots[i]"), {{"i", 1}}, 14, "a selector must not replace 10");
   check_display(bank("slots[i] - slots[1 - i]"), {{"i", 0}}, -1, "two different selectors");
   check_display(bank("i + slots[i]"), {{"i", 1}}, 5, "index is also a value");
+}
+
+void emulator_one_dimensional_cells() {
+  for (const bool vertical : {false, true}) {
+    const auto test = compile_probe(
+        std::string("program Positions {\nboard field(") +
+        (vertical ? "0..0, 1..7" : "0..6, 0..0") +
+        ")\nstate {\nmarks: cells(field) = 0\nmark: coord(field)\nprobe: coord(field)\n}\n"
+        "marks += mark\nhalt(probe in marks)\n}");
+    const int first = vertical ? 1 : 0;
+    for (int mark = first; mark < first + 7; ++mark)
+      for (int probe = first; probe < first + 7; ++probe)
+        check_display(test, {{"mark", mark}, {"probe", probe}}, mark == probe,
+                      "each position must have a distinct bit in the mantissa");
+  }
+  const auto clear = compile_probe(R"mkpro(
+program Clear {
+  board field(0..6, 0..0)
+  state { marks: cells(field) = 0 }
+  marks += 0
+  marks += 6
+  marks += 6
+  marks -= 0
+  if 0 in marks { halt(2) }
+  if 6 in marks { marks -= 6 }
+  else { halt(3) }
+  halt(6 in marks)
+}
+)mkpro");
+  check_display(clear, {}, 0,
+                "clearing one cell preserves the other and a second insert is harmless");
+  const auto reused = compile_probe(R"mkpro(
+program Reuse {
+  board field(1..7, 0..0)
+  state {
+    a: cells(field) = 0
+    b: cells(field) = 0
+    pos: coord(field)
+  }
+  a += pos
+  b += pos
+  unless 1 in a { b += 1 }
+  if pos in a && pos in b && 1 in b { halt(1) }
+  halt(0)
+}
+)mkpro");
+  for (int cell = 1; cell <= 7; ++cell)
+    check_display(reused, {{"pos", cell}}, 1, "shared masks for adjacent inserts and membership");
+
+  const auto shifted = compile_probe(R"mkpro(
+program Shifted {
+  board left(0..6, 0..0)
+  board right(1..7, 0..0)
+  state {
+    a: cells(left) = 0
+    b: cells(right) = 0
+    pos: packed
+  }
+  a += pos
+  b += pos
+  match 1 {
+    pos in b => halt(pos in a)
+    otherwise => halt(0)
+  }
+}
+)mkpro");
+  for (int cell = 1; cell <= 6; ++cell)
+    check_display(shifted, {{"pos", cell}}, 1, "different origins require different masks");
+
+  const auto longer = compile_probe(R"mkpro(
+program LongLine {
+  board field(2..9, 0..0)
+  state {
+    marks: cells(field) = 0
+    pos: coord(field)
+  }
+  marks += pos
+  halt(9 in marks)
+}
+)mkpro");
+  for (int cell = 2; cell <= 9; ++cell)
+    check_display(longer, {{"pos", cell}}, cell == 9, "a longer line uses a relative bit index");
 }
 
 void emulator_expression_effects() {

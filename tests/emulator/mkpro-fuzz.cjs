@@ -39,7 +39,12 @@ const helpers = {
 // Start a fresh xorshift32 stream per index. Replaying a case never
 // depends on how many draws previous cases used or on worker scheduling.
 function generate(seed, index, expanded = false) {
-  let bits = (seed ^ Math.imul(index + 1, 0x9e3779b9)) || 1;
+  // Neighbouring variants share inputs. Each can be replayed independently
+  // of the other, including after duplicate filtering.
+  const slot = expanded ? index % 20 : -1;
+  const paired = expanded && slot < 6;
+  const drawIndex = paired ? index - slot % 2 : index;
+  let bits = (seed ^ Math.imul(drawIndex + 1, 0x9e3779b9)) || 1;
   function next(n) {
     bits ^= bits << 13;
     bits ^= bits >>> 17;
@@ -50,6 +55,28 @@ function generate(seed, index, expanded = false) {
   const value = () => pick([-4, -1, 0, 1, 2, 3, 5, 9]);
   const a = value(), b = value(), n = next(6);
   if (expanded) {
+    if (slot < 2) {
+      const call = 'tick()';
+      const label = pick([call, ['!', 'n'], ['||', 'n', call], ['&&', 'n', call],
+        ['||', ['!', 'n'], call], ['+', ['&&', 'n', call], 1], ['==', call, 'n']]);
+      return { form: 'match', asIf: slot === 1, n: pick([a, n, -0.5, 0.5]), label,
+        selector: pick(['n', call, ['+', 'n', 1]]), extra: pick([null, 3, call]), a, b };
+    }
+    if (slot < 4) {
+      const bounded = pick(['flag', 'counter 0..1']);
+      return { form: 'typed', type: slot === 3 ? 'packed' : bounded,
+        n: next(2), delta: pick([0.25, 0.5, 0.75, 1, 1.5, 2, -0.5]),
+        op: pick(['==', '!=']), target: next(2), a, b };
+    }
+    if (slot < 6)
+      return { form: 'bank', list: slot === 5, slots: [a, b, value()], index: 1 + next(3) };
+    if (slot === 6)
+      return { form: 'while', n: a, limit: 1 + next(8), step: 1 + next(5),
+        skip: next(8), stop: next(8), sentinel: b };
+    if (slot === 7)
+      return { form: 'board', mark: next(7), probe: next(7), scale: 1 + next(9), n };
+    if (slot === 8)
+      return { form: 'read', inputs: [next(10), next(10)], scale: 1 + next(9), n: next(100) };
     const family = next(10);
     if (family < 2)
       return { form: family ? 'group' : 'array', slots: [value(), value(), value()],
@@ -152,11 +179,15 @@ function indexedProgram(test) {
     slots: ${declaration}
   }
   ${helpers.tick}
-${init}  slots[${selector(indexCall)}]${field} ${op} slots[${selector(readCall)}]${field} * ${factor} + tick()
+${init}  slots[${selector(indexCall)}]${field} ${op} slots[${selector(readCall)}]${field}${factor === 1 ? '' : ' * ' + factor} + tick()
   pause(slots[${target}]${field})
   halt(n)
 }
 ` };
+}
+
+function transfer(variable, target, action, indent = 4) {
+  return target === null ? '' : ' '.repeat(indent) + `if ${variable} == ${target} { ${action} }\n`;
 }
 
 function nestedProgram({ n, rows, columns, skip, stop, outerSkip, weight }) {
@@ -176,11 +207,8 @@ function nestedProgram({ n, rows, columns, skip, stop, outerSkip, weight }) {
     j: packed
   }
   for i in 1..${rows} {
-    if i == ${outerSkip} { continue }
-    for j in 1..${columns} {
-      if j == ${skip} { continue }
-      if j == ${stop} { break }
-      n += i * ${weight} + j
+${transfer('i', outerSkip, 'continue')}    for j in 1..${columns} {
+${transfer('j', skip, 'continue', 6)}${transfer('j', stop, 'break', 6)}      n += i * ${weight} + j
     }
   }
   pause(n)
@@ -189,8 +217,125 @@ function nestedProgram({ n, rows, columns, skip, stop, outerSkip, weight }) {
 ` };
 }
 
+function matchProgram({ n, a, b, selector, label, extra, asIf }) {
+  const state = { n };
+  const key = evaluate(selector, state);
+  const labels = extra === null ? [label] : [label, extra];
+  const hit = labels.some(item => evaluate(item, state) === key);
+  const body = asIf
+    ? `key = ${render(selector)}
+  if ${labels.map(item => `key == ${render(item)}`).join(' || ')} { result = ${a} }
+  else { result = ${b} }`
+    : `match ${render(selector)} {
+    ${labels.map(render).join(', ')} => result = ${a}
+    otherwise => result = ${b}
+  }`;
+  return { expected: [hit ? a : b, state.n], ticks: state.n - n, source: `program Fuzz {
+  state {
+    n: packed = ${n}
+    result: packed${asIf ? '\n    key: packed' : ''}
+  }
+  ${body.includes('tick()') ? helpers.tick + '\n  ' : ''}${body}
+  pause(result)
+  halt(n)
+}
+` };
+}
+
+function typedProgram({ n, type, delta, op, target, a, b }) {
+  const hit = binary[op](n + delta, target);
+  return { expected: [hit ? a : b], source: `program Fuzz {
+  state {
+    n: ${type} = ${n}
+    x: packed
+  }
+  x = n + ${delta}
+  if x ${op} ${target} { halt(${a}) }
+  halt(${b})
+}
+` };
+}
+
+function bankProgram({ slots, list, index }) {
+  const [a, b, c] = slots;
+  const init = list ? `[${a}, ${a}, ${a}]` : a;
+  return { expected: [slots[index - 1], ...slots], source: `program Fuzz {
+  state {
+    slots: packed[1..3] = ${init}
+    i: packed = ${index}
+  }
+  slots[2] = ${b}
+  slots[3] = ${c}
+  pause(slots[i])
+  pause(slots[1])
+  pause(slots[2])
+  halt(slots[3])
+}
+` };
+}
+
+function whileProgram({ n, limit, skip, stop, sentinel, step }) {
+  let total = n, i = 0;
+  while (i < limit && total !== sentinel) {
+    ++i;
+    if (i === skip) continue;
+    if (i === stop) break;
+    total += step;
+  }
+  return { expected: [total, i], source: `program Fuzz {
+  state {
+    n: packed = ${n}
+    i: counter 0..8 = 0
+  }
+  while i < ${limit} && n != ${sentinel} {
+    i++
+${transfer('i', skip, 'continue')}${transfer('i', stop, 'break')}    n += ${step}
+  }
+  pause(n)
+  halt(i)
+}
+` };
+}
+
+function boardProgram({ mark, probe, scale, n }) {
+  return { expected: [n + (probe === mark ? scale : 0), 0], source: `program Fuzz {
+  board field(0..6, 0..0)
+  state {
+    marks: cells(field) = 0
+    mark: coord(field) = ${mark}
+    probe: coord(field) = ${probe}
+  }
+  marks += mark
+  pause(${n} + (probe in marks) * ${scale})
+  marks -= mark
+  halt(probe in marks)
+}
+` };
+}
+
+function readProgram({ inputs, n, scale }) {
+  const [a, b] = inputs;
+  return { inputs, expected: [a * scale + n, b - a], source: `program Fuzz {
+  state {
+    a: counter 0..9
+    b: counter 0..9
+  }
+  a = read()
+  b = read()
+  pause(a * ${scale} + ${n})
+  halt(b - a)
+}
+` };
+}
+
 function program(test) {
   const { form, n } = test;
+  if (form === 'match') return matchProgram(test);
+  if (form === 'typed') return typedProgram(test);
+  if (form === 'bank') return bankProgram(test);
+  if (form === 'while') return whileProgram(test);
+  if (form === 'board') return boardProgram(test);
+  if (form === 'read') return readProgram(test);
   if (form === 'array' || form === 'group') return indexedProgram(test);
   if (form === 'nested') return nestedProgram(test);
   if (form === 'loop') {
@@ -207,9 +352,7 @@ function program(test) {
     i: packed
   }
   for i in ${start}..${end} step ${step} {
-    if i == ${skip} { continue }
-    if i == ${stop} { break }
-    n += i
+${transfer('i', skip, 'continue')}${transfer('i', stop, 'break')}    n += i
   }
   pause(n)
   halt(i)
@@ -244,7 +387,7 @@ function program(test) {
   return { source, expected: form === 'halt' ? [output] : [output, state.n], ticks: state.n - n };
 }
 
-function execute(compiled, count) {
+function execute(compiled, count, inputs = []) {
   const calc = new MK61({ angleMode: 'grad' });
   function load(steps) {
     const loaded = calc.loadProgram(steps.map(s => s.opcode));
@@ -264,6 +407,10 @@ function execute(compiled, count) {
     for (const p of compiled.preloads) calc.setRegister(p.register, p.value);
   }
   load(compiled.steps);
+  for (const digit of inputs) {
+    resume();
+    calc.inputNumber(digit, { clear: true });
+  }
   return Array.from({ length: count }, resume);
 }
 
@@ -274,7 +421,7 @@ function matchesDisplay(text, expected) {
   return !!match && Number(match[1].replace(',', '.') + 'e' + (match[2] || 0)) === expected;
 }
 
-function compare(compiled, expected, limit) {
+function compare(compiled, expected, limit, inputs) {
   const codes = compiled.steps.map(s => s.hex).join(' ');
   const listing = {
     cells: compiled.steps.length, codes, preloads: compiled.preloads,
@@ -287,7 +434,7 @@ function compare(compiled, expected, limit) {
   if (!compiled.steps.some(step => step.opcode === 0x50))
     return { status: 'execution', message: 'No stop instruction', ...listing };
   try {
-    const actual = execute(compiled, expected.length);
+    const actual = execute(compiled, expected.length, inputs);
     const wrong = actual.findIndex((s, i) => !matchesDisplay(s, expected[i]));
     if (wrong >= 0) return { status: 'mismatch', screen: wrong + 1, actual, ...listing };
     return { status: 'pass', actual, ...listing };
@@ -296,7 +443,7 @@ function compare(compiled, expected, limit) {
   }
 }
 
-async function check({ compiler, budget }, file, flags, expected) {
+async function check({ compiler, budget }, file, flags, expected, inputs) {
   let compiled;
   try {
     const args = ['compile', file, '--strict', '--out', 'json', ...flags];
@@ -310,14 +457,14 @@ async function check({ compiler, budget }, file, flags, expected) {
       : message.includes('BUDGET_EXCEEDED') ? 'budget' : 'compile';
     return { status, message };
   }
-  return compare(compiled, expected, budget ?? 105);
+  return compare(compiled, expected, budget ?? 105, inputs);
 }
 
 async function trial(options, file, test) {
   const report = { test, ...program(test) };
   fs.writeFileSync(file, report.source);
   for (const [mode, flags] of Object.entries(modes))
-    report[mode] = await check(options, file, flags, report.expected);
+    report[mode] = await check(options, file, flags, report.expected, report.inputs);
   return report;
 }
 
@@ -334,6 +481,33 @@ function* reductions(expr) {
       yield copy;
     }
   }
+}
+
+// Reduce the shape first, then the data. Keep indices in range, steps
+// nonzero, and each expression within the original exact arithmetic domain.
+function* smallerTests(test) {
+  if (test.expr) {
+    for (const expr of reductions(test.expr)) yield { ...test, expr };
+    return;
+  }
+  for (const key of ['skip', 'stop', 'outerSkip', 'extra'])
+    if (test[key] != null) yield { ...test, [key]: null };
+  if (test.form === 'match') {
+    for (const key of ['selector', 'label'])
+      for (const expr of reductions(test[key])) yield { ...test, [key]: expr };
+  }
+  for (const key of ['indexCall', 'readCall', 'list'])
+    if (test[key]) yield { ...test, [key]: false };
+  if (test.slots && test.op && test.op !== '=') yield { ...test, op: '=' };
+  for (const key of ['slots', 'inputs']) {
+    if (!test[key]) continue;
+    for (const [i, value] of test[key].entries())
+      if (value) yield { ...test, [key]: test[key].with(i, 0) };
+  }
+  for (const key of ['factor', 'weight', 'rows', 'columns', 'scale', 'index', 'limit', 'step'])
+    if (Math.abs(test[key]) > 1) yield { ...test, [key]: Math.sign(test[key]) };
+  for (const key of ['start', 'end', 'sentinel', 'mark', 'probe', 'n', 'a', 'b', 'delta'])
+    if (test[key]) yield { ...test, [key]: 0 };
 }
 
 function sameFailure(original, candidate) {
@@ -356,11 +530,11 @@ async function shrink(options, file, original) {
   const seen = new Set();
   for (;;) {
     let changed = false;
-    for (const expr of reductions(best.test.expr)) {
-      const key = render(expr);
+    for (const test of smallerTests(best.test)) {
+      const key = JSON.stringify(test);
       if (seen.has(key)) continue;
       seen.add(key);
-      const candidate = await trial(options, file, { ...best.test, expr });
+      const candidate = await trial(options, file, test);
       if (sameFailure(original, candidate)) {
         best = candidate;
         changed = true;
@@ -391,7 +565,10 @@ function* corpus({ seed, start, count, expanded }) {
 function recordSizes(report, baseline) {
   if (baseline && baseline.source !== report.source)
     throw new Error('Size baseline does not match the generated source');
+  if (baseline && JSON.stringify(baseline.inputs) !== JSON.stringify(report.inputs))
+    throw new Error('Size baseline does not match the keyboard inputs');
   const entry = { source: report.source };
+  if (report.inputs) entry.inputs = report.inputs;
   for (const mode of Object.keys(modes)) {
     const result = report[mode];
     entry[mode] = result.status === 'pass' ? result.cells : null;
@@ -408,7 +585,7 @@ function recordSizes(report, baseline) {
 
 async function runCase(options, file, test) {
   const report = await trial(options, file, test);
-  if (options.shrink && report.test.expr &&
+  if (options.shrink &&
       Object.keys(modes).some(mode => ['mismatch', 'compile', 'execution', 'overrun'].includes(report[mode].status))) {
     const reduced = await shrink(options, file, report);
     if (reduced !== report) report.reduced = reduced;
@@ -515,13 +692,13 @@ function options(argv) {
   --seed N              unsigned 32-bit seed (61)
   --start N             first zero-based case index (0)
   --count N             number of programs (100)
-  --expanded            distinct programs with deeper trees, banks, powers and nested loops
+  --expanded            distinct programs with equivalent forms, loops, boards and keyboard input
   --write-sizes FILE    save sources and passing sizes in both modes
   --baseline FILE       fail if any previously passing program grows
   --jobs N              concurrent compiler processes, 1..16 (3)
   --budget N            request and verify a cell limit, 1..105 (MK-61 default 105)
   --out DIR             parent of the failure directory (build/language-fuzz)
-  --shrink              try smaller expressions on failure`);
+  --shrink              try smaller programs on failure`);
     return null;
   }
   const limits = { seed: 0xffffffff, start: 0xffffffff, count: 0xffffffff, jobs: 16, budget: 105 };
@@ -551,5 +728,5 @@ if (require.main === module && parentPort) {
     process.exitCode = 2;
   });
 }
-module.exports = { generate, program, execute, reductions, sameFailure, compare, corpus,
+module.exports = { generate, program, execute, reductions, smallerTests, sameFailure, compare, corpus,
   recordSizes, matchesDisplay };

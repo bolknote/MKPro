@@ -100,7 +100,52 @@ program FlagLifetime {
 )mkpro");
   control_flow::check_display(fractional, {}, 0, "the flag plus 0.5 is no longer a flag");
 
+  for (const std::string type : {"flag", "counter 0..1", "packed"}) {
+    const auto test = control_flow::compile_probe("program DeadFlag {\nstate {\na: " + type +
+                                                  " = 1\nx: packed\n}\n"
+                                                  "x = a + 0.5\nif x == 1 { halt(1) }\nhalt(0)\n}");
+    control_flow::check_display(test, {}, 0, "the temporary contains 1.5 after " + type);
+    require(test.steps.size() <= 10, "a packed comparison after " + type + " must fit ten cells");
+  }
+
   const std::vector<Example> cases{
+      {"reused flag", "a: flag = 1\nx: packed\nn: packed = 2",
+       "x = a + 0.5\n  if x == 1 { result = 1 }\n  else { result = 0 }", 0, 2, 13},
+      {"reused counter", "a: counter 0..1 = 1\nx: packed\nn: packed = 2",
+       "x = a + 0.5\n  if x != 1 { result = 1 }\n  else { result = 0 }", 1, 2, 12},
+      {"label changes selector", "n: packed = 0",
+       "match n {\n    tick() => result = 1\n    otherwise => result = 0\n  }", 0, 1},
+      {"expanded 3700", "n: packed = 0",
+       "match n {\n    tick() => result = 0\n    otherwise => result = 1\n  }", 1, 1},
+      {"expanded 3701", "n: packed = 0\nkey: packed",
+       "key = n\n  if key == tick() { result = 0 }\n  else { result = 1 }", 1, 1},
+      {"inverted inequality", "n: packed = 0\nkey: packed",
+       "key = n\n  if key != tick() { result = 0 }\n  else { result = 1 }", 0, 1},
+      {"next label uses original selector", "n: packed = 0",
+       "match n {\n    tick() => result = 1\n    1 => result = 2\n    otherwise => result = 0\n  }",
+       0, 1},
+      {"nested call changes selector", "n: packed = 1",
+       "fn nested() { return tick() }\n  match n {\n    nested() => result = 9\n"
+       "    1..3 => result = 1\n    otherwise => result = 0\n  }", 1, 2},
+      {"logical label", "n: packed = 0",
+       "match n {\n    n || 1 => result = 1\n    otherwise => result = 0\n  }", 0, 0},
+      {"lazy labels", "n: packed = 0",
+       "match n {\n    n && tick(), tick() => result = 1\n    otherwise => result = 0\n  }",
+       1, 0},
+      {"expanded 640", "n: packed = 1",
+       "match n + 1 {\n    (n && tick()) + 1 => result = 9\n    otherwise => result = 9\n  }",
+       9, 2, 13},
+      {"same arms skip the call", "n: packed = 0",
+       "match n + 1 {\n    (n && tick()) + 1 => result = 9\n    otherwise => result = 9\n  }",
+       9, 0, 13},
+      {"negated label", "n: packed = 1",
+       "match n {\n    !n => result = 1\n    otherwise => result = 0\n  }", 0, 1},
+      {"range before call", "n: packed = 2",
+       "match n {\n    !n, 1..3, tick() => result = 1\n    otherwise => result = 0\n  }",
+       1, 2},
+      {"selector and label calls", "n: packed = 0",
+       "match tick() {\n    tick() => result = 1\n    n || tick() => result = 2\n"
+       "    otherwise => result = 0\n  }", 2, 2},
       {"expanded 195", "a: packed = 2\nn: packed = 5", "a += a - (3 == sum(!!1, a))", 3, 5},
       {"single-use temp", "a: packed = 2\nn: packed = 5", "a = a + a - (3 == sum(!!1, a))", 3, 5},
       {"expanded 2926", "a: packed = 5\nn: packed = 4",

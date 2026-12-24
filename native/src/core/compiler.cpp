@@ -25,10 +25,11 @@
 #include "emit/lowering/remainder.hpp"
 #include "mkpro/core/emit/lowering_context.hpp"
 #include "mkpro/core/emit/lowering_helpers.hpp"
-#include "mkpro/core/int128.hpp"
 #include "mkpro/core/emit/machine_emitter.hpp"
 #include "mkpro/core/emit/stack_residency_analysis.hpp"
 #include "mkpro/core/expression_operators.hpp"
+#include "mkpro/core/int128.hpp"
+#include "mkpro/core/integer_bounds.hpp"
 #include "mkpro/core/rule_cfg.hpp"
 #include "mkpro/core/formal_address.hpp"
 #include "mkpro/core/format.hpp"
@@ -234,6 +235,7 @@ void validate_v2_function_call_contracts(const V2Program& program,
 void validate_startup_stack_input_contracts(const V2Program& program,
                                             std::vector<Diagnostic>& diagnostics);
 const V2Board* board_for_cells_mask(const LoweringContext& context, const Expression& mask);
+bool program_has_spatial_count_for_mask(const V2Program& program, const std::string& mask);
 std::optional<Expression> cell_set_mask_expression_for_collection(const LoweringContext& context,
                                                                   const std::string& collection,
                                                                   const Expression& cell);
@@ -4841,6 +4843,7 @@ struct SourceLifetimeProjection {
   std::map<const std::vector<V2Statement>*, std::size_t> block_exits;
   std::map<const V2Statement*, std::size_t> statement_exits;
   std::set<std::string> names;
+  core::BoundedFields bounded;
   std::map<std::string, const V2Rule*> rules;
   int next_label = 0;
 
@@ -5028,8 +5031,11 @@ struct SourceLifetimeProjection {
 
   explicit SourceLifetimeProjection(const V2Program& program)
       : rules(rule_map_for_program(program)) {
-    for (const V2StateField& field : program.state)
+    for (const V2StateField& field : program.state) {
       names.insert(field.name);
+      if (!field.bank && (field.type == "flag" || field.type == "counter"))
+        bounded.emplace(field.name, &field);
+    }
     for (const V2Rule& rule : program.rules)
       names.insert(rule.params.begin(), rule.params.end());
     // Assignments and input lowering also introduce implicit state names;
@@ -5622,6 +5628,16 @@ bool rewrite_residual_temp_block(std::vector<V2Statement>& statements,
     // into its operands. It must never subsume a second user function call.
     if (core::expression_calls_any(state.residual, projection.rules))
       continue;
+    // Rewriting the name also exposes the source field's range to later
+    // passes. In particular F L0..3 can only test a dead flag while the
+    // stored value is still 0 or 1. Liveness alone does not prove that.
+    if (projection.bounded.contains(*source)) {
+      const auto allowed =
+          core::integer_bounds(identifier_expression(*source), {}, projection.bounded);
+      const auto stored = core::integer_bounds(state.residual, {}, projection.bounded);
+      if (!allowed || !stored || stored->first < allowed->first || stored->second > allowed->second)
+        continue;
+    }
     std::vector<V2Statement> suffix;
     for (std::size_t next = index + 1; next < statements.size(); ++next)
       suffix.push_back(clone_residual_temp_statement(statements[next]));
@@ -5872,10 +5888,27 @@ void fold_bank_entry_assignments(V2Program& program, std::vector<OptimizationRep
         return false;
       }
     };
-    for (const auto& other : program.state)
-      if (other.initial_stack || (other.initial && !literal(*other.initial, other.line)))
+    std::vector<std::string> values;
+    for (const auto& other : program.state) {
+      if (other.initial_stack)
         return;
-    std::vector<std::string> values(names.size(), *field.initial);
+      if (!other.initial)
+        continue;
+      if (other.bank && other.initial->starts_with('[')) {
+        auto items =
+            indexed_initializer_list_values(*other.initial, other.bank->max - other.bank->min + 1);
+        if (!items || !std::ranges::all_of(*items, [&](const std::string& item) {
+              return literal(item, other.line);
+            }))
+          return;
+        if (&other == &field)
+          values = std::move(*items);
+      } else if (!literal(*other.initial, other.line)) {
+        return;
+      } else if (&other == &field) {
+        values.assign(names.size(), *field.initial);
+      }
+    }
     auto it = program.body.begin();
     for (; it != program.body.end() && it->kind == "v2_assign" && it->target && it->expr; ++it) {
       const auto slot = std::ranges::find(names, *it->target);
@@ -14613,13 +14646,23 @@ const V2World* world_for_cells_collection(const LoweringContext& context,
 std::optional<Expression> one_dimensional_cell_mask_expression_for_collection(
     const LoweringContext& context, const std::string& collection, const Expression& cell) {
   const V2Board* board = board_for_cells_mask(context, identifier_expression(collection));
-  if (board == nullptr)
+  if (!board || (board->height != 1 && board->width != 1))
     return std::nullopt;
-  if (board->height == 1 && board->x_min >= 0 && board->x_max <= 7)
-    return pow10_expression(cell);
-  if (board->width == 1 && board->y_min >= 0 && board->y_max <= 7)
-    return pow10_expression(cell);
-  return std::nullopt;
+  const int length = std::max(board->height, board->width);
+  if (length > 7)
+    return std::nullopt; // Use the shared bit-mask helper for longer lines.
+  if (context.program && program_has_spatial_count_for_mask(*context.program, collection)) {
+    // Spatial counts use four bits per fractional digit even on short lines.
+    return call_expression("bit_mask", {spatial_bit_index_expression_for_board(board, cell)});
+  }
+
+  // MK-61 bit operations ignore the exponent and return 8.<seven digits>.
+  // Every bare power of ten has the same mantissa. Anchor a single 1 in
+  // the desired fractional position: 11, 101, ..., 10000001. Membership
+  // must test the fractional part of the intersection, not its leading 8.
+  const int first = board->height == 1 ? board->x_min : board->y_min;
+  return add_expression(pow10_expression(offset_expression(cell, 1 - first)),
+                        number_expression("1"));
 }
 
 std::optional<Expression> cell_mask_expression_for_collection(const LoweringContext& context,
@@ -16691,9 +16734,11 @@ bool lower_bit_mask_to_x(LoweringContext& context, const Expression& index, int 
 bool lower_membership_clear_operands_to_stack(LoweringContext& context,
                                               const std::string& collection, const Expression& item,
                                               int source_line) {
+  const V2Board* board = board_for_cells_mask(context, identifier_expression(collection));
+  const Expression index = spatial_bit_index_expression_for_board(board, item);
   const std::string scratch = spatial_hit_scratch_name(collection);
   if (context.register_index_by_name.contains(scratch)) {
-    if (!lower_expression_to_x(context, item))
+    if (!lower_expression_to_x(context, index))
       return false;
     if (!emit_bit_mask_helper_call_from_current_x_with_scratch(context, scratch, source_line))
       return false;
@@ -16704,7 +16749,7 @@ bool lower_membership_clear_operands_to_stack(LoweringContext& context,
       cell_mask_expression_for_collection(context, collection, item);
   // Computing a mask can use the entire stack. Load the collection last
   // so both paths deliver X = collection and Y = mask.
-  if (!lower_expression_to_x(context, mask.value_or(bit_mask_expression(item))))
+  if (!lower_expression_to_x(context, mask.value_or(bit_mask_expression(index))))
     return false;
   emit_recall(context, collection);
   return true;
@@ -26092,7 +26137,6 @@ bool lower_cells_contains_false_branch_with_bit_mask_helper(
 
 void emit_membership_fraction_if_needed(LoweringContext& context, const Expression& mask,
                                         std::string comment, int line);
-bool expression_is_x2_preserving_decimal_membership_mask(const Expression& expression);
 
 bool lower_cells_contains_false_branch_with_mask_expression(
     LoweringContext& context, const V2Predicate& predicate, bool negated,
@@ -26110,12 +26154,8 @@ bool lower_cells_contains_false_branch_with_mask_expression(
   if (!mask.has_value())
     return false;
 
-  const bool collection_available_in_x2 =
-      x_holds_identifier(context, collection) &&
-      expression_is_x2_preserving_decimal_membership_mask(*mask);
-  if (!lower_expression_to_x(context, *mask))
-    return false;
-  if (!collection_available_in_x2 && !lower_expression_to_x(context, identifier_expression(collection)))
+  if (!lower_expression_to_x(context, *mask) ||
+      !lower_expression_to_x(context, identifier_expression(collection)))
     return false;
   context.emitter.emit_op(0x37, "К ∧", "bit_and()", source_line);
   emit_membership_fraction_if_needed(context, *mask, "bit membership fraction", source_line);
@@ -30627,9 +30667,13 @@ std::optional<ArithmeticIfCandidate> build_arithmetic_if_comparison_boolean_cand
   std::optional<Expression> truth = arithmetic_if_comparison_mask(predicate, statement.line);
   if (!truth.has_value())
     return std::nullopt;
+  // An entry of 1 in "1 - (a == b)" can displace a stack-only call
+  // result before the comparison consumes it. Invert the test directly.
+  if (then_false_else_true)
+    truth->op = invert_comparison_op(truth->op);
   return ArithmeticIfCandidate{
       .target = then_assign->first,
-      .expression = then_true_else_false ? *truth : one_minus_expression(std::move(*truth)),
+      .expression = std::move(*truth),
       .name = "arithmetic-if-comparison-mask",
       .detail = "Replaced comparison-to-boolean branch with arithmetic mask",
   };
@@ -31667,22 +31711,6 @@ bool expression_is_known_fractional(const Expression& expression) {
          expression.args.size() == 1U;
 }
 
-bool expression_is_decimal_cell_mask(const Expression& expression) {
-  if (expression.kind != "call")
-    return false;
-  const std::string callee = lower_ascii(expression.callee);
-  return (callee == "pow10" && expression.args.size() == 1U) ||
-         (callee == "cell_mask" && expression.args.size() >= 2U);
-}
-
-bool expression_is_x2_preserving_decimal_membership_mask(const Expression& expression) {
-  if (expression.kind != "call" || lower_ascii(expression.callee) != "pow10" ||
-      expression.args.size() != 1U) {
-    return false;
-  }
-  return expression.args.front().kind == "identifier";
-}
-
 void emit_membership_fraction_if_needed(LoweringContext& context, const Expression& mask,
                                         std::string comment, int line) {
   if (expression_is_known_fractional(mask)) {
@@ -31693,8 +31721,6 @@ void emit_membership_fraction_if_needed(LoweringContext& context, const Expressi
     });
     return;
   }
-  if (expression_is_decimal_cell_mask(mask))
-    return;
   context.emitter.emit_op(0x35, "К {x}", std::move(comment), line);
 }
 
@@ -31800,6 +31826,8 @@ bool lower_cells_contains_clear_if(LoweringContext& context, const V2Statement& 
   }
 
   const Expression item = parse_expression(predicate.item, statement.line);
+  if (!expression_pure_for_substitution(item) || core::expression_calls_any(item, context.rules))
+    return false;
   if (const std::optional<Expression> mask =
           cell_mask_expression_for_collection(context, collection, item);
       mask.has_value() && membership_mask_preserves_y(*mask)) {
@@ -33903,8 +33931,11 @@ bool lower_update_statement(LoweringContext& context, const V2Statement& stateme
       if (!draw_first && !lower_expression_to_x(context, target_expression))
         return false;
       const auto lower_mask = [&] {
-        return mask ? lower_expression_to_x(context, *mask)
-                    : lower_bit_mask_to_x(context, item, statement.line);
+        if (mask)
+          return lower_expression_to_x(context, *mask);
+        const auto* board = board_for_cells_mask(context, target_expression);
+        return lower_bit_mask_to_x(context, spatial_bit_index_expression_for_board(board, item),
+                                   statement.line);
       };
       if (!(draw_first ? lower_mask()
                        : core::emit::lower_preserving_x_before_random(context.emitter, lower_mask)))
@@ -33919,7 +33950,7 @@ bool lower_update_statement(LoweringContext& context, const V2Statement& stateme
       emit_store(context, target_expression.name, "set " + target_expression.name);
       return true;
     };
-    if (mask.has_value() && mask->kind == "call" && lower_ascii(mask->callee) == "frac")
+    if (mask && mask->kind == "call" && (mask->callee == "frac" || mask->callee == "bit_mask"))
       return lower_mask_update();
 
     if ((mask.has_value() ||
@@ -34117,14 +34148,33 @@ std::string bit_mask_scratch_name(const V2Statement& statement) {
   return "__bit_mask_" + std::to_string(statement.line);
 }
 
+// A common coordinate only implies a common mask when the encodings match.
+// Keep cell_mask as a call so rectangular boards can use their shared helper.
+Expression reusable_cell_mask(const LoweringContext& context, const std::string& collection,
+                              const Expression& item) {
+  if (auto mask = cell_set_mask_expression_for_collection(context, collection, item))
+    return *mask;
+  if (auto mask = cell_mask_expression_for_collection(context, collection, item))
+    return *mask;
+  const auto* board = board_for_cells_mask(context, identifier_expression(collection));
+  return call_expression("bit_mask", {spatial_bit_index_expression_for_board(board, item)});
+}
+
+bool lower_reusable_cell_mask(LoweringContext& context, const Expression& mask,
+                              const std::string& scratch, int line) {
+  if (mask.kind == "call" && mask.callee == "bit_mask")
+    return lower_bit_mask_to_x_with_quotient_scratch(context, mask.args.front(), scratch, line);
+  return lower_expression_to_x(context, mask);
+}
+
 bool emit_membership_mask_test_with_scratch(LoweringContext& context, const std::string& collection,
-                                            const Expression& item, const std::string& scratch,
+                                            const Expression& mask, const std::string& scratch,
                                             int line) {
   if (!hidden_register_available(context, scratch))
     return false;
   if (!ensure_hidden_register(context, scratch))
     return false;
-  if (!lower_bit_mask_to_x_with_quotient_scratch(context, item, scratch, line))
+  if (!lower_reusable_cell_mask(context, mask, scratch, line))
     return false;
   emit_store(context, scratch, "cell bit mask scratch");
   emit_recall(context, collection);
@@ -34196,8 +34246,15 @@ bool lower_cells_contains_set_reuse_if(LoweringContext& context, const V2Stateme
   if (!statement.negated && set_branch.empty())
     return false;
   const std::optional<CellsSetRunPrefix> set_run = cells_set_run_prefix(context, set_branch, item);
-  if (!set_run.has_value())
+  if (!set_run || !expression_pure_for_substitution(item) ||
+      core::expression_calls_any(item, context.rules))
     return false;
+  const Expression mask = reusable_cell_mask(context, collection, item);
+  for (const auto& set : set_run->sets) {
+    if (core::emit::expression_references_identifier(item, set.collection) ||
+        !expression_equals(mask, reusable_cell_mask(context, set.collection, item)))
+      return false;
+  }
 
   const std::string scratch = bit_mask_scratch_name(statement);
   const std::string false_label =
@@ -34206,7 +34263,7 @@ bool lower_cells_contains_set_reuse_if(LoweringContext& context, const V2Stateme
   const std::string branch_mnemonic = statement.negated ? "F x=0" : "F x!=0";
   const std::string branch_comment =
       statement.negated ? "false branch for cells not in" : "false branch for cells in";
-  if (!emit_membership_mask_test_with_scratch(context, collection, item, scratch, statement.line))
+  if (!emit_membership_mask_test_with_scratch(context, collection, mask, scratch, statement.line))
     return false;
   context.emitter.emit_jump(branch_opcode, branch_mnemonic, false_label, branch_comment,
                             statement.line);
@@ -34496,54 +34553,21 @@ bool lower_adjacent_cells_set_mask_reuse(LoweringContext& context, const V2State
       cells_set_update(context, second);
   if (!first_set.has_value() || !second_set.has_value())
     return false;
-  if (!expression_equals(first_set->second, second_set->second))
+  const Expression& item = first_set->second;
+  if (!expression_equals(item, second_set->second) || !expression_pure_for_substitution(item) ||
+      core::expression_calls_any(item, context.rules) ||
+      core::emit::expression_references_identifier(item, first_set->first))
     return false;
+  if (first_set->first == second_set->first)
+    return lower_update_statement(context, first);
 
+  const Expression mask = reusable_cell_mask(context, first_set->first, item);
+  if (!expression_equals(mask, reusable_cell_mask(context, second_set->first, item)))
+    return false;
   const std::string scratch = bit_mask_scratch_name(first);
-  if (!hidden_register_available(context, scratch))
+  if (!hidden_register_available(context, scratch) || !ensure_hidden_register(context, scratch))
     return false;
-  if (!ensure_hidden_register(context, scratch))
-    return false;
-
-  const std::optional<Expression> first_mask =
-      cell_set_mask_expression_for_collection(context, first_set->first, first_set->second);
-  const std::optional<Expression> second_mask =
-      cell_set_mask_expression_for_collection(context, second_set->first, second_set->second);
-  if (first_mask.has_value() && second_mask.has_value() &&
-      expression_equals(*first_mask, *second_mask)) {
-    if (!lower_expression_to_x(context, *first_mask))
-      return false;
-    emit_store(context, scratch, "cell bit mask scratch");
-
-    emit_recall(context, first_set->first);
-    context.emitter.emit_op(0x38, "К ∨", "bit_set with reused mask", first.line);
-    context.emitter.current_x_variable.reset();
-    context.emitter.current_x_aliases.clear();
-    emit_store(context, first_set->first, "set " + first_set->first);
-
-    emit_recall(context, second_set->first);
-    emit_recall(context, scratch);
-    if (!context.emitter.items.empty())
-      context.emitter.items.back().comment = "reuse cell bit mask";
-    context.emitter.emit_op(0x38, "К ∨", "bit_set with reused mask", second.line);
-    context.emitter.current_x_variable.reset();
-    context.emitter.current_x_aliases.clear();
-    emit_store(context, second_set->first, "set " + second_set->first);
-
-    context.optimizations.push_back(OptimizationReport{
-        .name = "mask-stack-op-reuse",
-        .detail = "Kept " + scratch + " on the stack for the first bit_set at line " +
-                  std::to_string(first.line) + ".",
-    });
-    context.optimizations.push_back(OptimizationReport{
-        .name = "bit-set-mask-cse",
-        .detail = "Computed a cell mask once for adjacent set updates at lines " +
-                  std::to_string(first.line) + "/" + std::to_string(second.line) + ".",
-    });
-    return true;
-  }
-
-  if (!lower_bit_mask_to_x_with_quotient_scratch(context, first_set->second, scratch, first.line))
+  if (!lower_reusable_cell_mask(context, mask, scratch, first.line))
     return false;
   emit_store(context, scratch, "cell bit mask scratch");
 
@@ -34569,7 +34593,7 @@ bool lower_adjacent_cells_set_mask_reuse(LoweringContext& context, const V2State
   });
   context.optimizations.push_back(OptimizationReport{
       .name = "bit-set-mask-cse",
-      .detail = "Computed bit_mask() once for adjacent set updates at lines " +
+      .detail = "Computed a cell mask once for adjacent set updates at lines " +
                 std::to_string(first.line) + "/" + std::to_string(second.line) + ".",
   });
   return true;
