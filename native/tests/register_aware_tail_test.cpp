@@ -371,6 +371,26 @@ program Split {
   reject("a = a % 1000", "a = b % 1000", "3132132,");
   reject("a = a % 1000", "b = b % 1000", "5110132,");
   reject("b *= 10", "b = a * 10", "23110100,");
+  // Encode the auxiliary value too: a successful fusion must not discard
+  // the intervening assignments, change their order or read a stale value.
+  const auto interleaved = [&](const std::string& before, const std::string& between,
+                               const std::string& expected, bool fused) {
+    auto code = replace(split_code, "total: packed = 0", "total: packed = 0\n    note: packed = 7");
+    code = replace(code, "a = a % 1000", before + "\n    a = a % 1000\n    " + between);
+    code = replace(code, "+ b)", "+ b + note)");
+    const auto result = run(code, expected);
+    require(uses(result, "divmod-pair-fusion") == fused,
+            "wrong divmod dependency decision: " + before + "; " + between);
+    if (fused)
+      require(uses(result, "divmod-scale-cancellation"),
+              "scheduling must compose with deferred scale cancellation");
+  };
+  interleaved("note += 2", "note *= 3", "3110347,", true);
+  interleaved("note = total", "note += a", "3110433,", true);
+  interleaved("note = a", "note += 1", "3112431,", false);
+  interleaved("note += 2", "note = b", "3111640,", false);
+  interleaved("note += 2", "b += note", "3110338,", false);
+
   // Both kills match and commute, but 1/3 cannot be represented exactly.
   const auto thirds = run(R"mkpro(
 program Thirds {
@@ -505,6 +525,26 @@ program Dispatch {
     require(uses(result, "bounded-indicator") && uses(result, "indexed-branch-payload"),
             "source range must be independent of the guard calling convention");
   }
+  const auto scheduled = [&](const std::string& before, const std::string& after,
+                             const std::string& condition, const std::string& expected,
+                             bool forward) {
+    auto code = replace(guarded, "cursor: packed = 1", "cursor: packed = 1\n    note: packed = 7");
+    code = replace(code, "amount = next(3)", before + "\n    amount = next(3)\n    " + after);
+    code = replace(code, "flag != 0", condition);
+    code = replace(code, "100 + west)", "100 + west + note)");
+    const auto result = run(code, expected);
+    require(uses(result, "indexed-branch-payload") == forward &&
+                !uses(result, "branch-y-payload-forwarding"),
+            "wrong payload dependency decision: " + before + "; " + after);
+  };
+  scheduled("note += 2", "note *= 3", "0.0 != flag", "1231,", true);
+  scheduled("note += 2", "note *= 3", "flag == -0.0", "251,", true);
+  // next() writes cursor. Both observing the old cursor and changing the
+  // value that next() reads must prevent delaying a statement past the call.
+  scheduled("note = cursor", "note += 2", "flag != 0", "1207,", false);
+  scheduled("cursor = note", "note += 2", "flag != 0", "4813,", false);
+  scheduled("note += 2", "note = east", "flag != 0", "1206,", false);
+  scheduled("note += 2", "note = amount", "flag != 0", "1210,", false);
 }
 
 static void check_payload_index_maps() {

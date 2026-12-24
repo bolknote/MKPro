@@ -28382,6 +28382,149 @@ bool lower_int_frac_shared_tail(LoweringContext& context, const V2Statement& fir
 
 bool program_contains_branch_payload_raw_stack_use(const V2Program& program);
 
+// A delayed statement will run after the fused operation. Keep its effects in
+// physical registers: different source names can already share a home here.
+// Only pairs that change order have to commute. Delayed statements keep their
+// own order, including any dependencies between them.
+struct ScalarAccess {
+  std::set<int> reads;
+  std::set<int> writes;
+
+  bool touches(int reg) const { return reads.contains(reg) || writes.contains(reg); }
+
+  bool conflicts(const ScalarAccess& other) const {
+    for (int reg : writes)
+      if (other.touches(reg))
+        return true;
+    for (int reg : other.writes)
+      if (reads.contains(reg))
+        return true;
+    return false;
+  }
+};
+
+std::optional<int> motion_register(const LoweringContext& context, const std::string& name) {
+  const auto reg = context.register_index_by_name.find(name);
+  if (reg == context.register_index_by_name.end() ||
+      context.stack_only_state_fields.contains(name) || is_cells_state_name(context, name) ||
+      is_coord_list_state_name(context, name) || is_segmented_cells_name(context, name) ||
+      context.scaled_coord_cell_names.contains(name))
+    return std::nullopt;
+  return reg->second;
+}
+
+// Only move ordinary scalar computations. In particular, expression purity
+// alone is not a proof about a function's global state, input or hidden stack.
+bool collect_motion_reads(const LoweringContext& context, const Expression& expr,
+                          ScalarAccess& access, const V2Rule* scope = nullptr) {
+  if (expr.kind == "number")
+    return numeric_literal_value(expr).has_value();
+  if (expr.kind == "identifier") {
+    if (scope && std::find(scope->params.begin(), scope->params.end(), expr.name) !=
+                     scope->params.end())
+      return true;
+    if (context.constants.contains(expr.name))
+      return true;
+    const auto reg = motion_register(context, expr.name);
+    if (!reg)
+      return false;
+    access.reads.insert(*reg);
+    return true;
+  }
+  if (expr.kind == "unary")
+    return expr.op == "-" && expr.expr && collect_motion_reads(context, *expr.expr, access, scope);
+  if (expr.kind == "binary")
+    return (expr.op == "+" || expr.op == "-" || expr.op == "*") && expr.left && expr.right &&
+           collect_motion_reads(context, *expr.left, access, scope) &&
+           collect_motion_reads(context, *expr.right, access, scope);
+  if (expr.kind != "call" || context.rules.contains(expr.callee))
+    return false;
+  const auto fn = lower_ascii(expr.callee);
+  if (fn == "pi")
+    return expr.args.empty();
+  return (fn == "int" || fn == "frac" || fn == "abs" || fn == "sign") &&
+         expr.args.size() == 1U && collect_motion_reads(context, expr.args.front(), access, scope);
+}
+
+bool collect_scalar_access(const LoweringContext& context, const V2Statement& statement,
+                           ScalarAccess& access, const V2Rule* scope = nullptr) {
+  if ((statement.kind != "v2_assign" && statement.kind != "v2_update") ||
+      !statement.expr || !statement.clobbers.empty() ||
+      context.entered_interaction_anchors.contains(&statement) ||
+      context.prompt_interaction_anchors.contains(&statement))
+    return false;
+  const auto target = scalar_assignment_target_name(statement);
+  if (!target || context.deferred_values.contains(*target))
+    return false;
+  const auto reg = motion_register(context, *target);
+  if (!reg)
+    return false;
+  if (statement.kind == "v2_update") {
+    if (statement.op != "+=" && statement.op != "-=" && statement.op != "*=")
+      return false;
+    access.reads.insert(*reg);
+  }
+  access.writes.insert(*reg);
+  return collect_motion_reads(context, parse_expression(*statement.expr, statement.line),
+                              access, scope);
+}
+
+// Crossing a producer call also crosses the callee's reads and writes. Account
+// for straight-line scalar bodies, never guess about nested calls or control
+// flow. Arguments are evaluated in the caller, parameters in the callee.
+bool collect_producer_access(const LoweringContext& context, const V2Statement& producer,
+                             ScalarAccess& access) {
+  const auto value = parse_expression(*producer.expr, producer.line);
+  const auto rule = context.rules.find(value.callee);
+  if (value.kind != "call" || rule == context.rules.end())
+    return collect_scalar_access(context, producer, access);
+  const auto reg = motion_register(context, *producer.target);
+  if (!reg || !rule->second || !producer.clobbers.empty())
+    return false;
+  access.writes.insert(*reg);
+  for (const auto& arg : value.args)
+    if (!collect_motion_reads(context, arg, access))
+      return false;
+  const auto& callee = *rule->second;
+  for (const auto& statement : callee.body) {
+    if (statement.kind == "v2_return" && statement.expr) {
+      if (!collect_motion_reads(context, parse_expression(*statement.expr, statement.line),
+                                access, &callee))
+        return false;
+    } else if (!collect_scalar_access(context, statement, access, &callee)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+struct DelayedScalarStatements {
+  ScalarAccess access;
+  std::vector<const V2Statement*> statements;
+
+  bool delay(const LoweringContext& context, const V2Statement& statement) {
+    if (!collect_scalar_access(context, statement, access))
+      return false;
+    statements.push_back(&statement);
+    return true;
+  }
+
+  bool can_cross(const LoweringContext& context, const V2Statement& producer) const {
+    if (statements.empty())
+      return true;
+    ScalarAccess other;
+    return collect_producer_access(context, producer, other) && !access.conflicts(other);
+  }
+
+  bool emit(LoweringContext& context) const {
+    for (const auto* statement : statements) {
+      if (!lower_statement(context, *statement, nullptr))
+        return false;
+    }
+    return true;
+  }
+};
+
 struct DivmodPair {
   const V2Statement* remainder_statement = nullptr;
   std::string value;
@@ -28419,6 +28562,7 @@ struct DivmodPairFusionMatch {
   const V2Statement* quotient_statement = nullptr;
   std::string target;
   std::vector<DivmodPair> pairs;
+  DelayedScalarStatements delayed;
   std::size_t consumed = 0;
 };
 
@@ -28465,15 +28609,31 @@ match_divmod_pair_fusion_run(LoweringContext& context,
     }
   }
 
+  DelayedScalarStatements delayed;
   bool reordered = false;
-  for (std::size_t offset = 0; offset < pairs.size(); ++offset) {
-    const auto& store = statements.at(start + offset + 1U);
-    if (!scalar_register_assignment(context, store) || !store.target || !store.expr ||
+  std::size_t next = start + 1U;
+  for (std::size_t matched = 0; matched < pairs.size();) {
+    if (next >= statements.size())
+      return std::nullopt;
+    const auto& store = statements.at(next++);
+    const auto name = scalar_assignment_target_name(store);
+    if (!name)
+      return std::nullopt;
+    const auto found = by_value.find(*name);
+    if (found == by_value.end()) {
+      if (!delayed.delay(context, store))
+        return std::nullopt;
+      for (int reg : physical_registers)
+        if (delayed.access.writes.contains(reg))
+          return std::nullopt;
+      continue;
+    }
+    // Only the remaining kills move across this prefix. A read of an
+    // already reduced value is fine; a read of the old dividend is not.
+    if (found->second->remainder_statement || !scalar_register_assignment(context, store) ||
+        delayed.access.touches(context.register_index_by_name.at(*name)) ||
         context.entered_interaction_anchors.contains(&store) ||
         context.prompt_interaction_anchors.contains(&store))
-      return std::nullopt;
-    const auto found = by_value.find(*store.target);
-    if (found == by_value.end() || found->second->remainder_statement)
       return std::nullopt;
     auto& pair = *found->second;
     const auto expression = parse_expression(*store.expr, store.line);
@@ -28484,17 +28644,18 @@ match_divmod_pair_fusion_run(LoweringContext& context,
                                                numeric_literal_value(pair.divisor), &context))
       return std::nullopt;
     pair.remainder_statement = &store;
-    reordered |= &pair != &pairs[offset];
+    reordered |= &pair != &pairs[matched++];
   }
-  if (reordered && (!context.program || program_contains_branch_payload_raw_stack_use(*context.program)))
+  if ((reordered || !delayed.statements.empty()) &&
+      (!context.program || program_contains_branch_payload_raw_stack_use(*context.program)))
     return std::nullopt;
 
-  const std::size_t consumed = pairs.size() + 1U;
   return DivmodPairFusionMatch{
       .quotient_statement = &quotient_statement,
       .target = target,
       .pairs = std::move(pairs),
-      .consumed = consumed,
+      .delayed = std::move(delayed),
+      .consumed = next - start,
   };
 }
 
@@ -28709,7 +28870,7 @@ bool lower_divmod_pair_fusion_run(LoweringContext& context,
       match_divmod_pair_fusion_run(context, statements, start);
   if (!match.has_value())
     return false;
-  if (!lower_divmod_pair_fusion_match(context, *match))
+  if (!lower_divmod_pair_fusion_match(context, *match) || !match->delayed.emit(context))
     return false;
   consumed = match->consumed;
   return true;
@@ -43696,6 +43857,7 @@ struct BranchCarriedPayloadUpdate {
   int opcode = 0;
   std::string mnemonic;
   int line = 0;
+  std::string payload;
 };
 
 bool statements_contain_branch_payload_raw_stack_use(
@@ -43729,66 +43891,117 @@ bool program_contains_branch_payload_raw_stack_use(const V2Program& program) {
   });
 }
 
-bool predicate_compares_branch_payload_guard_with_zero(LoweringContext& context,
-                                                       const V2Predicate& predicate,
-                                                       const std::string& guard, int line) {
-  if (predicate.kind != "v2_compare" || (predicate.op != "==" && predicate.op != "!="))
-    return false;
-  const Expression left = parse_expression(predicate.left, line);
-  const Expression right = parse_expression(predicate.right, line);
-  return (left.kind == "identifier" && left.name == guard &&
-          is_zero_expression(context, right)) ||
-         (right.kind == "identifier" && right.name == guard &&
-          is_zero_expression(context, left));
+// Decode the consumers first. The producers are the reaching scalar
+// definitions, not necessarily the two lines immediately before the test.
+std::optional<BranchCarriedPayloadUpdate> decode_payload_update(const V2Statement& statement) {
+  const auto target = scalar_assignment_target_name(statement);
+  if (!target || !statement.expr)
+    return std::nullopt;
+  const auto value = parse_expression(*statement.expr, statement.line);
+  std::string op;
+  const Expression* operand = nullptr;
+  if (statement.kind == "v2_update" && statement.op) {
+    op = *statement.op;
+    operand = &value;
+  } else if (statement.kind == "v2_assign" && value.kind == "binary" &&
+             value.left && value.right) {
+    op = value.op + "=";
+    if (identifier_expression_is(*value.left, *target))
+      operand = value.right.get();
+    else if (identifier_expression_is(*value.right, *target))
+      operand = value.left.get();
+  }
+  if (!operand || operand->kind != "identifier" || operand->name == *target ||
+      (op != "+=" && op != "*="))
+    return std::nullopt;
+  return BranchCarriedPayloadUpdate{.target = *target,
+                                    .opcode = op == "+=" ? 0x10 : 0x12,
+                                    .mnemonic = op == "+=" ? "+" : "*",
+                                    .line = statement.line,
+                                    .payload = operand->name};
 }
 
-std::optional<BranchCarriedPayloadUpdate> match_branch_carried_payload_update(
-    LoweringContext& context, const V2Statement& statement, const std::string& payload,
-    const std::string& guard) {
-  if (!statement.target.has_value())
-    return std::nullopt;
-  const Expression target = parse_expression(*statement.target, statement.line);
-  if (target.kind != "identifier" || target.name == payload || target.name == guard ||
-      !context.register_index_by_name.contains(target.name) ||
-      context.stack_only_state_fields.contains(target.name) ||
-      is_coord_list_state_name(context, target.name) || is_cells_state_name(context, target.name) ||
-      is_segmented_cells_name(context, target.name) ||
-      context.scaled_coord_cell_names.contains(target.name)) {
-    return std::nullopt;
-  }
+struct BranchPayloadInputs {
+  std::size_t guard;
+  std::size_t payload;
+  BranchCarriedPayloadUpdate yes;
+  BranchCarriedPayloadUpdate no;
+};
 
-  std::string op;
-  if (statement.kind == "v2_update" && statement.op.has_value() &&
-      statement.expr.has_value()) {
-    const Expression operand = parse_expression(*statement.expr, statement.line);
-    if (operand.kind != "identifier" || operand.name != payload)
-      return std::nullopt;
-    op = *statement.op;
-  } else if (statement.kind == "v2_assign" && statement.expr.has_value()) {
-    const Expression value = parse_expression(*statement.expr, statement.line);
-    if (value.kind != "binary" || value.left == nullptr || value.right == nullptr)
-      return std::nullopt;
-    const bool direct = value.left->kind == "identifier" && value.left->name == target.name &&
-                        value.right->kind == "identifier" && value.right->name == payload;
-    const bool commuted = value.right->kind == "identifier" &&
-                          value.right->name == target.name &&
-                          value.left->kind == "identifier" && value.left->name == payload;
-    if (!direct && !commuted)
-      return std::nullopt;
-    op = value.op + "=";
-  } else {
+std::optional<BranchPayloadInputs> branch_payload_inputs(
+    const LoweringContext& context, const std::vector<V2Statement>& statements, std::size_t end) {
+  const auto& branch = statements.at(end);
+  if (end < 2U || branch.kind != "v2_if" || !branch.predicate ||
+      branch.predicate->kind != "v2_compare" ||
+      (branch.predicate->op != "==" && branch.predicate->op != "!=") ||
+      branch.then_body.size() != 1U || branch.else_body.size() != 1U)
     return std::nullopt;
-  }
+  const auto yes = decode_payload_update(branch.then_body.front());
+  const auto no = decode_payload_update(branch.else_body.front());
+  if (!yes || !no || yes->payload != no->payload)
+    return std::nullopt;
+  const auto left = parse_expression(branch.predicate->left, branch.line);
+  const auto right = parse_expression(branch.predicate->right, branch.line);
+  std::string guard;
+  if (left.kind == "identifier" && is_zero_expression(context, right))
+    guard = left.name;
+  else if (right.kind == "identifier" && is_zero_expression(context, left))
+    guard = right.name;
+  else
+    return std::nullopt;
+  if (guard == yes->payload || guard == yes->target || guard == no->target)
+    return std::nullopt;
 
-  if (op == "+=") {
-    return BranchCarriedPayloadUpdate{
-        .target = target.name, .opcode = 0x10, .mnemonic = "+", .line = statement.line};
-  }
-  if (op == "*=") {
-    return BranchCarriedPayloadUpdate{
-        .target = target.name, .opcode = 0x12, .mnemonic = "*", .line = statement.line};
+  std::optional<std::size_t> guard_def;
+  std::optional<std::size_t> payload_def;
+  for (std::size_t i = end; i > 0;) {
+    const auto& statement = statements.at(--i);
+    if (statement.kind != "v2_assign" && statement.kind != "v2_update")
+      break;
+    const auto name = scalar_assignment_target_name(statement);
+    if (!name || !statement.expr)
+      break;
+    if (*name != guard && *name != yes->payload)
+      continue;
+    auto& definition = *name == guard ? guard_def : payload_def;
+    if (definition || statement.kind != "v2_assign")
+      break;
+    definition = i;
+    if (guard_def && payload_def)
+      return BranchPayloadInputs{*guard_def, *payload_def, *yes, *no};
   }
   return std::nullopt;
+}
+
+// Schedule guard, payload, diamond, delayed statements. Check exactly the
+// crossed definitions, then the union of the effects of the two arms. The
+// eliminated payload store cannot supply a delayed reader.
+bool schedule_payload_inputs(const LoweringContext& context,
+                             const std::vector<V2Statement>& statements, std::size_t end,
+                             const BranchPayloadInputs& inputs, DelayedScalarStatements& delayed) {
+  const auto& guard = statements.at(inputs.guard);
+  const auto& payload = statements.at(inputs.payload);
+  const auto yes = motion_register(context, inputs.yes.target);
+  const auto no = motion_register(context, inputs.no.target);
+  if (!yes || !no)
+    return false;
+  if (inputs.guard > inputs.payload) {
+    ScalarAccess a, b;
+    if (!collect_scalar_access(context, guard, a) || !collect_scalar_access(context, payload, b) ||
+        a.conflicts(b))
+      return false;
+  }
+  for (std::size_t i = std::min(inputs.guard, inputs.payload); i < end; ++i) {
+    if (i == inputs.guard || i == inputs.payload) {
+      if (!delayed.can_cross(context, statements.at(i)))
+        return false;
+    } else if (!delayed.delay(context, statements.at(i))) {
+      return false;
+    }
+  }
+  return !delayed.access.touches(*yes) && !delayed.access.touches(*no) &&
+         !delayed.access.touches(context.register_index_by_name.at(*payload.target)) &&
+         !delayed.access.touches(context.register_index_by_name.at(*guard.target));
 }
 
 bool lower_branch_carried_payload_update(LoweringContext& context,
@@ -44071,39 +44284,39 @@ bool lower_branch_carried_payload_run(LoweringContext& context,
       program_contains_branch_payload_raw_stack_use(*context.program)) {
     return false;
   }
-  const V2Statement& guard_assign = statements.at(start);
-  const V2Statement& payload_assign = statements.at(start + 1U);
-  const V2Statement& branch = statements.at(start + 2U);
+  if (!scalar_register_assignment(context, statements.at(start)))
+    return false;
+  std::size_t end = start + 1U;
+  while (end < statements.size() &&
+         (statements.at(end).kind == "v2_assign" || statements.at(end).kind == "v2_update"))
+    ++end;
+  if (end == statements.size() || end < start + 2U)
+    return false;
+  const auto inputs = branch_payload_inputs(context, statements, end);
+  if (!inputs || std::min(inputs->guard, inputs->payload) != start)
+    return false;
+  const auto& guard_assign = statements.at(inputs->guard);
+  const auto& payload_assign = statements.at(inputs->payload);
+  const auto& branch = statements.at(end);
+  DelayedScalarStatements delayed;
   if (!scalar_register_assignment(context, guard_assign) ||
       !scalar_register_assignment(context, payload_assign) ||
-      !guard_assign.target.has_value() || !guard_assign.expr.has_value() ||
-      !payload_assign.target.has_value() || !payload_assign.expr.has_value() ||
-      *guard_assign.target == *payload_assign.target || branch.kind != "v2_if" ||
-      !branch.predicate.has_value() || branch.then_body.size() != 1U ||
-      branch.else_body.size() != 1U ||
       context.entered_interaction_anchors.contains(&guard_assign) ||
       context.entered_interaction_anchors.contains(&payload_assign) ||
       context.prompt_interaction_anchors.contains(&guard_assign) ||
-      context.prompt_interaction_anchors.contains(&payload_assign)) {
+      context.prompt_interaction_anchors.contains(&payload_assign) ||
+      !schedule_payload_inputs(context, statements, end, *inputs, delayed))
     return false;
-  }
 
   const std::string& guard = *guard_assign.target;
   const std::string& payload = *payload_assign.target;
   const Expression guard_value = parse_expression(*guard_assign.expr, guard_assign.line);
   const Expression payload_value = parse_expression(*payload_assign.expr, payload_assign.line);
   if (core::emit::expression_references_identifier(payload_value, guard) ||
-      core::emit::expression_references_identifier(payload_value, payload) ||
-      !predicate_compares_branch_payload_guard_with_zero(context, *branch.predicate, guard,
-                                                         branch.line)) {
+      core::emit::expression_references_identifier(payload_value, payload))
     return false;
-  }
-  const std::optional<BranchCarriedPayloadUpdate> then_update =
-      match_branch_carried_payload_update(context, branch.then_body.front(), payload, guard);
-  const std::optional<BranchCarriedPayloadUpdate> else_update =
-      match_branch_carried_payload_update(context, branch.else_body.front(), payload, guard);
-  if (!then_update.has_value() || !else_update.has_value())
-    return false;
+  const auto& then_update = inputs->yes;
+  const auto& else_update = inputs->no;
   // A later definition may have its own readers. Only the version reaching
   // these two mutually exclusive consumers needs to be dead at the join.
   // Use the matched-call continuation, not a local scan of the callee.
@@ -44112,7 +44325,7 @@ bool lower_branch_carried_payload_run(LoweringContext& context,
     return false;
   }
   const std::vector<V2Statement> tail(
-      statements.begin() + static_cast<std::ptrdiff_t>(start + 3U), statements.end());
+      statements.begin() + static_cast<std::ptrdiff_t>(end + 1U), statements.end());
   if (statements_read_identifier_before_write(context, tail, payload))
     return false;
 
@@ -44135,13 +44348,13 @@ bool lower_branch_carried_payload_run(LoweringContext& context,
   emit_store(context, guard, "set " + guard);
   if (stack_entry_guard_carry) {
     const bool then_on_zero = (branch.predicate->op == "==") != branch.negated;
-    const auto& zero = then_on_zero ? *then_update : *else_update;
-    const auto& nonzero = then_on_zero ? *else_update : *then_update;
+    const auto& zero = then_on_zero ? then_update : else_update;
+    const auto& nonzero = then_on_zero ? else_update : then_update;
     if (const auto plan = indexed_payload_plan(context, zero, nonzero)) {
       if (!lower_indexed_payload(context, *plan, guard_value, payload_value, zero, branch.line))
         return false;
-      consumed = 3U;
-      return true;
+      consumed = end - start + 1U;
+      return delayed.emit(context);
     }
   }
   if (!lower_expression_to_x(context, payload_value))
@@ -44177,7 +44390,7 @@ bool lower_branch_carried_payload_run(LoweringContext& context,
   }
   mark_current_x(context, guard);
   context.current_y_variable = payload;
-  if (!lower_branch_carried_payload_update(context, *then_update, payload, guard))
+  if (!lower_branch_carried_payload_update(context, then_update, payload, guard))
     return false;
   context.emitter.emit_jump(0x51, "БП", end_label, "branch-carried payload end", branch.line);
 
@@ -44185,7 +44398,7 @@ bool lower_branch_carried_payload_run(LoweringContext& context,
   clear_current_x_facts(context);
   mark_current_x(context, guard);
   context.current_y_variable = payload;
-  if (!lower_branch_carried_payload_update(context, *else_update, payload, guard))
+  if (!lower_branch_carried_payload_update(context, else_update, payload, guard))
     return false;
   context.emitter.emit_label(end_label, {.hidden = true});
   clear_current_x_facts(context);
@@ -44196,8 +44409,8 @@ bool lower_branch_carried_payload_run(LoweringContext& context,
                 " below a zero-tested guard and consumed it directly in both branches at line " +
                 std::to_string(branch.line) + ".",
   });
-  consumed = 3U;
-  return true;
+  consumed = end - start + 1U;
+  return delayed.emit(context);
 }
 
 bool lower_stored_assignment_helper_entry(LoweringContext& context,
@@ -77181,74 +77394,29 @@ bool program_may_have_profitable_materialized_function_stack_entry(
   return false;
 }
 
-bool statement_may_consume_commutative_branch_payload(
-    const V2Statement& statement, const std::string& payload) {
-  if (!statement.target.has_value() || !statement.expr.has_value())
-    return false;
-  Expression target;
-  Expression value;
-  try {
-    target = parse_expression(*statement.target, statement.line);
-    value = parse_expression(*statement.expr, statement.line);
-  } catch (const std::exception&) {
-    return false;
-  }
-  if (target.kind != "identifier")
-    return false;
-  const auto is_payload = [&](const Expression& expression) {
-    return expression.kind == "identifier" && expression.name == payload;
-  };
-  if (statement.kind == "v2_update") {
-    return statement.op.has_value() &&
-           (*statement.op == "+=" || *statement.op == "*=") && is_payload(value);
-  }
-  if (statement.kind != "v2_assign" || value.kind != "binary" ||
-      value.left == nullptr || value.right == nullptr ||
-      (value.op != "+" && value.op != "*")) {
-    return false;
-  }
-  const auto is_target = [&](const Expression& expression) {
-    return expression.kind == "identifier" && expression.name == target.name;
-  };
-  return (is_target(*value.left) && is_payload(*value.right)) ||
-         (is_payload(*value.left) && is_target(*value.right));
-}
-
 using BranchPayloadHomes = std::set<std::pair<std::string, std::string>>;
 
 bool program_may_have_branch_y_payload_forwarding(const V2Program& program,
                                                   BranchPayloadHomes& homes) {
+  LoweringContext probe;
+  index_constants(probe, program);
   bool found = false;
   std::function<void(const std::vector<V2Statement>&)> inspect;
   inspect = [&](const std::vector<V2Statement>& statements) {
     for (std::size_t index = 0; index < statements.size(); ++index) {
-      if (index + 2U < statements.size()) {
-        const V2Statement& guard = statements.at(index);
-        const V2Statement& payload = statements.at(index + 1U);
-        const V2Statement& branch = statements.at(index + 2U);
-        if (guard.kind == "v2_assign" && guard.target.has_value() &&
-            guard.expr.has_value() && payload.kind == "v2_assign" &&
-            payload.target.has_value() && payload.expr.has_value() &&
-            *guard.target != *payload.target && branch.kind == "v2_if" &&
-            branch.predicate.has_value() && branch.predicate->kind == "v2_compare" &&
-            (branch.predicate->op == "==" || branch.predicate->op == "!=") &&
-            ((trim_ascii(branch.predicate->left) == *guard.target &&
-              trim_ascii(branch.predicate->right) == "0") ||
-             (trim_ascii(branch.predicate->right) == *guard.target &&
-              trim_ascii(branch.predicate->left) == "0")) &&
-            branch.then_body.size() == 1U && branch.else_body.size() == 1U &&
-            statement_may_consume_commutative_branch_payload(
-                branch.then_body.front(), *payload.target) &&
-            statement_may_consume_commutative_branch_payload(
-                branch.else_body.front(), *payload.target)) {
+      try {
+        if (const auto inputs = branch_payload_inputs(probe, statements, index)) {
           found = true;
-          const auto& yes = branch.then_body.front().target;
-          const auto& no = branch.else_body.front().target;
-          if (yes && no && *yes != *no) {
+          const auto& branch = statements.at(index);
+          const auto& yes = inputs->yes.target;
+          const auto& no = inputs->no.target;
+          if (yes != no) {
             const bool then_on_zero = (branch.predicate->op == "==") != branch.negated;
-            homes.emplace(then_on_zero ? *yes : *no, then_on_zero ? *no : *yes);
+            homes.emplace(then_on_zero ? yes : no, then_on_zero ? no : yes);
           }
         }
+      } catch (const std::exception&) {
+        // Discovery is speculative; normal lowering owns source diagnostics.
       }
       const V2Statement& statement = statements.at(index);
       inspect(statement.body);
