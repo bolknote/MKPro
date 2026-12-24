@@ -5,130 +5,142 @@
    01 |  01  | 1                       |
    02 |  1D  | F cos                   | expected_mode("grd") cosine
    03 |  18  | F ln                    | expected_mode("grd") domain guard
-   04 |  04  | 4                       |
-   05 |  41  | X→П 1                   | setup R1
-   06 |  01  | 1                       |
-   07 |  44  | X→П 4                   | setup R4
-   08 |  45  | X→П 5                   | setup R5
-   09 |  00  | 0                       |
+   04 |  00  | 0                       |
+   05 |  40  | X→П 0                   | setup R0
+   06 |  46  | X→П 6                   | setup R6
+   07 |  4C  | X→П c                   | setup Rc
+   08 |  01  | 1                       |
+   09 |  06  | 6                       |
    10 |  43  | X→П 3                   | setup R3
-   11 |  09  | 9                       |
-   12 |  09  | 9                       |
-   13 |  42  | X→П 2                   | setup R2
-   14 |  01  | 1                       |
-   15 |  00  | 0                       |
-   16 |  4C  | X→П c                   | setup Rc
-   17 |  08  | 8                       |
-   18 |  08  | 8                       |
-   19 |  08  | 8                       |
-   20 |  4D  | X→П d                   | setup Rd
-   21 |  09  | 9                       |
-   22 |  09  | 9                       |
-   23 |  09  | 9                       |
-   24 |  0B  | /-/                     | negative number
-   25 |  4E  | X→П e                   | setup Re
-   26 |  3B  | К СЧ                    | random()
-   27 |  07  | 7                       |
-   28 |  12  | ×                       | expr *
-   29 |  0E  | В↑                      | random int keep scaled draw
-   30 |  35  | К {x}                   | random int fractional part
-   31 |  11  | −                       | random int floor
-   32 |  01  | 1                       |
-   33 |  10  | +                       | expr +
-   34 |  46  | X→П 6                   | setup goal
-   35 |  3B  | К СЧ                    | random()
-   36 |  6E  | П→X e                   | constant 999 base -999
-   37 |  0B  | /-/                     | constant 999
-   38 |  12  | ×                       | expr *
-   39 |  0E  | В↑                      | random int keep scaled draw
-   40 |  35  | К {x}                   | random int fractional part
-   41 |  11  | −                       | random int floor
-   42 |  47  | X→П 7                   | setup obstacles
-   43 |  50  | С/П                     | setup complete
+   11 |  00  | 0                       |
+   12 |  0A  | .                       |
+   13 |  03  | 3                       |
+   14 |  02  | 2                       |
+   15 |  03  | 3                       |
+   16 |  04  | 4                       |
+   17 |  06  | 6                       |
+   18 |  03  | 3                       |
+   19 |  06  | 6                       |
+   20 |  49  | X→П 9                   | setup R9
+   21 |  01  | 1                       |
+   22 |  00  | 0                       |
+   23 |  4D  | X→П d                   | setup Rd
+   24 |  09  | 9                       |
+   25 |  09  | 9                       |
+   26 |  09  | 9                       |
+   27 |  0B  | /-/                     | negative number
+   28 |  4E  | X→П e                   | setup Re
+   29 |  07  | 7                       |
+   30 |  09  | 9                       |
+   31 |  47  | X→П 7                   | setup R7
+   32 |  00  | 0                       |
+   33 |  06  | 6                       |
+   34 |  48  | X→П 8                   | setup R8
+   35 |  08  | 8                       |
+   36 |  01  | 1                       |
+   37 |  4A  | X→П a                   | setup Ra
+   38 |  04  | 4                       |
+   39 |  06  | 6                       |
+   40 |  4B  | X→П b                   | setup Rb
+   41 |  50  | С/П                     | setup complete
 
 # Main Listing
  Step | Code | Command                 | Comment
 ------+------+-------------------------+----------------
-   00 |  65  | П→X 5                   | display __inline_show_34_0 source
-   01 |  6C  | П→X c                   | preload const 10
-   02 |  12  | ×                       | packed display field shift
-   03 |  61  | П→X 1                   | display __inline_show_34_0 source
-   04 |  10  | +                       | packed display field append
-   05 |  6C  | П→X c                   | preload const 10
-   06 |  12  | ×                       | packed display field shift
-   07 |  66  | П→X 6                   | display __inline_show_34_0 source
-   08 |  10  | +                       | packed display field append
-   09 |  6C  | П→X c                   | preload const 10
-   10 |  12  | ×                       | packed display field shift
-   11 |  64  | П→X 4                   | display __inline_show_34_0 source
-   12 |  10  | +                       | packed display field append
-   13 |  50  | С/П                     | show __inline_show_34_0
-   14 |  40  | X→П 0                   | read effort
-   15 |  58  | F L2                    | decrement/test remaining
-   16 |  19  | 19                      | decrement/test remaining
-   17 |  51  | БП                      | terminal rule failed
-   18 |  72  | 72                      | terminal rule failed
-   19 |  03  | 3                       |
-   20 |  60  | П→X 0                   | recall effort
-   21 |  31  | К |x|                   | abs()
-   22 |  11  | −                       | expr -
-   23 |  59  | F x≥0                   | false branch for <=
-   24 |  00  | 00                      | false branch for <=
-   25 |  61  | П→X 1                   | recall adept
-   26 |  60  | П→X 0                   | recall effort
-   27 |  10  | +                       | expr +
-   28 |  41  | X→П 1                   | set adept
-   29 |  D4  | К П→X 4                 | increment old_age
-   30 |  53  | ПП                      | call function draw
-   31 |  74  | 74                      | call function draw
-   32 |  40  | X→П 0                   | set __mkpro_call_1
-   33 |  67  | П→X 7                   | recall obstacles
-   34 |  60  | П→X 0                   | recall __mkpro_call_1
-   35 |  15  | F 10ˣ                   | pow10()
-   36 |  01  | 1                       |
-   37 |  10  | +                       | expr +
-   38 |  38  | К ∨                     | bit_or()
-   39 |  47  | X→П 7                   | set obstacles
-   40 |  61  | П→X 1                   | recall adept
-   41 |  15  | F 10ˣ                   | pow10()
-   42 |  01  | 1                       |
-   43 |  10  | +                       | expr +
-   44 |  67  | П→X 7                   | recall obstacles
-   45 |  37  | К ∧                     | bit_and()
-   46 |  35  | К {x}                   | bit membership fraction
-   47 |  5E  | F x=0                   | false branch for ==
-   48 |  72  | 72                      | false branch for ==
-   49 |  07  | 7                       |
-   50 |  64  | П→X 4                   | recall old_age
-   51 |  11  | −                       | condition compare
-   52 |  59  | F x≥0                   | false branch for <=
-   53 |  72  | 72                      | false branch for <=
-   54 |  61  | П→X 1                   | recall adept
-   55 |  66  | П→X 6                   | recall goal
-   56 |  11  | −                       | condition compare
-   57 |  5E  | F x=0                   | false branch for ==
-   58 |  00  | 00                      | false branch for ==
-   59 |  65  | П→X 5                   | recall stage
-   60 |  08  | 8                       |
-   61 |  11  | −                       | condition compare
-   62 |  5E  | F x=0                   | false branch for ==
-   63 |  66  | 66                      | false branch for ==
-   64 |  6D  | П→X d                   | preload const 888
-   65 |  50  | С/П                     | halt
-   66 |  D5  | К П→X 5                 | increment stage
-   67 |  53  | ПП                      | call function draw
-   68 |  74  | 74                      | call function draw
-   69 |  46  | X→П 6                   | set goal
-   70 |  51  | БП                      | loop back
-   71 |  00  | 00                      | loop back
-   72 |  6E  | П→X e                   | preload const -999
-   73 |  50  | С/П                     | halt
-   74 |  3B  | К СЧ                    | random()
-   75 |  07  | 7                       |
-   76 |  12  | ×                       | expr *
-   77 |  0E  | В↑                      | random int keep scaled draw
-   78 |  35  | К {x}                   | random int fractional part
-   79 |  11  | −                       | random int floor
-   80 |  01  | 1                       |
-   81 |  10  | +                       | expr +
-   82 |  52  | В/О                     | return value
+   00 |  AA  | К ПП a                  | call function draw; preloaded Ra=81 indirect-target=81 shifted-forward indirect flow
+   01 |  44  | X→П 4                   | set goal
+   02 |  AA  | К ПП a                  | call function draw; preloaded Ra=81 indirect-target=81 shifted-forward indirect flow
+   03 |  45  | X→П 5                   | set laziness
+   04 |  07  | 7                       |
+   05 |  42  | X→П 2                   | set old_age
+   06 |  01  | 1                       |
+   07 |  66  | П→X 6                   | recall moves
+   08 |  10  | +                       | expr +
+   09 |  46  | X→П 6                   | set moves
+   10 |  63  | П→X 3                   | display __inline_show_46_0 source
+   11 |  6D  | П→X d                   | preload const 10
+   12 |  12  | ×                       | packed display field shift
+   13 |  60  | П→X 0                   | display __inline_show_46_0 source
+   14 |  10  | +                       | packed display field append
+   15 |  6D  | П→X d                   | preload const 10
+   16 |  12  | ×                       | packed display field shift
+   17 |  64  | П→X 4                   | display __inline_show_46_0 source
+   18 |  10  | +                       | packed display field append
+   19 |  6D  | П→X d                   | preload const 10
+   20 |  12  | ×                       | packed display field shift
+   21 |  65  | П→X 5                   | display __inline_show_46_0 source
+   22 |  10  | +                       | packed display field append
+   23 |  6D  | П→X d                   | preload const 10
+   24 |  12  | ×                       | packed display field shift
+   25 |  62  | П→X 2                   | display __inline_show_46_0 source
+   26 |  10  | +                       | packed display field append
+   27 |  50  | С/П                     | show __inline_show_46_0
+   28 |  41  | X→П 1                   | read effort
+   29 |  31  | К |x|                   | current-X abs
+   30 |  04  | 4                       |
+   31 |  11  | −                       | condition compare
+   32 |  C8  | К x<0 8                 | false branch for <; preloaded R8=06 indirect-target=6 indirect flow
+   33 |  61  | П→X 1                   | recall effort
+   34 |  35  | К {x}                   | frac()
+   35 |  E8  | К x=0 8                 | false branch for ==; preloaded R8=06 indirect-target=6 indirect flow
+   36 |  60  | П→X 0                   | recall adept
+   37 |  61  | П→X 1                   | recall effort
+   38 |  11  | −                       | expr -
+   39 |  41  | X→П 1                   | set next_cell
+   40 |  9B  | К x≥0 b                 | false branch for >=; preloaded Rb=46 indirect-target=46 shifted-forward indirect flow
+   41 |  07  | 7                       |
+   42 |  11  | −                       | condition compare
+   43 |  CB  | К x<0 b                 | false branch for <; preloaded Rb=46 indirect-target=46 shifted-forward indirect flow
+   44 |  61  | П→X 1                   | recall next_cell
+   45 |  40  | X→П 0                   | set adept
+   46 |  60  | П→X 0                   | recall adept
+   47 |  65  | П→X 5                   | recall laziness
+   48 |  11  | −                       | expr -
+   49 |  32  | К ЗН                    | sign()
+   50 |  65  | П→X 5                   | recall laziness
+   51 |  10  | +                       | expr +
+   52 |  45  | X→П 5                   | set laziness
+   53 |  60  | П→X 0                   | recall adept
+   54 |  11  | −                       | condition compare
+   55 |  77  | К x≠0 7                 | false branch for !=; preloaded R7=79 indirect-target=79 shifted-forward indirect flow
+   56 |  62  | П→X 2                   | recall old_age
+   57 |  60  | П→X 0                   | recall adept
+   58 |  11  | −                       | condition compare
+   59 |  77  | К x≠0 7                 | false branch for !=; preloaded R7=79 indirect-target=79 shifted-forward indirect flow
+   60 |  60  | П→X 0                   | recall adept
+   61 |  64  | П→X 4                   | recall goal
+   62 |  11  | −                       | condition compare
+   63 |  57  | F x≠0                   | false branch for !=
+   64 |  74  | 74                      | false branch for !=
+   65 |  62  | П→X 2                   | recall old_age
+   66 |  01  | 1                       |
+   67 |  11  | −                       | expr -
+   68 |  42  | X→П 2                   | set old_age
+   69 |  97  | К x≥0 7                 | false branch for >=; preloaded R7=79 indirect-target=79 shifted-forward indirect flow
+   70 |  60  | П→X 0                   | recall adept
+   71 |  11  | −                       | condition compare
+   72 |  77  | К x≠0 7                 | false branch for !=; preloaded R7=79 indirect-target=79 shifted-forward indirect flow
+   73 |  88  | К БП 8                  | loop back; preloaded R8=06 indirect-target=6 indirect flow
+   74 |  5A  | F L3                    | decrement/test remaining
+   75 |  78  | 78                      | decrement/test remaining
+   76 |  66  | П→X 6                   | recall moves
+   77 |  50  | С/П                     | halt
+   78 |  8C  | К БП c                  | loop back; preloaded Rc=00 indirect-target=0 indirect flow
+   79 |  6E  | П→X e                   | preload const -999
+   80 |  50  | С/П                     | halt
+   81 |  07  | 7                       |
+   82 |  69  | П→X 9                   | recall seed
+   83 |  12  | ×                       | expr *
+   84 |  20  | F π                     | pi()
+   85 |  10  | +                       | expr +
+   86 |  35  | К {x}                   | frac()
+   87 |  49  | X→П 9                   | set seed
+   88 |  07  | 7                       |
+   89 |  12  | ×                       | expr *
+   90 |  34  | К [x]                   | int()
+   91 |  41  | X→П 1                   | set place
+   92 |  60  | П→X 0                   | recall adept
+   93 |  11  | −                       | condition compare
+   94 |  7A  | К x≠0 a                 | direct tail branch for ==; preloaded Ra=81 indirect-target=81 shifted-forward indirect flow
+   95 |  61  | П→X 1                   | recall place
+   96 |  52  | В/О                     | return value

@@ -415,10 +415,8 @@ Its range includes zero even though the first roll displays one.
 
 - [Dangerous Loading](dangerous-loading.mkpro) checks `boat == 8 && loaded`
   before unloading.
-- [Raja Yoga](raja-yoga.mkpro) uses `adept in obstacles || old_age > 7`
-  for two ways to lose. Each entry consumes one of 99 attempts. An invalid
-  effort reaches `continue` before age advances or a new obstacle appears.
-  The same `draw()` function places obstacles and chooses a new goal.
+- [Raja Yoga](raja-yoga.mkpro) uses `abs(effort) >= 4 || frac(effort)` to
+  reject invalid moves. The `continue` keeps the board unchanged.
 - [Game 100 Pig](game-100-pig.mkpro) uses `!choice` for a zero input.
 - The [submarine example](pending-optimizer/podvodnaya-lodka-lazarev.mkpro)
   groups the detection checks with parentheses.
@@ -434,6 +432,35 @@ Its range includes zero even though the first roll displays one.
   minute counter reaches 60.
 - [Sea Battle](sea-battle.mkpro) uses `continue` to start the next turn
   after a hit by the calculator.
+
+## Raja Yoga
+
+Reach two goals on each of eight stages. The [port](raja-yoga.mkpro) uses
+the seed `0.3234636` from [Anvarov's walkthrough](https://sergeanvarov.github.io/russian/mk61/games/раджа-йога/раджа-йога.html).
+To play another sequence, set `seed` to a number between 0 and 1 in the
+source. Some sequences have no winning route.
+
+Read the last four digits as positions counted from the right, from 0 to 6.
+The digits before them give the number of goals left, including the current
+one. The opening display `160267` breaks down as follows.
+
+| Goals left | Player | Goal | Laziness | Old Age |
+| ---: | ---: | ---: | ---: | ---: |
+| 16 | 0 | 2 | 6 | 7 (off the left edge) |
+
+Enter an integer from `-3` to `3` and press `С/П`. Negative moves go left,
+positive moves go right. Jumping over a hazard is safe. A move past either
+edge counts as waiting in place. A fractional or out-of-range entry counts
+toward the score and repeats the prompt without moving anything.
+
+Laziness takes one step toward you before you can claim the goal. Reaching
+a goal resets Old Age to 7 and draws a new goal and Laziness. Otherwise
+Old Age moves one cell right. Contact with either hazard or Old Age passing
+the right edge ends the game at `-999`.
+
+Try `-2`, `-1`, `3` to complete the first stage. Enter `-2` by pressing
+`2`, `/-/`, `С/П`. After the three moves the display will read `140357`.
+After the sixteenth goal the calculator shows your move count.
 
 ## 4x4 tic-tac-toe
 
@@ -484,7 +511,7 @@ compiled size minus reference size. A dash means no measured reference.
 | [minesweeper-9x7.mkpro](minesweeper-9x7.mkpro) | 72 | - | - |
 | [minesweeper-9x9.mkpro](minesweeper-9x9.mkpro) | 72 | 97 | -25 |
 | [nekromant.mkpro](nekromant.mkpro) | 104 | 105 | -1 |
-| [raja-yoga.mkpro](raja-yoga.mkpro) | 83 | 98 | -15 |
+| [raja-yoga.mkpro](raja-yoga.mkpro) | 97 | 98 | -1 |
 | [rambo-iii.mkpro](rambo-iii.mkpro) | 103 | - | - |
 | [river-battle.mkpro](river-battle.mkpro) | 90 | - | - |
 | [sea-battle.mkpro](sea-battle.mkpro) | 66 | 102 | -36 |

@@ -187,7 +187,7 @@ Smoke tests for packaged games live under `tests/emulator/`.
 | `examples/dungeon.mkpro` | Lord_BSS Dungeon port that fits the original |
 | `examples/game-100-pig.mkpro` | Anvarov dice game port that fits the original |
 | `examples/minesweeper-9x9.mkpro` | Anvarov Minesweeper port that fits the original |
-| `examples/raja-yoga.mkpro` | Anvarov one-dimensional mask game port that fits the original |
+| [Raja Yoga](../examples/raja-yoga.mkpro) | Chase two goals per stage on a seven-cell line. Laziness follows the player and Old Age advances from the left. |
 | `examples/rambo-iii.mkpro` | Lord_BSS three-front defense port that fits the original |
 | `examples/jack-pot.mkpro` | Lord_BSS Jack Pot slot-machine port that fits the original |
 | `examples/cave-treasure.mkpro` | high-level Treasure Cave port that fits the original |
