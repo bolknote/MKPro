@@ -848,6 +848,15 @@ the same generalized lowering strategy.
   Enter commits the body to X2 before order entry; the final rotations
   account for the old body retained by the bitwise instruction. Unproved
   positions, effectful layers and general replacements keep the register path.
+- `deferred-temporary-allocation` keeps the constrained loop counter but
+  allocates the other frame temporaries only if stack scheduling fails.
+  The two body words of a proved layer partition participate in ordinary
+  literal ranking. Unreachable formals pass through dead-state analysis;
+  an inline argument can stay unallocated only with a unique owner and
+  the same first-use-in-X proof used by the emitter.
+  `deferred-temporary-selectors` also tries using the freed registers
+  for indirect branches and calls. Both variants compete with the original
+  register map on final code size, subject to the normal proof checks.
 - `bounded-unit-step` replaces two clamps and a displacement subtraction
   when a loop-invariant range proof keeps the old value in [L, H] and the
   proposed step is integral and in [-1, 1]. Only the two overshoots make

@@ -27,7 +27,8 @@ struct DisplayEmitApi {
   std::function<std::string(const std::string&)> register_text_for;
 };
 
-std::vector<std::string> display_scratch_register_names_for_program(const V2Program& program);
+std::vector<std::string> display_scratch_register_names_for_program(
+    const V2Program& program, bool defer_temporaries = false);
 std::vector<std::string> display_template_mask_scratch_names_for_program(
     const V2Program& program);
 std::vector<std::string> display_constant_preload_values_for_program(

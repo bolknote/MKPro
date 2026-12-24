@@ -804,11 +804,14 @@ void collect_display_scratch_register_names(const LoweringContext& shape,
     const Expression expression = parse_expression(*statement.expr, statement.line);
     if (expression.kind == "call" && expression.callee == "frame") {
       const std::string suffix = std::to_string(statement.line);
-      names.push_back(display_template_value_scratch_name(suffix));
+      if (!shape.defer_temporary_registers)
+        names.push_back(display_template_value_scratch_name(suffix));
       names.push_back(display_template_loop_scratch_name(suffix));
-      names.push_back("__display_leader_" + suffix);
-      if (needs_frame_position(shape, expression))
-        names.push_back("__display_position_" + suffix);
+      if (!shape.defer_temporary_registers) {
+        names.push_back("__display_leader_" + suffix);
+        if (needs_frame_position(shape, expression))
+          names.push_back("__display_position_" + suffix);
+      }
     }
   }
   if (statement.items && looks_like_mantissa_exponent_display_template(*statement.items)) {
@@ -932,7 +935,17 @@ std::optional<FramePlane> merge_frame_rows(const FrameRows& rows, int pivot, boo
 // range but is not a closed expression and cannot be removed.
 bool apply_frame_layer(const LoweringContext& context, const std::string& field,
                        const Expression& overlay, FrameRows& rows) {
+  // Preload planning can run before lower_running_frame validates the source.
+  if (overlay.kind != "call" || overlay.callee != "at" || overlay.args.size() != 2U)
+    return false;
   const auto& glyph = overlay.args.at(1);
+  std::optional<int> literal;
+  if (glyph.kind == "string") {
+    const auto cells = display_literal_mantissa_cells(glyph.text);
+    if (!cells || cells->size() != 1U || cells->front() == 15)
+      return false;
+    literal = cells->front();
+  }
   for (auto& [key, cells] : rows) {
     const FrameBinding binding{field, key};
     const auto sample = [&](const Expression& expression) -> std::optional<int> {
@@ -947,8 +960,8 @@ bool apply_frame_layer(const LoweringContext& context, const std::string& field,
     if (*position < 1 || *position > 8)
       continue;
     auto& cell = cells.at(static_cast<std::size_t>(*position - 1));
-    if (glyph.kind == "string") {
-      cell = display_literal_mantissa_cells(glyph.text)->front();
+    if (literal) {
+      cell = *literal;
     } else {
       const auto digit = sample(glyph);
       if (!digit || *digit < 0 || *digit > 9)
@@ -1059,9 +1072,21 @@ void collect_display_constant_preload_values(const LoweringContext& context,
                                              const V2Statement& statement,
                                              std::vector<std::string>& values) {
   if (statement.kind == "v2_preview" && statement.expr.has_value()) {
-    if (const auto value = running_frame_background_preload(
-            parse_expression(*statement.expr, statement.line)))
+    const auto expression = parse_expression(*statement.expr, statement.line);
+    if (const auto value = running_frame_background_preload(expression)) {
       values.push_back(*value);
+      if (context.defer_temporary_registers) {
+        // Rank the actual words used by the folded layers alongside ordinary
+        // literals, instead of trying to allocate them after all other uses.
+        const auto cells = display_literal_mantissa_cells(expression.args.front().text);
+        if (const auto prefix = frame_prefix(context, expression, *cells)) {
+          for (const auto* plane : {&prefix->taken, &prefix->other}) {
+            if (const auto word = frame_body_word(plane->cells))
+              values.push_back(*word);
+          }
+        }
+      }
+    }
   }
   if (statement.items) {
     if (plan_mantissa_exponent_template(context, *statement.items).has_value()) {
@@ -1157,9 +1182,11 @@ bool program_uses_formatted_coord_report(const V2Program& program) {
   return false;
 }
 
-std::vector<std::string> display_scratch_register_names_for_program(const V2Program& program) {
+std::vector<std::string> display_scratch_register_names_for_program(
+    const V2Program& program, bool defer_temporaries) {
   std::vector<std::string> names;
   LoweringContext shape;
+  shape.defer_temporary_registers = defer_temporaries;
   for (const auto& rule : program.rules)
     shape.rules.emplace(rule.name, &rule);
   for (const V2Statement& statement : program.body)
@@ -2604,10 +2631,10 @@ bool lower_running_frame(DisplayEmitApi& api, LoweringContext& context,
   const std::string leader = "__display_leader_" + suffix;
   const std::string position = needs_frame_position(context, frame)
       ? "__display_position_" + suffix : counter;
-  for (const auto& name : {body, counter, leader, position}) {
-    if (!api.ensure_hidden_register(name))
-      return false;
-  }
+  // Only the order loop has a restricted register class. The stack
+  // schedule does not materialize the body, leader or position.
+  if (!api.ensure_hidden_register(counter))
+    return false;
   const auto loop_opcode = display_loop_opcode(api.register_text_for(counter));
   if (!fixed_order.has_value() && !loop_opcode.has_value())
     return reject("The running frame order counter needs an available register R0..R3");
@@ -2716,6 +2743,10 @@ bool lower_running_frame(DisplayEmitApi& api, LoweringContext& context,
     }
   }
 
+  for (const auto& name : {body, leader, position}) {
+    if (!api.ensure_hidden_register(name))
+      return false;
+  }
   if (prefix) {
     if (!emit_frame_prefix(api, context, *prefix, leader, source_line))
       return false;

@@ -43,7 +43,8 @@ bool stack_frame(const CompileResult& program) {
 }
 
 void check_stack_frames() {
-  const auto compile = [](const std::string& order, const std::string& layers) {
+  const auto compile = [](const std::string& order, const std::string& layers,
+                          bool defer = false) {
     const std::string source = R"mkpro(
 program Lights {
   state {
@@ -58,11 +59,15 @@ program Lights {
 )mkpro";
     CompileOptions options;
     options.disable_candidate_search = true;
+    options.defer_temporary_registers = defer;
     const auto result = compile_source(source, options);
     require(result.implemented && result.diagnostics.empty(), "stack frame must compile");
     return result;
   };
   const auto pair = compile("ticks", R"(at(left, "8"), at(right, "L"))");
+  const auto deferred = compile("ticks", R"(at(left, "8"), at(right, "L"))", true);
+  require(stack_frame(deferred) && deferred.registers.size() + 2U <= pair.registers.size(),
+          "a stack-only body and leader must not reserve registers");
   const auto clear = compile("0", R"(at(left, "8"))");
   const auto lead = compile("20", R"(at(1, "7"))");
   require(stack_frame(pair) && stack_frame(clear) && stack_frame(lead),
@@ -74,17 +79,19 @@ program Lights {
       cells.at(static_cast<std::size_t>(a - 1)) = '8';
     if (b)
       cells.at(static_cast<std::size_t>(b - 1)) = 'L';
-    emulator::MK61 calc;
-    initialize(calc, pair, "stack pair");
-    calc.set_register(pair.registers.at("left"), std::to_string(a));
-    calc.set_register(pair.registers.at("right"), std::to_string(b));
-    calc.set_register(pair.registers.at("ticks"), "37");
-    control_flow::run_listing(calc, pair.steps, "stack pair");
     cells.insert(1, ",");
-    require(calc.display_text() == cells + " 37", "ordered frame: " + calc.display_text());
-    calc.press("С/П");
-    require(calc.run_until_stable(1000, 6).stopped && calc.display_text() == "7,",
-            "stack frame must finish number entry");
+    for (const auto* emitted : {&pair, &deferred}) {
+      emulator::MK61 calc;
+      initialize(calc, *emitted, "stack pair");
+      calc.set_register(emitted->registers.at("left"), std::to_string(a));
+      calc.set_register(emitted->registers.at("right"), std::to_string(b));
+      calc.set_register(emitted->registers.at("ticks"), "37");
+      control_flow::run_listing(calc, emitted->steps, "stack pair");
+      require(calc.display_text() == cells + " 37", "ordered frame: " + calc.display_text());
+      calc.press("С/П");
+      require(calc.run_until_stable(1000, 6).stopped && calc.display_text() == "7,",
+              "stack frame must finish number entry");
+    }
   }
   emulator::MK61 calc;
   initialize(calc, clear, "stack AND");
@@ -97,10 +104,20 @@ program Lights {
   require(single.display_text() == "7,LLLLLLL 20", "leader-only frame must preserve the body");
   const auto incompatible = compile("20", R"(at(left, "8"), at(right, "5"))");
   require(!stack_frame(incompatible), "a non-nested nibble set needs both clear and paint");
+  const auto fallback = compile("20", R"(at(left, "8"), at(right, "5"))", true);
+  require(!stack_frame(fallback), "defer must not force a stack schedule");
+  emulator::MK61 materialized;
+  initialize(materialized, fallback, "late frame scratch");
+  control_flow::run_listing(materialized, fallback.steps, "late frame scratch");
+  require(materialized.display_text() == "L,8LLL5LL 20",
+          "materialized frame: " + materialized.display_text());
+  materialized.press("С/П");
+  require(materialized.run_until_stable(1000, 6).stopped && materialized.display_text() == "7,",
+          "materialized frame must resume");
 }
 
 void check_frame_planes() {
-  const auto compile = [](const std::string& layers) {
+  const auto compile = [](const std::string& layers, bool defer = false) {
     const std::string source = R"mkpro(
 program Signal {
   state {
@@ -115,6 +132,7 @@ program Signal {
 )mkpro";
     CompileOptions options;
     options.disable_candidate_search = true;
+    options.defer_temporary_registers = defer;
     const auto result = compile_source(source, options);
     require(result.implemented && result.diagnostics.empty(), "frame fixture should compile");
     return result;
@@ -149,6 +167,11 @@ program Signal {
   screen_at(conditional, 0, 0, "-,--8---- 20");
   screen_at(conditional, 0, 3, "-,-Е8---- 20");
   screen_at(conditional, 4, 10, "4,------- 20");
+  const auto folded = compile(
+      R"(at(4 * (1 - sign(mode)), "8"), at(sign(mode), mode), at(marker, "E"))", true);
+  require(selected(folded), "deferred allocation should rank both computed planes");
+  screen_at(folded, 0, 3, "-,-Е8---- 20");
+  screen_at(folded, 4, 10, "4,------- 20");
 
   const auto independent = compile("at(marker, mode)");
   require(!selected(independent) && !stack_frame(independent),

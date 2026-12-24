@@ -531,6 +531,8 @@ struct CompileOptions {
   bool disable_candidate_search = false;
   bool fast_candidate_search = true;
   int fast_candidate_threshold_ms = 500;
+  // Compete with eager scratch allocation; never force a particular register map.
+  bool defer_temporary_registers = false;
   bool collect_coalesce_shares = false;
   // Internal two-pass source allocator. The probe permits provisional physical
   // aliases solely to emit a complete logical access trace; a normal compile

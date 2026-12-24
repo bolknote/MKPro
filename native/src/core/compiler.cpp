@@ -4553,7 +4553,8 @@ std::vector<V2Statement> prune_dead_state_statements(const V2Program& program,
 }
 
 void eliminate_unobserved_state(V2Program& program,
-                                std::vector<OptimizationReport>& optimizations) {
+                                std::vector<OptimizationReport>& optimizations,
+                                const std::set<std::string>* candidates = nullptr) {
   const bool trace = std::getenv("MKPRO_NATIVE_TRACE_DEAD_STATE") != nullptr;
   auto trace_set = [&](const char* name, const std::set<std::string>& values) {
     if (!trace)
@@ -4605,6 +4606,8 @@ void eliminate_unobserved_state(V2Program& program,
   for (const V2StateField& field : program.state) {
     const bool pure_initial = state_initial_is_pure(field);
     for (const std::string& name : storage_names_for_state_field(field)) {
+      if (candidates && !candidates->contains(name))
+        continue;
       if (externally_read.contains(name) || input_targets.contains(name) || !pure_initial)
         continue;
       const auto assignment_it = assignments.find(name);
@@ -9115,8 +9118,10 @@ void collect_locals_from_x_param_first_statement(LoweringContext& context,
 }
 
 void collect_display_scratch_registers(RegisterCollection& collection, const V2Program& program,
-                                       const std::set<std::string>& excluded) {
-  for (const std::string& name : core::emit::display_scratch_register_names_for_program(program)) {
+                                       const std::set<std::string>& excluded,
+                                       bool defer_temporaries) {
+  for (const std::string& name :
+       core::emit::display_scratch_register_names_for_program(program, defer_temporaries)) {
     if (!excluded.contains(name))
       add_register_variable(collection, name);
   }
@@ -12176,6 +12181,34 @@ void reserve_packed_digit_permutation_counter(LoweringContext& context,
   }
 }
 
+bool inline_argument_stays_in_x(LoweringContext& context, const V2Rule& rule);
+
+std::set<std::string> deferred_inline_parameters(LoweringContext& context,
+                                                const V2Program& program) {
+  std::set<std::string> result;
+  if (!context.defer_temporary_registers)
+    return result;
+  const auto owners = proc_param_owners_by_name(program);
+  for (const auto& rule : program.rules) {
+    // Use the very same first-consumer proof as argument emission. Being
+    // inlined, or having just one call site, is not enough on its own.
+    if (!context.inline_statement_rules.contains(rule.name) ||
+        !inline_argument_stays_in_x(context, rule))
+      continue;
+    const auto& param = rule.params.front();
+    const auto it = owners.find(param);
+    if (it == owners.end() || it->second.size() != 1U ||
+        identifier_read_outside_proc(program, rule.name, param))
+      continue;
+    if (std::any_of(program.state.begin(), program.state.end(), [&](const auto& field) {
+          return field.name == param && (field.initial || field.bank);
+        }))
+      continue;
+    result.insert(param);
+  }
+  return result;
+}
+
 void collect_registers(LoweringContext& context, const V2Program& program) {
   context.uses_formatted_coord_report = core::emit::program_uses_formatted_coord_report(program);
   const int packed_score_calls = count_expression_calls_in_program(program, "packed_score");
@@ -12240,7 +12273,9 @@ void collect_registers(LoweringContext& context, const V2Program& program) {
   if (context.uses_formatted_coord_report)
     add_register_variable(collection, std::string(kCoordListDx));
 
-  collect_display_scratch_registers(collection, program, context.stack_only_state_fields);
+  collect_display_scratch_registers(collection, program, context.stack_only_state_fields,
+                                    context.defer_temporary_registers);
+  const auto inline_parameters = deferred_inline_parameters(context, program);
 
   int state_bank_cursor = 1;
   const auto next_state_bank_register = [&hints, &state_bank_cursor]() -> std::optional<int> {
@@ -12285,7 +12320,8 @@ void collect_registers(LoweringContext& context, const V2Program& program) {
         add_register_variable(collection, plane);
       continue;
     }
-    if (context.stack_only_state_fields.contains(field.name))
+    if (context.stack_only_state_fields.contains(field.name) ||
+        inline_parameters.contains(field.name))
       continue;
     add_register_variable(collection, field.name);
   }
@@ -12294,7 +12330,8 @@ void collect_registers(LoweringContext& context, const V2Program& program) {
   if (!context.segmented_cells.empty())
     add_register_variable(collection, std::string(kSegmentedBitplaneSelector));
   suppress_packed_score_inline_rules(context, program);
-  const std::set<std::string> stack_only_excluded = context.stack_only_state_fields;
+  auto stack_only_excluded = context.stack_only_state_fields;
+  stack_only_excluded.insert(inline_parameters.begin(), inline_parameters.end());
   for (std::size_t index = 0; index < program.body.size(); ++index) {
     collect_locals_from_statement(context, collection, program.body.at(index),
                                   index + 1U < program.body.size() ? &program.body.at(index + 1U)
@@ -12311,6 +12348,8 @@ void collect_registers(LoweringContext& context, const V2Program& program) {
     const std::optional<XParamValueFunctionMatch> x_param_value =
         context.x_param_value_functions ? match_x_param_value_function(rule) : std::nullopt;
     for (const std::string& param : rule.params) {
+      if (inline_parameters.contains(param))
+        continue;
       if (x_param_return.has_value() && x_param_return->param == param)
         continue;
       if (x_param_it != context.x_param_procs.end() && x_param_it->second.param == param)
@@ -54907,6 +54946,7 @@ CompileResult compile_source_once(std::string source, const CompileOptions& requ
   context.preloaded_indirect_flow = options.preloaded_indirect_flow;
   context.disable_candidate_search = options.disable_candidate_search;
   context.free_residual_dispatch_scratch = options.free_residual_dispatch_scratch;
+  context.defer_temporary_registers = options.defer_temporary_registers;
   context.invert_branch_order = options.invert_branch_order;
   context.preserve_dispatch_case_order = options.preserve_dispatch_case_order;
   context.order_procs_by_call_count = options.order_procs_by_call_count;
@@ -55133,7 +55173,22 @@ CompileResult compile_source_once(std::string source, const CompileOptions& requ
                       "Raw BCD words and supernumbers are excluded. No input command is changed.",
         });
       }
+      // Intent lowering may leave storage for parameters of rules that
+      // disappear. Reuse normal dead-state and side-effect proofs, limited
+      // to formals that no surviving rule owns.
+      std::set<std::string> retired_parameters;
+      if (options.defer_temporary_registers) {
+        for (const auto& rule : ast.v2->rules)
+          retired_parameters.insert(rule.params.begin(), rule.params.end());
+      }
       eliminate_unreachable_v2_procs(*ast.v2, context.optimizations);
+      if (!retired_parameters.empty()) {
+        for (const auto& rule : ast.v2->rules)
+          for (const auto& param : rule.params)
+            retired_parameters.erase(param);
+        if (!retired_parameters.empty())
+          eliminate_unobserved_state(*ast.v2, context.optimizations, &retired_parameters);
+      }
       if (options.canonicalize_repeated_unary_update_args) {
         canonicalize_repeated_unary_update_args(*ast.v2, context.optimizations);
       }
@@ -58394,6 +58449,7 @@ CompileResult compile_source_once(std::string source, const CompileOptions& requ
 bool has_explicit_lowering_variant(const CompileOptions& options) {
   return options.disable_candidate_search || options.aggressive_terminal_direct ||
          options.invert_branch_order || options.canonicalize_if_chains ||
+         options.defer_temporary_registers ||
          options.free_residual_dispatch_scratch || options.preserve_dispatch_case_order ||
          options.single_bit_mask_op_copy_reuse || options.indirect_underflow_decrement ||
          options.alias_x_reuse || options.segmented_bitplanes ||
@@ -58527,7 +58583,7 @@ bool candidate_needs_static_proof_gate(const CompileOptions& options) {
   // control flow, selector meaning, delivered preloads, or data/control dual
   // use.  A new risky option belongs here at the same time as its local verifier
   // or it must remain unselectable by automatic candidate search.
-  return options.exact_terminal_dead_code_elimination ||
+  return options.exact_terminal_dead_code_elimination || options.defer_temporary_registers ||
          options.aggressive_post_layout_indirect_flow || options.dual_use_constant_indirect_flow ||
          options.runtime_indirect_call_flow || options.preloaded_indirect_flow ||
          options.forward_indirect_flow || options.aggressive_indirect_call ||
@@ -59150,6 +59206,24 @@ bool optimizer_static_gate_accepts(const CompileOptions& candidate_options,
   if (core::shared_helper_dual_mode_closure_rejection_reason(
           result.items, address_space_model_for_options(candidate_options)))
     return false;
+  if (candidate_options.defer_temporary_registers) {
+    // Preload selection may turn an existing data word into a branch
+    // selector even when no explicit flow variant was requested.
+    if (!candidate_options.preloaded_constant_registers.empty() &&
+        !preloaded_constant_registers_proved(candidate_options, result.preloads))
+      return false;
+    const bool selectors = std::any_of(result.items.begin(), result.items.end(),
+        [](const MachineItem& item) { return item.indirect_flow_targets.has_value(); });
+    if (selectors &&
+        !indirect_flow_targets_proved(result.optimizations, result.preloads, result.items,
+                                      result.steps, result.registers,
+                                      address_space_model_for_options(candidate_options)))
+      return false;
+    CompileOptions remainder = candidate_options;
+    remainder.defer_temporary_registers = false;
+    return !candidate_needs_static_proof_gate(remainder) ||
+           optimizer_static_gate_accepts(remainder, result);
+  }
   if (candidate_options.exact_terminal_dead_code_elimination) {
     const bool erased = std::any_of(
         result.optimizations.begin(), result.optimizations.end(),
@@ -59297,6 +59371,7 @@ std::string reclaim_base_key(const CompileOptions& options) {
       << ";invert_branch_order=" << options.invert_branch_order
       << ";canonicalize_if_chains=" << options.canonicalize_if_chains
       << ";free_residual_dispatch_scratch=" << options.free_residual_dispatch_scratch
+      << ";defer_temporary_registers=" << options.defer_temporary_registers
       << ";preserve_dispatch_case_order=" << options.preserve_dispatch_case_order
       << ";single_bit_mask_op_copy_reuse=" << options.single_bit_mask_op_copy_reuse
       << ";indirect_underflow_decrement=" << options.indirect_underflow_decrement
@@ -59479,7 +59554,8 @@ enum class CandidateGate {
 };
 
 int estimated_candidate_search_cost_ms(std::string_view name) {
-  if (name == "exact-stack-dead-store")
+  if (name == "exact-stack-dead-store" || name == "deferred-temporary-allocation" ||
+      name == "deferred-temporary-selectors")
     return 20;
   if (name == "materialized-function-stack-entry" ||
       name == "stack-through-function-entry" || name == "stack-ssa-function-entry" ||
@@ -78214,6 +78290,27 @@ CompileResult compile_source_for_optimizer_profile(
                              gate);
   };
   // Outlining and allocating data separately can leave every shared call
+  const bool has_deferred_storage = std::any_of(
+      best.optimizations.begin(), best.optimizations.end(), [&](const auto& opt) {
+        return opt.name == "running-frame-stack-pair" ||
+               (needs_size_rescue && (opt.name == "dead-proc-elimination" ||
+                                      opt.name == "single-use-rule-inline" ||
+                                      opt.name == "size-model-rule-inline"));
+      });
+  if (has_deferred_storage) {
+    add_candidate(
+        [](CompileOptions& candidate) { candidate.defer_temporary_registers = true; },
+        "deferred-temporary-allocation",
+        "Allocate scratch only for materialized values and rank derived display words.");
+    add_candidate(
+        [](CompileOptions& candidate) {
+          candidate.defer_temporary_registers = true;
+          candidate.general_constant_preloads = true;
+          candidate.dual_use_constant_indirect_flow = true;
+        },
+        "deferred-temporary-selectors",
+        "Reuse available registers for literals and proved indirect control flow.");
+  }
   // direct. Keep the original placement in competition with this joint one.
   if (best.implemented && !best.preloads.empty() &&
       std::count_if(best.items.begin(), best.items.end(), [](const MachineItem& item) {

@@ -407,6 +407,7 @@ struct LoweringContext {
   bool preloaded_indirect_flow = false;
   bool disable_candidate_search = false;
   bool free_residual_dispatch_scratch = false;
+  bool defer_temporary_registers = false;
   bool invert_branch_order = false;
   bool preserve_dispatch_case_order = false;
   bool order_procs_by_call_count = false;
