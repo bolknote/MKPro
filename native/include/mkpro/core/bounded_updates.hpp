@@ -16,6 +16,7 @@ struct BoundedUpdateOptions {
   struct Argument {
     std::string slot;
     int calls;
+    bool single_read = false;
   };
   std::map<std::string, Argument> private_arguments;
 };

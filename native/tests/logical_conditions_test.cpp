@@ -119,8 +119,24 @@ program Limits {
           "a narrow extremum cannot repair an inexact intermediate");
   require(!domain_of("min(random(), 2)").valid && !domain_of("max(2, random())").valid,
           "an unknown operand is not an integer interval");
-  require(!domain_of("min0(a, b)").valid && !domain_of("max0(a, b)").valid,
-          "raw extrema must not inherit mathematical zero ordering");
+  expect("min0(a, b)", -8, 4);
+  expect("max0(b, a)", -2, 9);
+  expect("min0(a, -3)", -8, 0);
+  expect("max0(3, b)", 0, 9);
+  expect("min0(max(0, a), -4)", -4, 0);
+  expect("max0(min(0, b), 5)", 0, 5);
+  expect("min0(0, b)", 0, 0);
+  expect("max0(a, 0)", 0, 0);
+  expect("max0(-3, -5)", -3, -3);
+  expect("min0(5, 3)", 3, 3);
+  const auto raw_zero = domain_of("min0(-a, 2)");
+  require(raw_zero.valid && !raw_zero.zero_canonical_positive,
+          "a raw extremum must not launder a possible negative zero");
+  const auto raw_rounded = domain_of("max0(99999999 + 2 - 99999999, 0)");
+  require(!raw_rounded.valid || !raw_rounded.decimal_derivation_exact,
+          "absorbing zero must not launder lost decimal precision");
+  require(!domain_of("min0(random(), 3)").valid && !domain_of("max0(4, random())").valid,
+          "a raw extremum cannot manufacture a missing operand domain");
 
   auto loop = parse_program(R"mkpro(
 program Capped {
@@ -139,6 +155,25 @@ program Capped {
 }
 
 void emulator_logical_conditions() {
+  const auto lower = compile_probe(R"mkpro(
+program RawLower {
+  state { x: packed }
+  halt(min0(x, -2))
+}
+)mkpro");
+  const auto upper = compile_probe(R"mkpro(
+program RawUpper {
+  state { x: packed }
+  halt(max0(2, x))
+}
+)mkpro");
+  for (const int value : {-3, -2, -1, 0, 1, 2, 3}) {
+    check_display(lower, {{"x", value}}, value == 0 ? 0 : value < -2 ? value : -2,
+                  "min0 with an absorbing zero at " + std::to_string(value));
+    check_display(upper, {{"x", value}}, value == 0 ? 0 : value > 2 ? value : 2,
+                  "max0 with an absorbing zero at " + std::to_string(value));
+  }
+
   const auto clamp = compile_probe(R"mkpro(
 program Clamp {
   state { x: packed }

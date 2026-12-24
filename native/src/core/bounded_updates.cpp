@@ -164,6 +164,17 @@ bool fold_step(Block& block, std::size_t i, const ScalarSiteBounds& bounds) {
   mask.op = "*=";
   mask.expr = "sign(frac((" + diff + " + " + base + shift + ") / " + std::to_string(span) + "))";
   update.expr = base + " + " + diff;
+  // When the proposal is copied straight back to the original scalar,
+  // write the result there first. Keep the reverse copy for any other
+  // observers; normal dead-state elimination can then free a scratch slot.
+  if (i + 4 < block.size()) {
+    auto& copy = block[i + 4];
+    if (copy.kind == "v2_assign" && copy.target == base && copy.expr == update.target) {
+      copy.expr = base;
+      copy.target = update.target;
+      update.target = base;
+    }
+  }
   block[i + 2] = std::move(update);
   block[i + 1] = std::move(mask);
   block[i] = std::move(initial);
@@ -199,9 +210,64 @@ bool single_call(const Block& block) {
          block.front().args.size() == 1;
 }
 
+// The integer distance and the fractional cut can share a private
+// parameter. For x above k, compare f < x - (k - cut); for the opposite
+// order compare f < (k + cut) - x. Never round f by adding k to it.
+struct ThresholdOffset {
+  std::string fraction;
+  std::string index;
+  ExactIntegralDomain range;
+  int pivot;
+  bool above;
+};
+
+std::optional<std::string> shifted_cut(const ThresholdOffset& offset, const std::string& value) {
+  const auto units = fraction_units(value);
+  if (!units || *units == 0)
+    return std::nullopt;
+  std::int64_t scale = 100000000;
+  int cut = *units;
+  while (cut % 10 == 0) {
+    scale /= 10;
+    cut /= 10;
+  }
+  // The cut has a nonzero last digit. Test both the new literal and
+  // every possible subtraction against the ROM's eight-digit mantissa.
+  const auto shifted = offset.pivot * scale + (offset.above ? -cut : cut);
+  if (shifted <= 0 || shifted > 99999999 ||
+      offset.range.minimum * scale - shifted < -99999999 ||
+      offset.range.maximum * scale - shifted > 99999999)
+    return std::nullopt;
+  std::string digits = std::to_string(shifted);
+  const auto places = std::to_string(scale).size() - 1;
+  if (digits.size() <= places)
+    digits.insert(0, places + 1 - digits.size(), '0');
+  digits.insert(digits.size() - places, ".");
+  return digits;
+}
+
+bool absorb_offset(const ThresholdOffset& offset, const std::vector<std::string*>& stores,
+                   V2Predicate& test, const std::string& slot) {
+  std::vector<std::string> shifted;
+  for (const auto* store : stores) {
+    const auto value = shifted_cut(offset, *store);
+    if (!value)
+      return false;
+    shifted.push_back(*value);
+  }
+  for (std::size_t i = 0; i < stores.size(); ++i)
+    *stores[i] = std::move(shifted[i]);
+  test.left = offset.fraction;
+  test.right = offset.above ? "(" + offset.index + " - " + slot + ")"
+                            : "(" + slot + " - " + offset.index + ")";
+  return true;
+}
+
 struct UpdatePlan {
   const BoundedUpdateOptions& options;
   std::map<std::string, int> staged_calls;
+  std::map<std::string, ThresholdOffset> offsets;
+  const V2Statement* entry = nullptr;
 };
 
 // P ? f(a) : (Q ? f(b) : skip) can share the entire continuation. The
@@ -319,7 +385,8 @@ bool proper_fraction(const std::string& text, int line, const ScalarSiteBounds& 
 // A lexicographic comparison has a unit gap away from its tie. Comparing
 // differences, rather than adding the fractional key to a large integer,
 // preserves *all* its digits at equality.
-bool fold_order(V2Statement& s, const ScalarSiteBounds& bounds) {
+bool fold_order(V2Statement& s, const ScalarSiteBounds& bounds, UpdatePlan& plan,
+                const std::string& caller) {
   if (s.kind != "v2_logical_if" || s.negated || s.body.size() != 1)
     return false;
   const auto& either = s.body.front();
@@ -356,6 +423,14 @@ bool fold_order(V2Statement& s, const ScalarSiteBounds& bounds) {
   }
   if (tie->op != "<" && tie->op != "<=")
     return false;
+  // Only an entry test sees the caller's unmodified value. Record the
+  // alternative now, but commit it only after accounting for every call.
+  const auto parameter = plan.options.private_arguments.find(caller);
+  if (plan.entry == &s && parameter != plan.options.private_arguments.end() &&
+      parameter->second.single_read && parameter->second.slot == tie->right) {
+    plan.offsets.emplace(caller, ThresholdOffset{tie->left, main->left,
+                                                bounds.integers.at(main->left), *k, above});
+  }
   tie->left = "(" + tie->left + " - " + tie->right + ")";
   tie->right = above ? "(" + equal->left + " - " + equal->right + ")"
                      : "(" + equal->right + " - " + equal->left + ")";
@@ -409,6 +484,33 @@ bool sink_accumulator(const V2Statement& producer, V2Statement& update) {
   return true;
 }
 
+// After a scalar write the new value may still be in X. For integer x,
+// x > k and x <= k can compare x - (k + 1) instead of loading k before
+// x. Both differences must be exact; ties subtract positive equals (+0).
+bool compare_successor(const V2Statement& previous, V2Statement& branch,
+                       const ScalarSiteBounds& bounds) {
+  if (branch.kind != "v2_if" || !previous.target ||
+      (previous.kind != "v2_update" && previous.kind != "v2_assign"))
+    return false;
+  auto p = comparison(branch);
+  if (!p || p->left != *previous.target || (p->op != ">" && p->op != "<=") ||
+      clamp(branch, p->left))
+    return false;
+  const auto k = small_integer(p->right);
+  const auto it = bounds.integers.find(p->left);
+  if (!k || *k <= 0 || it == bounds.integers.end() ||
+      it->second.minimum < *k + 1 - 99999999 || it->second.maximum > 99999999)
+    return false;
+  const auto successor = std::to_string(*k + 1);
+  if (successor.size() > p->right.size())
+    return false;
+  p->op = p->op == ">" ? ">=" : "<";
+  p->right = successor;
+  branch.predicate = std::move(p);
+  branch.negated = false;
+  return true;
+}
+
 void rewrite(Block& block, const ScalarSiteDomains& sites, std::vector<OptimizationReport>& reports,
              UpdatePlan& plan, const std::string& caller) {
   // Process children first. Erasing a tail statement cannot invalidate the
@@ -433,7 +535,11 @@ void rewrite(Block& block, const ScalarSiteDomains& sites, std::vector<Optimizat
     } else if (share_guarded_call(s, facts->second, plan, caller)) {
       reports.push_back({"guarded-call-selection",
                          "Shared mutually exclusive calls with an exact argument selection."});
-    } else if (fold_order(s, facts->second)) {
+    } else if (plan.options.sink_accumulators && i > 0 &&
+               compare_successor(block[i - 1], s, facts->second)) {
+      reports.push_back({"integer-successor-compare",
+                         "Used the integer successor threshold to compare the last result in X."});
+    } else if (fold_order(s, facts->second, plan, caller)) {
       reports.push_back({"fractional-tie-break",
                          "Compared a unit-bounded residual with the signed integer distance."});
     }
@@ -443,13 +549,16 @@ void rewrite(Block& block, const ScalarSiteDomains& sites, std::vector<Optimizat
 // Walk the same blocks as rewrite. No pointers into the original vectors
 // survive its erasures. Calls from expressions and match actions are counted
 // by the caller census but cannot be staged, so they block signature changes.
-void drop_staged_arguments(Block& block, const std::string& callee) {
+void drop_staged_arguments(Block& block, const std::string& callee, const std::string& slot,
+                           std::vector<std::string*>& stores) {
   for (auto& s : block) {
     if (s.kind == "v2_invoke" && s.name == callee)
       s.args.clear();
-    drop_staged_arguments(s.body, callee);
-    drop_staged_arguments(s.then_body, callee);
-    drop_staged_arguments(s.else_body, callee);
+    if (s.kind == "v2_assign" && s.target == slot && s.expr)
+      stores.push_back(&*s.expr);
+    drop_staged_arguments(s.body, callee, slot, stores);
+    drop_staged_arguments(s.then_body, callee, slot, stores);
+    drop_staged_arguments(s.else_body, callee, slot, stores);
   }
 }
 
@@ -460,9 +569,12 @@ void fold_bounded_updates(V2Program& program, std::vector<OptimizationReport>& r
   const auto facts = prove_scalar_site_domains(program);
   if (facts.empty())
     return;
-  UpdatePlan plan{options, {}};
-  for (auto& rule : program.rules)
+  UpdatePlan plan{options, {}, {}};
+  for (auto& rule : program.rules) {
+    plan.entry = rule.body.empty() ? nullptr : &rule.body.front();
     rewrite(rule.body, facts, reports, plan, rule.name);
+  }
+  plan.entry = nullptr;
   rewrite(program.body, facts, reports, plan, {});
   for (auto& rule : program.rules) {
     const auto staged = plan.staged_calls.find(rule.name);
@@ -472,10 +584,19 @@ void fold_bounded_updates(V2Program& program, std::vector<OptimizationReport>& r
                        "Staged literal arguments in the private parameter of " + rule.name + "."});
     if (staged->second != options.private_arguments.at(rule.name).calls)
       continue;
+    const auto& argument = options.private_arguments.at(rule.name);
+    std::vector<std::string*> stores;
     rule.params.clear();
-    drop_staged_arguments(program.body, rule.name);
+    drop_staged_arguments(program.body, rule.name, argument.slot, stores);
     for (auto& caller : program.rules)
-      drop_staged_arguments(caller.body, rule.name);
+      drop_staged_arguments(caller.body, rule.name, argument.slot, stores);
+    const auto offset = plan.offsets.find(rule.name);
+    if (offset != plan.offsets.end() && stores.size() == static_cast<std::size_t>(argument.calls) &&
+        absorb_offset(offset->second, stores, *rule.body.front().predicate, argument.slot)) {
+      reports.push_back({"staged-threshold-offset",
+                         "Absorbed an integer distance into all exact fractional arguments of " +
+                             rule.name + "."});
+    }
     reports.push_back({"staged-argument-elision",
                        "All calls prepare the argument before entering " + rule.name + "."});
   }

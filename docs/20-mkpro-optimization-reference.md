@@ -875,12 +875,26 @@ the same generalized lowering strategy.
   when every original call site participates, including the census of
   calls from expressions. The arithmetic selector remains a competing
   implementation.
-- Flow-sensitive integer analysis propagates ordinary `min(a, b)` and
-  `max(a, b)` through assignments and loop joins. Apply the same operation
-  to both lower endpoints and both upper endpoints. Both arguments must
-  have known integral ranges; narrowing does not restore lost decimal
-  precision or certify an uncertain zero sign. This rule does not apply
-  to `min0` or `max0`, which use the calculator's special ordering of zero.
+- Flow-sensitive integer analysis propagates `min` and `max` by selecting
+  the two lower and the two upper endpoints. For `min0` and `max0`, either
+  zero operand forces zero on the ROM. Select the nonzero extrema separately
+  and include zero whenever either range admits it. Both inputs must have
+  known integral ranges; narrowing cannot restore lost decimal precision
+  or certify an uncertain zero sign.
+- `integer-successor-compare` uses the just-written scalar in X to test
+  `x >= k + 1` instead of `x > k` (and `x < k + 1` instead of `x <= k`).
+  Require a proved integer range, exact eight-digit differences, a positive
+  threshold and no extra digit in the successor. Leave clamps intact.
+- `staged-threshold-offset` moves the integer pivot of a fractional
+  tie-break into the literal arguments of a private entry comparison.
+  For example, `f - c < i - k` becomes `f < i - (k - c)`. The opposite
+  ordering uses `(k + c) - i`. The fraction stays untouched. Require a
+  single read, complete call coverage and exact representation of each
+  shifted cut and every possible integer distance. One failed proof
+  preserves the original representation at *all* call sites.
+- When a bounded step copies the proposal back into the original scalar,
+  write the new value there first. Keep the reverse copy until dead-state
+  elimination proves that no other consumer needs the proposal.
 - `bounded-unit-step` replaces two clamps and a displacement subtraction
   when a loop-invariant range proof keeps the old value in [L, H] and the
   proposed step is integral and in [-1, 1]. Only the two overshoots make

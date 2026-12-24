@@ -99,6 +99,30 @@ ExactIntegralDomain unite(const ExactIntegralDomain& left, const ExactIntegralDo
                              std::max(left.maximum, right.maximum), true};
 }
 
+// K max selects zero if either argument is zero. min0 negates both
+// arguments and the result, so it has the same absorbing zero. Away
+// from zero both operations are monotone. Only endpoint zeros need
+// trimming: an interior hole cannot change either nonzero extremum.
+ExactIntegralDomain extremum(ExactIntegralDomain a, ExactIntegralDomain b,
+                             bool minimum, bool raw) {
+  const bool zero = raw && (contains_zero(a) || contains_zero(b));
+  if (zero) {
+    for (auto* range : {&a, &b}) {
+      if (range->minimum == 0 && range->maximum == 0)
+        return {0, 0, true};
+      if (range->minimum == 0)
+        range->minimum = 1;
+      if (range->maximum == 0)
+        range->maximum = -1;
+    }
+  }
+  const auto select = [minimum](std::int64_t x, std::int64_t y) {
+    return minimum ? std::min(x, y) : std::max(x, y);
+  };
+  const ExactIntegralDomain selected{select(a.minimum, b.minimum), select(a.maximum, b.maximum), true};
+  return zero ? unite(selected, {0, 0, true}) : selected;
+}
+
 AbstractValue unite(const AbstractValue& left, const AbstractValue& right) {
   return abstract_value(unite(left.domain, right.domain),
                         left.decimal_derivation_exact && right.decimal_derivation_exact,
@@ -637,20 +661,16 @@ private:
     if (expression.kind != "call")
       return std::nullopt;
 
-    // Ordinary min/max are monotone in both operands. Do not apply this
-    // rule to the raw calculator operations (zero sorts differently), or
-    // to user-defined rules with a matching name.
-    if ((expression.callee == "min" || expression.callee == "max") &&
-        expression.args.size() == 2U && !rules_.contains(expression.callee)) {
+    const auto& extremum_name = expression.callee;
+    const bool raw_extremum = extremum_name == "min0" || extremum_name == "max0";
+    if ((extremum_name == "min" || extremum_name == "max" || raw_extremum) &&
+        expression.args.size() == 2U && !rules_.contains(extremum_name)) {
       const auto left = expression_domain(expression.args[0], state);
       const auto right = expression_domain(expression.args[1], state);
       if (!left || !right || !left->domain.valid() || !right->domain.valid())
         return std::nullopt;
-      const auto select = [minimum = expression.callee == "min"](std::int64_t a, std::int64_t b) {
-        return minimum ? std::min(a, b) : std::max(a, b);
-      };
-      const ExactIntegralDomain domain{select(left->domain.minimum, right->domain.minimum),
-                                       select(left->domain.maximum, right->domain.maximum), true};
+      const auto domain = extremum(left->domain, right->domain,
+                                   extremum_name == "min" || extremum_name == "min0", raw_extremum);
       // A narrow result cannot repair earlier rounding. Either operand
       // could supply a zero, including on a tie.
       return abstract_value(domain,

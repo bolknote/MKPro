@@ -26,6 +26,21 @@ auto compile_case(const std::string& source, bool defer = false) {
   return compile_source(source, options);
 }
 
+// set_register writes a physical mantissa. A leading zero would consume
+// the last of its eight positions for an eight-place fractional literal.
+std::string preload_word(const std::string& text) {
+  if (!text.starts_with("0.") || text.size() != 10 ||
+      text.find_first_not_of("0123456789", 2) != std::string::npos)
+    return text;
+  const auto first = text.find_first_not_of('0', 2);
+  if (first == std::string::npos)
+    return "0";
+  std::string digits = text.substr(first);
+  if (digits.size() > 1)
+    digits.insert(1, ".");
+  return digits + "E-" + std::to_string(first - 1);
+}
+
 template <typename Result>
 void expect_display(const Result& program, const std::string& mode, int expected) {
   emulator::MK61 calc({.angle_mode = mode});
@@ -33,7 +48,7 @@ void expect_display(const Result& program, const std::string& mode, int expected
     control_flow::run_listing(calc, program.setup_program->steps, "bounded setup");
   else
     for (const auto& preload : program.preloads)
-      calc.set_register(preload.register_name, preload.value);
+      calc.set_register(preload.register_name, preload_word(preload.value));
   control_flow::run_listing(calc, program.steps, "bounded result");
   const auto display = calc.display_text();
   require(display == std::to_string(expected) + ",",
@@ -82,6 +97,76 @@ std::string threshold(const std::string& value, const std::string& limit) {
 } // namespace
 
 void emulator_bounded_updates() {
+  const auto compare = [](const std::string& value, const std::string& condition) {
+    return compile_case(R"(program Compare {
+  state { key: packed }
+  loop {
+    key = )" + value + R"(
+    if )" + condition + R"( { halt(7) }
+    halt(3)
+  }
+})", true);
+  };
+  const auto forward = compare("4 + sign(cos(100))", "key > 4");
+  const auto swapped = compare("4 + sign(cos(100))", "4 >= key");
+  require(applied(forward, "integer-successor-compare") &&
+              applied(swapped, "integer-successor-compare"),
+          "compare either orientation using the result still in X");
+  for (const std::string mode : {"deg", "grad", "rad"}) {
+    expect_display(forward, mode, mode == "rad" ? 7 : 3);
+    expect_display(swapped, mode, mode == "rad" ? 3 : 7);
+  }
+  require(!applied(compare("4.5", "key > 4"), "integer-successor-compare") &&
+              !applied(compare("sign(cos(100))", "key > 0"), "integer-successor-compare") &&
+              !applied(compare("9 + sign(cos(100))", "key > 9"), "integer-successor-compare"),
+          "fractions, signed zero and longer literals must not use a successor");
+  expect_display(compare("4.5", "key > 4"), "grad", 7);
+
+  const auto commit = [](const std::string& result) {
+    return compile_case(R"(program Move {
+  state {
+    current: counter 2..4 = 3
+    proposed: counter 1..5 = 3
+    delta: counter -1..1 = 0
+  }
+  loop {
+    proposed = current + sign(cos(100))
+    if proposed < 2 { proposed = 2 }
+    if proposed > 4 { proposed = 4 }
+    delta = proposed - current
+    current = proposed
+    halt()" + result + R"()
+  }
+})", true);
+  };
+  const auto retired = commit("current * 10 + delta");
+  require(applied(retired, "bounded-unit-step") && !retired.registers.contains("proposed"),
+          "a dead proposal must release its register");
+  expect_display(retired, "rad", 41);
+  expect_display(retired, "deg", 19);
+  const auto retained = commit("current * 10 + proposed + delta");
+  expect_display(retained, "grad", 33);
+  expect_display(retained, "rad", 45);
+  expect_display(retained, "deg", 21);
+
+  const auto offset = compile_case(threshold("0.375", "0.375"), true);
+  require(applied(offset, "staged-threshold-offset"), "all literal cuts absorb the distance");
+  expect_display(offset, "grad", 9);
+  expect_display(offset, "rad", 9);
+  expect_display(offset, "deg", 7);
+  const auto below = compile_case(threshold("0.37499999", "0.375"), true);
+  require(applied(below, "staged-threshold-offset"), "leave all eight residual digits untouched");
+  expect_display(below, "grad", 7);
+  const auto wide = compile_case(threshold("0.375", "0.37500001"), true);
+  require(!applied(wide, "staged-threshold-offset"), "one unrepresentable cut blocks every shift");
+  expect_display(wide, "grad", 7);
+  auto reused = threshold("0.375", "0.375");
+  const auto consumer = reused.find("halt(7)");
+  reused.replace(consumer, 7, "halt(cut * 1000)");
+  const auto live = compile_case(reused, true);
+  require(!applied(live, "staged-threshold-offset"), "a second read needs the unshifted parameter");
+  expect_display(live, "deg", 625);
+
   const auto staged = [](const std::string& otherwise) {
     return compile_case(R"(program Routes {
   state {

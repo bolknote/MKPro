@@ -12230,7 +12230,9 @@ core::BoundedUpdateOptions bounded_update_options(const V2Program& program,
     if (slot == program.state.end() || slot->bank || slot->initial || slot->type != "packed")
       continue;
     result.private_arguments.emplace(
-        rule.name, core::BoundedUpdateOptions::Argument{param, calls.at(rule.name)});
+        rule.name, core::BoundedUpdateOptions::Argument{
+                       param, calls.at(rule.name),
+                       count_identifier_reads_in_statements(rule.body, param) == 1});
   }
   return result;
 }
