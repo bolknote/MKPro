@@ -356,6 +356,10 @@ runtime arithmetic. The compiler emits no extra checks for them. If a
 counter resets to zero, include zero in its range as in
 [Game 100 Pig](../examples/game-100-pig.mkpro).
 
+The range belongs to the declared variable. With `a: flag = 1` and
+`x: packed`, the assignment `x = a + 0.5` stores `1.5` in `x`.
+The test `if x == 1` is false. This also holds for `a: counter 0..1 = 1`.
+
 Use `packed` for ordinary numeric storage that is not a bounded counter: reserves,
 random seeds, scratch fields, terminal video values, and other calculator-shaped
 numbers that may include decimals or large magnitudes. A `counter` carries a visible
@@ -432,15 +436,19 @@ For example, `slots: packed[1..3] = 0` is equivalent to
 `slots: packed[1..3] = [0, 0, 0]`. Writing to `slots[i]` leaves the other
 elements unchanged. If the program starts by assigning numbers to individual
 elements, the compiler can load those numbers into the registers during setup.
+This works with a list of numbers too. Both initializers above give `7` in
+two main program instructions below. The registers already contain `0`, `7`
+and `3` when the program starts.
 
 ```mkpro
-state {
-  slots: packed[1..3] = 0
-}
-
-loop {
-  slots[i] = x
-  halt(slots[2])
+program Slots {
+  state {
+    slots: packed[1..3] = [0, 0, 0]
+    i: packed = 2
+  }
+  slots[2] = 7
+  slots[3] = 3
+  halt(slots[i])
 }
 ```
 
@@ -920,9 +928,16 @@ fn reveal_safe_cell() {
 `neighbor_count(cells, cell)` is the Minesweeper-style 8-neighbor count. They
 lower into ordinary mask/digit expressions, after which the optimizer can choose
 shared arithmetic, masks, decimal digits, or a query tail.
-For one-dimensional boards that fit in the mantissa, `cells(domain)` membership
-and updates lower to decimal position masks such as `pow10(cell)` instead of the
-general four-bit mask formula.
+
+For a row or column of up to seven cells, the compiler can use one mantissa
+digit per cell. On `board field(0..6, 0..0)`, start with an empty set and
+run `marks += 0`. Now `0 in marks` yields `1` and `6 in marks` yields `0`.
+Adding the same cell again has no effect. Running `marks -= 0` clears only
+that cell.
+
+MK-61 bit operations work on mantissas. The masks for the first three
+positions can be `11`, `101` and `1001`. The numbers `1`, `10` and `100` all
+have the same mantissa. After `К ∧`, the fractional part indicates a hit.
 
 ## Example Programs
 
@@ -1345,12 +1360,38 @@ procedure.
 ## Event Dispatch
 
 Use `match` when a tile or event code selects one of several actions. Each
-numeric value may appear only once. With `const N = 3`, the cases `1..N`
+constant numeric value may appear only once. With `const N = 3`, the cases `1..N`
 and `3..5` overlap. Repeating a value within a single case, as in
 `N, 2 + 1`, is also an error. The diagnostic identifies both the duplicate
 and the first occurrence. A range includes both endpoints and matches integers only. The compiler
 checks the bounds directly, so `0..255` needs no splitting. A fractional
 label such as `5.5` can appear alongside `0..255`.
+
+The program evaluates the expression after `match` once and remembers its
+value. It checks cases from top to bottom and labels within each case from
+left to right. The first match selects the action. All remaining labels
+and their calls are skipped. If no label matches, `otherwise` runs when present.
+
+Labels can be expressions. As in a formula, `!`, `&&`, `||` and `in` yield
+`0` or `1`. The program compares that number with the saved value.
+Here `match` remembers zero. The first `tick()` increments `n` to one
+and returns one, which misses. Then `!n` yields zero, so the second case
+matches and skips the next `tick()`. The display reads `1`.
+
+```mkpro
+program Labels {
+  state { n: packed = 0 }
+  fn tick() {
+    n++
+    return n
+  }
+  match n {
+    tick() => halt(9)
+    !n, tick() => halt(n)
+    otherwise => halt(8)
+  }
+}
+```
 
 ```mkpro
 match tile {

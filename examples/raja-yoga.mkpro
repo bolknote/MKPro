@@ -12,12 +12,12 @@ program RajaYoga {
 
     adept: coord(life) = 4
     goal: coord(life) = random(life)
-    old_age: coord(life) = 1
+    old_age: counter 1..8 = 1
     obstacles: cells(life) = random()
 
     stage: counter 1..8 = 1
-    effort: counter -3..3 = 0
-    steps: counter 0..99 = 0
+    effort: packed = 0
+    remaining: counter 0..99 = 99
   }
 
   fn attained() {
@@ -28,54 +28,26 @@ program RajaYoga {
     halt(-999)
   }
 
-  loop {
-    await_effort()
-  }
+  fn draw() { return random(life) }
 
-  fn await_effort() {
+  loop {
     pause(stage, adept, goal, old_age)
     effort = read()
-    steps++
 
-    if steps >= 99 {
-      failed()
-    }
-    else {
-      if abs(effort) > 3 {
-        await_effort()
-      }
-      else {
-        walk()
-      }
-    }
-  }
+    // Every entry costs an attempt. Only a valid move advances age.
+    remaining--
+    if remaining == 0 { failed() }
+    if abs(effort) > 3 { continue }
 
-  fn walk() {
     adept += effort
     old_age++
-    obstacles += random(life)
+    obstacles += draw()
+    if adept in obstacles || old_age > 7 { failed() }
 
-    if adept in obstacles || old_age > 7 {
-      failed()
-    }
-    else {
-      pursue_goal()
-    }
-  }
-
-  fn pursue_goal() {
     if adept == goal {
+      if stage == 8 { attained() }
       stage++
-      if stage > 8 {
-        attained()
-      }
-      else {
-        goal = random(life)
-        await_effort()
-      }
-    }
-    else {
-      await_effort()
+      goal = draw()
     }
   }
 }

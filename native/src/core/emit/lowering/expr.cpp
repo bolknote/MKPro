@@ -1709,6 +1709,13 @@ bool lower_binary_expression_to_x(ExpressionEmitApi& api, LoweringContext& conte
     }
     return true;
   }
+  // Do not publish a prefix of the program if an operator makes it past
+  // value lowering without a machine implementation.
+  context.diagnostics.push_back(Diagnostic{
+      .severity = DiagnosticSeverity::Error,
+      .code = "native-unsupported",
+      .message = "Cannot emit binary operator '" + expression.op + "'",
+  });
   return false;
 }
 

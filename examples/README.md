@@ -217,6 +217,27 @@ program NextByte {
 }
 ```
 
+### Computed labels
+
+This example shows `1`. The selector keeps its original value of zero.
+The first call returns one. The second label evaluates to zero and
+matches, so the final call never runs.
+
+```mkpro
+program Choose {
+  state { n: packed = 0 }
+  fn tick() {
+    n++
+    return n
+  }
+  match n {
+    tick() => halt(9)
+    !n, tick() => halt(n)
+    otherwise => halt(8)
+  }
+}
+```
+
 ## Calls and display order
 
 The first field keeps the original digit. The second field uses the
@@ -395,7 +416,9 @@ Its range includes zero even though the first roll displays one.
 - [Dangerous Loading](dangerous-loading.mkpro) checks `boat == 8 && loaded`
   before unloading.
 - [Raja Yoga](raja-yoga.mkpro) uses `adept in obstacles || old_age > 7`
-  for two ways to lose.
+  for two ways to lose. Each entry consumes one of 99 attempts. An invalid
+  effort reaches `continue` before age advances or a new obstacle appears.
+  The same `draw()` function places obstacles and chooses a new goal.
 - [Game 100 Pig](game-100-pig.mkpro) uses `!choice` for a zero input.
 - The [submarine example](pending-optimizer/podvodnaya-lodka-lazarev.mkpro)
   groups the detection checks with parentheses.
@@ -461,7 +484,7 @@ compiled size minus reference size. A dash means no measured reference.
 | [minesweeper-9x7.mkpro](minesweeper-9x7.mkpro) | 72 | - | - |
 | [minesweeper-9x9.mkpro](minesweeper-9x9.mkpro) | 72 | 97 | -25 |
 | [nekromant.mkpro](nekromant.mkpro) | 104 | 105 | -1 |
-| [raja-yoga.mkpro](raja-yoga.mkpro) | 85 | 98 | -13 |
+| [raja-yoga.mkpro](raja-yoga.mkpro) | 83 | 98 | -15 |
 | [rambo-iii.mkpro](rambo-iii.mkpro) | 103 | - | - |
 | [river-battle.mkpro](river-battle.mkpro) | 90 | - | - |
 | [sea-battle.mkpro](sea-battle.mkpro) | 66 | 102 | -36 |

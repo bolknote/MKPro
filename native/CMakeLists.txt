@@ -534,6 +534,7 @@ set(MKPRO_NATIVE_TEST_NAMES
   emulator_dependent_arithmetic
   emulator_comparison_expressions
   emulator_indexed_operand_order
+  emulator_one_dimensional_cells
   emulator_expression_effects
   emulator_scientific_constants
   compiler_compact_conditional_values

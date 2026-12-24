@@ -2151,6 +2151,94 @@ class ValueExpressions {
       *statement = V2Statement{.kind = "v2_block", .body = std::move(actions), .line = line};
   }
 
+  // Only computed labels need local control flow. Keep the compact dispatch
+  // for ordinary matches, including the integer interval optimizer.
+  void match(V2Statement& s, Statements& before) {
+    bool ranges = false, ordered = false;
+    std::set<std::string> modified;
+    for (const auto& branch : s.cases) {
+      ranges |= !branch.ranges.empty();
+      for (const auto& text : branch.values) {
+        if (!may_contain_test(text) && text.find('(') == std::string::npos)
+          continue;
+        const auto label = parse_expression(text, branch.line);
+        ordered |= contains_test(label) || core::expression_calls_any(label, observable_calls_);
+        collect_writes(label, modified);
+      }
+    }
+    if (!ranges && !ordered)
+      return;
+
+    // Read the selector once, before the first label can change it. A simple
+    // read of an unaffected field can stay in its original register.
+    auto selector = parse_expression(*s.expr, s.line);
+    const bool stable = (selector.kind == "identifier" && !modified.contains(selector.name)) ||
+                        (selector.kind == "indexed" && !modified.contains(selector.base) &&
+                         selector.index && selector.index->kind == "number");
+    if (selector.kind != "number" && !stable)
+      capture(selector, before, s.line);
+    s.expr = core::expression_source(selector);
+    if (!ordered)
+      return;
+
+    // A sole label always runs. Evaluate it after the selector and keep the
+    // ordinary dispatch so identical arms can share their entire body.
+    if (!ranges && s.cases.size() == 1 && s.cases.front().values.size() == 1) {
+      auto& branch = s.cases.front();
+      auto& text = branch.values.front();
+      auto label = parse_expression(text, branch.line);
+      value(label, before, branch.line);
+      if (core::expression_calls_any(label, observable_calls_))
+        capture(label, before, branch.line);
+      text = core::expression_source(label);
+      return;
+    }
+
+    // Each label owns its prelude. Joining the labels with short-circuit OR
+    // skips both calls and value materialization after the first match.
+    const auto actions = [](V2StatementPtr& action) -> Statements {
+      if (!action)
+        return {};
+      if (action->kind == "v2_block")
+        return std::move(action->body);
+      Statements body;
+      body.push_back(std::move(*action));
+      return body;
+    };
+    Statements rest = actions(s.otherwise);
+    for (auto it = s.cases.rbegin(); it != s.cases.rend(); ++it) {
+      auto& branch = *it;
+      V2Statement tests{.kind = "v2_condition", .op = "||", .line = branch.line};
+      auto range = branch.ranges.begin();
+      for (std::size_t i = 0; i <= branch.values.size(); ++i) {
+        while (range != branch.ranges.end() && range->before_value == i) {
+          const auto bounds = *s.expr + " >= " + std::to_string(range->min) + " && " + *s.expr +
+                              " <= " + std::to_string(range->max) + " && " + *s.expr + " % 1 == 0";
+          tests.body.push_back(parse_condition(bounds, branch.line).value());
+          ++range;
+        }
+        if (i == branch.values.size())
+          break;
+        auto label = parse_expression(branch.values[i], branch.line);
+        V2Statement test{.kind = "v2_condition", .line = branch.line};
+        value(label, test.body, branch.line);
+        test.predicate = V2Predicate{.kind = "v2_compare",
+                                     .left = *s.expr,
+                                     .op = "==",
+                                     .right = core::expression_source(label)};
+        tests.body.push_back(std::move(test));
+      }
+      auto condition = tests.body.size() == 1 ? std::move(tests.body.front()) : std::move(tests);
+      auto guard = conditional_statement(std::move(condition), false, false);
+      guard.then_body = actions(branch.action);
+      guard.has_else_body = !rest.empty();
+      guard.else_body = std::move(rest);
+      rest.clear();
+      rest.push_back(std::move(guard));
+    }
+    s = std::move(rest.front());
+  }
+
   void lower(V2Statement s, Statements& result) {
     if (s.kind == "v2_assign" || s.kind == "v2_update") {
       // Resolve an indexed destination once, before turning a boolean RHS
@@ -2207,25 +2295,8 @@ class ValueExpressions {
       rewrite(*s.target, before, s.line);
     if (s.expr)
       rewrite(*s.expr, before, s.line);
-    if (s.kind == "v2_match" &&
-        std::ranges::any_of(s.cases, [](const auto& branch) { return !branch.ranges.empty(); })) {
-      // Bounds and the integral check reuse the selector. Keep simple reads
-      // in place, but evaluate a computed selector only once, before any label.
-      auto selector = parse_expression(*s.expr, s.line);
-      const bool label_can_write = std::ranges::any_of(s.cases, [&](const auto& branch) {
-        return std::ranges::any_of(branch.values, [&](const auto& text) {
-          return text.find('(') != std::string::npos &&
-                 core::expression_calls_any(parse_expression(text, branch.line),
-                                            effectful_functions_);
-        });
-      });
-      const bool stable_read =
-          selector.kind == "identifier" ||
-          (selector.kind == "indexed" && selector.index && selector.index->kind == "number");
-      if (selector.kind != "number" && (!stable_read || label_can_write))
-        capture(selector, before, s.line);
-      s.expr = core::expression_source(selector);
-    }
+    if (s.kind == "v2_match")
+      match(s, before);
     if (std::any_of(s.args.begin(), s.args.end(),
                     [&](const auto& arg) { return needs_ordering(arg); })) {
       std::vector<Expression> args;

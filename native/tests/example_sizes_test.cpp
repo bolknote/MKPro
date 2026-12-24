@@ -59,6 +59,26 @@ void require_first_round(const CompileResult& result) {
   }
 }
 
+void require_raja_yoga_moves(const CompileResult& result) {
+  emulator::MK61 calc({.extended = true, .angle_mode = "grad"});
+  require(result.setup_program.has_value(), "Raja Yoga must initialize the life line");
+  control_flow::run_listing(calc, result.setup_program->steps, "Raja Yoga setup");
+  control_flow::run_listing(calc, result.steps, "Raja Yoga first turn");
+  const auto opening = calc.display_text();
+  const auto move = [&](const std::string& effort) {
+    calc.input_number(effort, true);
+    calc.press("С/П");
+    require(calc.run_until_stable(2000, 6).stopped, "Raja Yoga must stop after a move");
+    return calc.display_text();
+  };
+  require(move("9") == opening, "invalid effort must keep the position and age");
+  // With the initial ROM draw the new obstacle is away from cell four.
+  calc.set_register(result.registers.at("obstacles"), "0");
+  require(move("0") == opening.substr(0, 3) + "2,", "a clear cell must advance age");
+  calc.set_register(result.registers.at("obstacles"), "8.0001");
+  require(move("0") == "-999,", "an obstacle in cell four must stop the game");
+}
+
 // The mask for a cell at the start of a nibble needs 2^0. The MK-61's
 // general power instruction leaves its exponent in Y. Adding that zero
 // instead of the pending mask prefix used to turn these hits into misses.
@@ -294,7 +314,7 @@ void example_sizes_match_typescript_baselines() {
       {"minesweeper-9x7", 72},
       {"minesweeper-9x9", 72},
       {"nekromant", 104},
-      {"raja-yoga", 85},
+      {"raja-yoga", 83},
       {"rambo-iii", 103},
       {"river-battle", 90},
       {"sea-battle", 66},
@@ -395,6 +415,8 @@ void example_sizes_match_typescript_baselines() {
       require_4x4_openings_on_rom(measured);
     if (name == "sea-battle")
       require_sea_battle_shots(measured);
+    if (name == "raja-yoga")
+      require_raja_yoga_moves(measured);
     if (!size_only && name == "tic-tac-toe-4x4") {
       const auto& result = measured;
       const SizeHelperSummaryReport* packed_score =

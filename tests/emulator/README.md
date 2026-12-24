@@ -68,6 +68,16 @@ determines the original target first and checks the final call count. The
 decimal cases use quarters and small powers that fit the eight-digit mantissa.
 Scientific notation is compared exactly, including values below one.
 
+The expanded generator also produces pairs of equivalent programs. Each one
+is checked against the evaluator independently. The pairs compare computed
+`match` labels with a saved selector and an `if`, a `flag` or `counter 0..1`
+with a `packed` field, and a uniform array initializer with a literal list.
+The tests check which calls ran and read back untouched array entries.
+Other cases exercise bounded `while` loops, adding and removing cells on a
+one-dimensional board, and two consecutive `read()` calls. For each read the
+runner waits for a stop, enters a digit through the emulator keyboard and
+resumes the program.
+
 The original mode keeps its seed and index mapping. Expanded runs skip duplicate
 sources and keep drawing until they have the requested count. Each worker runs
 its own ROM so that a lengthy execution cannot stall another compiler process.
@@ -85,19 +95,22 @@ node tests/emulator/mkpro-fuzz.cjs --seed 61 --start 385 --count 1 --shrink
 ```
 
 Include `--expanded` when replaying a failure from the expanded corpus.
-For example, case 195 exercises a comparison that needs the full calculator stack.
+For example, cases 3700 and 3701 check an inverted Boolean assignment after
+a call that changes the selector.
 
 ```sh
-node tests/emulator/mkpro-fuzz.cjs --expanded --seed 61 --start 195 --count 1 --shrink
+node tests/emulator/mkpro-fuzz.cjs --expanded --seed 61 --start 3700 --count 2 --shrink
 ```
 
 On failure the runner prints a new directory under `build/language-fuzz/`
 (override with `--out DIR`). It saves the source, a JSON report for each case
 and a run summary. The reports include the expected displays and each mode's
-actual displays, opcodes and preloads or compiler diagnostics. When possible,
+actual displays, keyboard inputs, opcodes and preloads or compiler diagnostics. When possible,
 `--shrink` also saves a smaller `.reduced.mkpro` with the same expected call
 count and failing display position, first diagnostic, execution failure
 (including a missing stop or frame limit) or size overrun in each mode.
+It can simplify expressions, selectors, labels, array accesses and input
+digits, shorten loops and remove individual `break` and `continue` statements.
 Keep the original source for regression tests because simplification can change
 the cause.
 
@@ -114,10 +127,10 @@ node tests/emulator/mkpro-fuzz.cjs --expanded --count 100 --write-sizes build/be
 node tests/emulator/mkpro-fuzz.cjs --expanded --count 100 --baseline build/before.json
 ```
 
-Each snapshot contains the generated sources and the main listing sizes for
+Each snapshot contains the generated sources, keyboard inputs and main listing sizes for
 both modes. A case that failed its reference check has a null size for that
 mode. A larger listing for any previously passing case fails as `growth`,
-even when the total shrinks. A missing case or different source invalidates
+even when the total shrinks. A missing case, different source or different input invalidates
 the comparison.
 
 The final JSON line counts outcomes separately for each mode and counts each
