@@ -7,6 +7,8 @@
 
 namespace mkpro::core {
 
+inline constexpr const char* kPackedBcdPopcountStatement =
+    "v2_internal_packed_bcd_popcount";
 inline constexpr const char* kPackedBcdHornerThresholdStatement =
     "v2_internal_packed_bcd_horner_threshold";
 inline constexpr const char* kPackedBcdBinaryPrepareStatement =

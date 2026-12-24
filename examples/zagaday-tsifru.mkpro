@@ -33,6 +33,8 @@ program ZagadayTsifru {
   // Count differing bits in the seven octal digits. Each decimal digit is in
   // 0..7, where popcount(d) = d - floor(d / 2) - floor(d / 4).
   fn hamming_distance(weight) {
+    // Keep the leading 8 through XOR and AND. Taking frac earlier would
+    // shift the mask when the first few digits are zero.
     weight = frac(bit_and(bit_xor(history, weight), FULL_BITS))
     ones = 0
 
@@ -53,6 +55,7 @@ program ZagadayTsifru {
   loop {
     prediction = 0
     // Horner appends the most significant bit first (weights 1, 2, 3).
+    // Writing prediction + prediction here produces the same code.
     for neuron_index in 1..3 {
       prediction = prediction * 2 + hamming_distance(weights[neuron_index])
     }

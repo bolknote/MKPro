@@ -1,6 +1,9 @@
 #include "mkpro/core/packed_bcd_popcount.hpp"
 
+#include "mkpro/core/constant_folder.hpp"
 #include "mkpro/core/parser.hpp"
+#include "mkpro/core/rule_cfg.hpp"
+#include "mkpro/core/statement_expressions.hpp"
 
 #include <algorithm>
 #include <cstddef>
@@ -320,30 +323,6 @@ bool program_reads_name_outside(const V2Program& program, const std::string& nam
                      [&](const V2Rule& rule) { return block_reads(rule.body); });
 }
 
-bool horizontal_fold_is_decimal_exact(int digits) {
-  const int pairs = (digits + 1) / 2;
-  if (digits < 1 || digits > 7 || pairs > 4 || 3 * digits > 99)
-    return false;
-
-  long double fractional_spill = 0.0L;
-  for (int distance = 1; distance < pairs; ++distance)
-    fractional_spill += 6.0L * static_cast<long double>(pairs - distance) /
-                        std::pow(100.0L, static_cast<long double>(distance));
-
-  long double packed_max = 0.0L;
-  long double coefficient = 0.0L;
-  for (int index = 0; index < pairs; ++index) {
-    const int power = 2 * index + 1;
-    packed_max += 6.0L / std::pow(10.0L, static_cast<long double>(power));
-    coefficient += std::pow(10.0L, static_cast<long double>(power));
-  }
-
-  // At most seven integer digits leave one fractional guard digit in the
-  // MK-61's eight-digit mantissa. The proved spill is below 0.5, so rounding
-  // that guard digit cannot carry into the two result digits.
-  return fractional_spill < 0.5L && packed_max * coefficient < 10000000.0L;
-}
-
 struct PackedBcdPopcountMatch {
   std::string source;
   std::string accumulator;
@@ -570,18 +549,19 @@ bool match_horner_term(const Expression& expression, const std::string& target,
     return false;
   const Expression* product = expression.left.get();
   const Expression* call = expression.right.get();
-  if (!binary_named(*product, "*") || !call_named(*call, kernel.rule, 1U)) {
+  if (!call_named(*call, kernel.rule, 1U)) {
     product = expression.right.get();
     call = expression.left.get();
   }
-  if (!binary_named(*product, "*") || !call_named(*call, kernel.rule, 1U))
+  if (!call_named(*call, kernel.rule, 1U))
     return false;
-  const bool product_ok =
-      (expression_is_identifier(*product->left, target) &&
-       expression_is_number(*product->right, 2.0)) ||
-      (expression_is_identifier(*product->right, target) &&
-       expression_is_number(*product->left, 2.0));
-  return product_ok && indexed_bank_expression(call->args.front(), bank, index);
+  const auto same = [&](const Expression& e) { return expression_is_identifier(e, target); };
+  const bool doubled =
+      (binary_named(*product, "*") &&
+       ((same(*product->left) && expression_is_number(*product->right, 2.0)) ||
+        (same(*product->right) && expression_is_number(*product->left, 2.0)))) ||
+      (binary_named(*product, "+") && same(*product->left) && same(*product->right));
+  return doubled && indexed_bank_expression(call->args.front(), bank, index);
 }
 
 // FL0 counts down regardless of the source direction. A later loop may reuse
@@ -640,6 +620,7 @@ bool rewrite_horner_block(V2Program& program, std::vector<V2Statement>& statemen
           V2Statement packed{
               .kind = kPackedBcdHornerThresholdStatement,
               .target = *target,
+              .expr = kernel.mask,
               .op = ascending ? "ascending" : "descending",
               .args = {*target,
                        *counter,
@@ -724,6 +705,7 @@ struct OneHotUpdateMatch {
   std::string desired;
   std::string observed;
   std::string full;
+  std::optional<std::string> literal_mask;
   bool sine = false;
   int iterations = 0;
 };
@@ -773,6 +755,7 @@ std::optional<OneHotUpdateMatch> match_one_hot_update(const V2Program& program,
     return std::nullopt;
 
   std::optional<Expression> correction;
+  std::optional<std::string> literal_mask;
   const Expression* gated = nullptr;
   if (sine) {
     const V2Statement& assign = loop.body.at(first);
@@ -781,11 +764,24 @@ std::optional<OneHotUpdateMatch> match_one_hot_update(const V2Program& program,
         packed_program_mentions_identifier_outside(program, *temp, {&loop}))
       return std::nullopt;
     const auto& args = change->args;
-    if (!((expression_is_identifier(args.front(), *temp) &&
-           call_has_identifier_arg(args.back(), "sin", *temp)) ||
-          (expression_is_identifier(args.back(), *temp) &&
-           call_has_identifier_arg(args.front(), "sin", *temp))))
+    const auto& mask = expression_is_identifier(args.front(), *temp) ? args.back() : args.front();
+    if ((!expression_is_identifier(args.front(), *temp) &&
+         !expression_is_identifier(args.back(), *temp)) ||
+        !call_has_identifier_arg(mask, mask.callee, *temp))
       return std::nullopt;
+    if (mask.callee != "sin") {
+      // The argument is a plain read. A unary function consisting solely of
+      // a literal return supplies a fixed mask, even if it shadows a builtin.
+      const auto rule = std::find_if(program.rules.begin(), program.rules.end(),
+                                     [&](const auto& r) { return r.name == mask.callee; });
+      if (rule == program.rules.end() || rule->params.size() != 1 || rule->body.size() != 1 ||
+          rule->body.front().kind != "v2_return" || !rule->body.front().expr)
+        return std::nullopt;
+      const auto value = parse_expression_safe(*rule->body.front().expr, rule->line);
+      if (!value || !number_value(*value))
+        return std::nullopt;
+      literal_mask = expression_source(*value);
+    }
     correction = parse_expression_safe(*assign.expr, assign.line);
     if (!correction || expression_reads_name(*correction, *temp))
       return std::nullopt;
@@ -851,6 +847,7 @@ std::optional<OneHotUpdateMatch> match_one_hot_update(const V2Program& program,
       .desired = wanted->name,
       .observed = observed->name,
       .full = *full_text,
+      .literal_mask = literal_mask,
       .sine = sine,
       .iterations = *iterations,
   };
@@ -1102,6 +1099,15 @@ bool rewrite_one_hot_block(V2Program& program, std::vector<V2Statement>& stateme
         if (rotate) {
           first.args.at(9) = update->desired;
           first.args.at(10) = "1";
+          // A closed loop can omit the AND only when the sample starts
+          // empty, shifts in octal inputs and the same zero-initialized
+          // bank changes exclusively by XOR with octal corrections.
+          const auto* sample = state_field(program, update->sample);
+          const auto* bank = state_field(program, update->bank);
+          if (sample && sample->initial == "8" && bank && bank->initial == "0" &&
+              kernel.digits == 7 && first.args.at(2) == indexed_text(update->bank, update->index) &&
+              first.args.at(3) == update->sample && kernel.mask == update->full)
+            first.expr.reset();
         }
         const std::size_t begin = score ? index - 1U : index;
         V2Statement prepare{
@@ -1114,6 +1120,7 @@ bool rewrite_one_hot_block(V2Program& program, std::vector<V2Statement>& stateme
         V2Statement packed_update{
             .kind = kPackedBcdOneHotUpdateStatement,
             .target = indexed_text(update->bank, update->index),
+            .expr = update->literal_mask,
             .op = update->sine ? "sin" : "random",
             .args = {indexed_text(update->bank, update->index), update->index,
                      update->sample, kernel.digit, kernel.half, update->full,
@@ -1183,6 +1190,41 @@ bool rewrite_one_hot_block(V2Program& program, std::vector<V2Statement>& stateme
   return rewritten;
 }
 
+// Keep the full masked word. Extracting its fraction here would lose the
+// leading 8 required by the MK-61's seven-digit logical operations.
+void replace_count(std::vector<V2Statement>& block, std::size_t index) {
+  const auto& init = block.at(index);
+  const auto source = parse_expression_safe(*init.expr, init.line);
+  block.at(index) = V2Statement{
+      .kind = kPackedBcdPopcountStatement,
+      .target = block.at(index + 1U).target,
+      .expr = expression_source(source->args.front()),
+      .args = {"1111111.1", "10"},
+      .line = init.line,
+  };
+  const auto start = block.begin() + static_cast<std::ptrdiff_t>(index + 1U);
+  block.erase(start, start + 3);
+}
+
+bool still_called(const V2Program& program, const std::string& name) {
+  const std::set<std::string> names{name};
+  bool called = false;
+  const auto inspect = [&](const V2Statement& statement) {
+    if (statement.kind == "v2_invoke" && statement.name == name)
+      called = true;
+    visit_statement_expressions(statement, [&](const std::string& text, int line) {
+      if (called || text.find(name) == std::string::npos)
+        return;
+      const auto expression = parse_expression_safe(text, line);
+      called = !expression || expression_calls_any(*expression, names);
+    });
+  };
+  visit_statements(program.body, inspect);
+  for (const auto& rule : program.rules)
+    visit_statements(rule.body, inspect);
+  return called;
+}
+
 int rewrite_proved_packed_kernels(V2Program& program,
                                   std::vector<OptimizationReport>& optimizations) {
   int applied = 0;
@@ -1195,7 +1237,14 @@ int rewrite_proved_packed_kernels(V2Program& program,
       continue;
     }
     (void)rewrite_one_hot_block(program, program.body, *kernel, optimizations);
-    program.rules.erase(program.rules.begin() + static_cast<std::ptrdiff_t>(index));
+    if (still_called(program, kernel->rule)) {
+      // Horner only consumed the indexed calls. Preserve the callable body
+      // for displays, other expressions and procedures using the same rule.
+      replace_count(program.rules.at(index).body, 0);
+      ++index;
+    } else {
+      program.rules.erase(program.rules.begin() + static_cast<std::ptrdiff_t>(index));
+    }
     optimizations.push_back(OptimizationReport{
         .name = "packed-bcd-popcount-fold",
         .detail = "Replaced a sequential " + std::to_string(kernel->digits) +
@@ -1216,7 +1265,7 @@ match_packed_bcd_popcount(const V2Program& program, const V2Statement& source_in
   const std::optional<std::string> counter = identifier_target(counter_init);
   const std::optional<int> digits = integer_assignment(counter_init);
   if (!source.has_value() || !accumulator.has_value() || !counter.has_value() ||
-      !digits.has_value() || !horizontal_fold_is_decimal_exact(*digits) ||
+      !digits.has_value() || *digits < 1 || *digits > 7 ||
       integer_assignment(accumulator_init) != 0 ||
       !assignment_masks_fractional_bcd_digits(program, source_init, *digits) ||
       loop.kind != "v2_while" || loop.negated || !loop.predicate.has_value() ||
@@ -1224,15 +1273,8 @@ match_packed_bcd_popcount(const V2Program& program, const V2Statement& source_in
     return std::nullopt;
   }
 
-  const V2Predicate& predicate = *loop.predicate;
-  const std::optional<Expression> predicate_left =
-      parse_expression_safe(predicate.left, loop.line);
-  const std::optional<Expression> predicate_right =
-      parse_expression_safe(predicate.right, loop.line);
-  if (predicate.kind != "v2_compare" || predicate.op != ">=" ||
-      !predicate_left.has_value() || !predicate_right.has_value() ||
-      !expression_is_identifier(*predicate_left, *counter) ||
-      !expression_is_number(*predicate_right, 1.0)) {
+  if (!compare_loop_bound(loop, *counter, ">=", 1) &&
+      !compare_loop_bound(loop, *counter, ">", 0)) {
     return std::nullopt;
   }
 
@@ -1272,33 +1314,6 @@ match_packed_bcd_popcount(const V2Program& program, const V2Statement& source_in
   };
 }
 
-std::string repeated_fraction_digit(char digit, int count) {
-  return "0." + std::string(static_cast<std::size_t>(count), digit);
-}
-
-std::string alternating_fraction_mask(int digits, bool odd) {
-  std::string result = "0.";
-  for (int index = 0; index < digits; ++index)
-    result.push_back((index % 2 == 0) == odd ? '3' : '0');
-  return result;
-}
-
-std::string packed_digit_popcount_expression(const std::string& source, int digits) {
-  return "bit_and(" + source + ", " + repeated_fraction_digit('1', digits) + ") + " +
-         "bit_and(" + source + ", " + repeated_fraction_digit('2', digits) + ") / 2 + " +
-         "bit_and(" + source + ", " + repeated_fraction_digit('4', digits) + ") / 4";
-}
-
-std::string packed_horizontal_fold_expression(const std::string& packed, int digits) {
-  std::string coefficient;
-  for (int index = 0; index < (digits + 1) / 2; ++index)
-    coefficient += "10";
-  return "int(frac((bit_and(" + packed + ", " +
-         alternating_fraction_mask(digits, true) + ") + bit_and(" + packed + ", " +
-         alternating_fraction_mask(digits, false) + ") * 10) * " + coefficient +
-         " / 100) * 100)";
-}
-
 int rewrite_block(V2Program& program, std::vector<V2Statement>& statements,
                   std::vector<OptimizationReport>& optimizations);
 
@@ -1325,28 +1340,16 @@ int rewrite_block(V2Program& program, std::vector<V2Statement>& statements,
           program, statements.at(index), statements.at(index + 1U), statements.at(index + 2U),
           statements.at(index + 3U));
       if (match.has_value()) {
-        statements.at(index + 1U) = V2Statement{
-            .kind = "v2_assign",
-            .target = match->digit,
-            .expr = packed_digit_popcount_expression(match->source, match->digits),
-            .line = match->line,
-        };
-        statements.at(index + 2U) = V2Statement{
-            .kind = "v2_assign",
-            .target = match->accumulator,
-            .expr = packed_horizontal_fold_expression(match->digit, match->digits),
-            .line = match->line,
-        };
-        statements.erase(statements.begin() + static_cast<std::ptrdiff_t>(index + 3U));
+        replace_count(statements, index);
         optimizations.push_back(OptimizationReport{
             .name = "packed-bcd-popcount-fold",
             .detail = "Folded " + std::to_string(match->digits) +
                       " explicitly masked BCD digits through three bit planes and a proved "
-                      "base-100 horizontal reduction at line " + std::to_string(match->line) +
+                      "digit sum at line " + std::to_string(match->line) +
                       "; all discarded scratch results have no reads outside the matched fold.",
         });
         ++applied;
-        index += 3U;
+        ++index;
         continue;
       }
     }

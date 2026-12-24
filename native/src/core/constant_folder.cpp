@@ -896,7 +896,38 @@ std::optional<LinearForm> linearize_expression(const Expression& expression) {
   return std::nullopt;
 }
 
-std::optional<Expression> fold_linear_expression(const Expression& expression) {
+// A left-associated sum has rounding points too. In (a + b) - b the first
+// addition can lose a completely. Only regroup products and sums when every
+// intermediate in both forms is an exact eight-digit integer.
+std::optional<long long> exact_integer_magnitude(const Expression& e,
+                                                 const BoundedFields& fields) {
+  constexpr long long limit = 99'999'999;
+  if (const auto value = numeric_literal_value(e)) {
+    if (std::abs(*value) <= limit && std::trunc(*value) == *value)
+      return static_cast<long long>(std::abs(*value));
+  } else if (e.kind == "identifier") {
+    if (const auto range = integer_bounds(e, {}, fields)) {
+      const auto magnitude = std::max(std::abs(range->first), std::abs(range->second));
+      if (magnitude <= limit)
+        return magnitude;
+    }
+  } else if (e.kind == "unary" && e.op == "-" && e.expr) {
+    return exact_integer_magnitude(*e.expr, fields);
+  } else if (e.kind == "binary" && e.left && e.right &&
+             (e.op == "+" || e.op == "-" || e.op == "*")) {
+    const auto left = exact_integer_magnitude(*e.left, fields);
+    const auto right = exact_integer_magnitude(*e.right, fields);
+    if (left && right) {
+      const auto magnitude = e.op == "*" ? *left * *right : *left + *right;
+      if (magnitude <= limit)
+        return magnitude;
+    }
+  }
+  return std::nullopt;
+}
+
+std::optional<Expression> fold_linear_expression(const Expression& expression,
+                                                 const BoundedFields& fields) {
   if (!can_reassociate(expression))
     return std::nullopt;
   std::optional<LinearForm> form = linearize_expression(expression);
@@ -904,6 +935,19 @@ std::optional<Expression> fold_linear_expression(const Expression& expression) {
     return std::nullopt;
   std::optional<Expression> rebuilt = build_linear_expression(*form);
   if (!rebuilt.has_value() || expression_key(*rebuilt) == expression_key(expression))
+    return std::nullopt;
+  // Moving a literal across an intact operand preserves all rounding points.
+  // In e.g. 3 + 2 * x this keeps the two digit entries apart without В↑.
+  if (expression.op == "+" && rebuilt->op == "+" &&
+      (expression.left->kind == "number" || expression.right->kind == "number") &&
+      expression_key(*expression.left) == expression_key(*rebuilt->right) &&
+      expression_key(*expression.right) == expression_key(*rebuilt->left))
+    return rebuilt;
+  const auto nested = [](const Expression& e) {
+    return e.kind == "binary" && (e.left->kind == "binary" || e.right->kind == "binary");
+  };
+  if ((nested(expression) || nested(*rebuilt)) &&
+      (!exact_integer_magnitude(expression, fields) || !exact_integer_magnitude(*rebuilt, fields)))
     return std::nullopt;
   return rebuilt;
 }
@@ -1020,6 +1064,17 @@ std::optional<Expression> fold_pure_constant_call(const std::string& callee,
                                                   bool grd_angle_mode,
                                                   int& grd_assumptions) {
   const std::string name = lower_ascii(callee);
+  if (name == "int" && args.size() == 1 && args.front().kind == "binary" &&
+      args.front().op == "/") {
+    // A repeating quotient need not be representable to truncate it. For
+    // six-digit integers a non-integral n/d is at least 1/|d| from either
+    // integer boundary, more than ten units of its last displayed digit.
+    const auto n = decimal_from_expression(*args.front().left);
+    const auto d = decimal_from_expression(*args.front().right);
+    if (n && d && !n->scale && !d->scale && d->num != 0 &&
+        abs_int128(n->num) < 1'000'000 && abs_int128(d->num) < 1'000'000)
+      return decimal_number_expression({.num = n->num / d->num, .scale = 0});
+  }
   std::vector<DecimalValue> values;
   values.reserve(args.size());
   for (const Expression& arg : args) {
@@ -1414,7 +1469,7 @@ class ConstantFolder {
           estimate_expression_cost(*signed_expr) < estimate_binary_cost(left, right)) {
         return signed_expr;
       }
-      if (std::optional<Expression> linear = fold_linear_expression(expression);
+      if (std::optional<Expression> linear = fold_linear_expression(expression, fields_);
           linear.has_value() &&
           estimate_expression_cost(*linear) <= estimate_binary_cost(left, right)) {
         return linear;
@@ -1432,7 +1487,7 @@ class ConstantFolder {
           estimate_expression_cost(*signed_expr) < estimate_binary_cost(left, right)) {
         return signed_expr;
       }
-      if (std::optional<Expression> linear = fold_linear_expression(expression);
+      if (std::optional<Expression> linear = fold_linear_expression(expression, fields_);
           linear.has_value() &&
           estimate_expression_cost(*linear) <= estimate_binary_cost(left, right)) {
         return linear;
@@ -1449,7 +1504,7 @@ class ConstantFolder {
       if (is_numeric_value(right, 0) && expression_safe_to_drop(left))
         return number_expression("0");
       Expression expression = multiply_expression(left, right);
-      if (std::optional<Expression> linear = fold_linear_expression(expression);
+      if (std::optional<Expression> linear = fold_linear_expression(expression, fields_);
           linear.has_value() &&
           estimate_expression_cost(*linear) <= estimate_binary_cost(left, right)) {
         return linear;
@@ -1460,7 +1515,7 @@ class ConstantFolder {
       if (is_numeric_value(right, 1))
         return left;
       Expression expression = divide_expression(left, right);
-      if (std::optional<Expression> linear = fold_linear_expression(expression);
+      if (std::optional<Expression> linear = fold_linear_expression(expression, fields_);
           linear.has_value() &&
           estimate_expression_cost(*linear) <= estimate_binary_cost(left, right)) {
         return linear;

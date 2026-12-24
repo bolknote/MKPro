@@ -113,6 +113,15 @@ function generate(seed, index, expanded = false) {
         expr: [fn, [fn, pick(['a', 'b', 'n']), [join(), 'n', 'a']],
           [join(), pick(['a', 'b', 'n']), 'tick()']] };
     }
+    if (family === 5)
+      return { form: 'precision', a: 1 + next(99), exponent: 11 + next(7),
+        grouped: !!next(2), literal: !!next(2) };
+    if (family === 6)
+      return { form: 'shadow', name: pick(['sign', 'frac']), replacement: next(10),
+        lower: next(20), position: next(3), direction: pick([-1, 1]) };
+    if (family === 7)
+      return { form: 'popcount', digits: 1 + next(7), inclusive: !!next(2),
+        payload: Array.from({ length: 7 }, () => next(10)).join('') };
   }
   const form = pick(['halt', 'pause', 'assign', 'update', 'if', 'loop']);
   if (form === 'loop') {
@@ -369,8 +378,71 @@ function readProgram({ inputs, n, scale }) {
 ` };
 }
 
+// A two-digit addend is lost at this exponent on the eight-digit machine.
+// Avoid using JavaScript floating-point cancellation as the oracle.
+function precisionProgram({ a, exponent, literal, grouped }) {
+  const big = literal ? '1E' + exponent : 'b';
+  return { expected: [grouped ? a : 0], source: `program Fuzz {
+  state {
+    a: packed = ${a}
+    b: packed = 1E${exponent}
+  }
+  halt(a + ${grouped ? '(' + big + ' - ' + big + ')' : big + ' - ' + big})
+}
+` };
+}
+
+function shadowProgram({ name, replacement, lower, position, direction }) {
+  const start = lower + position;
+  const end = Math.max(lower, Math.min(lower + 2, start + direction));
+  return { expected: [10 * end + end - start], source: `program Fuzz {
+  state {
+    index: counter ${lower}..${lower + 2} = ${start}
+    proposed: counter -1..24 = 0
+    offset: counter -2..2 = 0
+  }
+  fn ${name}(x) { return ${replacement} }
+  proposed = index ${direction > 0 ? '+' : '-'} 1
+  if proposed > ${lower + 2} { proposed = ${lower + 2} }
+  if proposed < ${lower} { proposed = ${lower} }
+  offset = proposed - index
+  halt(proposed * 10 + offset)
+}
+` };
+}
+
+function popcountProgram({ payload, digits, inclusive }) {
+  const bits = [...payload.slice(0, digits)].reduce((sum, d) =>
+    sum + (Number(d) & 7).toString(2).replaceAll('0', '').length, 0);
+  return { expected: [bits], source: `program Fuzz {
+  state {
+    word: packed = 8.${payload}
+    total: counter 0..21 = 0
+    remaining: counter 0..7 = 0
+    digit: counter 0..7 = 0
+    half: counter 0..3 = 0
+  }
+  word = frac(bit_and(word, 7.${'7'.repeat(digits)}))
+  total = 0
+  remaining = ${digits}
+  while remaining ${inclusive ? '>= 1' : '> 0'} {
+    word *= 10
+    digit = int(word)
+    half = int(digit / 2)
+    total += digit - half - int(half / 2)
+    word = frac(word)
+    remaining--
+  }
+  halt(total)
+}
+` };
+}
+
 function program(test) {
   const { form, n } = test;
+  if (form === 'precision') return precisionProgram(test);
+  if (form === 'shadow') return shadowProgram(test);
+  if (form === 'popcount') return popcountProgram(test);
   if (form === 'grid') return gridProgram(test);
   if (form === 'prompt') return promptProgram(test);
   if (form === 'match') return matchProgram(test);
@@ -460,8 +532,9 @@ function execute(compiled, count, inputs = []) {
 function matchesDisplay(text, expected) {
   // The MK-61 switches to scientific notation below one. Reject error
   // displays and compare the exact decimal value without a tolerance.
-  const match = /^(-?\d+,\d*)(?:\s+(-?\d{2}))?$/.exec(text);
-  return !!match && Number(match[1].replace(',', '.') + 'e' + (match[2] || 0)) === expected;
+  // With all eight digits occupied the negative exponent touches the mantissa.
+  const match = /^(-?\d+,\d*)(?:\s*(-\d{2})|\s+(\d{2}))?$/.exec(text);
+  return !!match && Number(match[1].replace(',', '.') + 'e' + (match[2] || match[3] || 0)) === expected;
 }
 
 function compare(compiled, expected, limit, inputs) {
@@ -533,6 +606,15 @@ function* smallerTests(test) {
     for (const expr of reductions(test.expr)) yield { ...test, expr };
     return;
   }
+  if (test.form === 'popcount') {
+    if (test.digits > 1) yield { ...test, digits: 1 };
+    for (let i = 0; i < test.payload.length; i++)
+      if (test.payload[i] !== '0')
+        yield { ...test, payload: [...test.payload].with(i, '0').join('') };
+  }
+  if (test.form === 'shadow')
+    for (const key of ['lower', 'position', 'replacement'])
+      if (test[key]) yield { ...test, [key]: 0 };
   for (const key of ['skip', 'stop', 'outerSkip', 'extra'])
     if (test[key] != null) yield { ...test, [key]: null };
   if (test.form === 'match') {

@@ -226,12 +226,11 @@ folded_number_for_emission(const Expression& expression,
   const auto value = numeric_value_of_expression(expression, constants);
   if (!value || !std::isfinite(*value))
     return std::nullopt;
-  if (std::trunc(*value) == *value)
-    return format_number_literal(*value);
-  // Host floating point is useful for analysis, but typing its decimal
-  // approximation into the MK-61 can lose digits. Keep the arithmetic
-  // (including F 1/x) unless the decimal folder proves a compact literal.
-  if (const auto exact = fold_numeric_constant(expression, constants, ConstantFoldCost::Respect))
+  // Even an integral host result can hide a rounded intermediate, e.g.
+  // (1 + 1E12) - 1E12 or 1 / 7 * 7. Require the decimal proof in both cases.
+  const auto cost = std::trunc(*value) == *value ? ConstantFoldCost::Ignore
+                                                 : ConstantFoldCost::Respect;
+  if (const auto exact = fold_numeric_constant(expression, constants, cost))
     return exact->raw;
   return std::nullopt;
 }
@@ -272,7 +271,7 @@ void index_v2_constants(const V2Program& program, std::map<std::string, Expressi
     }
     if (auto folded = fold_numeric_constant(expression, constants))
       constants[constant.name] = std::move(*folded);
-    else if (std::isfinite(*value) && std::trunc(*value) != *value)
+    else if (std::isfinite(*value))
       constants[constant.name] = std::move(expression);
     else
       constants[constant.name] = number_expression(format_number_literal(*value));

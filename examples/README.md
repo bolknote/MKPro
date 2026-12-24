@@ -75,9 +75,11 @@ program Slots {
   The installer enters `81020088 ВП 7` to fit the eight-digit mantissa.
   At the other end of the scale, `halt(1.2 / 1E10)` displays `1.2E-10`.
 
-- [Functions Demo](functions-demo.mkpro) squares a parameter with `n ^ 2`.
+- [Functions Demo](functions-demo.mkpro) defines its own `sqr(n)` using `n ^ 2`.
   The equivalent spelling `n ** 2` uses the same calculator instruction.
-  Try inputs 3 and 4 for a result of 25. Adding `x++` at the start of
+  Try inputs 3 and 4 for a result of 25. Changing the body of `sqr` to
+  `return 7` gives 14 for the same inputs. With the original `sqr`,
+  adding `x++` at the start of
   `sum_of_squares(x, y)` would give 32 and leave the input field `x`
   unchanged. The example compiles with
   `--strict`, which reports the line of `halt(reslut)` and suggests `result`.
@@ -173,6 +175,38 @@ program Third {
   state { a: packed = 1 }
   pause(a / 3 - THIRD)
   halt(a / 3 == THIRD)
+}
+```
+
+## Counting packed bits
+
+The [guessing game](zagaday-tsifru.mkpro) counts set bits after XOR.
+This smaller program counts them in a single input. Enter `8.7777777`
+for 21, `8.0000777` for 9, `8.8888888` for 0 or `8.9999999` for 7.
+The leading 8 keeps seven positions available to the logical AND.
+The mask keeps the three low bits of each digit. For digits 0 through 7
+the number of set bits is `digit - int(digit / 2) - int(digit / 4)`.
+
+```mkpro
+program CountBits {
+  state {
+    word: packed = 0
+    total: counter 0..21 = 0
+    remaining: counter 0..7 = 0
+    digit: counter 0..7 = 0
+    half: counter 0..3 = 0
+  }
+  word = read()
+  word = frac(bit_and(word, 7.7777777))
+  total = 0
+  for remaining in 7..1 step -1 {
+    word *= 10
+    digit = int(word)
+    half = int(digit / 2)
+    total += digit - half - int(half / 2)
+    word = frac(word)
+  }
+  halt(total)
 }
 ```
 

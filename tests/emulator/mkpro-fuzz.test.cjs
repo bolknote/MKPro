@@ -42,9 +42,23 @@ test('expanded corpus includes distinct deep, indexed, fractional and loop progr
   }
   assert.equal(inputs.size, 10000);
   for (const target of ['array', 'group', 'nested', 'loop', 'if', 'assign', 'update',
-    'match', 'typed', 'bank', 'while', 'board', 'grid', 'prompt', 'read'])
+    'match', 'typed', 'bank', 'while', 'board', 'grid', 'prompt', 'read',
+    'shadow', 'precision', 'popcount'])
     assert.ok(forms.has(target));
   assert.ok(deep && power && variableDivisor && fractional);
+});
+
+test('expanded numeric oracles account for rounding, name binding and masked digits', () => {
+  const rounding = { form: 'precision', a: 12, exponent: 12, literal: true };
+  assert.deepEqual(program(rounding).expected, [0]);
+  assert.deepEqual(program({ ...rounding, grouped: true }).expected, [12]);
+  const step = { form: 'shadow', lower: 2, position: 1, direction: 1, name: 'sign', replacement: 2 };
+  assert.deepEqual(program(step).expected, [41]);
+  assert.deepEqual(program({ ...step, position: 2, name: 'frac' }).expected, [40]);
+  const count = { form: 'popcount', digits: 7, inclusive: true, payload: '7777777' };
+  assert.deepEqual(program(count).expected, [21]);
+  assert.deepEqual(program({ ...count, payload: '8888899' }).expected, [2]);
+  assert.deepEqual(program({ ...count, digits: 3, payload: '0177777' }).expected, [4]);
 });
 
 test('paired sources use the same inputs and independent replay indices', () => {
@@ -131,6 +145,9 @@ test('indexed updates bind the target once before any reads on the right', () =>
 
 test('exact fractions include the scientific notation used below one', () => {
   assert.ok(matchesDisplay('-1,25     -01', -0.125));
+  assert.ok(matchesDisplay('9,9999998-01', 0.99999998));
+  assert.ok(matchesDisplay('1,2345678 12', 1234567800000));
+  assert.ok(!matchesDisplay('9,9999998-01', 1));
   assert.ok(matchesDisplay('5,       -01', 0.5));
   assert.ok(matchesDisplay('-0,', 0));
   assert.ok(!matchesDisplay('1,2499999', 1.25));

@@ -155,6 +155,18 @@ void emulator_bounded_updates() {
     expect_display(program, "rad", up * 10 + up - start);
     expect_display(program, "deg", down * 10 + down - start);
     expect_display(program, "grad", start * 10);
+    for (const int step : {-1, 0, 1}) {
+      const auto fixed = compile_case(slide(start, std::to_string(step)));
+      const int end = std::clamp(start + step, 2, 4);
+      expect_display(fixed, "rad", end * 10 + end - start);
+      require(std::none_of(fixed.steps.begin(), fixed.steps.end(),
+                           [](const auto& instruction) { return instruction.opcode == 0x13; }),
+              "a fixed direction needs no division");
+      // 0 + index simplifies to index before unit-step matching.
+      if (step != 0)
+        require(applied(fixed, "bounded-unit-step") && fixed.steps.size() <= 14,
+                "one endpoint test for a constant unit step");
+    }
   }
   require(!applied(compile_case(slide(3, "2")), "bounded-unit-step"),
           "a step can skip past the endpoint");

@@ -1,5 +1,6 @@
 #include "mkpro/core/parser.hpp"
 #include "mkpro/core/constant_folder.hpp"
+#include "mkpro/core/emit/lowering/expr.hpp"
 #include "mkpro/core/expression_operators.hpp"
 #include "mkpro/core/integer_bounds.hpp"
 #include "mkpro/core/rule_cfg.hpp"
@@ -2548,21 +2549,26 @@ private:
     return branch;
   }
 
-  // Bind explicit user calls before the parser inserts builtin calls for
-  // powers and integer draws. This also handles calls before a definition.
+  // Bind explicit user calls before either the parser or an optimizer can
+  // introduce a builtin with the same spelling. This includes forward calls.
   void bind_language_calls(const std::string& source) {
     std::map<std::string, std::string> functions;
     V2Program declarations;
-    static const std::regex shadow(R"(^fn\s+(pow|int|random)\s*\()");
+    static const std::regex shadow(R"(^fn\s+([A-Za-z_]\w*)\s*\()");
     for (const auto& line : lines_) {
       if (starts_with(line.text, "fn ")) {
         std::smatch match;
         if (std::regex_search(line.text, match, shadow)) {
-          std::string internal = "__mkpro_user_" + match[1].str();
+          const std::string name = match[1].str();
+          if (!core::emit::calculator_builtin_arity(name) && name != "random" &&
+              name != "entered" && name != "sum" && name != "grid_norm" &&
+              name != "grid_wrap" && name != "cell_at" && name != "contains" && name != "has")
+            continue;
+          std::string internal = "__mkpro_user_" + name;
           while (source.find(internal) != std::string::npos)
             internal += "_";
-          source_function_names_.emplace(internal, match[1].str());
-          functions[match[1].str()] = std::move(internal);
+          source_function_names_.emplace(internal, name);
+          functions[name] = std::move(internal);
         }
       } else if (starts_with(line.text, "const ")) {
         declarations.consts.push_back(parse_const(line));
@@ -2579,7 +2585,7 @@ private:
       return;
     // Match entire strings first so quoted examples and display text are inert.
     static const std::regex calls(
-        R"re("(?:\\.|[^"\\])*"|\b(random)\s*\(\s*(-?\w+)\s*\.\.\s*(-?\w+)\s*\)|\b(pow|int|random)(?=\s*\())re",
+        R"re("(?:\\.|[^"\\])*"|\b(random)\s*\(\s*(-?\w+)\s*\.\.\s*(-?\w+)\s*\)|\b([A-Za-z_]\w*)(?=\s*\())re",
         std::regex::icase);
     for (auto& line : lines_) {
       if (line.text.find('(') == std::string::npos)
