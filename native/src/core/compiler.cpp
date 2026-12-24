@@ -22,6 +22,7 @@
 #include "mkpro/core/emit/lowering/expr.hpp"
 #include "mkpro/core/emit/lowering/proc_raw_setup.hpp"
 #include "emit/lowering/random.hpp"
+#include "emit/lowering/board_mask.hpp"
 #include "emit/lowering/remainder.hpp"
 #include "mkpro/core/emit/lowering_context.hpp"
 #include "mkpro/core/emit/lowering_helpers.hpp"
@@ -1200,7 +1201,7 @@ int count_ephemeral_read_count_statement(const V2Statement& statement, const std
       }
     }
   }
-  if (statement.kind == "v2_if" && statement.predicate.has_value())
+  if (statement.predicate.has_value())
     count += count_identifier_reads_in_predicate(*statement.predicate, name, statement.line);
   if (statement.kind == "v2_match" && statement.expr.has_value()) {
     count += count_identifier_reads_in_text(*statement.expr, name, statement.line);
@@ -8003,6 +8004,7 @@ struct RegisterCollection {
   std::vector<std::string> state_bank_selectors;
   std::set<std::string> seen_state_bank_selectors;
   bool needs_line_count_scratch = false;
+  bool needs_board_scan = false;
   bool needs_neighbor_total_scratch = false;
   bool needs_spatial_line_progression_step = false;
 };
@@ -8407,9 +8409,24 @@ std::string spatial_hit_scratch_name(const std::string& mask) {
 }
 
 std::optional<std::string> segmented_random_unique_count_source(const V2Program& program,
-                                                                const V2StateField& field) {
-  if (field.type != "cells" || !field.initial.has_value() ||
-      trim_ascii(*field.initial) != "random()")
+                                                                const V2StateField& field,
+                                                                bool legacy) {
+  if (field.type != "cells" || !field.initial)
+    return std::nullopt;
+  const std::string initial = trim_ascii(*field.initial);
+  if (initial.starts_with("random_unique(")) {
+    const auto call = parse_expression(initial, field.line);
+    if (call.kind != "call" || call.args.size() != 1 || call.args.front().kind != "identifier")
+      return std::nullopt;
+    for (const auto& source : program.state) {
+      if (source.name == call.args.front().name && source.type == "counter" &&
+          source.initial_stack && (source.initial_stack == "X" || source.initial_stack == "Y") &&
+          source.min && *source.min >= 1 && source.max && *source.max <= 100)
+        return source.name;
+    }
+    return std::nullopt;
+  }
+  if (!legacy || initial != "random()")
     return std::nullopt;
   for (const V2StateField& candidate : program.state) {
     if (candidate.name == field.name || !candidate.initial_stack.has_value())
@@ -8481,6 +8498,19 @@ void add_coord_list_line_count_expression_scratch(RegisterCollection& collection
   add_register_variable(collection, "__coord_list_dy");
 }
 
+bool combined_board_mask(const LoweringContext& context, const Expression& mask) {
+  if (context.segmented_bitplanes || mask.kind != "call" || mask.args.size() != 2)
+    return false;
+  const auto op = lower_ascii(mask.callee);
+  if (op != "bit_or" && op != "bit_and" && op != "bit_xor")
+    return false;
+  for (const auto& operand : mask.args)
+    if (operand.kind != "identifier" || !is_segmented_cells_name(context, operand.name))
+      return false;
+  return state_field_named(context, mask.args[0].name)->domain ==
+         state_field_named(context, mask.args[1].name)->domain;
+}
+
 void collect_locals_from_expression_excluding(LoweringContext& context,
                                               RegisterCollection& collection,
                                               const Expression& expression,
@@ -8495,7 +8525,11 @@ void collect_locals_from_expression_excluding(LoweringContext& context,
       if (is_coord_list_line_count_expression(context, expression)) {
         add_coord_list_line_count_expression_scratch(collection);
       } else {
-        collection.needs_line_count_scratch = true;
+        if (!context.segmented_bitplanes && !expression.args.empty() &&
+            is_segmented_cells_name(context, expression.args.front().name))
+          collection.needs_board_scan = true;
+        else
+          collection.needs_line_count_scratch = true;
         if (!expression.args.empty() && expression.args.front().kind == "identifier") {
           const std::string& mask_name = expression.args.front().name;
           const auto count_it = context.expression_call_counts.find("line_count");
@@ -8517,11 +8551,13 @@ void collect_locals_from_expression_excluding(LoweringContext& context,
             collection.needs_spatial_line_progression_step = true;
         }
       }
-    } else if (callee == "neighbor_count" && !expression.args.empty() &&
-               expression.args.front().kind == "identifier") {
-      collection.needs_neighbor_total_scratch = true;
-      if (!is_segmented_cells_name(context, expression.args.front().name))
-        add_register_variable(collection, spatial_hit_scratch_name(expression.args.front().name));
+    } else if (callee == "neighbor_count" && !expression.args.empty()) {
+      const auto& mask = expression.args.front();
+      if (mask.kind == "identifier" || combined_board_mask(context, mask)) {
+        collection.needs_neighbor_total_scratch = true;
+        if (mask.kind == "identifier" && !is_segmented_cells_name(context, mask.name))
+          add_register_variable(collection, spatial_hit_scratch_name(mask.name));
+      }
     }
   }
   if (expression.kind == "binary" && expression.op == "+" && expression.left != nullptr &&
@@ -9101,7 +9137,9 @@ void collect_spatial_count_scratch_registers(RegisterCollection& collection) {
     }
     return;
   }
-  if (collection.needs_neighbor_total_scratch)
+  if (collection.needs_board_scan)
+    add_register_variable(collection, core::emit::spatial_count_counter_scratch_name());
+  if (collection.needs_neighbor_total_scratch || collection.needs_board_scan)
     add_register_variable(collection, core::emit::spatial_count_total_scratch_name());
 }
 
@@ -9539,6 +9577,35 @@ void apply_packed_counter_register_hints(const RegisterCollection& collection,
 void apply_segmented_bitplane_register_hints(const LoweringContext& context,
                                              const RegisterCollection& collection,
                                              RegisterHints& hints) {
+  if (!context.segmented_bitplanes && !context.segmented_cells.empty()) {
+    // Pin each bank as a unit so the integer part of cell / 25 is a
+    // register offset. An indirect selector must not auto-increment.
+    auto reserve = [&](const std::string& name, int first, int last) {
+      if (hints.contains(name)) return;
+      for (int i = first; i <= last; ++i) {
+        if (hint_register_is_used(hints, i)) continue;
+        hints[name] = RegisterHint{.mode = RegisterHintMode::Fixed, .index = i};
+        return;
+      }
+    };
+    reserve(std::string(kSegmentedBitplaneSelector), 0xe, 0xe);
+    if (collection.variables.contains(core::emit::spatial_count_counter_scratch_name()))
+      reserve(core::emit::spatial_count_counter_scratch_name(), 0, 3);
+    for (const auto& [unused, planes] : context.segmented_cells) {
+      (void)unused;
+      if (hints.contains(planes.front())) continue;
+      for (int base = 0; base <= 11; ++base) {
+        bool free = true;
+        for (int i = 0; i < 4; ++i)
+          if (hint_register_is_used(hints, base + i)) free = false;
+        if (!free) continue;
+        for (int i = 0; i < 4; ++i)
+          reserve(planes.at(static_cast<std::size_t>(i)), base + i, base + i);
+        break;
+      }
+    }
+    return;
+  }
   const std::vector<int> preferred_planes = {0x0, 0x1, 0x0b, 0x0e};
   for (const auto& [unused_collection_name, planes] : context.segmented_cells) {
     (void)unused_collection_name;
@@ -9988,6 +10055,9 @@ void collect_expression_use_counts(LoweringContext& context,
   for (const V2Statement& statement : statements) {
     if (statement.expr.has_value())
       collect_expression_use_count_from_text(context, *statement.expr, statement.line);
+    if (statement.kind == "v2_update" && statement.target &&
+        is_segmented_cells_name(context, *statement.target))
+      ++context.expression_call_counts["__seg_bit_write"];
     if (statement.kind == "v2_update" && statement.target.has_value() &&
         statement.expr.has_value() && statement.op.has_value() && *statement.op == "+=") {
       try {
@@ -10137,14 +10207,45 @@ void index_program_metadata(LoweringContext& context, const V2Program& program) 
     context.boards[board.name] = &board;
   for (const V2World& world : program.worlds)
     context.worlds[world.name] = &world;
-  if (!context.segmented_bitplanes)
-    return;
   for (const V2StateField& field : program.state) {
     if (field.type != "cells" || !field.domain.has_value())
       continue;
     const auto board_it = context.boards.find(*field.domain);
-    if (board_it != context.boards.end() && is_segmented_bitplane_board(board_it->second))
-      context.segmented_cells[field.name] = core::emit::segmented_bitplane_names(field.name);
+    if (board_it == context.boards.end())
+      continue;
+    const auto& board = *board_it->second;
+    const bool rectangle = board.width > 1 && board.height > 1;
+    if (rectangle &&
+        (board.x_min < 0 || board.y_min < 0 || board.x_max > 9 || board.y_max > 9)) {
+      context.diagnostics.push_back(diagnostic(
+          DiagnosticSeverity::Error, "board-capacity",
+          "A two-dimensional cells board requires decimal coordinates 0..9 at line " +
+              std::to_string(field.line)));
+      continue;
+    }
+    const auto init = field.initial ? trim_ascii(*field.initial) : std::string{};
+    const bool unique = init.starts_with("random_unique(");
+    if (unique && (!is_segmented_bitplane_board(&board) ||
+                   !segmented_random_unique_count_source(program, field, false))) {
+      context.diagnostics.push_back(diagnostic(
+          DiagnosticSeverity::Error, "board-initializer",
+          "random_unique(count) for cells needs a board (0..9, 0..9) and a counter "
+          "within 1..100 initialized from stack.X or stack.Y at line " +
+              std::to_string(field.line)));
+      continue;
+    }
+    // Decimal coordinates are not dense indices. Even (2,3) addresses
+    // bit 32, beyond the seven nibbles of a single MK-61 register.
+    if (!rectangle || board.x_max + 10 * board.y_max < 28 || fits_decimal_cell_mask(board))
+      continue;
+    if (field.initial && init != "0" && init != "random()" && !unique) {
+      context.diagnostics.push_back(diagnostic(
+          DiagnosticSeverity::Error, "board-initializer",
+          "Use 0 or random() for a multi-register set, or random_unique(count) on "
+          "(0..9, 0..9) at line " + std::to_string(field.line)));
+      continue;
+    }
+    context.segmented_cells[field.name] = core::emit::segmented_bitplane_names(field.name);
   }
 }
 
@@ -12099,9 +12200,12 @@ void collect_registers(LoweringContext& context, const V2Program& program) {
   context.x_param_y_stack_procs =
       collect_x_param_y_stack_proc_lowerings(program, context.x_param_procs);
   context.ephemeral_input_targets = collect_ephemeral_input_targets(program);
+  // A prompt can live in X across the loop, but its reply still needs a
+  // register when e.g. a board lookup consumes X before a second use.
   for (const auto& [unused_prompt, input] : context.loop_prompt_inputs) {
     (void)unused_prompt;
-    context.ephemeral_input_targets.insert(input);
+    if (context.segmented_cells.empty())
+      context.ephemeral_input_targets.insert(input);
   }
   context.stack_only_state_fields = collect_stack_only_state_fields(context, program);
 
@@ -12119,9 +12223,11 @@ void collect_registers(LoweringContext& context, const V2Program& program) {
   const bool has_segmented_random_unique_setup =
       std::any_of(program.state.begin(), program.state.end(), [&](const V2StateField& field) {
         return is_segmented_cells_name(context, field.name) &&
-               segmented_random_unique_count_source(program, field).has_value();
+               segmented_random_unique_count_source(program, field, context.segmented_bitplanes).has_value();
       });
-  if (has_segmented_random_unique_setup) {
+  if (has_segmented_random_unique_setup && !context.segmented_bitplanes)
+    add_register_variable(collection, core::emit::spatial_count_counter_scratch_name());
+  if (has_segmented_random_unique_setup && context.segmented_bitplanes) {
     add_register_variable(collection, core::emit::spatial_count_line_scratch_name());
     add_register_variable(collection, core::emit::spatial_count_offset_scratch_name());
   }
@@ -12233,11 +12339,16 @@ void collect_registers(LoweringContext& context, const V2Program& program) {
     add_register_variable(collection, std::string(kSharedBitMaskScratch));
   }
   collect_spatial_count_scratch_registers(collection);
+  if (!context.segmented_bitplanes && !context.segmented_cells.empty() &&
+      collection.needs_neighbor_total_scratch)
+    add_register_variable(collection, core::emit::spatial_count_counter_scratch_name());
   collect_guarded_update_scratch_registers(context, collection, program);
   plan_predecrement_indexed_stack_rules(context, program);
   apply_direct_state_bank_selector_hints(context, program, collection, hints);
   apply_state_bank_selector_hints(collection, hints);
   apply_coord_list_item_register_hints(collection, hints);
+  if (!context.segmented_bitplanes && !context.segmented_cells.empty())
+    apply_unit_update_hints(context, program, collection, hints);
   apply_segmented_bitplane_register_hints(context, collection, hints);
   apply_packed_grid_register_hints(program, collection, hints);
   apply_packed_bcd_kernel_register_hints(program, hints);
@@ -14601,8 +14712,6 @@ bool emit_segmented_line_count_ones_digit(LoweringContext& context, const Expres
   emit_number_or_preload(context, "10", comment + " /10", source_line);
   context.emitter.emit_op(0x13, "/", comment + " /10", source_line);
   context.emitter.emit_op(0x35, "К {x}", comment + " fraction", source_line);
-  emit_number_or_preload(context, "10", comment, source_line);
-  context.emitter.emit_op(0x12, "*", comment, source_line);
   return true;
 }
 
@@ -15700,7 +15809,17 @@ std::vector<std::string> collect_preload_constant_values(const LoweringContext& 
       add_bonus(value, 1);
     }
   }
-  if (uses_line_count) {
+  if (!context.segmented_bitplanes && !context.segmented_cells.empty()) {
+    values.insert("6.25");
+    values.insert("25");
+    values.insert("16");
+    if (uses_line_count || program_contains_call(program, "neighbor_count")) {
+      values.insert("10");
+      boost("10", 5);
+    }
+    if (uses_line_count || program_contains_call(program, "neighbor_count"))
+      values.insert("100");
+  } else if (uses_line_count) {
     values.insert("10");
     values.insert("11");
     values.insert("19");
@@ -15981,6 +16100,8 @@ void plan_spatial_line_count_preloads(LoweringContext& context, const V2Program&
     line_count_sites += count_line_count_statements(rule.body);
   if (line_count_sites == 0)
     return;
+  if (!context.segmented_bitplanes && !context.segmented_cells.empty())
+    return;
 
   // Keep this order aligned with the TypeScript collectPreloadConstantValues()
   // ranking for line_count-heavy programs. It is intentionally not pure
@@ -16226,6 +16347,9 @@ bool emit_segmented_bitplane_local_mask(LoweringContext& context, int source_lin
 
 bool emit_segmented_bitplane_hit_from_current_x(LoweringContext& context,
                                                 const std::string& collection, int source_line) {
+  if (!context.segmented_bitplanes)
+    return emit_segmented_bitplane_hit_with_selector(context, collection,
+        std::string(kSegmentedBitplaneSelector), source_line);
   if (const std::optional<std::string> selector =
           emit_segmented_bitplane_indirect_select_from_current_x(context, source_line)) {
     return emit_segmented_bitplane_hit_with_selector(context, collection, *selector, source_line);
@@ -16347,12 +16471,55 @@ void attach_segmented_plane_targets(LoweringContext& context, const std::string&
   }
 }
 
-bool emit_segmented_bitplane_hit_with_selector(LoweringContext& context,
-                                               const std::string& collection,
-                                               const std::string& selector, int source_line) {
-  if (!lower_expression_to_x(context, bit_mask_expression(identifier_expression(
-                                          std::string(kSegmentedBitplaneIndex)))))
-    return false;
+int expression_call_count(const LoweringContext& context, const std::string& name);
+
+bool compact_board_mask(LoweringContext& context, const std::string& collection,
+                        int source_line) {
+  const auto& planes = context.segmented_cells.at(collection);
+  const int base = register_index_for(context, planes.front());
+  const auto selector = segmented_bitplane_selector(context);
+  for (int i = 0; i < 4; ++i) {
+    if (!selector || register_index_for(context, planes.at(static_cast<std::size_t>(i))) != base + i) {
+      context.diagnostics.push_back(diagnostic(DiagnosticSeverity::Error, "board-registers",
+          "Need four consecutive registers and a stable selector for " + collection));
+      return false;
+    }
+  }
+  const auto literal = [&](const std::string& value) {
+    if (value.size() > 1)
+      (void)reserve_preloaded_number(context, value);
+    emit_number_or_preload(context, value, "board mask constant", source_line);
+  };
+  core::emit::emit_board_mask(context.emitter, base, literal, [&] {
+    emit_store(context, *selector, "board register selector");
+  }, false, source_line);
+  clear_current_x_facts(context);
+  return true;
+}
+
+bool lower_board_mask(LoweringContext& context, const std::string& collection, int line) {
+  if (expression_call_count(context, "__seg_bit_has") > 0 ||
+      expression_call_count(context, "__seg_bit_write") > 1 ||
+      expression_call_count(context, "line_count") > 0 ||
+      expression_call_count(context, "neighbor_count") > 0) {
+    const auto label = segmented_hit_helper_label(context, collection);
+    context.emitter.emit_jump(0x53, "ПП", label, "board cell mask", line);
+    clear_current_x_facts(context);
+    return true;
+  }
+  return compact_board_mask(context, collection, line);
+}
+
+bool share_board_hit(const LoweringContext& context) {
+  // With no mutations all users need the full membership test. Otherwise
+  // share only the address and mask so updates can use the same subroutine.
+  return !context.segmented_bitplanes && expression_call_count(context, "__seg_bit_write") == 0 &&
+         (expression_call_count(context, "neighbor_count") > 0 ||
+          expression_call_count(context, "line_count") > 0);
+}
+
+bool emit_selected_board_hit(LoweringContext& context, const std::string& collection,
+                             const std::string& selector, int source_line) {
   if (!emit_selected_segmented_plane_recall(context, selector, "segmented bitplane selected plane",
                                             source_line))
     return false;
@@ -16368,6 +16535,18 @@ bool emit_segmented_bitplane_hit_with_selector(LoweringContext& context,
   return true;
 }
 
+bool emit_segmented_bitplane_hit_with_selector(LoweringContext& context,
+                                               const std::string& collection,
+                                               const std::string& selector, int source_line) {
+  if (!context.segmented_bitplanes) {
+    if (!lower_board_mask(context, collection, source_line))
+      return false;
+  } else if (!lower_expression_to_x(context, bit_mask_expression(identifier_expression(
+                                          std::string(kSegmentedBitplaneIndex)))))
+    return false;
+  return emit_selected_board_hit(context, collection, selector, source_line);
+}
+
 int expression_call_count(const LoweringContext& context, const std::string& name) {
   const auto it = context.expression_call_counts.find(lower_ascii(name));
   return it == context.expression_call_counts.end() ? 0 : it->second;
@@ -16375,6 +16554,7 @@ int expression_call_count(const LoweringContext& context, const std::string& nam
 
 bool should_share_segmented_bitplane_hit_helper(const LoweringContext& context) {
   return expression_call_count(context, "__seg_bit_has") > 1 ||
+         expression_call_count(context, "neighbor_count") > 0 ||
          expression_call_count(context, "line_count") > 0;
 }
 
@@ -16384,7 +16564,8 @@ bool lower_segmented_bitplane_hit_to_x(LoweringContext& context, const std::stri
     return false;
   if (!lower_expression_to_x(context, item))
     return false;
-  if (should_share_segmented_bitplane_hit_helper(context)) {
+  if (share_board_hit(context) ||
+      (context.segmented_bitplanes && should_share_segmented_bitplane_hit_helper(context))) {
     const std::string label = segmented_hit_helper_label(context, collection);
     context.emitter.emit_jump(0x53, "ПП", label, "segmented bitplane hit " + collection,
                               source_line);
@@ -16404,9 +16585,12 @@ bool lower_segmented_bitplane_update(LoweringContext& context, const std::string
                                      int source_line) {
   if (!lower_expression_to_x(context, item))
     return false;
-  if (const std::optional<std::string> selector =
-          emit_segmented_bitplane_indirect_select_from_current_x(context, source_line)) {
-    if (!lower_expression_to_x(context, bit_mask_expression(identifier_expression(
+  if (const std::optional<std::string> selector = context.segmented_bitplanes
+          ? emit_segmented_bitplane_indirect_select_from_current_x(context, source_line)
+          : segmented_bitplane_selector(context)) {
+    if (!context.segmented_bitplanes) {
+      if (!lower_board_mask(context, collection, source_line)) return false;
+    } else if (!lower_expression_to_x(context, bit_mask_expression(identifier_expression(
                                             std::string(kSegmentedBitplaneIndex)))))
       return false;
     if (op == "-=")
@@ -16468,7 +16652,7 @@ bool lower_segmented_bitplane_line_count_scan_to_x(LoweringContext& context,
     return false;
   if (segmented_planes_for(context, collection) == nullptr)
     return false;
-  if (!ensure_spatial_count_registers(context) ||
+  if (!ensure_hidden_register(context, core::emit::spatial_count_total_scratch_name()) ||
       !ensure_segmented_bitplane_registers(context, collection)) {
     return false;
   }
@@ -16499,6 +16683,7 @@ bool lower_segmented_bitplane_line_count_scan_to_x(LoweringContext& context,
   emit_store(context, counter, "line_count scan counter");
 
   context.emitter.emit_label(start, {.hidden = true});
+  clear_current_x_facts(context);
   emit_recall(context, counter);
   context.emitter.items.back().comment = "line_count scan counter";
   emit_number_or_preload(context, "1", "line_count scan candidate index", source_line);
@@ -16526,12 +16711,10 @@ bool lower_segmented_bitplane_line_count_scan_to_x(LoweringContext& context,
   context.emitter.emit_op(0x14, "<->", "line_count scan dx", source_line);
   context.emitter.emit_op(0x31, "К |x|", "line_count scan |dx|", source_line);
   context.emitter.emit_op(0x11, "-", "line_count scan diagonal compare", source_line);
-  context.emitter.emit_jump(0x57, "F x!=0", visible, "line_count scan same diagonal", source_line);
-  context.emitter.emit_jump(0x51, "БП", next, "line_count scan not visible", source_line);
+  context.emitter.emit_jump(0x5e, "F x=0", next, "line_count scan not diagonal", source_line);
 
   context.emitter.emit_label(visible, {.hidden = true});
-  emit_recall(context, std::string(kSegmentedBitplaneIndex));
-  context.emitter.items.back().comment = "line_count scan probe candidate";
+  clear_current_x_facts(context);
   if (!lower_segmented_bitplane_hit_to_x(
           context, collection, identifier_expression(std::string(kSegmentedBitplaneIndex)),
           source_line)) {
@@ -16806,13 +16989,60 @@ bool emit_spatial_hit_helper_call_from_current_x(LoweringContext& context, const
   return true;
 }
 
+bool emit_combined_board_hit(LoweringContext& context, const Expression& expression) {
+  const auto& left = expression.args[0].name;
+  const auto& right = expression.args[1].name;
+  const auto base = [&](const std::string& name) {
+    return register_index_for(context, context.segmented_cells.at(name).front());
+  };
+  const std::string selector(kSegmentedBitplaneSelector);
+  if (!compact_board_mask(context, left, 0))
+    return false;
+  // Rebasing the selector consumes the stack slot that held the cell mask.
+  // The candidate coordinate is dead, so its register can hold the mask.
+  const std::string scratch(kSegmentedBitplaneIndex);
+  emit_store(context, scratch, "combined board mask");
+  if (!emit_selected_segmented_plane_recall(context, selector, "first board", 0))
+    return false;
+  attach_segmented_plane_targets(context, left);
+  // The indirect recall leaves the integer bank address in the selector.
+  // Rebase that address and drop it from X to keep the first word in Y.
+  emit_recall(context, selector);
+  const int delta = base(right) - base(left);
+  emit_number_or_preload(context, std::to_string(std::abs(delta)), "board bank distance", 0);
+  context.emitter.emit_op(delta < 0 ? 0x11 : 0x10, delta < 0 ? "-" : "+", "second board bank");
+  emit_store(context, selector, "second board selector");
+  context.emitter.emit_op(0x25, "F reverse", "discard second board address");
+  if (!emit_selected_segmented_plane_recall(context, selector, "second board", 0))
+    return false;
+  attach_segmented_plane_targets(context, right);
+  const auto op = lower_ascii(expression.callee);
+  if (op == "bit_or")
+    context.emitter.emit_op(0x38, "К ∨", "board union");
+  else if (op == "bit_xor")
+    context.emitter.emit_op(0x39, "К ⊕", "board symmetric difference");
+  else
+    context.emitter.emit_op(0x37, "К ∧", "board intersection");
+  emit_recall(context, scratch);
+  context.emitter.emit_op(0x37, "К ∧", "spatial hit test");
+  context.emitter.emit_op(0x35, "К {x}", "spatial hit fraction");
+  context.emitter.emit_op(0x32, "К ЗН", "spatial hit to count");
+  clear_current_x_facts(context);
+  context.optimizations.push_back(OptimizationReport{
+      .name = "spatial-count-hit-helper",
+      .detail = "Combined two selected board registers for " + op + " before counting."});
+  return true;
+}
+
 bool lower_spatial_neighbor_count_loop_to_x(LoweringContext& context,
                                             const Expression& expression) {
   if (expression.args.size() != 2)
     return false;
-  const Expression& mask = expression.args.at(0);
+  const auto& source = expression.args.at(0);
+  const bool combined = combined_board_mask(context, source);
+  const Expression& mask = combined ? source.args.front() : source;
   const Expression& cell = expression.args.at(1);
-  if (mask.kind != "identifier" || is_segmented_cells_name(context, mask.name))
+  if (mask.kind != "identifier")
     return false;
   const V2Board* board = board_for_cells_mask(context, mask);
   if (board == nullptr)
@@ -16821,15 +17051,129 @@ bool lower_spatial_neighbor_count_loop_to_x(LoweringContext& context,
   if (!ensure_hidden_register(context, total))
     return false;
 
+  if (is_segmented_cells_name(context, mask.name) && !context.segmented_bitplanes) {
+    const auto counter = spatial_count_counter_name(context);
+    const auto scratch = std::string(kSegmentedBitplaneIndex);
+    const auto loop = fl_loop_opcode_for_register(register_index_for(context, counter));
+    if (!loop || !ensure_segmented_bitplane_registers(context, mask.name))
+      return false;
+    const auto start = context.emitter.fresh_label("neighbor_probe");
+    const auto next = context.emitter.fresh_label("neighbor_next");
+    const auto literal = [&](int n) {
+      emit_number_or_preload(context, std::to_string(n), "neighbor_count constant", 0);
+    };
+    const auto op = [&](int code, const char* mnemonic) {
+      context.emitter.emit_op(code, mnemonic, "neighbor_count coordinate");
+    };
+    if (!context.emitter.current_x_known_zero)
+      literal(0);
+    emit_store(context, total, "neighbor_count total");
+    literal(9);
+    emit_store(context, counter, "neighbor_count counter");
+    context.emitter.emit_label(start, {.hidden = true});
+    clear_current_x_facts(context);
+    emit_recall(context, counter);
+    literal(5);
+    op(0x11, "-");
+    context.emitter.emit_jump(0x57, "F x!=0", next, "skip center");
+    // Map -4..4 to -11,-10,-9,-1,0,1,9,10,11 in decimal coordinates.
+    // The first digit after В↑ replaces X. Keep a second copy below the
+    // dividend so adding the signed row correction still uses the offset.
+    op(0x0e, "В↑");
+    op(0x0e, "В↑");
+    literal(2);
+    op(0x13, "/");
+    op(0x34, "К [x]");
+    op(0x32, "К ЗН");
+    literal(7);
+    op(0x12, "*");
+    op(0x10, "+");
+    if (!lower_expression_to_x(context, cell))
+      return false;
+    op(0x10, "+");
+    emit_store(context, scratch, "neighbor_count candidate");
+    const auto bounds = [&](int low, int high) {
+      const auto mid = std::to_string((low + high) / 2) + ((low + high) % 2 ? ".5" : "");
+      emit_number_or_preload(context, mid, "neighbor_count center", 0);
+      op(0x11, "-");
+      op(0x31, "К |x|");
+      literal((high - low) / 2 + 1);
+      op(0x11, "-");
+      context.emitter.emit_jump(0x5c, "F x<0", next, "skip off-board neighbor");
+    };
+    const int low = 10 * board->y_min + board->x_min;
+    const int high = 10 * board->y_max + board->x_max;
+    // On a read-only board, setup has already cleared the padding bits.
+    // Only candidates outside the four banks or wrapping a complete row
+    // need a runtime check. A mutable set may contain arbitrary user input.
+    const auto* field = state_field_named(context, mask.name);
+    const bool padded = share_board_hit(context) && field && field->initial &&
+                        (!combined || state_field_named(context, source.args[1].name)->initial);
+    if (!padded) {
+      bounds(low, high);
+    } else {
+      if (low < 11)
+        context.emitter.emit_jump(0x59, "F x>=0", next, "skip negative neighbor");
+      if (high > 88) {
+        literal(100);
+        op(0x11, "-");
+        context.emitter.emit_jump(0x5c, "F x<0", next, "skip neighbor above 99");
+      }
+    }
+    if (!padded || board->width == 10) {
+      emit_recall(context, scratch);
+      literal(10);
+      op(0x13, "/");
+      op(0x35, "К {x}");
+      if (board->x_min == 1 && board->x_max == 9) {
+        context.emitter.emit_jump(0x57, "F x!=0", next, "skip column zero");
+      } else {
+        literal(10);
+        op(0x12, "*");
+        if (board->width < 10) {
+          bounds(board->x_min, board->x_max);
+        } else {
+          if (!lower_expression_to_x(context, decimal_ones_expression(cell)))
+            return false;
+          op(0x11, "-");
+          op(0x31, "К |x|");
+          literal(2);
+          op(0x11, "-");
+          context.emitter.emit_jump(0x5c, "F x<0", next, "skip wrapped neighbor");
+        }
+      }
+    }
+    clear_current_x_facts(context);
+    if (combined) {
+      emit_recall(context, scratch);
+      if (!emit_combined_board_hit(context, source))
+        return false;
+    } else if (!lower_segmented_bitplane_hit_to_x(context, mask.name, identifier_expression(scratch), 0)) {
+      return false;
+    }
+    emit_recall(context, total);
+    context.emitter.emit_op(0x10, "+", "neighbor_count add hit");
+    emit_store(context, total, "neighbor_count total");
+    context.emitter.emit_label(next, {.hidden = true});
+    context.emitter.emit_jump(loop->first, loop->second, start, "neighbor_count loop");
+    mark_last_emitted_loop_logical_register(context, counter);
+    clear_current_x_facts(context);
+    emit_recall(context, total);
+    return true;
+  }
+
   const auto& offsets = spatial_neighbor_offsets(board);
 
   for (std::size_t index = 0; index < offsets.size(); ++index) {
     const Expression hit_index =
         spatial_bit_index_expression_for_board(board, offset_expression(cell, offsets.at(index)));
-    if (!lower_expression_to_x(context, hit_index))
+    if (is_segmented_cells_name(context, mask.name)) {
+      if (!lower_segmented_bitplane_hit_to_x(context, mask.name, hit_index, 0))
+        return false;
+    } else if (!lower_expression_to_x(context, hit_index) ||
+               !emit_spatial_hit_helper_call_from_current_x(context, mask.name, 0)) {
       return false;
-    if (!emit_spatial_hit_helper_call_from_current_x(context, mask.name, 0))
-      return false;
+    }
     if (index == 0) {
       emit_store(context, total, "neighbor_count total");
     } else {
@@ -17046,15 +17390,16 @@ bool lower_spatial_line_count_loop_to_x(LoweringContext& context, const Expressi
   const V2Board* board = board_for_cells_mask(context, mask);
   if (board == nullptr)
     return false;
-  if (!ensure_spatial_count_registers(context))
-    return false;
   const std::vector<SpatialProgression> progressions = spatial_line_progressions(*board, cell);
   const bool use_max = !is_segmented_cells_name(context, mask.name) && board->width <= 4 &&
                        board->height <= 4;
-  if (context.segmented_line_count_scan && is_segmented_cells_name(context, mask.name) &&
+  if ((!context.segmented_bitplanes || context.segmented_line_count_scan) &&
+      is_segmented_cells_name(context, mask.name) &&
       lower_segmented_bitplane_line_count_scan_to_x(context, mask.name, cell, 0)) {
     return true;
   }
+  if (!ensure_spatial_count_registers(context))
+    return false;
   if (!is_segmented_cells_name(context, mask.name)) {
     if (const std::optional<std::string> helper =
             shared_line_count_helper_label(context, mask, cell, *board)) {
@@ -32107,13 +32452,22 @@ bool lower_segmented_cells_contains_clear_if(LoweringContext& context,
   const Expression item = parse_expression(predicate.item, statement.line);
   if (!lower_expression_to_x(context, item))
     return false;
-  const std::optional<std::string> selector =
-      emit_segmented_bitplane_indirect_select_from_current_x(context, statement.line);
+  const std::optional<std::string> selector = context.segmented_bitplanes
+      ? emit_segmented_bitplane_indirect_select_from_current_x(context, statement.line)
+      : segmented_bitplane_selector(context);
   std::optional<std::string> then_label;
   if (selector.has_value()) {
-    if (!lower_expression_to_x(context, bit_mask_expression(identifier_expression(
+    if (!context.segmented_bitplanes) {
+      if (should_share_segmented_bitplane_hit_helper(context)) {
+        if (!lower_board_mask(context, collection, statement.line))
+          return false;
+      } else if (!compact_board_mask(context, collection, statement.line)) {
+        return false;
+      }
+    } else if (!lower_expression_to_x(context, bit_mask_expression(identifier_expression(
                                             std::string(kSegmentedBitplaneIndex)))))
       return false;
+    emit_store(context, std::string(kSegmentedBitplaneIndex), "save board mask for hit and clear");
     if (!emit_selected_segmented_plane_recall(context, *selector,
                                               "segmented bitplane selected plane", statement.line))
       return false;
@@ -32122,12 +32476,12 @@ bool lower_segmented_cells_contains_clear_if(LoweringContext& context,
     context.emitter.emit_op(0x35, "К {x}", "segmented bitplane hit fraction", statement.line);
     context.emitter.emit_jump(0x57, "F x≠0", false_label, "false branch for segmented hit",
                               statement.line);
-    context.emitter.emit_op(0x3a, "К ИНВ", "segmented bitplane clear matched mask", clear.line);
+    emit_recall(context, std::string(kSegmentedBitplaneIndex));
     if (!emit_selected_segmented_plane_recall(
             context, *selector, "segmented bitplane clear selected plane", clear.line))
       return false;
     attach_segmented_plane_targets(context, collection);
-    context.emitter.emit_op(0x37, "К ∧", "segmented bitplane clear matched bit", clear.line);
+    context.emitter.emit_op(0x39, "К ⊕", "segmented bitplane clear matched bit", clear.line);
     if (!emit_selected_segmented_plane_store(context, *selector,
                                              "segmented bitplane store selected plane", clear.line))
       return false;
@@ -33757,6 +34111,10 @@ bool lower_single_bit_mask_op_assignment(LoweringContext& context, const V2State
     return false;
   Expression item = parse_expression(*statement.expr, statement.line);
   const V2Board* board = board_for_cells_mask(context, identifier_expression(target_expression.name));
+  // The scratch may be shared with another operation. Never use a flat bit
+  // index for a collection whose reads select a decimal column and row.
+  if (cell_mask_expression_for_collection(context, target_expression.name, item))
+    return false;
   item = spatial_bit_index_expression_for_board(board, std::move(item));
   if (!lower_expression_to_x(context, item))
     return false;
@@ -38874,21 +39232,47 @@ bool lower_show_read_stack_stop_risk_result(LoweringContext& context, const V2St
   return true;
 }
 
+// A return from a procedure preserves X, including digits entered at its
+// final pause. Only reuse a stop reached on every path back to the caller.
+bool ends_in_prompt(const LoweringContext& context, const V2Statement& statement,
+                    std::set<std::string>& visiting) {
+  if (statement.kind == "v2_show")
+    return true;
+  const auto ends = [&](const std::vector<V2Statement>& block) {
+    return !block.empty() && ends_in_prompt(context, block.back(), visiting);
+  };
+  if (statement.kind == "v2_if" || statement.kind == "v2_logical_if")
+    return ends(statement.then_body) && ends(statement.else_body);
+  if (statement.kind != "v2_invoke" || !statement.name)
+    return false;
+  const auto rule = context.rules.find(*statement.name);
+  if (rule == context.rules.end() || !visiting.insert(*statement.name).second)
+    return false;
+  const bool result = ends(rule->second->body);
+  visiting.erase(*statement.name);
+  return result;
+}
+
+bool lower_input_prompt(LoweringContext& context, const V2Statement& show,
+                        const V2Statement& input) {
+  if (show.kind == "v2_show")
+    return show.target ? lower_pause_statement(context, show) : lower_display_statement(context, show);
+  std::set<std::string> visiting;
+  return show.kind == "v2_invoke" && ends_in_prompt(context, show, visiting) &&
+         lower_statement(context, show, &input);
+}
+
 bool lower_show_read_fusion(LoweringContext& context, const V2Statement& show,
                             const V2Statement& read) {
-  if (show.kind != "v2_show" || read.kind != "v2_read" || !read.target.has_value())
+  if (read.kind != "v2_read" || !read.target.has_value())
     return false;
   if (context.constants.contains(*read.target) ||
       context.scaled_coord_cell_names.contains(*read.target)) {
     return false;
   }
 
-  if (show.target.has_value()) {
-    if (!lower_pause_statement(context, show))
-      return false;
-  } else if (!lower_display_statement(context, show)) {
+  if (!lower_input_prompt(context, show, read))
     return false;
-  }
 
   mark_current_x(context, *read.target);
   emit_store(context, *read.target, "read " + *read.target);
@@ -38964,7 +39348,8 @@ bool expression_leads_with_read(const Expression& expression) {
 
 bool lower_show_read_assign_fusion(LoweringContext& context, const V2Statement& show,
                                    const V2Statement& input) {
-  if (show.kind != "v2_show" || input.kind != "v2_assign" || !input.target.has_value() ||
+  if ((show.kind != "v2_show" && show.kind != "v2_invoke") ||
+      input.kind != "v2_assign" || !input.target.has_value() ||
       !input.expr.has_value()) {
     return false;
   }
@@ -38978,12 +39363,8 @@ bool lower_show_read_assign_fusion(LoweringContext& context, const V2Statement& 
   if (!expression_leads_with_read(input_expression))
     return false;
 
-  if (show.target.has_value()) {
-    if (!lower_pause_statement(context, show))
-      return false;
-  } else if (!lower_display_statement(context, show)) {
+  if (!lower_input_prompt(context, show, input))
     return false;
-  }
 
   clear_current_x_facts(context);
   if (!lower_read_transform_tail_from_current_x(context, input_expression, input.line))
@@ -46453,8 +46834,15 @@ bool lower_segmented_bitplane_helpers(LoweringContext& context) {
     context.emitter.emit_label(
         label_it->second,
         {.procedure_boundary = "start", .procedure_name = label_it->second, .hidden = true});
-    if (!emit_segmented_bitplane_hit_from_current_x(context, collection, 0))
+    if (!context.segmented_bitplanes) {
+      if (!compact_board_mask(context, collection, 0))
+        return false;
+      if (share_board_hit(context) &&
+          !emit_selected_board_hit(context, collection, std::string(kSegmentedBitplaneSelector), 0))
+        return false;
+    } else if (!emit_segmented_bitplane_hit_from_current_x(context, collection, 0)) {
       return false;
+    }
     context.emitter.emit_op(0x52, "В/О", "segmented bitplane hit return");
   }
   return true;
@@ -46934,10 +47322,9 @@ std::vector<PreloadReport> build_preload_reports(const LoweringContext& context,
       if (initial_text == "random()" || initial_text == "random_unique()")
         continue;
     }
-    if (is_segmented_cells_name(context, field->name) && field->initial.has_value() &&
-        trim_ascii(*field->initial) == "random()") {
+    if (is_segmented_cells_name(context, field->name) && field->initial.has_value()) {
       const std::optional<std::string> count_source =
-          segmented_random_unique_count_source(program, *field);
+          segmented_random_unique_count_source(program, *field, context.segmented_bitplanes);
       if (count_source.has_value()) {
         const auto planes_it = context.segmented_cells.find(field->name);
         if (planes_it != context.segmented_cells.end()) {
@@ -46952,6 +47339,20 @@ std::vector<PreloadReport> build_preload_reports(const LoweringContext& context,
           }
           continue;
         }
+      }
+      if (!context.segmented_bitplanes) {
+        const auto& board = *context.boards.at(*field->domain);
+        const auto& planes = context.segmented_cells.at(field->name);
+        const bool random = trim_ascii(*field->initial) == "random()";
+        for (std::size_t i = 0; i < planes.size(); ++i) {
+          const auto& plane = planes.at(i);
+          const auto value = random ? core::emit::random_board_plane(board, static_cast<int>(i)) : "0";
+          if (value == "0")
+            add_preload(plane, context.registers.at(plane), value);
+          else
+            add_preload(plane, context.registers.at(plane), value, plane, true, field->line);
+        }
+        continue;
       }
     }
 

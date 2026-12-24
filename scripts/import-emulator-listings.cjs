@@ -34,7 +34,10 @@ const CATALOG = [
 const { normalizeLordBssCommand } = require('../tests/emulator/lordbss.cjs');
 
 function decodeEntities(text) {
+  // Strip markup before decoding. The exchange key is printed as &lt;-&gt;.
   return String(text)
+    .replace(/<sup>[^<]*<\/sup>/gi, '')
+    .replace(/<\/?[a-z][^>]*>/gi, '')
     .replace(/&#x([0-9a-f]+);/gi, (_, hex) => String.fromCodePoint(parseInt(hex, 16)))
     .replace(/&#([0-9]+);/g, (_, decimal) => String.fromCodePoint(parseInt(decimal, 10)))
     .replace(/&nbsp;/gi, ' ')
@@ -42,7 +45,11 @@ function decodeEntities(text) {
     .replace(/&lt;/gi, '<')
     .replace(/&gt;/gi, '>')
     .replace(/&amp;/gi, '&')
-    .replace(/&divide;/gi, '÷')
+    .replace(/&div(?:ide)?;/gi, '÷')
+    .replace(/&mid;/gi, '|')
+    .replace(/&orarr;/gi, '↻')
+    .replace(/&oplus;/gi, '⊕')
+    .replace(/&radic;/gi, '√')
     .replace(/&times;/gi, '×')
     .replace(/&minus;/gi, '-')
     .replace(/&rarr;/gi, '→')
@@ -52,9 +59,7 @@ function decodeEntities(text) {
     .replace(/&ne;/gi, '≠')
     .replace(/&ge;/gi, '≥')
     .replace(/&le;/gi, '≤')
-    .replace(/&pi;/gi, 'π')
-    .replace(/<sup>[^<]*<\/sup>/gi, '')
-    .replace(/<[^>]*>/g, '');
+    .replace(/&pi;/gi, 'π');
 }
 
 function cleanText(html) {
@@ -75,7 +80,7 @@ function cellCommand(cellHtml) {
   for (const match of cellHtml.matchAll(/<span[^>]*class="([^"]*)"[^>]*>([\s\S]*?)<\/span>/gi)) {
     parts.push({ cls: match[1], text: cleanText(spanInnerText(match[2])) });
   }
-  if (!parts.length) return cleanText(cellHtml);
+  if (!parts.length) return normalizeLordBssCommand(cleanText(cellHtml));
 
   let out = '';
   for (const part of parts) {
@@ -290,7 +295,11 @@ async function main() {
   console.log(`Wrote ${CATALOG.length} programs to ${OUT}`);
 }
 
-main().catch((err) => {
-  console.error(err);
-  process.exit(1);
-});
+if (require.main === module) {
+  main().catch((err) => {
+    console.error(err);
+    process.exitCode = 1;
+  });
+}
+
+module.exports = { parseProgramTable };

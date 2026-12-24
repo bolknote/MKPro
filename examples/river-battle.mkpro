@@ -36,9 +36,7 @@ program RiverBattle {
     pause(shells, report)
     shot = read()
     shells--
-    if shells <= 0 {
-      lost()
-    }
+    // The last shell can still sink the last boat.
     resolve_shot()
   }
 

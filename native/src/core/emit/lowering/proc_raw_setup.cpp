@@ -14,6 +14,7 @@
 #include "mkpro/core/format.hpp"
 #include "mkpro/core/state_banks.hpp"
 #include "mkpro/core/v2_const.hpp"
+#include "board_mask.hpp"
 #include "minmax.hpp"
 #include "random.hpp"
 #include "remainder.hpp"
@@ -2088,6 +2089,12 @@ bool emit_random_unique_candidate_setup(MachineEmitter& setup,
   setup.emit_op(0x12, "*", "random coord scaled seed", std::nullopt, true);
   setup.emit_op(0x34, "К [x]", "random coord flat index", std::nullopt, true);
   const bool zero_origin_ten_by_ten = is_zero_origin_ten_by_ten_board(board);
+  // A line uses its varying coordinate alone, just like random(board).
+  if (board.height == 1 || board.width == 1) {
+    emit_setup_integer_offset(setup, board.height == 1 ? board.x_min : board.y_min);
+    emit_setup_store(setup, candidate_register, "random coord candidate");
+    return true;
+  }
   if (scaled_decimal && zero_origin_ten_by_ten) {
     emit_setup_number_or_preload_or_pow10(setup, preloads, "10", "constant 10");
     setup.emit_op(0x13, "/", "random coord scaled decimal cell", std::nullopt, true);
@@ -2288,6 +2295,52 @@ bool emit_random_unique_segmented_bitplane_setup(
   const auto counter_it = registers.find(spatial_count_line_scratch_name());
   const auto seed_it = registers.find(spatial_count_offset_scratch_name());
   const auto count_it = registers.find(value.count_source);
+  const auto scan_it = registers.find(core::emit::spatial_count_counter_scratch_name());
+  if (plane_registers.size() == 4 && index_it != registers.end() &&
+      selector_it != registers.end() && count_it != registers.end() && scan_it != registers.end()) {
+    const int base = register_index(plane_registers.front());
+    const int selector = register_index(selector_it->second);
+    const auto loop = fl_loop_opcode_for_register(register_index(scan_it->second));
+    if (loop && selector >= 7 && register_index(plane_registers[1]) == base + 1 &&
+        register_index(plane_registers[2]) == base + 2 && register_index(plane_registers[3]) == base + 3) {
+      // Sample without replacement. With k pieces and n squares remaining,
+      // occupy this square when the draw is below k/n. This visits at most
+      // 100 squares, even for a full board or a repeating К СЧ sequence.
+      setup.emit_number("0");
+      for (const auto& plane : plane_registers)
+        emit_setup_store(setup, plane, "clear board");
+      emit_setup_recall(setup, count_it->second, "board population");
+      emit_setup_store(setup, index_it->second, "board remaining placements");
+      setup.emit_number("100");
+      emit_setup_store(setup, scan_it->second, "board squares left");
+      const auto draw = setup.fresh_label("board_draw");
+      const auto next = setup.fresh_label("board_next");
+      setup.emit_label(draw, {.hidden = true});
+      setup.emit_op(0x3b, "К СЧ", "random board draw", std::nullopt, true);
+      emit_setup_recall(setup, scan_it->second, "board squares left");
+      setup.emit_op(0x12, "*", "scale board draw", std::nullopt, true);
+      emit_setup_recall(setup, index_it->second, "board remaining placements");
+      setup.emit_op(0x11, "-", "select board cell", std::nullopt, true);
+      setup.emit_jump(0x5c, "F x<0", next, "skip empty cell");
+      emit_setup_recall(setup, scan_it->second, "board square");
+      setup.emit_number("1");
+      setup.emit_op(0x11, "-", "zero-based board square", std::nullopt, true);
+      emit_board_mask(setup, base, [&](const std::string& n) { setup.emit_number(n); },
+          [&] { emit_setup_store(setup, selector_it->second, "board register selector"); }, true);
+      setup.emit_op(0xd0 + selector, "К П->X " + selector_it->second, "board bank", std::nullopt, true);
+      setup.emit_op(0x38, "К ∨", "place board cell", std::nullopt, true);
+      setup.emit_op(0xb0 + selector, "К X->П " + selector_it->second, "store board bank", std::nullopt, true);
+      emit_setup_recall(setup, index_it->second, "board remaining placements");
+      setup.emit_number("1");
+      setup.emit_op(0x11, "-", "count placement", std::nullopt, true);
+      emit_setup_store(setup, index_it->second, "board remaining placements");
+      setup.emit_label(next, {.hidden = true});
+      setup.emit_jump(loop->first, loop->second, draw, "next board cell");
+      optimizations.push_back(OptimizationReport{.name = "segmented-bitplane-random-unique",
+          .detail = "Placed distinct cells in " + value.collection + " with one bounded pass."});
+      return true;
+    }
+  }
   if (plane_registers.size() != 4 || index_it == registers.end() ||
       selector_it == registers.end() || counter_it == registers.end() ||
       seed_it == registers.end() || count_it == registers.end()) {

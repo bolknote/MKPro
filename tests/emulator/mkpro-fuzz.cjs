@@ -77,6 +77,16 @@ function generate(seed, index, expanded = false) {
       return { form: 'board', mark: next(7), probe: next(7), scale: 1 + next(9), n };
     if (slot === 8)
       return { form: 'read', inputs: [next(10), next(10)], scale: 1 + next(9), n: next(100) };
+    if (slot === 9) {
+      const [x, y, width, height] = pick([[1, 1, 3, 3], [1, 1, 7, 4], [0, 0, 3, 4],
+        [0, 0, 10, 10], [1, 1, 9, 9], [1, 0, 9, 7]]);
+      const cell = () => x + next(width) + 10 * (y + next(height));
+      const mark = cell();
+      return { form: 'grid', x, y, width, height, mark, probe: next(2) ? mark : cell(), n };
+    }
+    if (slot === 10)
+      return { form: 'prompt', inputs: [next(10), next(10)], prompt: 10 + next(90),
+        nested: !!next(2), scale: 1 + next(9) };
     const family = next(10);
     if (family < 2)
       return { form: family ? 'group' : 'array', slots: [value(), value(), value()],
@@ -313,6 +323,37 @@ function boardProgram({ mark, probe, scale, n }) {
 ` };
 }
 
+function gridProgram({ x, y, width, height, mark, probe, n }) {
+  return { expected: [n + Number(mark === probe)], source: `program Fuzz {
+  board field(${x}..${x + width - 1}, ${y}..${y + height - 1})
+  state {
+    marks: cells(field) = 0
+    mark: coord(field) = ${mark}
+    probe: coord(field) = ${probe}
+  }
+  marks += mark
+  halt(${n} + (probe in marks))
+}
+` };
+}
+
+function promptProgram({ inputs, prompt, nested, scale }) {
+  const [a, b] = inputs;
+  return { inputs, expected: [a * scale + b], source: `program Fuzz {
+  state {
+    a: packed
+    b: packed
+  }
+  fn ask() { pause(${prompt}) }
+  ${nested ? 'fn again() { ask() }\n  again()' : 'ask()'}
+  a = read()
+  ask()
+  b = read()
+  halt(a * ${scale} + b)
+}
+` };
+}
+
 function readProgram({ inputs, n, scale }) {
   const [a, b] = inputs;
   return { inputs, expected: [a * scale + n, b - a], source: `program Fuzz {
@@ -330,6 +371,8 @@ function readProgram({ inputs, n, scale }) {
 
 function program(test) {
   const { form, n } = test;
+  if (form === 'grid') return gridProgram(test);
+  if (form === 'prompt') return promptProgram(test);
   if (form === 'match') return matchProgram(test);
   if (form === 'typed') return typedProgram(test);
   if (form === 'bank') return bankProgram(test);
@@ -506,8 +549,10 @@ function* smallerTests(test) {
   }
   for (const key of ['factor', 'weight', 'rows', 'columns', 'scale', 'index', 'limit', 'step'])
     if (Math.abs(test[key]) > 1) yield { ...test, [key]: Math.sign(test[key]) };
-  for (const key of ['start', 'end', 'sentinel', 'mark', 'probe', 'n', 'a', 'b', 'delta'])
-    if (test[key]) yield { ...test, [key]: 0 };
+  for (const key of ['start', 'end', 'sentinel', 'mark', 'probe', 'n', 'a', 'b', 'delta']) {
+    const min = test.form === 'grid' && (key === 'mark' || key === 'probe') ? test.x + 10 * test.y : 0;
+    if (test[key] && test[key] !== min) yield { ...test, [key]: min };
+  }
 }
 
 function sameFailure(original, candidate) {

@@ -74,9 +74,12 @@ is checked against the evaluator independently. The pairs compare computed
 with a `packed` field, and a uniform array initializer with a literal list.
 The tests check which calls ran and read back untouched array entries.
 Other cases exercise bounded `while` loops, adding and removing cells on a
-one-dimensional board, and two consecutive `read()` calls. For each read the
-runner waits for a stop, enters a digit through the emulator keyboard and
-resumes the program.
+one-dimensional board, and membership on rectangles with different origins
+and dimensions. The expected membership depends only on whether the two
+coordinates are equal. Input cases cover consecutive `read()` calls and
+prompts ending in `pause()` inside one or two function calls. For each read
+the runner waits for a stop, enters a digit through the emulator keyboard
+and resumes the program. An extra stop changes the observed result.
 
 The original mode keeps its seed and index mapping. Expanded runs skip duplicate
 sources and keep drawing until they have the requested count. Each worker runs

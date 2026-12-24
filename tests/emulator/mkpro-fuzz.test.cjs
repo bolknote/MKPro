@@ -42,7 +42,7 @@ test('expanded corpus includes distinct deep, indexed, fractional and loop progr
   }
   assert.equal(inputs.size, 10000);
   for (const target of ['array', 'group', 'nested', 'loop', 'if', 'assign', 'update',
-    'match', 'typed', 'bank', 'while', 'board', 'read'])
+    'match', 'typed', 'bank', 'while', 'board', 'grid', 'prompt', 'read'])
     assert.ok(forms.has(target));
   assert.ok(deep && power && variableDivisor && fractional);
 });
@@ -87,11 +87,20 @@ test('while conditions, bank copies and board membership have independent oracle
   const board = { form: 'board', n: 1, mark: 0, probe: 6, scale: 8 };
   assert.deepEqual(program(board).expected, [1, 0]);
   assert.deepEqual(program({ ...board, probe: 0 }).expected, [9, 0]);
+  const grid = { form: 'grid', x: 1, y: 0, width: 9, height: 7, mark: 59, probe: 59, n: 1 };
+  assert.deepEqual(program(grid).expected, [2]);
+  assert.deepEqual(program({ ...grid, probe: 19 }).expected, [1]);
+  for (const nested of [true, false]) {
+    const prompt = program({ form: 'prompt', inputs: [3, 7], prompt: 42, nested, scale: 9 });
+    assert.deepEqual(prompt.inputs, [3, 7]);
+    assert.deepEqual(prompt.expected, [34]);
+  }
 });
 
 test('reducing non-expression programs removes transfers and simplifies indexed updates', () => {
   const cases = [...corpus({ seed: 61, start: 0, count: 100, expanded: true })];
-  for (const form of ['loop', 'nested', 'while', 'array', 'group', 'match', 'read', 'board', 'bank', 'typed']) {
+  for (const form of ['loop', 'nested', 'while', 'array', 'group', 'match', 'read', 'board',
+    'grid', 'prompt', 'bank', 'typed']) {
     const example = cases.find(({ test }) => test.form === form && test.factor !== 1);
     const reduced = [...smallerTests(example.test)];
     assert.ok(reduced.length, form);

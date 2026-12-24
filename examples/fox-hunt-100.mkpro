@@ -9,13 +9,11 @@ program FoxHunt100 {
   state {
     expected_mode_only("grd")
 
-    // Decimal-pair coordinates keep the radio-orienteering feel of the original:
-    // the player thinks in x.y cells, not in a flat index.
+    // Enter 10 * row + column. Put the fox count in Y before setup.
     cell: coord(field)
-    foxes: cells(field) = random()
-    // "remaining_foxes" is the truth the display reports after hits.
     remaining_foxes: counter 1..100 = stack.Y
-    bearing: counter 0..8 = 0
+    foxes: cells(field) = random_unique(remaining_foxes)
+    bearing: counter -99..35 = 0
   }
 
   fn all_found() {
@@ -23,6 +21,7 @@ program FoxHunt100 {
   }
 
   loop {
+    pause(bearing)
     cell = read()
 
     if cell in foxes {
@@ -31,8 +30,6 @@ program FoxHunt100 {
     else {
       scan_from_cell()
     }
-
-    pause(bearing)
   }
 
   fn found_fox() {

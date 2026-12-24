@@ -107,6 +107,25 @@ bool has_optimization(const CompileResult& result, std::string_view name) {
 } // namespace
 
 void segmented_bitplanes_match_typescript_contract() {
+  const auto invalid = [](const std::string& dimensions, const std::string& count,
+                          const std::string& initial, const std::string& code) {
+    CompileOptions options;
+    options.disable_candidate_search = true;
+    const auto result = compile_source(
+        "program InvalidBoard {\n  board field(" + dimensions +
+        ")\n  state {\n    count: counter " + count +
+        " = stack.X\n    marks: cells(field) = " + initial +
+        "\n    cell: coord(field)\n  }\n  cell = read()\n  halt(cell in marks)\n}\n", options);
+    require(std::any_of(result.diagnostics.begin(), result.diagnostics.end(),
+                        [&](const Diagnostic& issue) {
+                          return issue.severity == DiagnosticSeverity::Error && issue.code == code;
+                        }),
+            "expected " + code + " for board " + dimensions + " and " + initial);
+  };
+  invalid("0..10, 0..1", "1..10", "0", "board-capacity");
+  invalid("1..3, 1..3", "1..9", "random_unique(count)", "board-initializer");
+  invalid("0..9, 0..9", "0..100", "random_unique(count)", "board-initializer");
+  invalid("0..9, 0..9", "1..100", "random_unique(5)", "board-initializer");
   const ProgramAst ast =
       parse_program(std::string(kSegmentedProgram), ParseOptions{.segmented_bitplanes = true});
   require(ast.v2.has_value(), "segmented source should parse as a V2 program");

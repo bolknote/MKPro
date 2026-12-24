@@ -9,7 +9,7 @@ separately; they do not occupy memory at the same time.
 
 [Jack Pot](jack-pot.mkpro) draws a digit with `random(0..9)` and
 [Sea Battle](sea-battle.mkpro) selects a square with `random(0..99)`.
-Both endpoints count. Sea Battle defines both axes with `board ocean(0..LAST, 0..LAST)`.
+Both endpoints count. Sea Battle defines both axes with `board ocean(0..9, 0..9)`.
 [Labyrinth777](labyrinth777.mkpro) uses two independent
 calls to `random(1..SIDE)` in its setup program, one for each coordinate.
 The same `SIDE = 7` sets the bounds for all three coordinates and limits
@@ -32,8 +32,7 @@ program Roll {
 
 [Rambo III](rambo-iii.mkpro) feeds each full draw back into Y with
 `random_state = random(0, 1, random_state)`, following steps 92–95 of
-the original listing. [Dungeon](dungeon.mkpro) stores a random corridor
-plan. It counts down from three lives and ends on the third mistake.
+the original listing.
 
 Reusing the variable for input ends the dependency on the draw. Try
 entering `2.7` when this program pauses. It displays `2`. The four
@@ -431,7 +430,35 @@ Its range includes zero even though the first roll displays one.
 - [Clock](clock.mkpro) uses `continue` to skip the hour update until the
   minute counter reaches 60.
 - [Sea Battle](sea-battle.mkpro) uses `continue` to start the next turn
-  after a hit by the calculator.
+  with a negative ship count after a hit by the player.
+
+## Board games
+
+Load the setup program first, run it, then load the main program without
+clearing the registers. On a rectangular board, type the row followed by
+the column. For example, `32` means row 3, column 2. A leading zero is optional.
+
+- In [Sea Battle](sea-battle.mkpro), put the fleet size (1–99) in X before
+  setup. A nonnegative number is the calculator's shot. Enter a negative
+  number if it hit you. Otherwise enter your own shot. A hit shows the
+  negative number of enemy ships left and lets you shoot again immediately.
+- In [Fox Hunt 100](fox-hunt-100.mkpro), put the fox count (1–100) in Y
+  before setup. Enter a square at each stop. A miss shows the number of
+  foxes on the same row, column or diagonal. A hit removes the fox.
+- [Minesweeper 9×7](minesweeper-9x7.mkpro) uses rows 0–6 and
+  [Minesweeper 9×9](minesweeper-9x9.mkpro) uses rows 1–9. Both use columns
+  1–9. Enter the next probe right at the clue. Mines outside the eight
+  adjacent squares do not count, even across a row boundary.
+- In [River Battle](river-battle.mkpro), type a single digit from 0 to 9.
+  Reply to the calculator's shot with 1 for a hit or 0 for a miss.
+  You can still win on the seventh shot.
+
+In [Dungeon](dungeon.mkpro) the first stop shows position and height.
+Press `С/П` to see the eight wall heights. Enter 4 or 6 to move left or
+right and 2 or 8 to move down or up. Each rejected move costs one life
+and leaves the player in place. The third mistake ends the game.
+At position 7 the last two rooms become the first two in the new view.
+The calculator draws six more wall heights from 1 through 4.
 
 ## Raja Yoga
 
@@ -499,7 +526,7 @@ compiled size minus reference size. A dash means no measured reference.
 | [dangerous-loading.mkpro](dangerous-loading.mkpro) | 84 | 103 | -19 |
 | [dungeon.mkpro](dungeon.mkpro) | 75 | - | - |
 | [e-94-digits.mkpro](e-94-digits.mkpro) | 64 | 64 | 0 |
-| [fox-hunt-100.mkpro](fox-hunt-100.mkpro) | 103 | 105 | -2 |
+| [fox-hunt-100.mkpro](fox-hunt-100.mkpro) | 97 | 105 | -8 |
 | [fox-hunt-mk61.mkpro](fox-hunt-mk61.mkpro) | 65 | 92 | -27 |
 | [functions-demo.mkpro](functions-demo.mkpro) | 12 | - | - |
 | [game-100-pig.mkpro](game-100-pig.mkpro) | 103 | 103 | 0 |
@@ -508,17 +535,17 @@ compiled size minus reference size. A dash means no measured reference.
 | [jack-pot.mkpro](jack-pot.mkpro) | 94 | - | - |
 | [labyrinth777.mkpro](labyrinth777.mkpro) | 102 | 105 | -3 |
 | [lunar.mkpro](lunar.mkpro) | 43 | - | - |
-| [minesweeper-9x7.mkpro](minesweeper-9x7.mkpro) | 72 | - | - |
-| [minesweeper-9x9.mkpro](minesweeper-9x9.mkpro) | 72 | 97 | -25 |
+| [minesweeper-9x7.mkpro](minesweeper-9x7.mkpro) | 66 | - | - |
+| [minesweeper-9x9.mkpro](minesweeper-9x9.mkpro) | 70 | 97 | -27 |
 | [nekromant.mkpro](nekromant.mkpro) | 104 | 105 | -1 |
 | [raja-yoga.mkpro](raja-yoga.mkpro) | 97 | 98 | -1 |
 | [rambo-iii.mkpro](rambo-iii.mkpro) | 103 | - | - |
 | [river-battle.mkpro](river-battle.mkpro) | 90 | - | - |
-| [sea-battle.mkpro](sea-battle.mkpro) | 66 | 102 | -36 |
+| [sea-battle.mkpro](sea-battle.mkpro) | 63 | 102 | -39 |
 | [teleport.mkpro](teleport.mkpro) | 96 | 105 | -9 |
 | [tic-tac-toe.mkpro](tic-tac-toe.mkpro) | 105 | - | - |
 | [tic-tac-toe-4x4.mkpro](tic-tac-toe-4x4.mkpro) | 105 | 105 | 0 |
 | [tiny-game.mkpro](tiny-game.mkpro) | 23 | - | - |
 | [treasure-hunter-2.mkpro](treasure-hunter-2.mkpro) | 103 | 105 | -2 |
 | [wumpus.mkpro](wumpus.mkpro) | 105 | - | - |
-| [zagaday-tsifru.mkpro](zagaday-tsifru.mkpro) | 105 | 105 | 0 |
+| [zagaday-tsifru.mkpro](zagaday-tsifru.mkpro) | 104 | 105 | -1 |
