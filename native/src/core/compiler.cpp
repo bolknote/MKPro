@@ -1036,7 +1036,7 @@ bool x_param_grid_norm_call(const Expression& expression, const std::string& par
   if (expression.kind != "call")
     return false;
   const std::string callee = lower_ascii(expression.callee);
-  if (callee != "grid_norm" && callee != "grid_wrap")
+  if (!core::emit::is_grid_norm_name(callee))
     return false;
   if (!grid_norm_call_width(expression.args).has_value())
     return false;
@@ -7024,7 +7024,7 @@ int guarded_estimate_call_cost(const Expression& expression) {
           small_set_expression_macro(name, expression.args)) {
     return guarded_estimate_expression_cost(*small_set_macro);
   }
-  if (name == "grid_norm" || name == "grid_wrap") {
+  if (core::emit::is_grid_norm_name(name)) {
     if (!grid_norm_call_width(expression.args).has_value())
       return std::numeric_limits<int>::max() / 4;
     return guarded_estimate_expression_cost(expression.args.front()) + 12;
@@ -7120,7 +7120,7 @@ int guarded_estimate_call_cost_for_condition(
           small_set_expression_macro(name, expression.args)) {
     return guarded_estimate_expression_cost_for_condition(*small_set_macro, preloaded_numbers);
   }
-  if (name == "grid_norm" || name == "grid_wrap") {
+  if (core::emit::is_grid_norm_name(name)) {
     if (!grid_norm_call_width(expression.args).has_value())
       return std::numeric_limits<int>::max() / 4;
     return guarded_estimate_expression_cost_for_condition(expression.args.front(),
@@ -8085,7 +8085,7 @@ std::optional<double> numeric_match_value_for_register_collection(LoweringContex
 }
 
 int residual_dispatch_scratch_number_cost(double value) {
-  if (std::fabs(value) <= 1e-12)
+  if (value == 0)
     return 0;
   return guarded_estimate_number_cost(js_number_string(value)) + 1;
 }
@@ -10038,9 +10038,11 @@ void collect_expression_use_count(LoweringContext& context, const Expression& ex
   if (expression.kind == "call") {
     const std::string callee = lower_ascii(expression.callee);
     ++context.expression_call_counts[callee];
-    if (callee == "grid_norm" || callee == "grid_wrap") {
-      if (const std::optional<int> width = grid_norm_call_width(expression.args))
-        ++context.expression_call_counts[grid_norm_use_count_key(*width)];
+    if (core::emit::is_grid_norm_name(callee)) {
+      if (const auto width = grid_norm_call_width(expression.args)) {
+        const auto key = grid_norm_use_count_key({*width, callee == core::emit::kFractionalResidue});
+        ++context.expression_call_counts[key];
+      }
     }
     if (callee == "line_count" && expression.args.size() == 2) {
       if (const std::optional<std::string> key =
@@ -10188,7 +10190,7 @@ void plan_finite_domain_grid_norms(LoweringContext& context, const V2Program& pr
     return;
   const auto proofs = core::prove_flow_sensitive_expression_call_domains(program, targets);
   for (const auto& [width, call_count] : call_counts) {
-    const std::string key = grid_norm_use_count_key(width);
+    const std::string key = grid_norm_use_count_key({width});
     const auto proof = proofs.find(key);
     const std::optional<std::int64_t> shifted_limit =
         terminating_grid_norm_shifted_limit(width);
@@ -14997,7 +14999,7 @@ void collect_preload_number_literals(const Expression& expression, ValueSet& val
     collect_preload_number_literals(*expression.right, values, occurrences, packed_score_center);
   if (expression.kind == "call") {
     const std::string callee = lower_ascii(expression.callee);
-    if (callee == "grid_norm" || callee == "grid_wrap") {
+    if (core::emit::is_grid_norm_name(callee)) {
       if (grid_norm_call_width(expression.args).has_value()) {
         if (const std::optional<Expression> macro =
                 packed_grid_expression_macro(callee, expression.args, packed_score_center)) {
@@ -20088,7 +20090,9 @@ bool stack_entry_expression_has_supported_shape(const LoweringContext& context,
 bool stack_entry_binary_expression_has_supported_shape(const LoweringContext& context,
                                                        const Expression& expression,
                                                        const std::vector<std::string>& temps) {
-  if (expression.left == nullptr || expression.right == nullptr)
+  // The stack emitter needs a single arithmetic opcode. Comparisons and
+  // remainder use the regular entry even when their operands fit in X/Y.
+  if (!expression.left || !expression.right || !binary_opcode(expression.op))
     return false;
   const bool left_refs = stack_entry_expression_references_any_temp(*expression.left, temps);
   const bool right_refs = stack_entry_expression_references_any_temp(*expression.right, temps);
@@ -20142,7 +20146,7 @@ bool stack_entry_expression_has_supported_shape(const LoweringContext& context,
   if (expression.kind == "indexed")
     return false;
   if (expression.kind == "unary")
-    return expression.expr != nullptr &&
+    return expression.op == "-" && expression.expr != nullptr &&
            stack_entry_expression_has_supported_shape(context, *expression.expr, temps);
   if (const std::optional<StackUnaryTransformCall> transform =
           stack_unary_transform_call(expression)) {
@@ -31789,7 +31793,8 @@ bool numeric_value_is_integer(double value);
 
 std::optional<int> integer_numeric_literal_value(const Expression& expression) {
   const std::optional<double> value = numeric_literal_value(expression);
-  if (!value.has_value() || !numeric_value_is_integer(*value))
+  if (!value.has_value() || !numeric_value_is_integer(*value) ||
+      std::abs(*value) > std::numeric_limits<int>::max())
     return std::nullopt;
   return static_cast<int>(std::round(*value));
 }
@@ -32806,7 +32811,7 @@ bool later_match_case_has_numeric_value(LoweringContext& context,
     for (const std::string& later_value_text : later_case.values) {
       const std::optional<double> later_value =
           numeric_match_value(context, later_value_text, later_case.line);
-      if (later_value.has_value() && std::fabs(*later_value - value) <= 1e-12)
+      if (later_value == value)
         return true;
     }
   }
@@ -32910,14 +32915,32 @@ match_dispatch_residual_sign_expression(LoweringContext& context, const Expressi
 
 void emit_residual_compare_delta(LoweringContext& context, double delta, const std::string& comment,
                                  int line) {
-  if (std::fabs(delta) <= 1e-12)
+  if (delta == 0)
     return;
   emit_number_or_preload(context, format_number_literal(std::fabs(delta)), std::nullopt, line);
   context.emitter.emit_op(delta < 0 ? 0x10 : 0x11, delta < 0 ? "+" : "-", comment, line);
 }
 
 bool numeric_value_is_integer(double value) {
-  return std::fabs(value - std::round(value)) <= 1e-12;
+  return std::isfinite(value) && std::trunc(value) == value;
+}
+
+// A chain compares (selector - previous) - (next - previous). A rounded
+// intermediate can turn a miss into a hit. For an unrestricted selector,
+// moving away from zero through integer labels only decreases the magnitude
+// of a still-matching operand. Other orders require exact integer bounds.
+bool safe_residual_step(const LoweringContext& context, const Expression& selector,
+                        double previous, double next) {
+  if (previous == 0 || previous == next)
+    return true;
+  constexpr double limit = 99999999;
+  if (!numeric_value_is_integer(previous) || !numeric_value_is_integer(next) ||
+      std::abs(previous) > limit || std::abs(next) > limit || std::abs(next - previous) > limit)
+    return false;
+  if ((previous > 0 && next > previous) || (previous < 0 && next < previous))
+    return true;
+  const auto bounds = minmax_integer_bounds(context, selector);
+  return bounds && bounds->first - previous >= -limit && bounds->second - previous <= limit;
 }
 
 bool identifier_has_integer_domain(const LoweringContext& context, const std::string& name) {
@@ -32931,7 +32954,7 @@ bool can_skip_dispatch_residual_sign_unit_adjust(const LoweringContext& context,
                                                  const Expression& dispatch_expression,
                                                  double compared_value) {
   const double delta = matched.bound - compared_value;
-  if (std::fabs(std::fabs(delta) - 1.0) > 1e-12)
+  if (std::abs(delta) != 1)
     return false;
   if (!numeric_value_is_integer(matched.bound) || !numeric_value_is_integer(compared_value))
     return false;
@@ -32950,7 +32973,7 @@ bool emit_dispatch_residual_sign_expression(LoweringContext& context, const Expr
                                             double compared_value, int line) {
   const std::optional<DispatchResidualSignMatch> matched =
       match_dispatch_residual_sign_expression(context, expression, dispatch_expression);
-  if (!matched.has_value())
+  if (!matched || !safe_residual_step(context, dispatch_expression, compared_value, matched->bound))
     return false;
 
   if (can_skip_dispatch_residual_sign_unit_adjust(context, *matched, dispatch_expression,
@@ -33088,7 +33111,7 @@ struct NumericMatchCase {
 bool numeric_match_case_values_are_unique(const std::vector<NumericMatchCase>& cases) {
   for (std::size_t left = 0; left < cases.size(); ++left) {
     for (std::size_t right = left + 1U; right < cases.size(); ++right) {
-      if (std::fabs(cases.at(left).value - cases.at(right).value) <= 1e-12)
+      if (cases.at(left).value == cases.at(right).value)
         return false;
     }
   }
@@ -33097,7 +33120,7 @@ bool numeric_match_case_values_are_unique(const std::vector<NumericMatchCase>& c
 
 int residual_dispatch_step_cost(std::optional<double> previous, double value) {
   const double delta = previous.has_value() ? value - *previous : value;
-  if (std::fabs(delta) <= 1e-12)
+  if (delta == 0)
     return 0;
   return number_entry_cost(format_number_literal(std::fabs(delta))) + 1;
 }
@@ -33131,7 +33154,7 @@ bool order_is_identity(const std::vector<std::size_t>& order) {
 std::vector<std::size_t> zero_first_dispatch_order(const std::vector<NumericMatchCase>& cases) {
   const std::vector<std::size_t> identity = identity_order(cases.size());
   const auto zero_it = std::find_if(cases.begin(), cases.end(), [](const NumericMatchCase& item) {
-    return std::fabs(item.value) <= 1e-12;
+    return item.value == 0;
   });
   if (zero_it == cases.end())
     return identity;
@@ -33223,9 +33246,16 @@ bool lower_numeric_residual_match_statement(LoweringContext& context,
   }
   if (cases.empty())
     return false;
+  const Expression match_expr = parse_expression(*statement.expr, statement.line);
+  const auto safe_order = [&](const std::vector<NumericMatchCase>& order) {
+    for (std::size_t i = 1; i < order.size(); ++i)
+      if (!safe_residual_step(context, match_expr, order[i - 1].value, order[i].value))
+        return false;
+    return true;
+  };
   if (!context.preserve_dispatch_case_order) {
     OrderedNumericMatchCases ordered = order_numeric_match_cases_for_residual(cases);
-    if (ordered.reordered > 0) {
+    if (ordered.reordered > 0 && safe_order(ordered.cases)) {
       context.optimizations.push_back(OptimizationReport{
           .name = "dispatch-case-ordering",
           .detail = "Reordered " + std::to_string(ordered.reordered) + " numeric dispatch case" +
@@ -33235,8 +33265,9 @@ bool lower_numeric_residual_match_statement(LoweringContext& context,
     }
   }
 
-  const Expression match_expr = parse_expression(*statement.expr, statement.line);
-  if (!lower_expression_to_x(context, match_expr))
+  // Decline before emitting the selector. The ordinary path saves it once
+  // and compares each label with the original value.
+  if (!safe_order(cases) || !lower_expression_to_x(context, match_expr))
     return false;
 
   const std::string end_label = context.emitter.fresh_label("match_end");
@@ -37776,7 +37807,8 @@ helper_semantic_alias_contracts(const LoweringContext& context, const V2Program&
     source.certified_body_key = *source_body_key;
     contracts.push_back(source);
 
-    for (const auto& [width, target_label] : context.grid_norm_helper_labels) {
+    for (const auto& [key, target_label] : context.grid_norm_helper_labels) {
+      const int width = key.width;
       const auto target_semantic =
           core::helper_semantic_one_based_modulo(core::helper_semantic_input(), width);
       if (!finite_grid_norm_domain_admits(context, width, source_calls.domain) ||
@@ -37805,7 +37837,8 @@ helper_semantic_alias_contracts(const LoweringContext& context, const V2Program&
   }
   const core::ExactIntegralDomain exact_zero_domain{
       .minimum = 0, .maximum = 0, .proved_integral = true};
-  for (const auto& [width, target_label] : context.grid_norm_helper_labels) {
+  for (const auto& [key, target_label] : context.grid_norm_helper_labels) {
+    const int width = key.width;
     const bool already_present = std::any_of(
         contracts.begin(), contracts.end(), [&](const core::HelperSemanticContract& contract) {
           return contract.entry_label == target_label && contract.admitted_input.valid() &&
@@ -43212,7 +43245,7 @@ bool lower_stack_resident_expression_to_x(LoweringContext& context, const Expres
     }
     return lowered;
   }
-  if (expression.kind == "unary" && expression.expr != nullptr) {
+  if (expression.kind == "unary" && expression.op == "-" && expression.expr != nullptr) {
     if (!lower_stack_resident_expression_to_x(context, *expression.expr, temps, line,
                                               temps_materialized))
       return false;
@@ -46374,19 +46407,22 @@ bool lower_expression_helpers(LoweringContext& context) {
 }
 
 bool lower_grid_norm_helpers(LoweringContext& context) {
-  for (const int width : context.grid_norm_helper_order) {
-    const auto label_it = context.grid_norm_helper_labels.find(width);
+  for (const auto key : context.grid_norm_helper_order) {
+    const int width = key.width;
+    const auto label_it = context.grid_norm_helper_labels.find(key);
     if (label_it == context.grid_norm_helper_labels.end())
       return false;
     context.emitter.emit_label(
         label_it->second,
         {.procedure_boundary = "start", .procedure_name = label_it->second, .hidden = true});
     auto api = expression_emit_api(context, false);
-    core::emit::emit_grid_norm_body(api, width, context.finite_grid_norm_domains.contains(width));
+    core::emit::emit_grid_norm_body(
+        api, key, !key.fractional && context.finite_grid_norm_domains.contains(width));
     context.emitter.emit_op(0x52, "В/О", "grid_norm helper return");
     context.optimizations.push_back(OptimizationReport{
         .name = "signed-grid-normalization-helper",
-        .detail = "Emitted one shared signed one-based modulo helper for width " +
+        .detail = (key.fractional ? "Emitted one shared fractional remainder helper for divisor "
+                                  : "Emitted one shared signed one-based modulo helper for width ") +
                   std::to_string(width) + ".",
     });
   }
@@ -54856,6 +54892,110 @@ synthesize_parametric_sibling_functions(V2Program& program) {
   };
 }
 
+// Inline before allocating parameter registers. A single use of the argument
+// in an unconditional formula preserves its evaluation, even for read() or
+// an effectful call. Do not move reads of other state across the argument.
+int inline_scalar_returns(V2Program& program, bool inline_single_use) {
+  struct Formula {
+    std::string parameter;
+    Expression body;
+    bool shareable = false;
+    int calls = 0;
+  };
+  std::map<std::string, Formula> formulas;
+  for (const auto& rule : program.rules) {
+    if (rule.params.size() != 1)
+      continue;
+    const auto body = stack_entry_value_function_return_expression(rule);
+    if (!body)
+      continue;
+    const auto& param = rule.params.front();
+    int reads = 0;
+    bool safe = true;
+    core::visit_expression_nodes(*body, [&](const Expression& node) {
+      if (node.kind == "identifier" && node.name == param)
+        ++reads;
+      else if (node.kind == "call")
+        safe &= node.args.size() == 1 && x_transform_unary_opcode(node.callee).has_value();
+      else if (node.kind == "binary")
+        safe &= node.op != "&&" && node.op != "||" && node.op != "in";
+      else if (node.kind != "number" && node.kind != "unary")
+        safe = false;
+    });
+    if (!safe || reads != 1)
+      continue;
+    // The residue proof accounts for quotient rounding. Its shared lowering
+    // consumes X directly, so multiple calls need no argument register.
+    if (const auto width = core::fractional_residue_width(*body, param)) {
+      formulas.emplace(rule.name, Formula{param, call_expression(
+          std::string(core::emit::kFractionalResidue),
+          {identifier_expression(param), number_expression(std::to_string(*width))}), true});
+    } else if (inline_single_use) {
+      formulas.emplace(rule.name, Formula{param, *body});
+    }
+  }
+  if (formulas.empty())
+    return 0;
+  const auto visit = [&](const auto& callback) {
+    core::visit_statements(program.body, callback);
+    for (auto& rule : program.rules)
+      core::visit_statements(rule.body, callback);
+  };
+  visit([&](const V2Statement& s) {
+    if (s.kind == "v2_invoke" && s.name)
+      formulas.erase(*s.name);
+    core::visit_statement_expressions(s, [&](const std::string& text, int line) {
+      if (text.find('(') == std::string::npos)
+        return;
+      core::visit_expression_nodes(parse_expression(text, line), [&](const Expression& node) {
+        if (node.kind != "call")
+          return;
+        const auto it = formulas.find(node.callee);
+        if (it == formulas.end())
+          return;
+        auto& formula = it->second;
+        if (node.args.size() != 1 || (++formula.calls > 1 && !formula.shareable))
+          formulas.erase(it);
+      });
+    });
+  });
+  if (formulas.empty())
+    return 0;
+  int inlined = 0;
+  visit([&](V2Statement& s) {
+    core::visit_statement_expressions(s, [&](std::string& text, int line) {
+      if (text.find('(') == std::string::npos)
+        return;
+      auto expression = parse_expression(text, line);
+      // Substitute from the leaves up. In identity(f(x)), replacing
+      // identity first would skip the new root f(x) and lose its body.
+      std::vector<Expression*> calls;
+      core::visit_expression_nodes(expression, [&](Expression& node) {
+        if (node.kind == "call" && formulas.contains(node.callee))
+          calls.push_back(&node);
+      });
+      if (calls.empty())
+        return;
+      for (auto it = calls.rbegin(); it != calls.rend(); ++it) {
+        auto& node = **it;
+        const auto& formula = formulas.at(node.callee);
+        node = substitute_expression_identifier(formula.body, formula.parameter, node.args.front());
+        ++inlined;
+      }
+      text = core::expression_source(expression);
+      if (s.items)
+        for (auto& item : *s.items)
+          if (&item.name == &text)
+            item.expr = expression;
+    });
+  });
+  std::erase_if(program.rules, [&](const auto& rule) {
+    const auto it = formulas.find(rule.name);
+    return it != formulas.end() && it->second.calls > 0;
+  });
+  return inlined;
+}
+
 CompileResult compile_source_once(std::string source, const CompileOptions& requested_options,
                                   bool source_has_entered,
                                   bool apply_final_layout_size_rescue = false,
@@ -54932,6 +55072,12 @@ CompileResult compile_source_once(std::string source, const CompileOptions& requ
   }
   (void)core::fold_top_level_constant_choices(*ast.v2);
   lower_small_case_matches(*ast.v2);
+  // Explicit stack-entry and sibling-sharing candidates need the original
+  // functions. The ordinary candidate competes with their emitted size.
+  const bool inline_single_use =
+      !options.stack_argument_function_entries && !options.synthesize_parametric_siblings;
+  const int inlined = options.disable_interprocedural_opts
+                          ? 0 : inline_scalar_returns(*ast.v2, inline_single_use);
   core::detail::canonicalize_guarded_copies(*ast.v2, options.guarded_copy_order.value_or(0));
   const bool factored_witnessed_processor = options.witnessed_bitmap_processors &&
       core::factor_witnessed_bitmap_processors(*ast.v2, options.ordinary_decimal_keyboard_input);
@@ -54940,6 +55086,12 @@ CompileResult compile_source_once(std::string source, const CompileOptions& requ
           ? synthesize_parametric_sibling_functions(*ast.v2)
           : std::nullopt;
   LoweringContext context;
+  if (inlined)
+    context.optimizations.push_back(OptimizationReport{
+        .name = "scalar-return-inline",
+        .detail = "Inlined " + std::to_string(inlined) +
+                  " scalar return expression(s) before allocating parameter registers.",
+    });
   materialize_rule_param_state_fields(*ast.v2);
   context.program = &*ast.v2;
   context.feature_profile = optimizer_feature_profile_for_options(options);
@@ -55361,13 +55513,13 @@ CompileResult compile_source_once(std::string source, const CompileOptions& requ
       }
       if (can_attempt_lowering) {
         trace_stage("lower-main-functions-helpers");
-        const bool lowered_main = lower_statement_block(context, ast.v2->body);
-        if (lowered_main) {
+        bool complete = lower_statement_block(context, ast.v2->body);
+        if (complete) {
           clear_current_x_facts(context);
           const std::size_t main_end = context.emitter.items.size();
-          bool emitted_tail = lower_function_rules(context, *ast.v2);
+          complete = lower_function_rules(context, *ast.v2);
           const std::size_t function_end = context.emitter.items.size();
-          if (emitted_tail && lower_terminal_tail_helpers(context) &&
+          complete = complete && lower_terminal_tail_helpers(context) &&
               lower_packed_display_helpers(context) && lower_display_byte_helpers(context) &&
               lower_show_sequence_helpers(context) && lower_literal_display_helpers(context) &&
               lower_random_cell_helpers(context) && lower_expression_helpers(context) &&
@@ -55376,14 +55528,19 @@ CompileResult compile_source_once(std::string source, const CompileOptions& requ
               lower_spatial_line_progression_helpers(context) &&
               lower_spatial_sum_helpers(context) && lower_bit_mask_helper(context) &&
               lower_packed_bcd_helpers(context) &&
-              lower_spatial_hit_helpers(context) && lower_packed_score_helper(context)) {
-            emitted_tail = lower_segmented_bitplane_helpers(context);
-          }
-          if (emitted_tail) {
+              lower_spatial_hit_helpers(context) && lower_packed_score_helper(context) &&
+              lower_segmented_bitplane_helpers(context);
+          if (complete) {
             hoist_machine_item_blocks(context.emitter.items, main_end, function_end,
                                       options.hoist_shared_helpers, options.hoist_procs);
           }
         }
+        // A declined lowering may have emitted a prefix, including calls to
+        // missing bodies. Never let it compete with complete programs on size.
+        if (!complete && !has_errors(context.diagnostics))
+          context.diagnostics.push_back(diagnostic(
+              DiagnosticSeverity::Error, "native-unsupported",
+              "Could not emit the complete program with this lowering strategy."));
       }
     }
   } catch (const std::exception& error) {
@@ -78185,6 +78342,10 @@ CompileResult compile_source_for_optimizer_profile(
     if (ast.v2.has_value()) {
       (void)core::fold_top_level_constant_choices(*ast.v2);
       lower_small_case_matches(*ast.v2);
+      // Preserve single-use functions for the stack-entry and sibling
+      // profitability probes, even if the ordinary candidate inlines them.
+      if (!options.disable_interprocedural_opts)
+        inline_scalar_returns(*ast.v2, false);
       core::detail::canonicalize_guarded_copies(*ast.v2, options.guarded_copy_order.value_or(0));
       {
         auto witness_probe=*ast.v2;

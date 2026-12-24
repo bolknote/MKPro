@@ -1128,10 +1128,6 @@ bool lower_commutative_call_with_destructive_selector_last(
   return true;
 }
 
-bool is_grid_norm_name(const std::string& name) {
-  return name == "grid_norm" || name == "grid_wrap";
-}
-
 std::optional<int> grid_norm_call_width_impl(const std::vector<Expression>& args) {
   if (args.empty() || args.size() > 2U)
     return std::nullopt;
@@ -1285,20 +1281,32 @@ std::optional<Expression> packed_grid_expression_macro(const std::string& name,
   return packed_grid_expression_macro_impl(name, args, packed_score_center);
 }
 
-bool grid_norm_uses_fractional_remainder(int width) {
-  return width == k_default_board_width;
-}
-
 std::optional<int> grid_norm_call_width(const std::vector<Expression>& args) {
   return grid_norm_call_width_impl(args);
 }
 
-std::string grid_norm_use_count_key(int width) {
-  return "__grid_norm_width:" + std::to_string(width);
+std::string grid_norm_use_count_key(GridNormKey key) {
+  return (key.fractional ? "__grid_norm_frac_width:" : "__grid_norm_width:") +
+         std::to_string(key.width);
 }
 
-void emit_grid_norm_body(ExpressionEmitApi& api, int width, bool finite_domain_branchless) {
+// For divisors of 10 or 100 the last one or two digits suffice. Both
+// constants fit in the cell budget of the general multiply-back sequence.
+static int grid_norm_decimal_scale(GridNormKey key) {
+  if (key.fractional || 100 % key.width != 0)
+    return 0;
+  return 10 % key.width == 0 ? 10 : 100;
+}
+
+void emit_grid_norm_body(ExpressionEmitApi& api, GridNormKey key, bool finite_domain_branchless) {
+  const int width = key.width;
   const std::string width_literal = std::to_string(width);
+  const auto finish = [&] {
+    api.emitter.current_x_variable.reset();
+    api.emitter.current_x_aliases.clear();
+    api.emitter.current_x_expression.reset();
+    api.emitter.current_x_known_zero = false;
+  };
   if (finite_domain_branchless) {
     // For integral n >= -(width - 1), one-based modulo is the fractional
     // part of (n + width - 1) / width, scaled back and shifted by one. The
@@ -1315,19 +1323,37 @@ void emit_grid_norm_body(ExpressionEmitApi& api, int width, bool finite_domain_b
     api.emitter.emit_op(0x12, "*", "grid_norm remainder");
     api.emit_number_or_preload("1", "grid_norm one-based result", std::nullopt, std::nullopt);
     api.emitter.emit_op(0x10, "+", "grid_norm one-based result");
-    api.emitter.current_x_variable.reset();
-    api.emitter.current_x_aliases.clear();
-    api.emitter.current_x_expression.reset();
-    api.emitter.current_x_known_zero = false;
+    finish();
+    return;
+  }
+
+  api.emitter.emit_op(0x34, "К [x]", "grid_norm integer part");
+  if (const int scale = grid_norm_decimal_scale(key)) {
+    // frac(n / scale) - 1 is strictly negative. Multiplication by
+    // scale / width now gives the same residue as n / width, with at
+    // most two fractional digits and no loss even for n = 99999999.
+    // Its signed fraction plus one maps exact multiples to width.
+    api.emit_number_or_preload(std::to_string(scale), "grid_norm decimal scale", {}, {});
+    api.emitter.emit_op(0x13, "/", "grid_norm decimal shift");
+    api.emitter.emit_op(0x35, "К {x}", "grid_norm low digits");
+    api.emit_number_or_preload("1", "grid_norm negative shift", {}, {});
+    api.emitter.emit_op(0x11, "-", "grid_norm negative dividend");
+    if (scale != width) {
+      api.emit_number_or_preload(std::to_string(scale / width), "grid_norm quotient scale", {}, {});
+      api.emitter.emit_op(0x12, "*", "grid_norm reduced quotient");
+    }
+    api.emitter.emit_op(0x35, "К {x}", "grid_norm signed fraction");
+    api.emit_number_or_preload("1", "grid_norm one-based correction", {}, {});
+    api.emitter.emit_op(0x10, "+", "grid_norm positive fraction");
+    api.emit_number_or_preload(width_literal, "grid_norm width scale", {}, {});
+    api.emitter.emit_op(0x12, "*", "grid_norm one-based result");
+    finish();
     return;
   }
   const std::string adjust = api.emitter.fresh_label("grid_norm_adjust");
   const std::string done = api.emitter.fresh_label("grid_norm_done");
-
-  api.emitter.emit_op(0x34, "К [x]", "grid_norm integer part");
-  if (grid_norm_uses_fractional_remainder(width)) {
-    // The default operation exposes the rounded quotient to the caller.
-    // Do not replace it with a multiply-back subtraction on large inputs.
+  if (key.fractional) {
+    // Explicit calculator formula for ports that observe quotient rounding.
     api.emit_number_or_preload(width_literal, "grid_norm width divisor", std::nullopt,
                                std::nullopt);
     api.emitter.emit_op(0x13, "/", "grid_norm quotient");
@@ -1336,10 +1362,9 @@ void emit_grid_norm_body(ExpressionEmitApi& api, int width, bool finite_domain_b
                                std::nullopt);
     api.emitter.emit_op(0x12, "*", "grid_norm signed remainder");
   } else {
-    // A repeating decimal quotient (for example 4 / 3) cannot safely recover
-    // an integer remainder by multiplying its fractional part. Keep the
-    // truncated dividend in one compiler-owned scratch and form
-    // n - int(n / width) * width. The scratch preserves caller Y/Z and keeps
+    // Even a terminating quotient (9999997 / 8) can lose a fractional
+    // digit on the MK-61. Preserve the integer dividend and compute the
+    // remainder as n - int(n / width) * width. The scratch preserves Y/Z and
     // the same ordinary sticky-T boundary as the compact width-four form.
     api.emit_store("__grid_norm_dividend", "grid_norm preserve dividend");
     api.emit_number_or_preload(width_literal, "grid_norm width divisor", std::nullopt,
@@ -1364,10 +1389,7 @@ void emit_grid_norm_body(ExpressionEmitApi& api, int width, bool finite_domain_b
                              std::nullopt);
   api.emitter.emit_op(0x10, "+", "grid_norm corrected result");
   api.emitter.emit_label(done, {.hidden = true});
-  api.emitter.current_x_variable.reset();
-  api.emitter.current_x_aliases.clear();
-  api.emitter.current_x_expression.reset();
-  api.emitter.current_x_known_zero = false;
+  finish();
 }
 
 std::optional<bool> lower_basic_expression_to_x(ExpressionEmitApi& api, LoweringContext& context,
@@ -1825,45 +1847,49 @@ std::optional<bool> lower_calculator_builtin_call_to_x(ExpressionEmitApi& api,
       });
       return false;
     }
-    const bool finite_domain_branchless = context.finite_grid_norm_domains.contains(*width);
-    if (!finite_domain_branchless && !grid_norm_uses_fractional_remainder(*width) &&
+    const GridNormKey key{*width, callee == kFractionalResidue};
+    const bool finite_domain_branchless =
+        !key.fractional && context.finite_grid_norm_domains.contains(*width);
+    if (!finite_domain_branchless && !key.fractional && !grid_norm_decimal_scale(key) &&
         !api.ensure_hidden_register("__grid_norm_dividend")) {
       return false;
     }
     if (!api.lower_expression_to_x(expression.args.front()))
       return false;
 
-    const std::string count_key = grid_norm_use_count_key(*width);
+    const std::string count_key = grid_norm_use_count_key(key);
     const auto count_it = context.expression_call_counts.find(count_key);
     const bool shared = count_it != context.expression_call_counts.end() && count_it->second >= 2;
+    const std::string action = key.fractional
+        ? "Preserved quotient rounding for divisor " + std::to_string(*width)
+        : "Normalized a signed calculator value into 1.." + std::to_string(*width);
     if (shared) {
-      auto label_it = context.grid_norm_helper_labels.find(*width);
+      auto label_it = context.grid_norm_helper_labels.find(key);
       if (label_it == context.grid_norm_helper_labels.end()) {
         label_it = context.grid_norm_helper_labels
-                       .emplace(*width,
+                       .emplace(key,
                                 api.emitter.fresh_label("grid_norm_w" +
                                                         std::to_string(*width)))
                        .first;
-        context.grid_norm_helper_order.push_back(*width);
+        context.grid_norm_helper_order.push_back(key);
       }
       api.emitter.emit_jump(0x53, "ПП", label_it->second, "grid_norm shared helper");
       context.optimizations.push_back(OptimizationReport{
           .name = "signed-grid-normalization-helper-call",
-          .detail = "Normalized a signed calculator value into 1.." + std::to_string(*width) +
-                    " through a shared X-argument helper.",
+          .detail = action + " through a shared X-argument helper.",
       });
     } else {
-      emit_grid_norm_body(api, *width, finite_domain_branchless);
+      emit_grid_norm_body(api, key, finite_domain_branchless);
       context.optimizations.push_back(OptimizationReport{
           .name = "signed-grid-normalization-inline",
-          .detail = "Normalized a signed calculator value into 1.." + std::to_string(*width) +
-                    " with one local modulo/correction sequence.",
+          .detail = action + " with one local modulo/correction sequence.",
       });
     }
     context.optimizations.push_back(OptimizationReport{
         .name = "packed-grid-primitive-lowering",
-        .detail = "Lowered " + expression.callee +
-                  "() as signed one-based coordinate normalization.",
+        .detail = key.fractional
+            ? "Lowered the inlined fractional remainder expression."
+            : "Lowered " + expression.callee + "() as signed one-based coordinate normalization.",
     });
     return true;
   }

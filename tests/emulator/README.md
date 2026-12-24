@@ -68,6 +68,20 @@ determines the original target first and checks the final call count. The
 decimal cases use quarters and small powers that fit the eight-digit mantissa.
 Scientific notation is compared exactly, including values below one.
 
+Scalar functions return comparisons or signed remainders. The generator
+calls each function once or twice to cover inlining and shared calls.
+Multi-way `match` cases mix small integers, powers of ten and labels below
+`1E-12`. The oracle compares each label with the original selector. The
+normalization cases use integer remainder on large positive and negative
+inputs and check both `grid_norm` and `grid_wrap`. Some programs also call
+a local `fn` that uses `frac` on a rounded quotient. The oracle computes
+the surviving decimal digits independently and checks both results on
+the same calculator, including repeated calls.
+
+Some programs have an invalid companion that changes a square root or
+a divisor in a constant expression. The runner requires the corresponding
+diagnostic for a flag, counter, bank index or duplicate label in both modes.
+
 Precision cases add a small integer to a power of ten large enough to
 discard it on the MK-61. The expected result follows from the grouping.
 Paired screens compare `a + (b - c)` with `a - -(b - c)` and the corresponding

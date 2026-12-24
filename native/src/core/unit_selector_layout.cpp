@@ -5356,6 +5356,19 @@ bool project_observation(const std::string& source, V2Program& program,
 
 } // namespace
 
+std::optional<int> fractional_residue_width(const Expression& expression,
+                                            const std::string& parameter) {
+  if (expression.kind != "binary" || expression.op != "*")
+    return {};
+  auto ordered = expression;
+  if (ordered.left->kind == "number")
+    std::swap(ordered.left, ordered.right);
+  const auto residue = observation_value(ordered);
+  if (residue && residue->field == parameter)
+    return residue->width;
+  return {};
+}
+
 std::optional<RetainedPayloadPreview> defer_retained_payload_preview(const std::string& source) {
   try {
     auto tree = parse_program(source);

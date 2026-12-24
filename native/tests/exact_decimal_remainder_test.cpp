@@ -240,10 +240,11 @@ void compiler_exact_decimal_remainder_correction_is_generic() {
   for (const auto* name : {"BucketInput", "LedgerIndex"}) {
     const auto result = compile_source(std::string("program ") + name + R"mkpro( {
   state { value: packed = 0 }
+  fn wrap(v) { return (frac(frac(int(v) / 4) - 1) + 1) * 4 }
   loop {
     pause(0)
     value = entered()
-    halt(grid_norm(value))
+    halt(wrap(value))
   }
 }
 )mkpro", options);
@@ -261,6 +262,7 @@ void compiler_exact_decimal_remainder_correction_is_generic() {
   }
   const auto shared = compile_source(R"mkpro(
 program ProcedureNormalization {
+  fn wrap(v) { return (frac(frac(int(v) / 4) - 1) + 1) * 4 }
   state {
     input_value: packed = 0
     normalized: packed = 0
@@ -269,10 +271,10 @@ program ProcedureNormalization {
     pause(0)
     input_value = entered()
     canonicalize(input_value)
-    halt(grid_norm(normalized))
+    halt(wrap(normalized))
   }
   fn canonicalize(argument) {
-    normalized = grid_norm(argument)
+    normalized = wrap(argument)
   }
 }
 )mkpro", options);

@@ -46,8 +46,12 @@ std::optional<std::size_t> packed_grid_macro_arity(const std::string& name);
 std::optional<Expression> packed_grid_expression_macro(const std::string& name,
     const std::vector<Expression>& args, std::string_view packed_score_center = {});
 std::optional<int> grid_norm_call_width(const std::vector<Expression>& args);
-bool grid_norm_uses_fractional_remainder(int width);
-std::string grid_norm_use_count_key(int width);
-void emit_grid_norm_body(ExpressionEmitApi& api, int width, bool finite_domain_branchless = false);
+// Only produced after validating and inlining an ordinary arithmetic expression.
+inline constexpr std::string_view kFractionalResidue = "__mkpro_fractional_residue";
+inline bool is_grid_norm_name(std::string_view name) {
+  return name == "grid_norm" || name == "grid_wrap" || name == kFractionalResidue;
+}
+std::string grid_norm_use_count_key(GridNormKey key);
+void emit_grid_norm_body(ExpressionEmitApi& api, GridNormKey key, bool finite_domain_branchless);
 
 } // namespace mkpro::core::emit

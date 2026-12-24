@@ -330,7 +330,8 @@ Int128 gcd_int128(Int128 left, Int128 right) {
   return left;
 }
 
-std::optional<DecimalValue> divide_decimal(DecimalValue left, DecimalValue right) {
+std::optional<DecimalValue> divide_decimal(DecimalValue left, DecimalValue right,
+                                           bool validate = false) {
   if (right.num == 0)
     return std::nullopt;
   const std::optional<Int128> right_scale = pow10_int(right.scale);
@@ -353,6 +354,22 @@ std::optional<DecimalValue> divide_decimal(DecimalValue left, DecimalValue right
   numerator /= divisor;
   denominator /= divisor;
 
+  // The MK-61 discards quotient digits beyond its eight-digit mantissa.
+  // Keep the calculation in decimal integers, including for negative n/d.
+  if (validate && numerator != 0 && denominator != 1) {
+    int scale = 0;
+    while (abs_int128(numerator / denominator) < 10'000'000 && numerator % denominator != 0 &&
+           scale < kMaxFoldedDecimalScale) {
+      if (!checked_mul(numerator, 10, numerator))
+        return std::nullopt;
+      ++scale;
+    }
+    const Int128 quotient = numerator / denominator;
+    if (abs_int128(quotient) >= 10'000'000 || numerator % denominator == 0)
+      return normalize_decimal({.num = quotient, .scale = scale});
+    return std::nullopt;
+  }
+
   int twos = 0;
   while (denominator % 2 == 0) {
     denominator /= 2;
@@ -369,9 +386,6 @@ std::optional<DecimalValue> divide_decimal(DecimalValue left, DecimalValue right
   const int scale = std::max(twos, fives);
   if (scale > kMaxFoldedDecimalScale)
     return std::nullopt;
-  const std::optional<Int128> two_pad = pow10_int(0);
-  (void)two_pad;
-
   Int128 padded = numerator;
   for (int index = 0; index < scale - twos; ++index) {
     if (!checked_mul(padded, 2, padded))
@@ -1074,10 +1088,42 @@ int compare_decimal(DecimalValue left, DecimalValue right) {
   return 0;
 }
 
+std::optional<DecimalValue> square_root_decimal(DecimalValue value, bool validate) {
+  if (value.num < 0)
+    return std::nullopt;
+  if (value.num == 0)
+    return decimal(0);
+  if (value.scale % 2 != 0) {
+    if (!checked_mul(value.num, 10, value.num))
+      return std::nullopt;
+    ++value.scale;
+  }
+  // Match the eight displayed digits for diagnostics. Code generation
+  // only substitutes perfect squares, without introducing rounding.
+  constexpr std::int64_t first = 10'000'000, last = 99'999'999;
+  while (validate && value.num < first * first) {
+    value.num *= 100;
+    value.scale += 2;
+  }
+  std::int64_t low = 0, high = last;
+  while (low <= high) {
+    const auto mid = (low + high) / 2;
+    if (mid * mid == value.num)
+      return normalize_decimal({.num = mid, .scale = value.scale / 2});
+    if (mid * mid < value.num)
+      low = mid + 1;
+    else
+      high = mid - 1;
+  }
+  if (validate && value.num < (last + 1) * (last + 1))
+    return normalize_decimal({.num = high, .scale = value.scale / 2});
+  return std::nullopt;
+}
+
 std::optional<Expression> fold_pure_constant_call(const std::string& callee,
                                                   const std::vector<Expression>& args,
                                                   bool grd_angle_mode,
-                                                  int& grd_assumptions) {
+                                                  int& grd_assumptions, bool validate) {
   const std::string name = lower_ascii(callee);
   if (name == "int" && args.size() == 1 && args.front().kind == "binary" &&
       args.front().op == "/") {
@@ -1121,8 +1167,10 @@ std::optional<Expression> fold_pure_constant_call(const std::string& callee,
     result = fractional_decimal(values.front());
   else if (name == "sqr" && values.size() == 1U)
     result = multiply_decimal(values.front(), values.front());
+  else if (name == "sqrt" && values.size() == 1U)
+    result = square_root_decimal(values.front(), validate);
   else if (name == "inv" && values.size() == 1U)
-    result = divide_decimal(decimal(1), values.front());
+    result = divide_decimal(decimal(1), values.front(), validate);
   else if (name == "pow10" && values.size() == 1U)
     result = pow10_decimal(values.front());
   else if (name == "pow" && values.size() == 2U)
@@ -1195,10 +1243,12 @@ class ConstantFolder {
     return result_;
   }
 
-  std::optional<Expression> numeric_constant(const Expression& expression, ConstantFoldCost cost) {
+  std::optional<Expression> numeric_constant(const Expression& expression, ConstantFoldCost cost,
+                                             bool validate = false) {
     // A named constant must become one literal even when its decimal spelling
     // costs more keystrokes than evaluating the original arithmetic.
     evaluating_constant_ = cost == ConstantFoldCost::Ignore;
+    validating_ = validate;
     auto result = fold_expression(expression);
     if (result.kind == "number")
       return result;
@@ -1211,6 +1261,7 @@ class ConstantFolder {
   ConstantFoldMode mode_ = ConstantFoldMode::Full;
   bool recognize_centered_packed_scores_ = false;
   bool evaluating_constant_ = false;
+  bool validating_ = false;
   std::set<std::string> functions_;
   std::map<std::string, Expression> literal_returns_;
   std::set<std::string> written_;
@@ -1380,6 +1431,8 @@ class ConstantFolder {
       if (mode_ != ConstantFoldMode::Full)
         return expression;
       const auto constant = constants_.find(expression.name);
+      if (validating_ && constant != constants_.end() && constant->second.kind != "number")
+        return fold_expression(constant->second);
       return constant == constants_.end() ? expression : constant->second;
     }
     if (expression.kind == "indexed" && expression.index != nullptr) {
@@ -1426,7 +1479,7 @@ class ConstantFolder {
       int grd_assumptions = 0;
       if (std::optional<Expression> constant =
               fold_pure_constant_call(expression.callee, expression.args, grd_angle_mode_,
-                                      grd_assumptions)) {
+                                      grd_assumptions, validating_)) {
         result_.grd_angle_assumptions += grd_assumptions;
         return folded(*constant);
       }
@@ -1578,7 +1631,7 @@ class ConstantFolder {
     } else if (op == "*")
       result = multiply_decimal(*lhs, *rhs);
     else if (op == "/")
-      result = divide_decimal(*lhs, *rhs);
+      result = divide_decimal(*lhs, *rhs, validating_);
     else if (op == "%" && rhs->num != 0)
       result = combine_decimal(*lhs, *rhs, [](Int128 a, Int128 b) { return a % b; });
     return result.has_value() ? decimal_number_expression(*result) : std::nullopt;
@@ -1757,6 +1810,12 @@ std::optional<Expression> fold_numeric_constant(const Expression& expression,
                                                 ConstantFoldCost cost) {
   return ConstantFolder(false, constants, ConstantFoldMode::Full, false)
       .numeric_constant(expression, cost);
+}
+
+std::optional<Expression> validation_literal(const Expression& expression,
+                                            const std::map<std::string, Expression>& constants) {
+  return ConstantFolder(false, constants, ConstantFoldMode::Full, false)
+      .numeric_constant(expression, ConstantFoldCost::Ignore, true);
 }
 
 ConstantFoldResult fold_program_constants(V2Program& program,

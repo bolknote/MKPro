@@ -4,6 +4,7 @@
 #include "mkpro/core/emit/machine_emitter.hpp"
 #include "mkpro/core/result.hpp"
 
+#include <compare>
 #include <map>
 #include <optional>
 #include <set>
@@ -13,6 +14,12 @@
 #include <vector>
 
 namespace mkpro {
+
+struct GridNormKey {
+  int width;
+  bool fractional = false;
+  auto operator<=>(const GridNormKey&) const = default;
+};
 
 struct SpatialSumHelperRequest {
   std::string key;
@@ -317,8 +324,8 @@ struct LoweringContext {
   std::vector<ExpressionHelperRequest> expression_helpers;
   std::map<std::string, ExpressionHelperStackEntryRequest> expression_helper_stack_entries;
   std::map<std::string, std::string> expression_helper_single_x_plans;
-  std::map<int, std::string> grid_norm_helper_labels;
-  std::vector<int> grid_norm_helper_order;
+  std::map<GridNormKey, std::string> grid_norm_helper_labels;
+  std::vector<GridNormKey> grid_norm_helper_order;
   std::map<int, std::pair<std::int64_t, std::int64_t>> finite_grid_norm_domains;
   std::map<std::string, FunctionStackEntryPlan> stack_entry_functions;
   std::map<std::string, RuleStackInputEntryPlan> stack_input_rule_entries;

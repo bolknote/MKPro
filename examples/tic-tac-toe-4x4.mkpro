@@ -37,10 +37,16 @@ program TicTacToe4x4 {
     report: packed
   }
 
+  // Keep the original rounded quotient. For example, 9999997 / 4 loses
+  // a digit, giving 0.8 here. Ordinary grid_norm(9999997) returns 1.
+  fn wrap(value) {
+    return (frac(frac(int(value) / 4) - 1) + 1) * 4
+  }
+
   fn draw() {
     // An empty scan keeps the previous selection. The original returns
     // through the normal prompt with X = 0 and its normalized row in Y.
-    preview(grid_norm(best_y))
+    preview(wrap(best_y))
     halt(0)
   }
 
@@ -57,15 +63,15 @@ program TicTacToe4x4 {
     // then С/П resumes at the second one with the new X value. Keep both
     // entered() assignments explicit: y = entered() is the second interactive
     // input phase, not redundant source state. The compiler may forward its
-    // current X directly into grid_norm and omit only the physical X->P y cell.
+    // current X directly into wrap and omit only the physical X->P y cell.
     x = entered()
     y = entered()
     // Use the same calculator primitive as the original listing. It truncates
     // ordinary fractional aliases into 1..4 and preserves the MK-61's own
     // eight-digit rounding at extreme inputs. Normalize Y first so the two
     // manual-entry phases retain their original stack flow.
-    y = grid_norm(y)
-    x = grid_norm(x)
+    y = wrap(y)
+    x = wrap(x)
     line = cell_mask(x, y)
 
     // The original writes the union first, then compares old and new values.
@@ -155,9 +161,9 @@ program TicTacToe4x4 {
   }
 
   fn normalize(raw_line) {
-    // Reuse the exact signed width-four primitive here too. In particular,
+    // Reuse the fractional width-four formula here. In particular,
     // this preserves the original calculator's eight-digit rounding behavior
     // when an out-of-range keyboard value produces a fractional remainder.
-    line = grid_norm(raw_line)
+    line = wrap(raw_line)
   }
 }

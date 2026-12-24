@@ -702,7 +702,7 @@ private:
         }
       }
     }
-    if (expression.callee == "grid_norm" || expression.callee == "grid_wrap") {
+    if (emit::is_grid_norm_name(expression.callee)) {
       const std::optional<int> width = emit::grid_norm_call_width(expression.args);
       if (!width || !within_exact_eight_digit_integer_range({1, *width, true}))
         return std::nullopt;

@@ -380,7 +380,7 @@ struct Proof {
     }
     if (call(e, "entered", 0) && ordinary)
       return Range{-1e99, 1e99};
-    if (e.callee == "grid_norm" || e.callee == "grid_wrap") {
+    if (emit::is_grid_norm_name(e.callee)) {
       const auto width = emit::grid_norm_call_width(e.args);
       if (!width || *width <= 0 || e.args.empty()) return {};
       const auto input = value(e.args.front(), s);
@@ -399,7 +399,7 @@ struct Proof {
       // Only a fractional remainder bounds an arbitrarily large typed
       // dividend without a subtraction/cancellation proof. Keep both signs
       // and the full correction, and never infer integrality from this bound.
-      if (!emit::grid_norm_uses_fractional_remainder(*width)) return {};
+      if (e.callee != emit::kFractionalResidue) return {};
       const double limit = 2.0 * *width;
       return Range{-limit, limit};
     }
@@ -544,7 +544,7 @@ struct Proof {
     static const Names pure{"frac",       "bit_and", "bit_or",   "cell_mask",
                             "grid_norm",  "grid_wrap", "sqr", "max", "max0", "packed_digit",
                             "packed_add", "bit_has", "cell_has", "bit_mask"};
-    return e.kind == "call" && pure.contains(e.callee) &&
+    return e.kind == "call" && (pure.contains(e.callee) || e.callee == emit::kFractionalResidue) &&
            std::ranges::all_of(e.args, [&](const auto& a) { return known_pure(a); });
   }
   Paths run(const Block& b, Paths in) {

@@ -378,6 +378,9 @@ Both `counter` bounds are inclusive. A `flag` holds either `0` or `1`.
 The compiler checks constant initializers and direct `=` assignments,
 including array elements and group fields. For example, with
 `lives: counter 0..3`, both `lives = 4` and `lives = 3 / 2` are errors.
+The same check applies to computed constants. For example, `sqrt(4)` is
+`2`, which is valid for `lives` but invalid for a `flag`. The compiler
+rejects a constant when it cannot establish an integer within the range.
 Your program is responsible for values from `read()`, the stack, and
 runtime arithmetic. The compiler emits no extra checks for them. If a
 counter resets to zero, include zero in its range as in
@@ -433,8 +436,9 @@ Nested groups are not supported, and a group member cannot also declare its own
 `[min..max]` index range.
 
 An array or group index must be an integer within its declared range.
-For `slots: packed[1..3]`, both `slots[1.0]` and `slots[1 + 2]` are valid.
+For `slots: packed[1..3]`, `slots[1.0]`, `slots[sqrt(4)]` and `slots[1 + 2]` are valid.
 Reading `slots[3 / 2]` or writing `slots[0.9] = 8` is a compile-time error.
+The index `1 / 3` is invalid even for a range starting at zero.
 This check includes expressions with `const`. For a variable index, the
 program must ensure the value is integral and in bounds. The compiler
 adds no run-time checks.
@@ -818,6 +822,12 @@ An `fn` whose body contains `return expr` is a **value-returning function**: it
 computes a value and hands it back to the caller. Such functions can be used in
 expression position, including nested inside larger expressions and inside other
 functions.
+
+A return value can be a comparison or a remainder. With
+`fn large(x) { return x > 4 }`, the call `large(2)` yields `0`. With
+`fn remainder(x) { return x % 2 }`, `remainder(7)` yields `1`. The compiler
+can inline the expression before reserving a parameter register. The argument
+is still evaluated once.
 
 ```mkpro
 fn sqr(n) {
@@ -1267,12 +1277,20 @@ dedicated MK-61 `F 10^x` opcode, just like `pow10(exponent)`.
 used by board and packed-row logic throughout the examples. Constant decimal
 powers such as `pow10(4)` and literal `10000` are materialized through MK-61
 `F 10^x` when that is shorter than digit entry.
-`grid_norm(value)` truncates `value` toward zero, wraps the resulting integer
-modulo four, and returns a one-based result in `1..4`. The optional literal form
-`grid_norm(value, width)` (also spelled `grid_wrap`) returns `1..width` for any
-signed calculator number; exact multiples and zero map to `width`. Repeated
-calls with the same width may share one X-argument helper. The width must be a
-positive integer literal representable in at most eight decimal digits.
+
+`grid_norm(value, width)` and `grid_wrap(value, width)` truncate toward zero
+and wrap the coordinate into `1..width`. The width defaults to four and
+must be a positive integer literal of at most eight decimal digits. Exact
+multiples and zero map to `width`. For example, `grid_norm(-5.9)` returns
+`3` and `grid_norm(0)` returns `4`.
+
+For integer parts in `-99999999..99999999` the result uses the integer
+remainder. In particular, `grid_norm(9999997)` returns `1` and
+`grid_norm(9999999)` returns `3`. Beyond this range the MK-61 can lose
+low digits. In [4×4 tic-tac-toe](../examples/tic-tac-toe-4x4.mkpro) the
+local function `wrap` uses `frac` to reproduce the original program's
+quotient rounding. It returns `0.8` for `9999997`.
+
 `sum(a, b, ...)` is variadic addition sugar. It lowers like an ordinary `+`
 chain, but optimizer passes can recognize it as an explicit accumulator shape.
 `1 / x` lowers through the MK-61 reciprocal opcode (`F 1/x`), matching
@@ -1447,6 +1465,11 @@ The program evaluates the expression after `match` once and remembers its
 value. It checks cases from top to bottom and labels within each case from
 left to right. The first match selects the action. All remaining labels
 and their calls are skipped. If no label matches, `otherwise` runs when present.
+
+Numeric labels compare against the original value without a tolerance.
+When `x = 0`, consecutive labels `1E-13` and `1` both miss. The same holds
+for `-1E8` followed by `1`. Duplicate checks use the value of a constant.
+For example, with `const K = sqrt(4)`, `K` and `2` are duplicate labels.
 
 Labels can be expressions. As in a formula, `!`, `&&`, `||` and `in` yield
 `0` or `1`. The program compares that number with the saved value.

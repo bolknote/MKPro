@@ -26,6 +26,11 @@ std::optional<Expression> fold_numeric_constant(const Expression& expression,
                                                 const std::map<std::string, Expression>& constants,
                                                 ConstantFoldCost cost = ConstantFoldCost::Ignore);
 
+// For diagnostics only. A repeating quotient has a calculator value even
+// when emitting the division is preferable to substituting a literal.
+std::optional<Expression> validation_literal(const Expression& expression,
+                                            const std::map<std::string, Expression>& constants);
+
 std::string expression_source(const Expression& expression);
 
 ConstantFoldResult fold_program_constants(V2Program& program,

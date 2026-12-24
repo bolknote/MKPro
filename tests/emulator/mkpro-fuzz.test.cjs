@@ -43,7 +43,8 @@ test('expanded corpus includes distinct deep, indexed, fractional and loop progr
   assert.equal(inputs.size, 10000);
   for (const target of ['array', 'group', 'nested', 'loop', 'if', 'assign', 'update',
     'match', 'typed', 'bank', 'while', 'board', 'grid', 'prompt', 'read',
-    'shadow', 'precision', 'popcount', 'grouping', 'constant', 'bound', 'threshold', 'preview'])
+    'shadow', 'precision', 'popcount', 'grouping', 'constant', 'bound', 'threshold', 'preview',
+    'return', 'dispatch', 'normalize', 'static'])
     assert.ok(forms.has(target));
   assert.ok(deep && power && variableDivisor && fractional);
 });
@@ -59,6 +60,45 @@ test('expanded numeric oracles account for rounding, name binding and masked dig
   assert.deepEqual(program(count).expected, [21]);
   assert.deepEqual(program({ ...count, payload: '8888899' }).expected, [2]);
   assert.deepEqual(program({ ...count, digits: 3, payload: '0177777' }).expected, [4]);
+});
+
+test('scalar calls and numeric dispatch have independent results at rounding boundaries', () => {
+  const call = { form: 'return', op: '>', operand: 2, rhs: 4, offset: 0 };
+  assert.deepEqual(program(call).expected, [0]);
+  assert.match(program(call).source, /return x > 4/);
+  assert.deepEqual(program({ ...call, op: '%', operand: -7, twice: true }).expected, [0, -3]);
+  assert.deepEqual(program({ ...call, op: '==', twice: true, offset: 1 }).expected, [2, 1]);
+  for (const first of ['1E-13', '-1E8']) {
+    const probe = { form: 'dispatch', labels: [first, '1'], selector: '0', marker: 3 };
+    assert.deepEqual(program(probe).expected, [3]);
+    assert.deepEqual(program({ ...probe, selector: first }).expected, [4]);
+    assert.deepEqual(program({ ...probe, selector: '1' }).expected, [5]);
+  }
+});
+
+test('normalization uses integer residue and invalid companions isolate static checks', () => {
+  const wrap = { form: 'normalize', width: 4, shared: true };
+  for (const [value, expected] of [[9999997, 1], [-9999999, 1], [99999999, 3], [0, 4]]) {
+    const sample = program({ ...wrap, value });
+    assert.deepEqual(sample.expected, [expected, expected]);
+    assert.match(sample.source, /grid_wrap\(x, 4\)/);
+    assert.match(sample.source, /grid_norm\(x\)/);
+  }
+  for (const [value, fractional, integer] of [[9999997, 0.8, 1], [-9999999, 1.2, 1],
+    [99999999, 4, 3], [-9999997, 3.2, 3]]) {
+    const sample = program({ ...wrap, mixed: true, value });
+    assert.deepEqual(sample.expected, [fractional, integer, fractional, integer]);
+    assert.match(sample.source, /fn wrap\(v\)/);
+  }
+  for (const target of ['flag', 'counter', 'index', 'duplicate']) {
+    const sample = program({ form: 'static', target, root: 2, named: true, divisor: 3, marker: 5 });
+    assert.deepEqual(sample.expected, [5]);
+    assert.match(sample.source, /const K = sqrt\(1\)/);
+    assert.match(sample.rejection.source, target === 'index' ? /1 \/ 3/ : /sqrt\(4\)/);
+    assert.equal(sample.source.split('\n').slice(2).join('\n'),
+      sample.rejection.source.split('\n').slice(2).join('\n'));
+    assert.ok(sample.rejection.message);
+  }
 });
 
 test('grouping and constant uses agree at calculator precision', () => {

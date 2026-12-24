@@ -1500,6 +1500,17 @@ void visit_field_initializers(const V2StateField& field, const auto& visit) {
   }
 }
 
+// Dynamic operands remain the program's responsibility. A constant that
+// cannot be emitted as one literal still needs a proof of integrality.
+bool invalid_static_integer(const Expression& expression,
+                            const std::map<std::string, Expression>& constants, int min, int max) {
+  const auto literal = core::validation_literal(expression, constants);
+  if (!literal)
+    return core::is_numeric_constant(expression, constants);
+  const auto number = core::numeric_value_of_expression(*literal, constants);
+  return !number || std::trunc(*number) != *number || *number < min || *number > max;
+}
+
 // Keep source bindings separate from the flattened register names of bank
 // elements. Retain the usual names in listings whenever they are unambiguous.
 void bind_state_banks(V2Program& program, const std::map<std::string, Expression>& constants,
@@ -1538,12 +1549,8 @@ void bind_state_banks(V2Program& program, const std::map<std::string, Expression
       }
       if (core::expression_calls_any(*node.index, functions))
         return;
-      const auto literal = core::fold_numeric_constant(*node.index, constants);
-      if (!literal)
-        return;
-      const auto value = core::numeric_value_of_expression(*literal, constants);
       const auto& bank = *it->second->bank;
-      if (value && (std::trunc(*value) != *value || *value < bank.min || *value > bank.max))
+      if (invalid_static_integer(*node.index, constants, bank.min, bank.max))
         throw ParseError("Index '" + core::expression_source(*node.index) + "' for '" + key +
                              "' must be an integer in " + std::to_string(bank.min) + ".." +
                              std::to_string(bank.max),
@@ -2359,13 +2366,9 @@ public:
       const auto expr = parse_expression(text, line);
       if (core::expression_calls_any(expr, observable_calls_))
         return;
-      const auto literal = core::fold_numeric_constant(expr, constants);
-      if (!literal)
-        return;
-      const auto number = core::numeric_value_of_expression(*literal, constants);
       const int min = field.min.value_or(0);
       const int max = field.max.value_or(1);
-      if (number && (std::trunc(*number) != *number || *number < min || *number > max))
+      if (invalid_static_integer(expr, constants, min, max))
         throw ParseError(field.type + " '" + core::state_bank_key(field) +
                              "' requires an integer in " + std::to_string(min) + ".." +
                              std::to_string(max) + ", got '" + text + "'",
@@ -2500,24 +2503,26 @@ private:
   struct MatchLabels {
     std::map<double, std::pair<double, int>> integers;
     std::map<double, int> fractions;
+    std::map<std::string, int> unresolved;
+
+    [[noreturn]] static void duplicate(const std::string& text, int line, int first) {
+      throw ParseError("Duplicate match value '" + text + "' (first used on line " +
+                           std::to_string(first) + ")",
+                       line);
+    }
 
     void add(double low, double high, const std::string& text, int line) {
-      const auto duplicate = [&](int first) {
-        throw ParseError("Duplicate match value '" + text + "' (first used on line " +
-                             std::to_string(first) + ")",
-                         line);
-      };
       if (std::trunc(low) != low) {
         const auto [first, fresh] = fractions.emplace(low, line);
         if (!fresh)
-          duplicate(first->second);
+          duplicate(text, line, first->second);
         return;
       }
       const auto next = integers.lower_bound(low);
       if (next != integers.begin() && std::prev(next)->second.first >= low)
-        duplicate(std::prev(next)->second.second);
+        duplicate(text, line, std::prev(next)->second.second);
       if (next != integers.end() && next->first <= high)
-        duplicate(next->second.second);
+        duplicate(text, line, next->second.second);
       integers.emplace_hint(next, low, std::pair{high, line});
     }
   };
@@ -2528,10 +2533,21 @@ private:
       static const std::regex range_regex(R"(^([+-]?\w+)\s*\.\.\s*([+-]?\w+)$)");
       std::smatch match;
       if (!std::regex_match(part, match, range_regex)) {
-        const auto literal = core::fold_numeric_constant(parse_expression(part, line), constants_);
-        if (literal)
+        const auto expression = parse_expression(part, line);
+        if (const auto literal = core::validation_literal(expression, constants_)) {
           if (const auto number = core::numeric_value_of_expression(*literal, constants_))
             labels.add(*number, *number, part, line);
+        } else if (core::is_numeric_constant(expression, constants_)) {
+          // Identical constant expressions always agree, even when their
+          // calculator result cannot be inferred (e.g. fractional powers).
+          // Repeated dynamic labels can perform distinct calls.
+          const auto* value = &expression;
+          while (value->kind == "identifier" && constants_.contains(value->name))
+            value = &constants_.at(value->name);
+          const auto [first, fresh] = labels.unresolved.emplace(core::expression_source(*value), line);
+          if (!fresh)
+            MatchLabels::duplicate(part, line, first->second);
+        }
         branch.values.push_back(part);
         continue;
       }
@@ -2564,8 +2580,8 @@ private:
         if (std::regex_search(line.text, match, shadow)) {
           const std::string name = match[1].str();
           if (!core::emit::calculator_builtin_arity(name) && name != "random" &&
-              name != "entered" && name != "sum" && name != "grid_norm" &&
-              name != "grid_wrap" && name != "cell_at" && name != "contains" && name != "has")
+              name != "entered" && name != "sum" && !core::emit::is_grid_norm_name(name) &&
+              name != "cell_at" && name != "contains" && name != "has")
             continue;
           std::string internal = "__mkpro_user_" + name;
           while (source.find(internal) != std::string::npos)

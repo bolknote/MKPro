@@ -534,6 +534,14 @@ program Ranges {
   rejected("match x {\n-3..10, 0..255 => halt(2)\n}", 4, "Duplicate");
   rejected("match x {\n2,,3 => halt(2)\n}", 4, "Empty item");
   rejected("match x {\n3 => halt(1)\n2 + 1 => halt(2)\n}", 5, "Duplicate");
+  rejected("const K = sqrt(4)\nmatch x {\nK => halt(1)\nK => halt(2)\n}", 6, "first used on line 5");
+  rejected("match x {\n1..3 => halt(1)\nsqrt(4) => halt(2)\n}", 5, "Duplicate");
+  rejected("const K = 1 / 3\nmatch x {\nK, inv(3) => halt(1)\n}", 5, "Duplicate");
+  rejected("match x {\n1 / 3, 0.33333333 => halt(2)\n}", 4, "Duplicate");
+  rejected("const K = sqrt(2)\nmatch x {\nK, 1.4142135 => halt(2)\n}", 5, "Duplicate");
+  rejected("match x {\nint(sqrt(2)), 1 => halt(2)\n}", 4, "Duplicate");
+  rejected("match x {\n1 / 1E12, 1E-12 => halt(2)\n}", 4, "Duplicate");
+  rejected("const K = pow(2, 0.5)\nmatch x {\nK, pow(2, 0.5) => halt(2)\n}", 5, "Duplicate");
   rejected("fn abs(x) { return 7 }\nconst X = abs(-3)", 4, "user function");
   rejected("fn abs(x) { return 7 }\nstate { y: packed = abs(-3) }", 4, "user function");
   const auto strict = compile_source("program Add {\nfn f(x) { return x + 1 }\nhalt(f(3))\n}",
@@ -669,12 +677,14 @@ void compiler_source_validation() {
   const std::string bank = "state {\na: packed[1..3] = [4,5,6]\nb: packed = 7\n}\n";
   require(compile("state { a: packed[1..3] = [stack.Y, 4, 0] }\nhalt(a[2])").implemented,
           "stack slots are valid initializers inside an array");
-  for (const std::string index : {"0.9", "1.5", "-0.1", "3 / 2", "1 + 3", "0", "1E20", "BAD"}) {
-    const auto source = bank + "const BAD = 1 / 2\n";
+  for (const std::string index : {"0.9", "1.5", "-0.1", "3 / 2", "1 + 3", "0", "1E20", "BAD",
+                                  "1 / 3", "inv(7)", "sqrt(16)", "1 + 1 / 3"}) {
+    const auto source = bank + "const BAD = 1 / 3\n";
     rejected(source + "halt(a[" + index + "])", "integer in 1..3");
     rejected(source + "a[" + index + "] = 8\nhalt(b)", "integer in 1..3", false);
   }
   rejected("state { g: group(1..2) { x: packed } }\ng[0.5].x++\nhalt(0)", "integer in 1..2");
+  rejected("state { g: group(0..1) { x: packed } }\ng[1 / 3].x++\nhalt(0)", "integer in 0..1");
   rejected(bank + "state { v: packed = a[1.5] }\nhalt(v)", "integer in 1..3");
   rejected(bank + "halt(a_1)", "Undeclared variable 'a_1'");
   rejected(bank + "if 0 { __typo++ }\nhalt(b)", "Undeclared variable '__typo'");
@@ -699,6 +709,10 @@ void compiler_source_validation() {
   good(bank + "fn f(a) { return a + 1 }\nhalt(f(3))", 4);
   good("state { __x: packed = 7 }\nhalt(__x)", 7);
   good(bank + "halt(a[1.0] + a[1+2])", 10);
+  good(bank + "const K = sqrt(4)\nhalt(a[K])", 5);
+  good(bank + "const K = int(sqrt(2))\nhalt(a[K])", 4);
+  good("fn __mkpro_fractional_residue(x) { return x + 1 }\nhalt(__mkpro_fractional_residue(8))", 9);
+  good("state { a: packed[0..1] = [3,7] }\nconst K = int(1 / 7 * 7)\nhalt(a[K])", 3);
   const std::string both = bank + "state { a_1: packed = 7 }\n";
   good(both + "halt(a[1])", 4);
   good(both + "a_1 = 8\nhalt(10*a_1 + a[1])", 84);
@@ -1030,6 +1044,9 @@ void compiler_bounded_values() {
         "const BAD = 5\nstate { x: counter 0..4 = BAD }", "state { x: counter 0..9 }\nx = 3/2",
         "state { x: flag }\nif 1 { x = -1 }", "state { x: flag[0..1] = [1,2] }",
         "state { x: flag[0..1] }\nx[1] = 2",
+        "state { x: flag = sqrt(4) }", "state { x: flag = 1 / 3 }",
+        "state { x: flag = sqrt(2) }", "state { x: counter 0..1 = 0 }\nx = sqrt(4)",
+        "const K = inv(3)\nstate { x: flag[0..1] = [0,K] }",
         "state { g: group(1..2) { x: counter 0..4 } }\ng[1].x = 5"}) {
     try {
       (void)parse_program("program Bad {\n" + body + "\nhalt(0)\n}");
@@ -1044,6 +1061,53 @@ void compiler_bounded_values() {
   }
   (void)parse_program("program Bounds {\nstate {\nx: counter -2..2 = -2\nok: flag = 1\n"
                       "y: counter 0..9 = stack.X\n}\nx = 2\nok = x == y\nx++\nhalt(x)\n}");
+  (void)parse_program("program Exact {\nconst K = sqrt(4)\nstate { x: counter 0..2 = K }\n"
+                      "x = int(1 / 7 * 7)\nhalt(x)\n}");
+}
+
+void emulator_scalar_returns_and_numeric_labels() {
+  for (const bool no_search : {false, true}) {
+    CompileOptions options;
+    options.strict = true;
+    options.disable_candidate_search = no_search;
+    const auto check = [&](const std::string& body, int expected) {
+      const auto result = compile_source("program Probe {\n" + body + "\n}", options);
+      require(result.implemented && result.diagnostics.empty(), "compile " + body);
+      require(std::ranges::any_of(result.steps, [](const auto& step) { return step.opcode == 0x50; }),
+              "incomplete listing for " + body);
+      check_display(result, {}, expected, body);
+      return result;
+    };
+    for (const bool keep_calls : {false, true}) {
+      options.disable_interprocedural_opts = keep_calls;
+      check("fn f(x) { return x > 4 }\nhalt(f(2))", 0);
+      check("fn f(x) { return x == 4 }\nhalt(f(4))", 1);
+      check("fn f(x) { return x % 3 }\nhalt(f(7))", 1);
+      check("fn f(x) { return (x < 4) + 1 }\nhalt(f(2))", 2);
+    }
+    options.disable_interprocedural_opts = false;
+    const auto inlined = check("fn f(x) { return (x + 7) % 4 }\nhalt(f(2))", 1);
+    require(!inlined.registers.contains("x") &&
+                std::ranges::any_of(inlined.optimizations, [](const auto& opt) {
+                  return opt.name == "scalar-return-inline";
+                }), "substitute a single-use formula before allocating parameter storage");
+    check("state { n: packed = 0 }\nfn tick() {\nn++\nreturn n\n}\n"
+          "fn f(x) { return x + 7 }\nhalt(f(tick()) + n)", 9);
+    check("fn id(x) { return x }\nfn f(y) { return y + 7 }\nhalt(id(f(1)))", 8);
+    const auto dispatch = [&](const std::string& x, const std::string& first,
+                              const std::string& second, int expected) {
+      check("state { x: packed = " + x + " }\nmatch x {\n" + first + " => halt(7)\n" +
+                second + " => halt(6)\notherwise => halt(3)\n}", expected);
+    };
+    dispatch("0", "-1E8", "1", 3);
+    dispatch("0", "1E-13", "1", 3);
+    dispatch("1E-13", "1E-13", "1", 7);
+    dispatch("1E-10", "10", "2E-10", 3);
+    dispatch("0.1", "1E8", "0.2", 3);
+    dispatch("1", "-1E8", "1", 6);
+    check("state { n: packed = 0 }\nfn tick() {\nn++\nreturn n\n}\n"
+          "match tick() {\n-1E8 => halt(7)\n1 => halt(n)\notherwise => halt(3)\n}", 1);
+  }
 }
 
 } // namespace mkpro::tests

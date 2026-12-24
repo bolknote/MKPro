@@ -38,8 +38,12 @@ bool has_error(const CompileResult& result) {
 
 double calculator_number(std::string value) {
   int exponent = 0;
-  const bool scientific = value.size() > 12U;
-  if (scientific) {
+  // display_text() trims the leading sign cell. A negative exponent can
+  // therefore start before column 12 even when the value in X is padded.
+  if (const auto sign = value.find('-', 1); sign != std::string::npos) {
+    exponent = std::stoi(value.substr(sign));
+    value.resize(sign);
+  } else if (value.size() > 12U) {
     exponent = std::stoi(value.substr(12));
     value.resize(12);
   }
@@ -49,7 +53,7 @@ double calculator_number(std::string value) {
               value.end());
   std::replace(value.begin(), value.end(), ',', '.');
   const double mantissa = std::stod(value);
-  return scientific ? mantissa * std::pow(10.0, exponent) : mantissa;
+  return mantissa * std::pow(10.0, exponent);
 }
 
 void input_signed_number(emulator::MK61& calc, std::string value) {
@@ -148,7 +152,7 @@ void emulator_grid_norm_signed_modulo_matches_language_contract() {
   require(inline_width4.implemented && !has_error(inline_width4),
           "single-use grid_norm probe should compile");
   require(has_optimization(inline_width4, "signed-grid-normalization-inline"),
-          "single-use grid_norm should choose the 12-cell inline form");
+          "single-use grid_norm should choose the inline form");
   require(!has_optimization(inline_width4, "signed-grid-normalization-helper"),
           "single-use grid_norm should not pay for a helper");
 
@@ -194,6 +198,9 @@ program GridNormPhasedInput {
   const CompileResult shared_width4 = compile_grid_norm_probe(4, true);
   require(shared_width4.implemented && !has_error(shared_width4),
           "repeated width-4 grid_norm probe should compile");
+  require(!inline_width4.registers.contains("__grid_norm_dividend") &&
+              !shared_width4.registers.contains("__grid_norm_dividend"),
+          "decimal normalization must not consume a scratch register");
   require(has_optimization(shared_width4, "signed-grid-normalization-helper"),
           "two width-4 calls should share one helper");
   const int shared_calls = static_cast<int>(std::count_if(
@@ -295,13 +302,37 @@ program OutsideFiniteGridNorm {
   require(outside_boundary.x == 4 && outside_boundary.visible == 4,
           "universal grid_norm width 4 boundary input -4 should produce 4");
 
-  // These deliberately pin the real eight-digit rounding boundary rather
-  // than a mathematical modulo expectation. The fractional results are why
-  // flow analysis cannot treat grid_norm as an unconditional sanitizer.
-  const Observation rounded_positive = run_grid_norm_probe(inline_width4, "9999999");
-  const Observation rounded_next = run_grid_norm_probe(inline_width4, "9999997");
-  const Observation rounded_negative = run_grid_norm_probe(inline_width4, "-9999999");
-  const Observation rounded_negative_next = run_grid_norm_probe(inline_width4, "-9999997");
+  for (const int n : {9999997, 9999999, 10000001, 99999999, -9999997, -9999999, -99999999}) {
+    const int expected = n % 4 > 0 ? n % 4 : n % 4 + 4;
+    require_probe(inline_width4, std::to_string(n), expected, "large inline grid_norm");
+    require_probe(shared_width4, std::to_string(n), expected, "large shared grid_wrap");
+  }
+  for (const int width : {1, 2, 5, 10, 20, 25, 50, 100}) {
+    const auto probe = compile_grid_norm_probe(width, false);
+    require(probe.implemented && !has_error(probe), "decimal normalization should compile");
+    for (const int n : {99999999, -99999999, -100, 0, 100}) {
+      const int expected = n % width > 0 ? n % width : n % width + width;
+      require_probe(probe, std::to_string(n), expected, "decimal normalization width " +
+                    std::to_string(width) + " input " + std::to_string(n));
+    }
+  }
+  // An explicit calculator formula must retain its own rounding. Inlining
+  // it must neither allocate the parameter nor turn it into integer modulo.
+  const auto rounded = compile_source(R"mkpro(
+program Rounded {
+  state { raw: packed = 0 }
+  fn wrap(v) { return (frac(frac(int(v) / 4) - 1) + 1) * 4 }
+  pause(0)
+  raw = entered()
+  halt(wrap(raw))
+}
+)mkpro", one_eval_options);
+  require(rounded.implemented && !has_error(rounded) && !rounded.registers.contains("v"),
+          "rounded formula should be inlined before register allocation");
+  const Observation rounded_positive = run_grid_norm_probe(rounded, "9999999");
+  const Observation rounded_next = run_grid_norm_probe(rounded, "9999997");
+  const Observation rounded_negative = run_grid_norm_probe(rounded, "-9999999");
+  const Observation rounded_negative_next = run_grid_norm_probe(rounded, "-9999997");
   require(std::fabs(rounded_positive.x - 2.8) < 1e-9 &&
               std::fabs(rounded_next.x - 0.8) < 1e-9 &&
               std::fabs(rounded_negative.x - 1.2) < 1e-9 &&
@@ -310,6 +341,34 @@ program OutsideFiniteGridNorm {
               std::to_string(rounded_positive.x) + "/" + std::to_string(rounded_next.x) + "/" +
               std::to_string(rounded_negative.x) + "/" +
               std::to_string(rounded_negative_next.x));
+
+  const auto mixed = compile_source(R"mkpro(
+program Mixed {
+  state { raw: packed = 9999997 }
+  fn wrap(v) { return (frac(frac(int(v) / 4) - 1) + 1) * 4 }
+  fn id(x) { return x }
+  pause(id(wrap(raw)))
+  pause(grid_norm(raw))
+  pause(wrap(raw))
+  halt(grid_wrap(raw))
+}
+)mkpro", one_eval_options);
+  require(mixed.implemented && !has_error(mixed) && !mixed.registers.contains("v"),
+          "two different normalization bodies should share neither storage nor rounding");
+  emulator::MK61 mixed_calc;
+  for (const auto& preload : mixed.preloads)
+    mixed_calc.set_register(preload.register_name, preload.value);
+  require(mixed_calc.load_program(step_opcodes(mixed.steps)).diagnostics.empty(),
+          "both shared bodies should fit");
+  mixed_calc.press("В/О");
+  for (double expected : {0.8, 1., 0.8, 1.}) {
+    mixed_calc.press("С/П");
+    require(mixed_calc.run_until_stable(400, 5).stopped, "mixed probe should stop");
+    const auto display = mixed_calc.display_text();
+    require(std::abs(calculator_number(display) - expected) < 1e-9 &&
+                std::abs(calculator_number(mixed_calc.read_register("X")) - expected) < 1e-9,
+            "expected " + std::to_string(expected) + " from mixed probe, got " + display);
+  }
 
   const CompileResult shared_width3 = compile_grid_norm_probe(3, true);
   require(shared_width3.implemented && !has_error(shared_width3),
@@ -442,7 +501,7 @@ program OpaqueLedgerNormalizerAccumulator {
                         }) == 2,
           "both ledger wrapper calls should preserve the packed-score accumulator parked in Y");
 
-  const CompileResult unrelated_call = compile_source(R"mkpro(
+  const std::string identity_wrapper = R"mkpro(
 program OpaqueUnaryCall {
   state {
     seed: packed = 2
@@ -465,8 +524,24 @@ program OpaqueUnaryCall {
     out = identity(argument)
   }
 }
-)mkpro",
-                                                      options);
+)mkpro";
+  const auto inlined = compile_source(identity_wrapper, options);
+  require(inlined.implemented && !has_error(inlined) &&
+              has_optimization(inlined, "scalar-return-inline") &&
+              !inlined.registers.contains("inner") && !inlined.registers.contains("argument"),
+          "inlining identity should expose a plain copy before parameter allocation");
+  emulator::MK61 calc;
+  for (const auto& preload : inlined.preloads)
+    calc.set_register(preload.register_name, preload.value);
+  require(calc.load_program(step_opcodes(inlined.steps)).diagnostics.empty(),
+          "the identity wrapper should load");
+  calc.press_sequence({"В/О", "С/П"});
+  require(calc.run_until_stable(400, 5).stopped && calculator_number(calc.display_text()) == 2,
+          "the inlined wrapper must still pass its argument unchanged");
+
+  // Keep the original negative control with the user call still present.
+  options.disable_interprocedural_opts = true;
+  const auto unrelated_call = compile_source(identity_wrapper, options);
   require(unrelated_call.implemented && !has_error(unrelated_call),
           "unrelated one-argument user-call wrapper should compile normally");
   require(unrelated_call.registers.find("argument") != unrelated_call.registers.end(),

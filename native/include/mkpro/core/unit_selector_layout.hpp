@@ -1,11 +1,17 @@
 #pragma once
 
+#include "mkpro/core/ast.hpp"
 #include "mkpro/core/reduction_payload_schedule.hpp"
 
 #include <map>
 #include <set>
 
 namespace mkpro::core {
+
+// Prove the full arithmetic, including fractional results at the boundary
+// of the eight-digit mantissa, before sharing a rounded remainder body.
+std::optional<int> fractional_residue_width(const Expression& expression,
+                                            const std::string& parameter);
 
 // A candidate may postpone a pure, terminal preview until physical homes
 // are known. The projected source alone is NOT an implementation of the

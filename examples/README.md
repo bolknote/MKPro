@@ -200,6 +200,35 @@ program Rounding {
 }
 ```
 
+## Numeric labels and return values
+
+This program displays `0`, `1`, then `7`. Neither the tiny first label
+nor the large negative label matches zero. The last branch reads the
+second slot using the constant index `K = 2`.
+
+```mkpro
+program NumericLabels {
+  const K = sqrt(4)
+  state {
+    x: packed = 0
+    slots: packed[1..2] = [3, 7]
+  }
+  fn large(value) { return value > 4 }
+  fn remainder(value) { return value % 2 }
+  pause(large(2))
+  pause(remainder(7))
+  match x {
+    1E-13 => halt(8)
+    -1E8 => halt(9)
+    1 => halt(6)
+    otherwise => halt(slots[K])
+  }
+}
+```
+
+Changing the final index to `1 / 3` is an error. Adding both `K` and `2`
+as labels would repeat the same value.
+
 ## Counting packed bits
 
 The [guessing game](zagaday-tsifru.mkpro) counts set bits after XOR.
@@ -547,6 +576,11 @@ Try `-2`, `-1`, `3` to complete the first stage. Enter `-2` by pressing
 After the sixteenth goal the calculator shows your move count.
 
 ## 4x4 tic-tac-toe
+
+The local `wrap` function preserves the rounded intermediate quotient
+used by the original game. A large input such as `9999997` yields `0.8`,
+which affects the cell mask. For ordinary board coordinates use
+`grid_norm(9999997)` to get the integer column `1`.
 
 From the repository root:
 

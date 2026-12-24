@@ -87,7 +87,7 @@ function generate(seed, index, expanded = false) {
     if (slot === 10)
       return { form: 'prompt', inputs: [next(10), next(10)], prompt: 10 + next(90),
         nested: !!next(2), scale: 1 + next(9) };
-    const family = next(15);
+    const family = next(20);
     if (family < 2)
       return { form: family ? 'group' : 'array', slots: [value(), value(), value()],
         n: next(2), op: pick(['=', '+=', '-=', '*=']), factor: 1 + next(9),
@@ -140,6 +140,26 @@ function generate(seed, index, expanded = false) {
     }
     if (family === 12)
       return { form: 'preview', n: next(100), delta: 1 + next(9) };
+    if (family === 13)
+      return { form: 'return', op: pick(['<', '<=', '==', '!=', '>=', '>', '%']),
+        operand: next(81) - 40, rhs: 1 + next(9), offset: pick([0, 0, 1, 2]), twice: !!next(2) };
+    if (family === 14) {
+      const tiny = (1 + next(9)) + 'E-' + (13 + next(5));
+      const large = pick(['-1E8', '1E8', '1E12', '-1E12']);
+      const small = String(1 + next(9));
+      const labels = pick([[tiny, small], [large, small], [large, tiny], [small, tiny],
+        [small, '0', large], [large, small, tiny]]);
+      return { form: 'dispatch', labels, selector: pick(['0', '0', ...labels]),
+        marker: 1 + next(50) };
+    }
+    if (family === 15) {
+      const value = pick([-1, 1]) * (pick([9999900, 99999900, 10000000]) + next(100));
+      const width = pick([2, 3, 4, 4, 4, 5, 7, 8, 10, 25, 50, 100]);
+      return { form: 'normalize', value, width, shared: !!next(2), mixed: width === 4 && !!next(2) };
+    }
+    if (family === 16 || family === 17)
+      return { form: 'static', target: pick(['flag', 'counter', 'index', 'duplicate']),
+        root: 2 + next(7), divisor: pick([3, 6, 7, 9]), named: !!next(2), marker: 1 + next(99) };
   }
   const form = pick(['halt', 'pause', 'assign', 'update', 'if', 'loop']);
   if (form === 'loop') {
@@ -529,8 +549,81 @@ function popcountProgram({ payload, digits, inclusive }) {
 ` };
 }
 
+function returnProgram({ op, operand, rhs, offset, twice }) {
+  const expression = `x ${op} ${rhs}`;
+  const expected = [binary[op](operand, rhs) + offset];
+  if (twice) expected.unshift(binary[op](rhs, rhs) + offset);
+  return { expected, source: `program Fuzz {
+  fn f(x) { return ${offset ? '(' + expression + ') + ' + offset : expression} }
+  ${twice ? 'pause(f(' + rhs + '))\n  ' : ''}halt(f(${operand}))
+}
+` };
+}
+
+function dispatchProgram({ labels, selector, marker }) {
+  const index = labels.findIndex(value => Number(value) === Number(selector));
+  const branches = labels.map((value, i) => `    ${value} => halt(${marker + 1 + i})`);
+  return { expected: [marker + 1 + index], source: `program Fuzz {
+  state { x: packed = ${selector} }
+  match x {
+${branches.join('\n')}
+    otherwise => halt(${marker})
+  }
+}
+` };
+}
+
+function normalizeProgram({ value, width, shared, mixed }) {
+  const remainder = value % width;
+  const result = remainder > 0 ? remainder : remainder + width;
+  if (mixed) {
+    // Keep only the digits left in the eight-digit quotient after the
+    // integer part. Use integer arithmetic even for the final correction.
+    const digits = String(Math.trunc(Math.abs(value) / width)).length;
+    const scale = 10 ** (8 - digits);
+    const tail = Math.trunc(remainder * scale / width);
+    const rounded = (tail > 0 ? tail : tail + scale) * width / scale;
+    return { expected: shared ? [rounded, result, rounded, result] : [rounded, result],
+      source: `program Fuzz {
+  state { x: packed = ${value} }
+  fn wrap(v) { return (frac(frac(int(v) / ${width}) - 1) + 1) * ${width} }
+  pause(wrap(x))
+  ${shared ? 'pause(grid_wrap(x, ' + width + '))\n  pause(wrap(x))\n  ' : ''}halt(grid_norm(x, ${width}))
+}
+` };
+  }
+  return { expected: shared ? [result, result] : [result], source: `program Fuzz {
+  state { x: packed = ${value} }
+  ${shared ? 'pause(grid_wrap(x, ' + width + '))\n  ' : ''}halt(grid_norm(x${width === 4 ? '' : ', ' + width}))
+}
+` };
+}
+
+function staticProgram({ target, root, divisor, named, marker }) {
+  const square = `sqrt(${root * root})`;
+  const fraction = `1 / ${divisor}`;
+  const source = invalid => {
+    const formula = invalid ? (target === 'index' ? fraction : square) : 'sqrt(1)';
+    const k = named ? 'K' : formula;
+    const body = {
+      flag: `state { f: flag = ${k} }\n  halt(f * ${marker})`,
+      counter: `state { n: counter 0..1 = 0 }\n  n = ${k}\n  halt(n * ${marker})`,
+      index: `state { a: packed[0..1] = [0, 1] }\n  a[${k}] = ${marker}\n  halt(a[1])`,
+      duplicate: `match 1 {\n    ${k} => halt(${marker})\n    ${root} => halt(0)\n    otherwise => halt(9)\n  }`,
+    }[target];
+    return `program Fuzz {\n  ${named ? 'const K = ' + formula + '\n  ' : ''}${body}\n}\n`;
+  };
+  const message = { flag: "flag 'f' requires an integer", counter: "counter 'n' requires an integer",
+    index: 'Index ', duplicate: 'Duplicate match value' }[target];
+  return { source: source(false), expected: [marker], rejection: { source: source(true), message } };
+}
+
 function program(test) {
   const { form, n } = test;
+  if (form === 'return') return returnProgram(test);
+  if (form === 'dispatch') return dispatchProgram(test);
+  if (form === 'normalize') return normalizeProgram(test);
+  if (form === 'static') return staticProgram(test);
   if (form === 'precision') return precisionProgram(test);
   if (form === 'grouping') return groupingProgram(test);
   if (form === 'constant' || form === 'bound') return constantProgram(test);
@@ -735,6 +828,20 @@ function* reductions(expr) {
 // Reduce the shape first, then the data. Keep indices in range, steps
 // nonzero, and each expression within the original exact arithmetic domain.
 function* smallerTests(test) {
+  if (test.form === 'return') {
+    if (test.twice) yield { ...test, twice: false };
+    if (test.offset) yield { ...test, offset: 0 };
+    if (Math.abs(test.operand) > 2) yield { ...test, operand: 2 };
+    return;
+  }
+  if (test.form === 'dispatch') {
+    if (test.labels.length > 2) yield { ...test, labels: test.labels.slice(0, 2) };
+    if (test.selector !== '0') yield { ...test, selector: '0' };
+    return;
+  }
+  if (test.form === 'normalize' && test.shared) yield { ...test, shared: false };
+  if (test.form === 'normalize' && test.mixed) yield { ...test, mixed: false };
+  if (test.form === 'static' && test.named) yield { ...test, named: false };
   if (test.expr) {
     for (const expr of reductions(test.expr)) yield { ...test, expr };
     return;
@@ -880,6 +987,7 @@ async function run(options) {
     throw new Error('Size baseline does not match the requested corpus and budget');
   const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'mkpro-fuzz-'));
   const cases = corpus(options);
+  let completed = 0;
   let folder;
   async function worker(thread) {
     for (let item; !(item = cases.next()).done;) {
@@ -895,6 +1003,8 @@ async function run(options) {
       if (baseline && !baseline.cases[index])
         throw new Error('Size baseline missing case ' + index);
       const entry = recordSizes(report, baseline?.cases[index]);
+      if (++completed % 1000 === 0)
+        console.error(`Checked ${completed}/${count} programs in both modes`);
       if (options['write-sizes']) sizes.cases[index] = entry;
       let failed = false;
       for (const mode of Object.keys(modes)) {
