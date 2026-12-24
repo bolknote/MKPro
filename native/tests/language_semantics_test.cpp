@@ -171,6 +171,8 @@ void emulator_expression_effects() {
     const std::string prefix = "state { n: packed = 2 }\nfn tick() {\nn++\nreturn n\n}\n"
                                "fn first(a,b) { return a }\n";
     const auto first = compile(prefix + "halt(first(n + 1, tick()))");
+    check_display(compile(prefix + "halt(3 - -(tick() - tick()))"), {}, 2,
+                  "absorbing a sign must not reverse the calls");
     const auto sum = compile(prefix + "halt(first(n + 1, tick()) + n)");
     check_display(first, {}, 3, "return first argument");
     check_display(sum, {}, 6, "use updated n");
@@ -271,6 +273,12 @@ void emulator_expression_effects() {
                          formula + ")\n}");
   };
   check_display(rounded("a + (b - c)"), {}, 1, "parentheses protect the subtraction");
+  for (const std::string formula : {"a - -(b - c)", "a + -(b - c)"}) {
+    const auto test = rounded(formula);
+    check_display(test, {}, 1, "a unary minus must preserve grouping in " + formula);
+    require(test.steps.size() <= 6, "absorb the minus without flattening " + formula);
+  }
+  check_display(rounded("a - -(b - c) + 1"), {}, 2, "preserve a nested signed group");
   check_display(rounded("a + (b - c) + 1"), {}, 2, "outer sum must preserve parentheses");
   check_display(rounded("a + b - c"), {}, 0, "left associative rounding");
   check_display(rounded("a + b - b"), {}, 0, "equal registers still round at the addition");
@@ -380,6 +388,48 @@ void compiler_compact_conditional_values() {
 }
 
 void emulator_scientific_constants() {
+  const std::string cancellation = "program Cancel {\nconst K = 1 + 1E12 - 1E12\n";
+  const auto uses = compile_probe(cancellation + R"mkpro(
+    state {
+      a: packed = 3
+      bank: packed[0..1] = [3, 7]
+    }
+    pause(K)
+    pause(bank[K])
+    pause(K / a)
+    halt(a ^ K)
+  })mkpro");
+  {
+    emulator::MK61 calc;
+    for (const auto& preload : uses.preloads)
+      calc.set_register(preload.register_name, preload.value);
+    run_listing(calc, uses.steps, "rounded constant");
+    require(calc.display_text() == "0,", "K rounds to zero before substitution");
+    for (const std::string expected : {"3,", "0,", "1,"}) {
+      calc.press("С/П");
+      require(calc.run_until_stable(1000, 6).stopped && calc.display_text() == expected,
+              "index, dividend and exponent must use the same K, expected " + expected);
+    }
+  }
+  check_display(compile_probe(cancellation + "match 1 {\n0..K => halt(7)\n"
+                                             "otherwise => halt(3)\n}\n}"),
+                {}, 3, "match uses the same rounded bound as halt");
+  const auto threshold = [](int score, const std::string& arms) {
+    return compile_probe("program Threshold {\nstate { score: counter 0..999 = " +
+                         std::to_string(score) + " }\nif score " + arms + "\n}");
+  };
+  for (const int score : {0, 99, 100, 101, 999}) {
+    const auto test = threshold(score, ">= 100 { halt(1) }\nelse { halt(0) }");
+    require(test.setup_program && test.steps.size() <= 9, "install the compact threshold selector");
+    emulator::MK61 calc;
+    run_listing(calc, test.setup_program->steps, "negative-zero installer");
+    run_listing(calc, test.steps, "threshold selector");
+    require(calc.display_text() == (score >= 100 ? "1," : "0,"), "installed threshold result");
+    check_display_text(threshold(score, ">= 100 { halt(0) }\nelse { halt(1E-13) }"), {},
+                       score >= 100 ? "0," : "1,       -13", "small branch is distinct from zero");
+    check_display_text(threshold(score, "< 100 { halt(1) }\nelse { halt(4E-13) }"), {},
+                       score < 100 ? "1," : "4,       -13", "inverted threshold and small offset");
+  }
   for (const auto& [expr, expected] :
        std::map<std::string, std::string>{{"1/3", "3,3333333-01"},
                                           {"inv(3)", "3,3333333-01"},
@@ -475,6 +525,7 @@ program Ranges {
   rejected("state { x: counter 0..unknown }", 3, "unknown");
   rejected("const F = 0.5\nboard field(0..F, 0..N)", 4, "integer");
   rejected("const Z = 0\nfor i in 1..3 step Z { halt(i) }", 4, "zero");
+  rejected("const K = 1 + 1E12 - 1E12\nfor i in 1..3 step K { halt(i) }", 4, "zero");
   rejected("match x {\n1..3 => halt(1)\n3 => halt(2)\n}", 5, "Duplicate");
   rejected("match x {\n1..N => halt(1)\nN..5 => halt(2)\n}", 5, "Duplicate");
   rejected("match x {\nN, 3 => halt(1)\n}", 4, "Duplicate");
@@ -640,6 +691,9 @@ void compiler_source_validation() {
     rejected("if 0 { " + std::string(use) + " }\nhalt(1)", "at line 2");
   }
   rejected("fn unused() { return typo(1) }\nhalt(0)", "Unknown function 'typo'");
+  rejected("state { n: packed = 0 }\nfn preview(x) { n += x }\npreview(2)\nhalt(n)",
+           "Function name 'preview' is reserved");
+  good("state { n: packed = 0 }\nfn preview_value(x) { n += x }\npreview_value(2)\nhalt(n)", 2);
   good("fn abs(a,b) { return a+b }\nhalt(abs(1,2))", 3);
   good("fn empty() { return 2 }\nhalt(empty())", 2);
   good(bank + "fn f(a) { return a + 1 }\nhalt(f(3))", 4);

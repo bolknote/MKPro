@@ -3,7 +3,7 @@
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const { generate, program, execute, reductions, smallerTests, sameFailure, compare, corpus,
-  matchesDisplay, recordSizes } = require('./mkpro-fuzz.cjs');
+  matchesDisplay, recordSizes, setupFromListing } = require('./mkpro-fuzz.cjs');
 
 test('each index reproduces the same program in isolation', () => {
   const cases = Array.from({ length: 64 }, (_, i) => program(generate(61, i)));
@@ -43,7 +43,7 @@ test('expanded corpus includes distinct deep, indexed, fractional and loop progr
   assert.equal(inputs.size, 10000);
   for (const target of ['array', 'group', 'nested', 'loop', 'if', 'assign', 'update',
     'match', 'typed', 'bank', 'while', 'board', 'grid', 'prompt', 'read',
-    'shadow', 'precision', 'popcount'])
+    'shadow', 'precision', 'popcount', 'grouping', 'constant', 'bound', 'threshold', 'preview'])
     assert.ok(forms.has(target));
   assert.ok(deep && power && variableDivisor && fractional);
 });
@@ -59,6 +59,57 @@ test('expanded numeric oracles account for rounding, name binding and masked dig
   assert.deepEqual(program(count).expected, [21]);
   assert.deepEqual(program({ ...count, payload: '8888899' }).expected, [2]);
   assert.deepEqual(program({ ...count, digits: 3, payload: '0177777' }).expected, [4]);
+});
+
+test('grouping and constant uses agree at calculator precision', () => {
+  const cancellation = { a: 12, exponent: 12 };
+  for (const add of [true, false]) {
+    const pair = program({ form: 'grouping', ...cancellation, add });
+    assert.deepEqual(pair.expected, [12, 12]);
+    assert.match(pair.source, /halt\(a [+-] -\(b - c\)\)/);
+  }
+  const constant = { form: 'constant', ...cancellation, divisor: 3 };
+  assert.deepEqual(program(constant).expected, [0, 3, 0, 1]);
+  assert.match(program({ ...constant, subtract: true }).source, /12 - 1E12 \+ 1E12/);
+  const quotient = program({ ...constant, quotient: true });
+  assert.match(quotient.source, /int\(1 \/ 7 \* 7\)/);
+  assert.deepEqual(quotient.expected, [0, 3, 0, 1]);
+  const bound = { form: 'bound', ...cancellation, step: 3, end: 7, marker: 0 };
+  assert.deepEqual(program(bound).expected, [13]);
+  assert.deepEqual(program({ ...bound, marker: 1 }).expected, [3]);
+  assert.match(program(bound).rejection.source, /step K /);
+  assert.match(program(bound).rejection.message, /cannot be zero/);
+  for (const test of [constant, bound])
+    for (const candidate of smallerTests(test)) {
+      assert.ok(candidate.a > 0 && candidate.exponent >= 11);
+      assert.ok((candidate.divisor ?? candidate.step) > 0);
+    }
+  const preview = program({ form: 'preview', n: 1, delta: 3 });
+  assert.deepEqual(preview.expected, [4]);
+  assert.match(preview.source, /fn preview_value\(/);
+  assert.match(preview.rejection.source, /fn preview\(/);
+  assert.match(preview.rejection.message, /reserved/);
+});
+
+test('thresholds distinguish tiny values and require reproducible setup listings', () => {
+  const test = { form: 'threshold', bound: 100, score: 100, op: '>=', yes: '0', no: '4E-13' };
+  assert.deepEqual(program(test).expected, [0]);
+  assert.deepEqual(program(test).opposite.expected, [4e-13]);
+  assert.match(program(test).opposite.source, / = 99 }/);
+  assert.deepEqual(program({ ...test, score: 0 }).opposite.expected, [0]);
+  assert.match(program({ ...test, score: 0 }).opposite.source, / = 100 }/);
+  assert.deepEqual(program({ ...test, score: 99 }).expected, [4e-13]);
+  assert.deepEqual(program({ ...test, op: '<' }).expected, [4e-13]);
+  const manual = { preloads: [{ register: '7', value: 'B8' }] };
+  const listing = 'Setup Block:\n  `R7=L8`\n# Main Listing\n';
+  assert.deepEqual(setupFromListing(manual, listing).preloads, [{ register: '7', value: 'L8' }]);
+  const sentinel = { preloads: [...manual.preloads, { register: 'd', value: '1|-00' }] };
+  assert.throws(() => setupFromListing(sentinel, listing), /missing Rd/);
+  const compiled = { ...sentinel, setupProgram: { steps: [{ hex: '4D' }, { hex: '50' }] } };
+  const executable = '# Setup Listing\n 00 | 4D | X→П d\n 01 | 50 | С/П\n# Main Listing\n 00 | 50 |';
+  assert.equal(setupFromListing(compiled, executable), compiled);
+  assert.throws(() => setupFromListing(compiled, executable.replace('4D', '40')), /installer/);
+  assert.throws(() => setupFromListing(compiled, listing), /installer/);
 });
 
 test('paired sources use the same inputs and independent replay indices', () => {
@@ -112,7 +163,7 @@ test('while conditions, bank copies and board membership have independent oracle
 });
 
 test('reducing non-expression programs removes transfers and simplifies indexed updates', () => {
-  const cases = [...corpus({ seed: 61, start: 0, count: 100, expanded: true })];
+  const cases = [...corpus({ seed: 61, start: 0, count: 512, expanded: true })];
   for (const form of ['loop', 'nested', 'while', 'array', 'group', 'match', 'read', 'board',
     'grid', 'prompt', 'bank', 'typed']) {
     const example = cases.find(({ test }) => test.form === form && test.factor !== 1);
@@ -200,6 +251,7 @@ test('shrinking keeps the effects of short circuits and the failure in each mode
   assert.ok(sameFailure(report, { ...report, ...program({ ...source, expr: 'tick()' }) }));
   assert.ok(!sameFailure(report, { ...report, ...extraCall }));
   assert.ok(!sameFailure(report, { ...report, normal: { ...wrong, actual: ['8,', '6,'] } }));
+  assert.ok(!sameFailure(report, { ...report, normal: { ...wrong, companion: true } }));
   assert.ok(!sameFailure(report, { ...report, noSearch: { status: 'pass' } }));
   const rejection = message => ({ ...report, normal: { status: 'compile', message } });
   assert.ok(!sameFailure(rejection('unknown label'), rejection('unknown register')));

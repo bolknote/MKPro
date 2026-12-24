@@ -8976,8 +8976,8 @@ program NegativeZeroThreshold {
                       negative_zero_threshold.preloads.end(),
                       [](const PreloadReport& preload) { return preload.value == "1|-00"; }),
           "negative-zero threshold should expose the TS 1|-00 preload");
-  require(!negative_zero_threshold.setup_program.has_value(),
-          "negative-zero threshold sentinel should match TS setup-block-only contract");
+  require(negative_zero_threshold.setup_program.has_value(),
+          "the 1|-00 threshold sentinel must be installed by executable setup code");
 
   CompileOptions branch_x_options;
   branch_x_options.budget = 999;

@@ -10,7 +10,7 @@ const { execFile } = require('node:child_process');
 const { promisify, parseArgs } = require('node:util');
 const { once } = require('node:events');
 const { Worker, parentPort, workerData } = require('node:worker_threads');
-const { MK61 } = require('./mk61.cjs');
+const { MK61, parseProgramText } = require('./mk61.cjs');
 
 const exec = promisify(execFile);
 const root = path.resolve(__dirname, '../..');
@@ -87,7 +87,7 @@ function generate(seed, index, expanded = false) {
     if (slot === 10)
       return { form: 'prompt', inputs: [next(10), next(10)], prompt: 10 + next(90),
         nested: !!next(2), scale: 1 + next(9) };
-    const family = next(10);
+    const family = next(15);
     if (family < 2)
       return { form: family ? 'group' : 'array', slots: [value(), value(), value()],
         n: next(2), op: pick(['=', '+=', '-=', '*=']), factor: 1 + next(9),
@@ -122,6 +122,24 @@ function generate(seed, index, expanded = false) {
     if (family === 7)
       return { form: 'popcount', digits: 1 + next(7), inclusive: !!next(2),
         payload: Array.from({ length: 7 }, () => next(10)).join('') };
+    if (family === 8)
+      return { form: 'grouping', a: 1 + next(99), exponent: 11 + next(7), add: !!next(2) };
+    if (family === 9 || family === 10) {
+      const cancellation = { a: 1 + next(99), exponent: 11 + next(7), subtract: !!next(2) };
+      return family === 9 ? { form: 'constant', ...cancellation, divisor: 2 + next(8),
+        quotient: next(5) === 0 }
+        : { form: 'bound', ...cancellation, step: 1 + next(4), end: 2 + next(8), marker: next(2) };
+    }
+    if (family === 11) {
+      const bound = pick([10, 100, 10 + next(490)]);
+      const tiny = (1 + next(9)) + 'E-' + (13 + next(5));
+      const [yes, no] = pick([['1', '0'], ['0', '1'], [tiny, '0'], ['0', tiny],
+        [tiny, '1'], ['1', tiny]]);
+      return { form: 'threshold', bound, op: pick(['>=', '<']), yes, no,
+        score: pick([0, bound - 1, bound, bound + 1, 999]) };
+    }
+    if (family === 12)
+      return { form: 'preview', n: next(100), delta: 1 + next(9) };
   }
   const form = pick(['halt', 'pause', 'assign', 'update', 'if', 'loop']);
   if (form === 'loop') {
@@ -392,6 +410,79 @@ function precisionProgram({ a, exponent, literal, grouped }) {
 ` };
 }
 
+function groupingProgram({ a, exponent, add }) {
+  // Both spellings cancel b and c first, even through unary minus.
+  return { expected: [a, a], source: `program Fuzz {
+  state {
+    a: packed = ${a}
+    b: packed = 1E${exponent}
+    c: packed = 1E${exponent}
+  }
+  pause(a ${add ? '+' : '-'} (b - c))
+  halt(a ${add ? '-' : '+'} -(b - c))
+}
+` };
+}
+
+function constantProgram({ a, exponent, subtract, quotient, divisor, step, end, marker }) {
+  // The MK-61 loses the small addend before cancellation. In the variant
+  // with a repeating quotient the product is 0.99999998 before truncation.
+  const formula = quotient ? 'int(1 / 7 * 7)' :
+    `${a} ${subtract ? '-' : '+'} 1E${exponent} ${subtract ? '+' : '-'} 1E${exponent}`;
+  const prefix = `program Fuzz {
+  const K = ${formula}
+`;
+  if (divisor !== undefined)
+    return { expected: [0, divisor, 0, 1], source: prefix + `  state {
+    a: packed = ${divisor}
+    bank: packed[0..1] = [${divisor}, ${divisor + 1}]
+  }
+  pause(K)
+  pause(bank[K])
+  pause(K / a)
+  halt(a ^ K)
+}
+` };
+  const loop = stride => prefix + `  const STRIDE = K + ${step}
+  state {
+    i: packed
+    n: packed = 0
+  }
+  for i in 1..${end} step ${stride} { n++ }
+  match ${marker} {
+    0..K => halt(n + 10)
+    otherwise => halt(n)
+  }
+}
+`;
+  return { expected: [Math.ceil(end / step) + (marker === 0 ? 10 : 0)], source: loop('STRIDE'),
+    rejection: { source: loop('K'), message: 'The step of a for loop cannot be zero' } };
+}
+
+function thresholdProgram({ score, bound, op, yes, no }) {
+  const at = value => ({ expected: [Number(binary[op](value, bound) ? yes : no)], source: `program Fuzz {
+  state { score: counter 0..999 = ${value} }
+  if score ${op} ${bound} { halt(${yes}) }
+  else { halt(${no}) }
+}
+` });
+  // An unconditional halt can give the right answer on one side by chance.
+  return { ...at(score), opposite: at(score < bound ? bound : bound - 1) };
+}
+
+function previewProgram({ n, delta }) {
+  const call = name => `program Fuzz {
+  state { n: packed = ${n} }
+  fn ${name}(x) { n += x }
+  preview(n)
+  ${name}(${delta})
+  halt(n)
+}
+`;
+  return { expected: [n + delta], source: call('preview_value'),
+    rejection: { source: call('preview'), message: "Function name 'preview' is reserved" } };
+}
+
 function shadowProgram({ name, replacement, lower, position, direction }) {
   const start = lower + position;
   const end = Math.max(lower, Math.min(lower + 2, start + direction));
@@ -441,6 +532,10 @@ function popcountProgram({ payload, digits, inclusive }) {
 function program(test) {
   const { form, n } = test;
   if (form === 'precision') return precisionProgram(test);
+  if (form === 'grouping') return groupingProgram(test);
+  if (form === 'constant' || form === 'bound') return constantProgram(test);
+  if (form === 'threshold') return thresholdProgram(test);
+  if (form === 'preview') return previewProgram(test);
   if (form === 'shadow') return shadowProgram(test);
   if (form === 'popcount') return popcountProgram(test);
   if (form === 'grid') return gridProgram(test);
@@ -559,28 +654,66 @@ function compare(compiled, expected, limit, inputs) {
   }
 }
 
-async function check({ compiler, budget }, file, flags, expected, inputs) {
+// Thresholds use short numeric entries, so their setup opcodes are printed
+// in full. Replay only what a reader of the listing can put on the machine.
+function setupFromListing(compiled, listing) {
+  const setup = listing.split('# Main Listing')[0];
+  if (compiled.setupProgram) {
+    const codes = [...setup.matchAll(/^\s*\S+\s*\|\s*([0-9A-F]{2}(?: [0-9A-F]{2})*)\s*\|/gm)]
+      .flatMap(row => row[1].split(' '));
+    if (codes.join(' ') !== compiled.setupProgram.steps.map(step => step.hex).join(' '))
+      throw new Error('Setup listing does not reproduce the installer');
+    return compiled;
+  }
+  const block = setup.match(/Setup Block:\s*(`[^`]+`)/)?.[1] || '';
+  const { assignments, diagnostics } = parseProgramText(block);
+  if (diagnostics.length) throw new Error(diagnostics.join('\n'));
+  for (const preload of compiled.preloads)
+    if (!assignments.some(p => p.register.toLowerCase() === preload.register.toLowerCase()))
+      throw new Error('Setup block is missing R' + preload.register);
+  return { ...compiled, preloads: assignments };
+}
+
+async function check({ compiler, budget }, file, flags, report, expectedError) {
   let compiled;
-  try {
-    const args = ['compile', file, '--strict', '--out', 'json', ...flags];
+  const compile = async format => {
+    const args = ['compile', file, '--strict', '--out', format, ...flags];
     if (budget !== undefined) args.push('--budget', String(budget));
     const { stdout } = await exec(compiler, args, { timeout: 60000, maxBuffer: 8 * 1024 * 1024 });
-    compiled = JSON.parse(stdout);
+    return stdout;
+  };
+  try {
+    compiled = JSON.parse(await compile('json'));
+    if (expectedError)
+      return { status: 'compile', message: 'Expected rejection: ' + expectedError };
+    if (report.test.form === 'threshold')
+      compiled = setupFromListing(compiled, await compile('listing'));
   } catch (error) {
     if (error.code === 'ENOENT' || error.code === 'EACCES') throw error;
     const message = (error.stderr || error.message).trim();
+    if (expectedError && !error.signal && !error.killed &&
+        message.includes('error[parse-error]: ' + expectedError)) return null;
     const status = error.killed ? 'timeout' : error.signal ? 'crash'
       : message.includes('BUDGET_EXCEEDED') ? 'budget' : 'compile';
     return { status, message };
   }
-  return compare(compiled, expected, budget ?? 105, inputs);
+  return compare(compiled, report.expected, budget ?? 105, report.inputs);
 }
 
 async function trial(options, file, test) {
   const report = { test, ...program(test) };
   fs.writeFileSync(file, report.source);
   for (const [mode, flags] of Object.entries(modes))
-    report[mode] = await check(options, file, flags, report.expected, report.inputs);
+    report[mode] = await check(options, file, flags, report);
+  const companion = report.rejection ?? report.opposite;
+  if (companion) {
+    fs.writeFileSync(file, companion.source);
+    for (const [mode, flags] of Object.entries(modes)) {
+      if (report[mode].status !== 'pass') continue;
+      const result = await check(options, file, flags, { test, ...companion }, companion.message);
+      if (result && result.status !== 'pass') report[mode] = { ...result, companion: true };
+    }
+  }
   return report;
 }
 
@@ -611,6 +744,21 @@ function* smallerTests(test) {
     for (let i = 0; i < test.payload.length; i++)
       if (test.payload[i] !== '0')
         yield { ...test, payload: [...test.payload].with(i, '0').join('') };
+  }
+  if (test.form === 'threshold') {
+    if (test.score !== test.bound) yield { ...test, score: test.bound };
+    if (test.bound !== 10) yield { ...test, bound: 10, score: 10 };
+    for (const key of ['yes', 'no'])
+      if (test[key].includes('E-') && test[key] !== '1E-13') yield { ...test, [key]: '1E-13' };
+    return;
+  }
+  if (['constant', 'grouping', 'bound'].includes(test.form)) {
+    if (!test.quotient && test.a > 1) yield { ...test, a: 1 };
+    if (!test.quotient && test.exponent > 11) yield { ...test, exponent: 11 };
+    if (test.divisor > 2) yield { ...test, divisor: 2 };
+    if (test.step > 1) yield { ...test, step: 1 };
+    if (test.end > 1) yield { ...test, end: 1 };
+    return;
   }
   if (test.form === 'shadow')
     for (const key of ['lower', 'position', 'replacement'])
@@ -643,7 +791,7 @@ function sameFailure(original, candidate) {
   if (original.ticks !== candidate.ticks) return false;
   return Object.keys(modes).every(mode => {
     const a = original[mode], b = candidate[mode];
-    if (a.status !== b.status) return false;
+    if (a.status !== b.status || a.companion !== b.companion) return false;
     if (a.status === 'mismatch')
       return a.screen === b.screen && a.actual[1] === b.actual[1];
     if (a.status === 'compile' || a.status === 'execution')
@@ -764,10 +912,14 @@ async function run(options) {
         console.error('Reproducers saved in', folder);
       }
       const base = path.join(folder, `case-${index}`);
-      fs.writeFileSync(base + '.mkpro', report.source);
+      const saveSources = (name, probe) => {
+        fs.writeFileSync(name + '.mkpro', probe.source);
+        if (probe.rejection) fs.writeFileSync(name + '.invalid.mkpro', probe.rejection.source);
+        if (probe.opposite) fs.writeFileSync(name + '.opposite.mkpro', probe.opposite.source);
+      };
+      saveSources(base, report);
       const record = { seed, index, budget, expanded: !!options.expanded, ...report };
-      if (report.reduced)
-        fs.writeFileSync(base + '.reduced.mkpro', report.reduced.source);
+      if (report.reduced) saveSources(base + '.reduced', report.reduced);
       fs.writeFileSync(base + '.json', JSON.stringify(record, null, 2) + '\n');
       fs.unlinkSync(file);
       summary.failures++;
@@ -856,4 +1008,4 @@ if (require.main === module && parentPort) {
   });
 }
 module.exports = { generate, program, execute, reductions, smallerTests, sameFailure, compare, corpus,
-  recordSizes, matchesDisplay };
+  recordSizes, matchesDisplay, setupFromListing };

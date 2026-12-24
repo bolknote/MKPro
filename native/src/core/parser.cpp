@@ -30,9 +30,9 @@ struct SourceLine {
 };
 
 const std::unordered_set<std::string> kReservedRuleNames = {
-    "board",     "break", "continue", "else", "expected_mode", "expected_mode_only",
-    "fn",        "for",   "halt",     "if",   "loop",          "match",
-    "otherwise", "pause", "program",  "read", "return",        "state",
+    "board",   "break",   "continue", "else",   "expected_mode", "expected_mode_only", "fn",
+    "for",     "halt",    "if",       "loop",   "match",         "otherwise",          "pause",
+    "preview", "program", "read",     "return", "state",
 };
 
 std::string trim(std::string value) {
@@ -1930,9 +1930,7 @@ class ValueExpressions {
       const auto bounds = core::integer_bounds(e, constants, fields);
       // The packer shifts the preceding fields by a power of ten and adds
       // this field. Even an implicit width requires unsigned integer digits.
-      const auto literal = core::fold_numeric_constant(e, constants);
-      if (const auto number =
-              core::numeric_value_of_expression(literal ? *literal : e, constants)) {
+      if (const auto number = core::numeric_value_of_expression(e, constants)) {
         if (!std::isfinite(*number) || *number < 0 || std::trunc(*number) != *number)
           throw ParseError("Display value '" + item.name + "' must be a nonnegative integer",
                            item.line);
@@ -1940,6 +1938,11 @@ class ValueExpressions {
           throw ParseError("Display value '" + item.name + "' does not fit in " +
                                std::to_string(*item.width) + " unsigned digits",
                            item.line);
+      } else if (!bounds && core::is_numeric_constant(e, constants)) {
+        // A repeating quotient remains a constant even when it must run on
+        // the calculator. It cannot supply an unsigned digit field.
+        throw ParseError("Display value '" + item.name + "' must be a nonnegative integer",
+                         item.line);
       }
       if (!bounds)
         continue;

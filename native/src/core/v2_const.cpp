@@ -101,8 +101,11 @@ std::string format_number_literal(double value) {
   return out.str();
 }
 
-std::optional<double> numeric_value_of_expression(
-    const Expression& expression, const std::map<std::string, Expression>& constants) {
+// Host arithmetic validates constant syntax and estimates literal cost. Its
+// intermediate precision cannot justify a change to the calculator program.
+static std::optional<double>
+host_constant_value(const Expression& expression,
+                    const std::map<std::string, Expression>& constants) {
   if (expression.kind == "number") {
     const std::string raw = expression.raw.empty() ? expression.text : expression.raw;
     try {
@@ -115,38 +118,38 @@ std::optional<double> numeric_value_of_expression(
     const auto it = constants.find(expression.name);
     if (it == constants.end())
       return std::nullopt;
-    return numeric_value_of_expression(it->second, constants);
+    return host_constant_value(it->second, constants);
   }
   if (expression.kind == "unary" && (expression.op == "-" || expression.op == "!") &&
       expression.expr != nullptr) {
-    const std::optional<double> value = numeric_value_of_expression(*expression.expr, constants);
+    const std::optional<double> value = host_constant_value(*expression.expr, constants);
     if (value && expression.op == "!") {
       if (const auto exact = fold_numeric_constant(expression, constants))
-        return numeric_value_of_expression(*exact, constants);
+        return host_constant_value(*exact, constants);
       return *value == 0 ? 1.0 : 0.0;
     }
     return value.has_value() ? std::optional<double>{-*value} : std::nullopt;
   }
   if (expression.kind == "binary" && expression.left != nullptr && expression.right != nullptr) {
-    const auto left = numeric_value_of_expression(*expression.left, constants);
+    const auto left = host_constant_value(*expression.left, constants);
     if (!left)
       return std::nullopt;
     if (expression.op == "&&" || expression.op == "||") {
       // Decide whether the right side is needed in decimal arithmetic too.
       // For example, 0.1 + 0.2 - 0.3 is zero on the calculator.
       const auto decimal = fold_numeric_constant(*expression.left, constants);
-      const auto value = decimal ? numeric_value_of_expression(*decimal, constants) : left;
+      const auto value = decimal ? host_constant_value(*decimal, constants) : left;
       if (expression.op == "&&" && value == 0)
         return 0.0;
       if (expression.op == "||" && value != 0)
         return 1.0;
     }
-    const std::optional<double> right = numeric_value_of_expression(*expression.right, constants);
+    const std::optional<double> right = host_constant_value(*expression.right, constants);
     if (!right.has_value())
       return std::nullopt;
     if (is_comparison_operator(expression.op) || expression.op == "&&" || expression.op == "||") {
       if (const auto exact = fold_numeric_constant(expression, constants))
-        return numeric_value_of_expression(*exact, constants);
+        return host_constant_value(*exact, constants);
       if (!is_comparison_operator(expression.op))
         return *right == 0 ? 0.0 : 1.0;
       return comparison_holds(expression.op, (*left > *right) - (*left < *right)) ? 1.0 : 0.0;
@@ -177,7 +180,7 @@ std::optional<double> numeric_value_of_expression(
     std::vector<double> args;
     args.reserve(expression.args.size());
     for (const Expression& arg : expression.args) {
-      const std::optional<double> value = numeric_value_of_expression(arg, constants);
+      const std::optional<double> value = host_constant_value(arg, constants);
       if (!value.has_value())
         return std::nullopt;
       args.push_back(*value);
@@ -220,10 +223,35 @@ std::optional<double> numeric_value_of_expression(
   return std::nullopt;
 }
 
+bool is_numeric_constant(const Expression& expression,
+                         const std::map<std::string, Expression>& constants) {
+  return host_constant_value(expression, constants).has_value();
+}
+
+std::optional<double>
+numeric_value_of_expression(const Expression& expression,
+                            const std::map<std::string, Expression>& constants) {
+  // Selectors, bounds and opcode shortcuts all need the same proof as
+  // emission. In particular int(1 / 7 * 7) is zero on the MK-61, even
+  // though the host evaluates the quotient and product to one.
+  if (expression.kind == "number")
+    return host_constant_value(expression, constants);
+  if (expression.kind == "identifier") {
+    const auto it = constants.find(expression.name);
+    if (it == constants.end() || it->second.kind != "number")
+      return std::nullopt;
+    return host_constant_value(it->second, constants);
+  }
+  if (!is_numeric_constant(expression, constants))
+    return std::nullopt;
+  const auto literal = fold_numeric_constant(expression, constants);
+  return literal ? host_constant_value(*literal, constants) : std::nullopt;
+}
+
 std::optional<std::string>
 folded_number_for_emission(const Expression& expression,
                            const std::map<std::string, Expression>& constants) {
-  const auto value = numeric_value_of_expression(expression, constants);
+  const auto value = host_constant_value(expression, constants);
   if (!value || !std::isfinite(*value))
     return std::nullopt;
   // Even an integral host result can hide a rounded intermediate, e.g.
@@ -262,7 +290,7 @@ void index_v2_constants(const V2Program& program, std::map<std::string, Expressi
       continue;
     }
 
-    const std::optional<double> value = numeric_value_of_expression(expression, constants);
+    const std::optional<double> value = host_constant_value(expression, constants);
     if (!value.has_value()) {
       diagnostics.push_back(diagnostic(
           DiagnosticSeverity::Error, "parse-error",

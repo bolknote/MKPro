@@ -328,6 +328,13 @@ also specify a `coord_list` count or a `for` step. A sign can precede
 the name, as in `-LIMIT..LIMIT`. To compute a bound, give the expression
 its own name.
 
+For a bound or step, the compiler must be able to establish the integer
+value after MK-61 rounding. With `const K = 1 + 1E12 - 1E12`, the addition
+loses the unit, so `K` is zero. Then `bank[K]` reads element `0`, `0..K`
+contains only zero, and `step K` is rejected as a zero step. In an ordinary
+formula the calculator can evaluate a constant whose exact value the
+compiler cannot establish.
+
 ```mkpro
 const SIDE = 10
 const LAST = SIDE - 1
@@ -579,6 +586,12 @@ emulator-ready block such as:
 
 That block is generated output. It is useful for loading or comparing compiled
 programs, but it should not replace high-level state declarations.
+
+If the compiler emits an executable installer (`setupProgram` in JSON),
+load and run the `Setup Listing` until it stops. Then load the `Main Listing`
+with the registers intact. For example, a test such as `score >= 100` can
+use a one with a negative-zero exponent (`1|-00`). The installer constructs
+that value on the MK-61. Entering an ordinary `1` changes the result.
 
 Names beginning with `__mkpro_` are reserved for compiler-internal helper
 expressions. User programs should express game rules directly; generated helper
@@ -1070,6 +1083,8 @@ fn move_monster() {
 Use `E` for a decimal exponent. `1.2E-10`, `1.2 / 1E10` and a constant
 defined as `const SMALL = 1.2 / 1E10` give the same value.
 `1E-13 * 2` gives `2E-13`. The MK-61 stores eight mantissa digits.
+The value `1E-13` is distinct from zero even when selecting between
+`halt(0)` and `halt(1E-13)`.
 
 Parentheses control the order of operations, which matters for rounding
 on the MK-61. With `a` set to `1` and both `b` and `c` set to `1E12`,
@@ -1077,6 +1092,9 @@ on the MK-61. With `a` set to `1` and both `b` and `c` set to `1E12`,
 In `a + b - c`, the first addition loses the unit and the result is `0`.
 Both `a + b - b` and `a + 1E12 - 1E12` also give `0`. Use `a + (b - b)`
 to subtract the equal values first and obtain `1`.
+The compiler combines the two minus signs in `a - -(b - c)` to produce
+`a + (b - c)`, preserving the evaluation order of `b` and `c`.
+
 The table lists operators from highest to lowest precedence.
 
 | Operators | Grouping | Example |
@@ -1645,7 +1663,7 @@ write `apply_step(player + 1)`, because `apply_step` is a function call and
 `read`, and `halt` cannot be used as function names.
 The parser reserves `board`, `break`, `continue`, `else`, `expected_mode`,
 `expected_mode_only`, `fn`, `for`, `halt`, `if`, `loop`, `match`, `otherwise`,
-`pause`, `program`, `read`, `return`, and `state` as function names.
+`pause`, `preview`, `program`, `read`, `return`, and `state` as function names.
 
 Current scalar lowerings are still deliberately small and auditable:
 

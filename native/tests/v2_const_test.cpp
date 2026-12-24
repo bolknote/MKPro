@@ -60,6 +60,16 @@ program ConstValues {
   require(constants.contains("DOUBLE"), "DOUBLE const should be indexed");
   require(constants.at("DOUBLE").kind == "number", "DOUBLE should fold to a number");
   require(constants.at("DOUBLE").raw == "6", "DOUBLE should fold through earlier consts");
+  require(core::numeric_value_of_expression(parse_expression("1 + 1E12 - 1E12", 1), {}) == 0,
+          "use calculator precision when resolving a static value");
+  require(core::numeric_value_of_expression(parse_expression("1 - 1E12 + 1E12", 1), {}) == 0,
+          "keep the sign when the larger literal is subtracted");
+  require(core::numeric_value_of_expression(parse_expression("-1E-13", 1), {}) == -1e-13,
+          "a signed tiny literal is still provable");
+  require(!core::numeric_value_of_expression(parse_expression("int(1 / 7 * 7)", 1), {}),
+          "an intermediate repeating quotient cannot justify an integer shortcut");
+  require(core::numeric_value_of_expression(parse_expression("int(5 / 6)", 1), {}) == 0,
+          "a provably truncated quotient is still usable in a bound");
 
   const ProgramAst bad_assignment = parse_program(R"mkpro(
 program BadConstAssignment {

@@ -592,15 +592,25 @@ int estimate_binary_cost(const Expression& left, const Expression& right) {
   return estimate_expression_cost(left) + estimate_expression_cost(right) + 1;
 }
 
+const Expression& without_negation(const Expression& expression) {
+  const Expression* operand = &expression;
+  while (operand->kind == "unary" && operand->op == "-" && operand->expr)
+    operand = operand->expr.get();
+  return *operand;
+}
+
 bool can_reassociate(const Expression& expression) {
   if (expression.kind == "call" &&
       (lower_ascii(expression.callee) == "random" || lower_ascii(expression.callee) == "read"))
     return false;
-  // A right child at the same precedence was explicitly grouped. Flattening
-  // it, even from a surrounding sum, can change calculator rounding.
-  if (expression.kind == "binary" && expression.right && expression.right->kind == "binary" &&
-      binary_operator_precedence(expression.op) == binary_operator_precedence(expression.right->op))
-    return false;
+  // A sign can hide a grouped operand. In a - -(b - c) the subtraction
+  // inside the parentheses still has to round before adding a.
+  if (expression.kind == "binary" && expression.right) {
+    const auto& right = without_negation(*expression.right);
+    if (right.kind == "binary" &&
+        binary_operator_precedence(expression.op) == binary_operator_precedence(right.op))
+      return false;
+  }
   for (const auto* child :
        {&expression.index, &expression.expr, &expression.left, &expression.right}) {
     if (*child && !can_reassociate(**child))
@@ -655,10 +665,14 @@ std::string expression_key(const Expression& expression) {
 }
 
 std::optional<Expression> negate_number_expression(const Expression& expression) {
-  const std::optional<DecimalValue> value = decimal_from_expression(expression);
-  if (!value.has_value())
+  if (const auto value = decimal_from_expression(expression))
+    if (auto negated = decimal_number_expression(negate_decimal(*value)))
+      return negated;
+  // Changing the sign of a literal needs no expanded decimal intermediate.
+  if (!numeric_literal_value(expression))
     return std::nullopt;
-  return decimal_number_expression(negate_decimal(*value));
+  const auto& raw = expression.raw.empty() ? expression.text : expression.raw;
+  return number_expression(raw.starts_with('-') ? raw.substr(1) : "-" + raw);
 }
 
 Expression multiply_expressions(Expression left, Expression right) {
@@ -944,7 +958,8 @@ std::optional<Expression> fold_linear_expression(const Expression& expression,
       expression_key(*expression.right) == expression_key(*rebuilt->left))
     return rebuilt;
   const auto nested = [](const Expression& e) {
-    return e.kind == "binary" && (e.left->kind == "binary" || e.right->kind == "binary");
+    return e.kind == "binary" && (without_negation(*e.left).kind == "binary" ||
+                                  without_negation(*e.right).kind == "binary");
   };
   if ((nested(expression) || nested(*rebuilt)) &&
       (!exact_integer_magnitude(expression, fields) || !exact_integer_magnitude(*rebuilt, fields)))
@@ -1433,6 +1448,12 @@ class ConstantFolder {
         if (auto result = fold_boolean_comparison(expression.op, left, right))
           return folded(*result);
       }
+      // Absorbing the sign preserves evaluation order even with two calls.
+      // The subtraction inside a - -(b - c) must still round before adding a.
+      if (mode_ == ConstantFoldMode::Full && (expression.op == "+" || expression.op == "-") &&
+          right.kind == "unary" && right.op == "-" && right.expr && right.expr->kind == "binary")
+        return folded(expression.op == "+" ? subtract_expression(std::move(left), *right.expr)
+                                           : add_expression(std::move(left), *right.expr));
       // Algebraic simplifications must not merge two calls into one.
       if (mode_ == ConstantFoldMode::Full &&
           !expression_calls_any(left, functions_) && !expression_calls_any(right, functions_)) {
@@ -1536,11 +1557,25 @@ class ConstantFolder {
     if (op == "&&" || op == "||")
       return number_expression(is_decimal_zero(*rhs) ? "0" : "1");
     std::optional<DecimalValue> result;
-    if (op == "+")
-      result = add_decimal(*lhs, *rhs);
-    else if (op == "-")
-      result = subtract_decimal(*lhs, *rhs);
-    else if (op == "*")
+    if (op == "+" || op == "-") {
+      // Alignment on the MK-61 discards a term beyond the eight mantissa
+      // digits and the guard digit. Preserve the larger literal's spelling
+      // (1E12 need not be expanded to a thirteen-digit integer).
+      if (lhs->num && rhs->num) {
+        const auto order = [](DecimalValue v) {
+          return static_cast<int>(int128_to_string(abs_int128(v.num)).size()) - v.scale;
+        };
+        const int gap = order(*lhs) - order(*rhs);
+        if (gap > kMaxFoldedSignificantDigits)
+          return left;
+        if (gap < -kMaxFoldedSignificantDigits) {
+          if (op == "+")
+            return right;
+          return negate_number_expression(right);
+        }
+      }
+      result = op == "+" ? add_decimal(*lhs, *rhs) : subtract_decimal(*lhs, *rhs);
+    } else if (op == "*")
       result = multiply_decimal(*lhs, *rhs);
     else if (op == "/")
       result = divide_decimal(*lhs, *rhs);

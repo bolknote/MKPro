@@ -178,6 +178,28 @@ program Third {
 }
 ```
 
+The following program shows `1`, `1`, `0`, `3` and `1`. The first two
+expressions subtract the large numbers before adding `a`. In `K` the
+calculator loses the unit at the first addition. Both the index and
+the exponent use the resulting zero.
+
+```mkpro
+program Rounding {
+  const K = 1 + 1E12 - 1E12
+  state {
+    a: packed = 1
+    b: packed = 1E12
+    c: packed = 1E12
+    bank: packed[0..1] = [3, 7]
+  }
+  pause(a + (b - c))
+  pause(a - -(b - c))
+  pause(K)
+  pause(bank[K])
+  halt(3 ^ K)
+}
+```
+
 ## Counting packed bits
 
 The [guessing game](zagaday-tsifru.mkpro) counts set bits after XOR.

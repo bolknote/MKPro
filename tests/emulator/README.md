@@ -70,6 +70,24 @@ Scientific notation is compared exactly, including values below one.
 
 Precision cases add a small integer to a power of ten large enough to
 discard it on the MK-61. The expected result follows from the grouping.
+Paired screens compare `a + (b - c)` with `a - -(b - c)` and the corresponding
+subtractions. Other cases reuse one rounded constant as an array index,
+dividend, exponent, `for` step and `match` bound. One variant uses
+`int(1 / 7 * 7)`, which truncates the MK-61 product `0.99999998` to zero.
+
+Each threshold case also runs a second program on the opposite side of the
+boundary. This catches unconditional stops even when the first input gives
+the expected value. Failures save the second source as `case-N.opposite.mkpro`.
+The branch results include values as small as `1E-17`. The runner reads
+manual register assignments from the printed setup block or checks the
+installer bytes against the setup listing before running them. An omitted
+register fails the case even if it is present in the JSON report.
+
+Programs using `step` or `preview_value` in the new families also have
+an invalid companion. Both compilation modes must diagnose a step that
+rounds to zero or a function named `preview`. A failure saves the companion
+as `case-N.invalid.mkpro` alongside the valid program and the report.
+
 Other cases declare unused functions named `sign` or `frac` around a bounded
 move, or count bits in masked decimal words. The bit oracle works on the
 original digits and includes 8, 9, leading zeroes and partial masks.

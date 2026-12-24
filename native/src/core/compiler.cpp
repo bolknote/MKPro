@@ -28201,6 +28201,12 @@ bool lower_negative_zero_threshold_flow_false_branch(LoweringContext& context,
   return true;
 }
 
+Expression invert_threshold_selector(Expression selector) {
+  // В↑ in the selector leaves a copy of the raw product in Y. Always
+  // compute the selector first, before placing any operand on the stack.
+  return unary_expression("-", subtract_expression(std::move(selector), number_expression("1")));
+}
+
 std::optional<Expression>
 negative_zero_threshold_selector_expression(const LoweringContext& context,
                                             const V2Predicate& predicate, int line) {
@@ -28213,7 +28219,7 @@ negative_zero_threshold_selector_expression(const LoweringContext& context,
       {threshold->value, number_expression(format_number_literal(threshold->bound))});
   if (threshold->truth == "ge")
     return selector;
-  return one_minus_expression(std::move(selector));
+  return invert_threshold_selector(std::move(selector));
 }
 
 bool range_cannot_trap_below_minus_one(const LoweringContext& context,
@@ -30825,31 +30831,37 @@ plain_terminal_if_stop_expressions(const V2Statement& statement) {
   return std::pair<Expression, Expression>{*then_expression, *else_expression};
 }
 
-Expression terminal_select_expression(const Expression& then_expression,
-                                      const Expression& else_expression, Expression selector) {
+std::optional<Expression> terminal_select_expression(const Expression& then_expression,
+                                                     const Expression& else_expression,
+                                                     Expression selector) {
   const std::optional<double> then_value = numeric_literal_value(then_expression);
   const std::optional<double> else_value = numeric_literal_value(else_expression);
   if (then_value.has_value() && else_value.has_value()) {
-    const double delta = *then_value - *else_value;
-    if (std::fabs(delta) < 1e-12)
-      return number_expression(format_number_literal(*then_value));
-    if (std::fabs(*else_value) < 1e-12 && std::fabs(delta - 1.0) < 1e-12)
+    // The exponent is independent of the eight mantissa digits. Even 1E-13
+    // is distinct from zero. Keep both results exact when removing a branch.
+    if (*then_value == *else_value)
+      return then_expression;
+    if (*else_value == 0 && *then_value == 1)
       return selector;
-    if (std::fabs(*else_value - 1.0) < 1e-12 && std::fabs(delta + 1.0) < 1e-12)
-      return one_minus_expression(std::move(selector));
-    if (std::fabs(*else_value) < 1e-12)
-      return multiply_expression(number_expression(format_number_literal(delta)),
-                                 std::move(selector));
-    if (std::fabs(delta - 1.0) < 1e-12)
-      return add_expression(number_expression(format_number_literal(*else_value)),
-                            std::move(selector));
-    return add_expression(
-        number_expression(format_number_literal(*else_value)),
-        multiply_expression(number_expression(format_number_literal(delta)), std::move(selector)));
+    if (*else_value == 1 && *then_value == 0)
+      return invert_threshold_selector(std::move(selector));
+    if (*else_value == 0)
+      return multiply_expression(std::move(selector), then_expression);
+    if (*then_value == 0)
+      return multiply_expression(invert_threshold_selector(std::move(selector)), else_expression);
+    const auto delta =
+        core::fold_numeric_constant(subtract_expression(then_expression, else_expression), {});
+    if (!delta)
+      return std::nullopt;
+    const auto restored = core::fold_numeric_constant(add_expression(else_expression, *delta), {});
+    if (!restored || numeric_literal_value(*restored) != then_value)
+      return std::nullopt;
+    if (numeric_literal_value(*delta) != 1)
+      selector = multiply_expression(std::move(selector), *delta);
+    return add_expression(std::move(selector), else_expression);
   }
-  return add_expression(
-      multiply_expression(then_expression, selector),
-      multiply_expression(else_expression, one_minus_expression(std::move(selector))));
+  // Evaluating both arms would also evaluate any effects in the skipped arm.
+  return std::nullopt;
 }
 
 std::optional<TerminalSelectCandidate>
@@ -30866,9 +30878,12 @@ build_negative_zero_terminal_select_candidate(LoweringContext& context,
       negative_zero_threshold_selector_expression(context, *predicate, statement.line);
   if (!selector.has_value())
     return std::nullopt;
+  auto selected =
+      terminal_select_expression(terminals->first, terminals->second, std::move(*selector));
+  if (!selected)
+    return std::nullopt;
   return TerminalSelectCandidate{
-      .expression =
-          terminal_select_expression(terminals->first, terminals->second, std::move(*selector)),
+      .expression = std::move(*selected),
       .name = "negative-zero-threshold-terminal-select",
       .detail = "Replaced threshold halt if/else with negative-zero selection",
   };
@@ -31129,12 +31144,10 @@ std::optional<Expression> arithmetic_if_boolean_selector(const LoweringContext& 
   }
 
   Expression variable_expression = identifier_expression(*variable);
-  if ((predicate.op == "==" && std::fabs(*value - 1.0) < 1e-12) ||
-      (predicate.op == "!=" && std::fabs(*value) < 1e-12)) {
+  if ((predicate.op == "==" && *value == 1) || (predicate.op == "!=" && *value == 0)) {
     return variable_expression;
   }
-  if ((predicate.op == "==" && std::fabs(*value) < 1e-12) ||
-      (predicate.op == "!=" && std::fabs(*value - 1.0) < 1e-12)) {
+  if ((predicate.op == "==" && *value == 0) || (predicate.op == "!=" && *value == 1)) {
     return one_minus_expression(std::move(variable_expression));
   }
   return std::nullopt;
@@ -31233,12 +31246,8 @@ std::optional<ArithmeticIfCandidate> build_arithmetic_if_comparison_boolean_cand
   }
   const std::optional<double> then_value = numeric_literal_value(then_assign->second);
   const std::optional<double> else_value = numeric_literal_value(else_assign->second);
-  const bool then_true_else_false = then_value.has_value() && else_value.has_value() &&
-                                    std::fabs(*then_value - 1.0) < 1e-12 &&
-                                    std::fabs(*else_value) < 1e-12;
-  const bool then_false_else_true = then_value.has_value() && else_value.has_value() &&
-                                    std::fabs(*then_value) < 1e-12 &&
-                                    std::fabs(*else_value - 1.0) < 1e-12;
+  const bool then_true_else_false = then_value == 1 && else_value == 0;
+  const bool then_false_else_true = then_value == 0 && else_value == 1;
   if (!then_true_else_false && !then_false_else_true)
     return std::nullopt;
   std::optional<Expression> truth = arithmetic_if_comparison_mask(predicate, statement.line);
@@ -31282,7 +31291,7 @@ std::optional<ArithmeticIfCandidate> build_arithmetic_if_boolean_algebra_candida
   const std::optional<double> then_value = numeric_literal_value(then_assign->second);
   const std::optional<double> else_value = numeric_literal_value(else_assign->second);
 
-  if (other_then.has_value() && else_value.has_value() && std::fabs(*else_value) < 1e-12) {
+  if (other_then.has_value() && else_value == 0) {
     return ArithmeticIfCandidate{
         .target = then_assign->first,
         .expression = multiply_expression(std::move(*selector), *other_then),
@@ -31290,7 +31299,7 @@ std::optional<ArithmeticIfCandidate> build_arithmetic_if_boolean_algebra_candida
         .detail = "Replaced boolean AND branch with arithmetic expression",
     };
   }
-  if (then_value.has_value() && std::fabs(*then_value - 1.0) < 1e-12 && other_else.has_value()) {
+  if (then_value == 1 && other_else.has_value()) {
     if (context.rules.contains("sign"))
       return std::nullopt;
     return ArithmeticIfCandidate{
@@ -42036,7 +42045,7 @@ struct PriorRandomFractionalDecrementPlan {
 bool expression_is_numeric_value(const LoweringContext& context, const Expression& expression,
                                  double expected) {
   const std::optional<double> value = numeric_value_of_expression(context, expression);
-  return value.has_value() && std::fabs(*value - expected) < 1e-12;
+  return value == expected;
 }
 
 bool fractional_decrement_update_matches(const V2Statement& update, const Expression& amount,
@@ -48533,6 +48542,10 @@ bool preload_is_display_literal_setup(const PreloadReport& preload, AddressSpace
 
 bool preload_requires_generated_setup_program(const PreloadReport& preload,
                                               AddressSpaceModel model) {
+  // The negative-zero exponent cannot be entered as a decimal literal.
+  // The setup emitter constructs it on the machine, even for a lone selector.
+  if (preload.value == kNegativeZeroDegreePreloadValue)
+    return true;
   if (preload.setup_expression || preload.setup_target_name.has_value())
     return true;
   if (stack_preload_source(preload.value).has_value())

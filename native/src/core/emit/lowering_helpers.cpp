@@ -128,7 +128,7 @@ std::optional<double> numeric_literal_value(const Expression& expression) {
 
 bool expression_is_numeric_value(const Expression& expression, double expected) {
   const std::optional<double> value = numeric_literal_value(expression);
-  return value.has_value() && std::fabs(*value - expected) < 1e-12;
+  return value == expected;
 }
 
 std::optional<RemainderByConstantMatch> match_int_divide_by_constant(const Expression& expression) {
