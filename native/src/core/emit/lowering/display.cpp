@@ -1004,6 +1004,18 @@ std::optional<FramePrefix> frame_prefix(const LoweringContext& context, const Ex
   return best;
 }
 
+bool emit_frame_leader(DisplayEmitApi& api, LoweringContext& context,
+                       const std::vector<int>& cells, const std::string& preload, int line) {
+  // The fractional part of an anchored word starts with its second
+  // nibble. A nonzero nibble cannot be lost to normalization.
+  if (cells.front() >= 10 && cells.front() == cells[1]) {
+    api.emit_recall(preload);
+    api.emitter.emit_op(0x35, "К {x}", "frame leader from body", line);
+    return true;
+  }
+  return emit_display_first_digit(context, cells.front(), line, "frame plane leader");
+}
+
 bool emit_frame_prefix(DisplayEmitApi& api, LoweringContext& context, const FramePrefix& plan,
                        const std::string& leader, int line) {
   const auto alternative = api.emitter.fresh_label("frame_alternative");
@@ -1019,10 +1031,11 @@ bool emit_frame_prefix(DisplayEmitApi& api, LoweringContext& context, const Fram
     if (arm.forward_leader) {
       if (plan.pivot != 0)
         api.emit_recall(plan.selector);
-    } else if (!emit_display_first_digit(context, arm.cells.front(), line, "frame plane leader")) {
+    } else if (!emit_frame_leader(api, context, arm.cells, arm.preload, line)) {
       return false;
     }
-    api.emit_store(leader, "frame plane leader");
+    if (!leader.empty())
+      api.emit_store(leader, "frame plane leader");
     api.emit_recall(arm.preload);
     return true;
   };
@@ -2324,6 +2337,231 @@ bool lower_formatted_coord_report_display_statement(DisplayEmitApi& api, Lowerin
   return true;
 }
 
+namespace {
+
+using FrameCells = std::vector<std::set<int>>;
+using FrameMask = std::pair<int, int>; // opcode, bits to set or clear
+
+// Refine the selector only with the proof for this operation. In particular
+// the declared range alone may still include positions beyond the display.
+std::optional<std::set<int>> frame_positions(const LoweringContext& context,
+                                             const Expression& selector) {
+  auto values = frame_integer_values(context, selector);
+  if (!values || values->empty() || selector.kind != "identifier" ||
+      context.scaled_coord_variables.contains(selector.name))
+    return values;
+  const auto it = context.frame_field_domains.find({"at", selector.name});
+  if (it == context.frame_field_domains.end())
+    return values;
+  const auto [low, high] = it->second;
+  if (low >= *values->begin() && high <= *values->rbegin()) {
+    values->erase(values->begin(), values->lower_bound(low));
+    values->erase(values->upper_bound(high), values->end());
+    if (values->empty())
+      return std::nullopt;
+  }
+  return values;
+}
+
+// Every alternative of every earlier layer must admit the same mask.
+// OR can supply missing bits, AND can remove excess ones. The first
+// cell has its own representation and does not participate in this proof.
+std::optional<FrameMask> frame_mask(const FrameCells& cells, const std::set<int>& positions,
+                                    int glyph) {
+  int possible = 0;
+  int common = 15;
+  if (positions.lower_bound(2) == positions.end())
+    return std::nullopt;
+  for (const int p : positions) {
+    if (p < 2)
+      continue;
+    for (const int old : cells.at(static_cast<std::size_t>(p - 1))) {
+      possible |= old;
+      common &= old;
+    }
+  }
+  if ((possible & glyph) == possible)
+    return FrameMask{0x38, glyph & ~common};
+  if ((common & glyph) == glyph)
+    return FrameMask{0x37, possible & ~glyph};
+  return std::nullopt;
+}
+
+void paint_frame_cells(FrameCells& cells, const std::set<int>& positions, bool definite,
+                       const std::set<int>& glyphs) {
+  for (const int p : positions) {
+    if (p < 1)
+      continue;
+    auto& old = cells.at(static_cast<std::size_t>(p - 1));
+    if (definite)
+      old = glyphs;
+    else
+      old.insert(glyphs.begin(), glyphs.end());
+  }
+}
+
+struct StackLayer {
+  const Expression* selector;
+  std::set<int> positions;
+  int glyph;
+  FrameMask mask;
+};
+
+bool frame_register(const LoweringContext& context, const Expression& e) {
+  if (e.kind != "identifier" || !context.register_index_by_name.contains(e.name) ||
+      context.stack_only_state_fields.contains(e.name) ||
+      context.scaled_coord_variables.contains(e.name))
+    return false;
+  const auto field = context.state_fields.find(e.name);
+  return field != context.state_fields.end() && !field->second->bank &&
+         integer_bounds(e, context.constants, context.state_fields, &context).has_value();
+}
+
+// Plan all the way to the order splice before emitting anything. A call,
+// a deferred value, an out-of-range shift or a multi-mask replacement can
+// consume the live stack pair; the register-backed renderer handles those.
+std::optional<std::vector<StackLayer>> stack_layers(const LoweringContext& context,
+                                                    const Expression& frame,
+                                                    std::size_t begin, FrameCells cells) {
+  if (!context.deferred_values.empty())
+    return std::nullopt;
+  std::vector<StackLayer> layers;
+  for (std::size_t i = begin; i < frame.args.size(); ++i) {
+    const auto& args = frame.args[i].args;
+    const auto& selector = args.front();
+    if (args[1].kind != "string" ||
+        (selector.kind != "number" && !frame_register(context, selector)))
+      return std::nullopt;
+    auto positions = frame_positions(context, selector);
+    if (!positions || positions->empty() || *positions->begin() < 0 ||
+        *positions->rbegin() > 8)
+      return std::nullopt;
+    const int glyph = display_literal_mantissa_cells(args[1].text)->front();
+    auto mask = frame_mask(cells, *positions, glyph);
+    if (*positions->rbegin() >= 2 && (!mask || mask->second > 9))
+      return std::nullopt;
+    paint_frame_cells(cells, *positions, positions->size() == 1, {glyph});
+    if (positions->contains(1) || (mask && mask->second != 0))
+      layers.push_back({&selector, std::move(*positions), glyph, mask.value_or(FrameMask{})});
+  }
+  return layers;
+}
+
+void emit_frame_mask(MachineEmitter& emitter, const FrameMask& mask, int line) {
+  const auto [opcode, bits] = mask;
+  if (bits != 1) {
+    emitter.emit_number(std::to_string(bits));
+    emitter.emit_op(0x12, "*", "frame bit offset", line);
+  }
+  emitter.emit_number(opcode == 0x37 ? "7" : "8");
+  emitter.emit_op(0x10, "+", "frame mask anchor", line);
+  if (opcode == 0x37)
+    emitter.emit_op(0x3a, "К ИНВ", "frame clear mask", line);
+}
+
+void emit_frame_order_loop(MachineEmitter& emitter, const std::pair<int, std::string>& opcode,
+                           const std::string& counter, int line) {
+  const auto loop = emitter.fresh_label("frame_order_loop");
+  emitter.emit_label(loop, {.hidden = true});
+  emitter.emit_op(0x0c, "ВП", "frame order entry", line, true);
+  emitter.emit_op(0x01, "1", "frame order increment", line, true);
+  emitter.emit_jump(opcode.first, opcode.second, loop, "frame order loop", line);
+  emitter.items.back().logical_register_name = counter;
+}
+
+// Entry: X = anchored body, Y = leader. An AND/OR on this machine leaves
+// its second operand in Y; retain it only when the order splice is next.
+bool emit_stack_layers(DisplayEmitApi& api, LoweringContext& context,
+                       const std::vector<StackLayer>& layers, const std::string& counter,
+                       std::optional<int> fixed_order, int line) {
+  auto& out = api.emitter;
+  const auto rotate = [&] { out.emit_op(0x25, "F ↻", "rotate frame stack", line); };
+  const auto swap = [&] { out.emit_op(0x14, "<->", "exchange frame operands", line); };
+  bool retained_body = false;
+  for (const auto& layer : layers) {
+    const auto& positions = layer.positions;
+    const bool dynamic = positions.size() > 1;
+    const bool leader = positions.contains(1);
+    if (dynamic) {
+      out.emit_number("1");
+      api.emit_recall(layer.selector->name);
+      out.emit_op(0x11, "-", "frame position exponent", line);
+      context.optimizations.push_back(OptimizationReport{
+          .name = "running-frame-position-forwarding",
+          .detail = "Used the proved position directly as a frame shift without a scratch register.",
+      });
+    }
+    if (leader) {
+      const auto merge = out.fresh_label("frame_leader_join");
+      if (dynamic) {
+        out.emit_jump(0x5e, "F x=0", merge, "keep existing frame leader", line);
+        rotate(); // drop the zero exponent, exposing the old body
+      }
+      if (!emit_display_first_digit(context, layer.glyph, line, "frame overlay first cell"))
+        return false;
+      swap();
+      if (dynamic) {
+        out.emit_number("0");
+        out.emit_label(merge, {.hidden = true});
+      }
+    }
+    if (!layer.mask.second) {
+      if (dynamic)
+        rotate();
+      continue;
+    }
+    if (!dynamic)
+      out.emit_number(std::to_string(1 - *positions.begin()));
+    out.emit_op(0x15, "F 10^x", "frame position scale", line);
+    // frac(10^(1-p)) is zero for both the clipped p=0 and the separately
+    // painted p=1. For 2..8 the entire one-digit mask survives unchanged.
+    if (leader || positions.contains(0))
+      out.emit_op(0x35, "К {x}", "exclude non-body positions", line);
+    emit_frame_mask(out, layer.mask, line);
+    out.emit_op(layer.mask.first, layer.mask.first == 0x37 ? "К ∧" : "К ∨",
+                "replace frame cell using known bits", line);
+    retained_body = &layer == &layers.back();
+    if (!retained_body) {
+      swap();
+      rotate();
+    }
+  }
+
+  // Enter commits X2. The order loop leaves the other levels untouched.
+  // With the old body retained, T is the leader; otherwise restore Y.
+  out.emit_op(0x0e, "В↑", "commit frame body to X2", line, true);
+  if (!retained_body)
+    rotate();
+  if (fixed_order)
+    emit_display_exponent(out, *fixed_order, line, "frame literal order");
+  else
+    emit_frame_order_loop(out, display_loop_opcode(api.register_text_for(counter)).value(),
+                          counter, line);
+  if (retained_body) {
+    rotate();
+    rotate();
+    rotate();
+    out.emit_op(0x54, "К НОП", "display first-cell splice", line, true);
+    out.emit_op(0x0c, "ВП", "display first-cell splice", line);
+  } else {
+    emit_first_digit_splice(out, line);
+  }
+  out.current_x_variable.reset();
+  out.current_x_aliases.clear();
+  out.current_x_expression.reset();
+  out.current_x_known_zero = false;
+  context.current_x_memory_aliases.clear();
+  context.current_y_variable.reset();
+  context.optimizations.push_back(OptimizationReport{
+      .name = "running-frame-stack-pair",
+      .detail = "Kept both frame words on X/Y/Z/T across " + std::to_string(layers.size()) +
+                " layer(s) and restored the order through X2.",
+  });
+  return true;
+}
+
+} // namespace
+
 bool lower_running_frame(DisplayEmitApi& api, LoweringContext& context,
                          const Expression& frame, int source_line) {
   const auto reject = [&](const std::string& message) {
@@ -2390,6 +2628,94 @@ bool lower_running_frame(DisplayEmitApi& api, LoweringContext& context,
       plane->preload = *home;
     }
   }
+  const auto background_value = prefix ? std::nullopt : running_frame_background_preload(frame);
+  const auto background_preload = background_value && api.ensure_preloaded_number
+      ? api.ensure_preloaded_number(*background_value) : std::nullopt;
+
+  bool may_fail = false;
+  const auto field_bounds = [&](const Expression& e) -> std::optional<IntegerBounds> {
+    if (e.kind != "identifier" || context.scaled_coord_variables.contains(e.name))
+      return std::nullopt;
+    return integer_bounds(e, context.constants, context.state_fields, &context);
+  };
+  const auto proved_field = [&](const std::string& operation, const Expression& e)
+      -> std::optional<std::pair<int, int>> {
+    if (e.kind != "identifier" || context.scaled_coord_variables.contains(e.name))
+      return std::nullopt;
+    const auto it = context.frame_field_domains.find({operation, e.name});
+    if (it == context.frame_field_domains.end())
+      return std::nullopt;
+    return it->second;
+  };
+  auto order = field_bounds(frame.args.at(1));
+  if (const auto range = proved_field("frame", frame.args.at(1)); range && order &&
+      range->first >= order->first && range->second <= order->second &&
+      (range->first > order->first || range->second < order->second)) {
+    order = *range;
+    context.optimizations.push_back(OptimizationReport{
+        .name = "running-frame-order-domain",
+        .detail = "Proved the order interval [" + std::to_string(range->first) + ", " +
+                  std::to_string(range->second) + "] on every path to the running display.",
+    });
+  }
+  // Track possible nibbles, not just the initial background: an earlier
+  // conditional overlay may have changed any one of its reachable cells.
+  FrameCells cell_values;
+  for (std::size_t j = 0; j < background->size(); ++j) {
+    if (prefix && j > 0)
+      cell_values.push_back({prefix->taken.cells[j], prefix->other.cells[j]});
+    else
+      cell_values.push_back({background->at(j)});
+  }
+
+  const auto finish = [&] {
+    for (int i = 0; i < 3; ++i)
+      api.emitter.emit_op(0x0e, "В↑", "running frame presentation", source_line, true);
+    if (may_fail) {
+      api.emitter.emit_jump(0x51, "БП", done, "frame complete", source_line);
+      api.emitter.emit_label(invalid, {.hidden = true});
+      api.emitter.emit_error_stop(StopDisposition::Terminal, "К ÷", "invalid frame field", source_line, true);
+      api.emitter.emit_label(done, {.hidden = true});
+    }
+    // The live indicator and entry state are observable inside this sequence.
+    // Keep its internal instruction order until there is a dedicated proof
+    // that a replacement preserves the complete live-frame contract.
+    for (std::size_t i = begin; i < api.emitter.items.size(); ++i) {
+      if (api.emitter.items.at(i).kind != MachineItemKind::Label)
+        api.emitter.items.at(i).raw = true;
+    }
+    context.optimizations.push_back(OptimizationReport{
+        .name = "running-frame-lowering",
+        .detail = "Built an eight-cell live frame with ordered overlays and a separate order field.",
+    });
+    return true;
+  };
+
+  const auto& order_expr = frame.args[1];
+  const bool simple_order = fixed_order || (order && order->first >= 1 && order->second <= 99 &&
+                                             frame_register(context, order_expr));
+  if (simple_order && (prefix || background_preload)) {
+    if (const auto layers = stack_layers(context, frame, prefix ? prefix->end : 2, cell_values)) {
+      // Only pure, directly addressed inputs can reach this schedule.
+      // Set up the loop before the stack pair becomes live.
+      if (!fixed_order) {
+        api.emit_recall(order_expr.name);
+        api.emit_store(counter, "frame order counter");
+      }
+      if (prefix) {
+        if (!emit_frame_prefix(api, context, *prefix, {}, source_line))
+          return false;
+      } else {
+        if (!emit_frame_leader(api, context, *background, *background_preload, source_line))
+          return false;
+        api.emit_recall(*background_preload);
+      }
+      if (!emit_stack_layers(api, context, *layers, counter, fixed_order, source_line))
+        return false;
+      return finish();
+    }
+  }
+
   if (prefix) {
     if (!emit_frame_prefix(api, context, *prefix, leader, source_line))
       return false;
@@ -2397,9 +2723,6 @@ bool lower_running_frame(DisplayEmitApi& api, LoweringContext& context,
   } else {
     std::vector<int> body_cells = *background;
     body_cells.front() = 8;
-    const auto background_value = running_frame_background_preload(frame);
-    const auto background_preload = background_value.has_value() && api.ensure_preloaded_number
-        ? api.ensure_preloaded_number(*background_value) : std::nullopt;
     if (background_preload.has_value()) {
       api.emit_recall(*background_preload);
       context.optimizations.push_back(OptimizationReport{
@@ -2420,21 +2743,6 @@ bool lower_running_frame(DisplayEmitApi& api, LoweringContext& context,
     api.emit_store(leader, "frame first cell");
   }
 
-  bool may_fail = false;
-  const auto field_bounds = [&](const Expression& e) -> std::optional<IntegerBounds> {
-    if (e.kind != "identifier" || context.scaled_coord_variables.contains(e.name))
-      return std::nullopt;
-    return integer_bounds(e, context.constants, context.state_fields, &context);
-  };
-  const auto proved_field = [&](const std::string& operation, const Expression& e)
-      -> std::optional<std::pair<int, int>> {
-    if (e.kind != "identifier" || context.scaled_coord_variables.contains(e.name))
-      return std::nullopt;
-    const auto it = context.frame_field_domains.find({operation, e.name});
-    if (it == context.frame_field_domains.end())
-      return std::nullopt;
-    return it->second;
-  };
   const auto load_integer = [&](const Expression& expression, const std::string& target) {
     if (!api.lower_expression_to_x(expression))
       return false;
@@ -2452,28 +2760,12 @@ bool lower_running_frame(DisplayEmitApi& api, LoweringContext& context,
     api.emitter.emit_jump(0x5c, "F x<0", invalid, "frame field out of range", source_line);
   };
 
-  // Track possible nibbles, not just the initial background: an earlier
-  // conditional overlay may have changed any one of its reachable cells.
-  std::vector<std::set<int>> cell_values;
-  for (std::size_t j = 0; j < background->size(); ++j) {
-    if (prefix && j > 0)
-      cell_values.push_back({prefix->taken.cells[j], prefix->other.cells[j]});
-    else
-      cell_values.push_back({background->at(j)});
-  }
-
   for (std::size_t i = prefix ? prefix->end : 2; i < frame.args.size(); ++i) {
     const Expression& overlay = frame.args.at(i);
     const Expression& glyph = overlay.args.at(1);
     const std::string skip = api.emitter.fresh_label("frame_overlay_skip");
     const std::string first = api.emitter.fresh_label("frame_overlay_first");
-    auto positions = frame_integer_values(context, overlay.args.front());
-    if (const auto range = proved_field("at", overlay.args.front());
-        positions && range && range->first >= *positions->begin() &&
-        range->second <= *positions->rbegin()) {
-      positions->erase(positions->begin(), positions->lower_bound(range->first));
-      positions->erase(positions->upper_bound(range->second), positions->end());
-    }
+    auto positions = frame_positions(context, overlay.args.front());
     std::set<int> visible_positions;
     if (positions.has_value()) {
       for (const int cell : *positions) {
@@ -2539,36 +2831,10 @@ bool lower_running_frame(DisplayEmitApi& api, LoweringContext& context,
       }
     }
 
-    // If all old nibbles are subsets of the new glyph, OR only its missing
-    // bits. Dually, if they all contain the new glyph, AND away excess bits.
-    // The intersection/union makes this proof valid for every reachable cell
-    // and every earlier layer, without assuming correlations between them.
-    std::optional<std::pair<int, int>> bit_update;
-    if (literal_glyph.has_value()) {
-      int possible_bits = 0;
-      int common_bits = 15;
-      bool has_body_cell = false;
-      for (const int cell : visible_positions) {
-        if (cell == 1)
-          continue;
-        has_body_cell = true;
-        for (const int old : cell_values.at(static_cast<std::size_t>(cell - 1))) {
-          possible_bits |= old;
-          common_bits &= old;
-        }
-      }
-      if (has_body_cell && (possible_bits & *literal_glyph) == possible_bits)
-        bit_update = std::pair{0x38, *literal_glyph & ~common_bits};
-      else if (has_body_cell && (common_bits & *literal_glyph) == *literal_glyph)
-        bit_update = std::pair{0x37, possible_bits & ~*literal_glyph};
-    }
-    for (const int cell : visible_positions) {
-      auto& values = cell_values.at(static_cast<std::size_t>(cell - 1));
-      if (positions.has_value() && positions->size() == 1U)
-        values = glyph_values;
-      else
-        values.insert(glyph_values.begin(), glyph_values.end());
-    }
+    const auto bit_update = literal_glyph
+        ? frame_mask(cell_values, visible_positions, *literal_glyph) : std::nullopt;
+    paint_frame_cells(cell_values, visible_positions, positions && positions->size() == 1,
+                      glyph_values);
     if (fixed_cell == 1) {
       if (literal_glyph.has_value()) {
         if (!emit_display_first_digit(context, *literal_glyph, source_line, "frame overlay first cell"))
@@ -2626,14 +2892,7 @@ bool lower_running_frame(DisplayEmitApi& api, LoweringContext& context,
       const auto [opcode, bits] = *bit_update;
       if (bits != 0) {
         if (direct_mask) {
-          // The scale is already in X. A single decimal mask digit needs
-          // neither a saved scale nor a reload around the anchor.
-          api.emitter.emit_number(std::to_string(bits));
-          api.emitter.emit_op(0x12, "*", "frame bit offset", source_line);
-          api.emitter.emit_number(opcode == 0x37 ? "7" : "8");
-          api.emitter.emit_op(0x10, "+", "frame mask anchor", source_line);
-          if (opcode == 0x37)
-            api.emitter.emit_op(0x3a, "К ИНВ", "frame clear mask", source_line);
+          emit_frame_mask(api.emitter, *bit_update, source_line);
         } else {
           Expression mask = constant_mask(opcode == 0x37 ? 7 : 8, bits);
           if (opcode == 0x37)
@@ -2690,17 +2949,6 @@ bool lower_running_frame(DisplayEmitApi& api, LoweringContext& context,
     emit_display_exponent(api.emitter, *fixed_order, source_line, "frame literal order");
     api.emit_store(body, "frame body with order");
   } else {
-    auto order = field_bounds(frame.args.at(1));
-    if (const auto range = proved_field("frame", frame.args.at(1)); range && order &&
-        range->first >= order->first && range->second <= order->second &&
-        (range->first > order->first || range->second < order->second)) {
-      order = *range;
-      context.optimizations.push_back(OptimizationReport{
-          .name = "running-frame-order-domain",
-          .detail = "Proved the order interval [" + std::to_string(range->first) + ", " +
-                    std::to_string(range->second) + "] on every path to the running display.",
-      });
-    }
     if (!load_integer(frame.args.at(1), counter))
       return false;
     if (!order || order->first < 0) {
@@ -2717,39 +2965,14 @@ bool lower_running_frame(DisplayEmitApi& api, LoweringContext& context,
     }
     api.emit_recall(body);
     api.emitter.emit_op(0x0e, "В↑", "frame order entry", source_line, true);
-    const std::string loop = api.emitter.fresh_label("frame_order_loop");
-    api.emitter.emit_label(loop, {.hidden = true});
-    api.emitter.emit_op(0x0c, "ВП", "frame order entry", source_line, true);
-    api.emitter.emit_op(0x01, "1", "frame order increment", source_line, true);
-    api.emitter.emit_jump(loop_opcode->first, loop_opcode->second, loop,
-                          "frame order loop", source_line);
-    api.emitter.items.back().logical_register_name = counter;
+    emit_frame_order_loop(api.emitter, *loop_opcode, counter, source_line);
     api.emit_store(body, "frame body with order");
     api.emitter.emit_label(zero, {.hidden = true});
   }
   api.emit_recall(leader);
   api.emit_recall(body);
   emit_first_digit_splice(api.emitter, source_line);
-  for (int i = 0; i < 3; ++i)
-    api.emitter.emit_op(0x0e, "В↑", "running frame presentation", source_line, true);
-  if (may_fail) {
-    api.emitter.emit_jump(0x51, "БП", done, "frame complete", source_line);
-    api.emitter.emit_label(invalid, {.hidden = true});
-    api.emitter.emit_error_stop(StopDisposition::Terminal, "К ÷", "invalid frame field", source_line, true);
-    api.emitter.emit_label(done, {.hidden = true});
-  }
-  // The live indicator and entry state are observable inside this sequence.
-  // Keep its internal instruction order until there is a dedicated proof
-  // that a replacement preserves the complete live-frame contract.
-  for (std::size_t i = begin; i < api.emitter.items.size(); ++i) {
-    if (api.emitter.items.at(i).kind != MachineItemKind::Label)
-      api.emitter.items.at(i).raw = true;
-  }
-  context.optimizations.push_back(OptimizationReport{
-      .name = "running-frame-lowering",
-      .detail = "Built an eight-cell live frame with ordered overlays and a separate order field.",
-  });
-  return true;
+  return finish();
 }
 
 } // namespace mkpro::core::emit

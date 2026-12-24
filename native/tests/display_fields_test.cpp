@@ -37,6 +37,68 @@ void check_screen(const std::string& body, const std::string& expected, int b = 
   }
 }
 
+bool stack_frame(const CompileResult& program) {
+  return std::any_of(program.optimizations.begin(), program.optimizations.end(),
+                     [](const auto& opt) { return opt.name == "running-frame-stack-pair"; });
+}
+
+void check_stack_frames() {
+  const auto compile = [](const std::string& order, const std::string& layers) {
+    const std::string source = R"mkpro(
+program Lights {
+  state {
+    left: counter 0..8 = 2
+    right: counter 0..8 = 6
+    ticks: counter 1..99 = 20
+  }
+  preview(frame("LLLLLLLL", )mkpro" + order + ", " + layers + R"mkpro())
+  pause()
+  halt(7)
+}
+)mkpro";
+    CompileOptions options;
+    options.disable_candidate_search = true;
+    const auto result = compile_source(source, options);
+    require(result.implemented && result.diagnostics.empty(), "stack frame must compile");
+    return result;
+  };
+  const auto pair = compile("ticks", R"(at(left, "8"), at(right, "L"))");
+  const auto clear = compile("0", R"(at(left, "8"))");
+  const auto lead = compile("20", R"(at(1, "7"))");
+  require(stack_frame(pair) && stack_frame(clear) && stack_frame(lead),
+          "literal masks should be stack scheduled with or without a loop");
+  for (const auto& [a, b] : std::vector<std::pair<int, int>>{
+           {0, 0}, {1, 0}, {0, 1}, {1, 1}, {2, 1}, {1, 8}, {2, 2}, {7, 3}, {8, 8}}) {
+    std::string cells = "LLLLLLLL";
+    if (a)
+      cells.at(static_cast<std::size_t>(a - 1)) = '8';
+    if (b)
+      cells.at(static_cast<std::size_t>(b - 1)) = 'L';
+    emulator::MK61 calc;
+    initialize(calc, pair, "stack pair");
+    calc.set_register(pair.registers.at("left"), std::to_string(a));
+    calc.set_register(pair.registers.at("right"), std::to_string(b));
+    calc.set_register(pair.registers.at("ticks"), "37");
+    control_flow::run_listing(calc, pair.steps, "stack pair");
+    cells.insert(1, ",");
+    require(calc.display_text() == cells + " 37", "ordered frame: " + calc.display_text());
+    calc.press("С/П");
+    require(calc.run_until_stable(1000, 6).stopped && calc.display_text() == "7,",
+            "stack frame must finish number entry");
+  }
+  emulator::MK61 calc;
+  initialize(calc, clear, "stack AND");
+  calc.set_register(clear.registers.at("left"), "8");
+  control_flow::run_listing(calc, clear.steps, "stack AND");
+  require(calc.display_text() == "L,LLLLLL8", "AND must retain the leading L");
+  emulator::MK61 single;
+  initialize(single, lead, "stack leader");
+  control_flow::run_listing(single, lead.steps, "stack leader");
+  require(single.display_text() == "7,LLLLLLL 20", "leader-only frame must preserve the body");
+  const auto incompatible = compile("20", R"(at(left, "8"), at(right, "5"))");
+  require(!stack_frame(incompatible), "a non-nested nibble set needs both clear and paint");
+}
+
 void check_frame_planes() {
   const auto compile = [](const std::string& layers) {
     const std::string source = R"mkpro(
@@ -89,7 +151,8 @@ program Signal {
   screen_at(conditional, 4, 10, "4,------- 20");
 
   const auto independent = compile("at(marker, mode)");
-  require(!selected(independent), "independent numeric glyph and position are both live");
+  require(!selected(independent) && !stack_frame(independent),
+          "independent numeric glyph and position are both live");
   screen_at(independent, 4, 5, "-,---4--- 20");
   const auto effect = compile(R"(at(3 + 2 * sign(random()), "8"))");
   require(!selected(effect) && std::any_of(effect.steps.begin(), effect.steps.end(),
@@ -100,6 +163,7 @@ program Signal {
 } // namespace
 
 void emulator_display_formats() {
+  check_stack_frames();
   check_frame_planes();
   for (const auto& [fields, expected] :
        std::map<std::string, std::string>{{"a,b", "120,"},

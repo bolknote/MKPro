@@ -839,6 +839,15 @@ the same generalized lowering strategy.
     overlapping writes or a missing proof keep the original branches.
     The emitter uses the function's normal stack entry and can reuse a
     selector after its indirect update has finished.
+- `running-frame-stack-pair` keeps the seven anchored body cells and the
+  leading glyph on the calculator stack instead of spilling each to memory.
+  A literal layer must admit the same decimal AND or OR mask on every
+  reachable prior nibble. A position in `0..8` gives the exact body scale
+  `frac(10^(1-p))`: position zero is invisible, one updates only the leader.
+  The order is literal or a proved positive two-digit-or-smaller counter.
+  Enter commits the body to X2 before order entry; the final rotations
+  account for the old body retained by the bitwise instruction. Unproved
+  positions, effectful layers and general replacements keep the register path.
 - `bounded-unit-step` replaces two clamps and a displacement subtraction
   when a loop-invariant range proof keeps the old value in [L, H] and the
   proposed step is integral and in [-1, 1]. Only the two overshoots make
