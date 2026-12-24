@@ -875,6 +875,12 @@ the same generalized lowering strategy.
   when every original call site participates, including the census of
   calls from expressions. The arithmetic selector remains a competing
   implementation.
+- Flow-sensitive integer analysis propagates ordinary `min(a, b)` and
+  `max(a, b)` through assignments and loop joins. Apply the same operation
+  to both lower endpoints and both upper endpoints. Both arguments must
+  have known integral ranges; narrowing does not restore lost decimal
+  precision or certify an uncertain zero sign. This rule does not apply
+  to `min0` or `max0`, which use the calculator's special ordering of zero.
 - `bounded-unit-step` replaces two clamps and a displacement subtraction
   when a loop-invariant range proof keeps the old value in [L, H] and the
   proposed step is integral and in [-1, 1]. Only the two overshoots make

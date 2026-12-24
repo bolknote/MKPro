@@ -637,6 +637,27 @@ private:
     if (expression.kind != "call")
       return std::nullopt;
 
+    // Ordinary min/max are monotone in both operands. Do not apply this
+    // rule to the raw calculator operations (zero sorts differently), or
+    // to user-defined rules with a matching name.
+    if ((expression.callee == "min" || expression.callee == "max") &&
+        expression.args.size() == 2U && !rules_.contains(expression.callee)) {
+      const auto left = expression_domain(expression.args[0], state);
+      const auto right = expression_domain(expression.args[1], state);
+      if (!left || !right || !left->domain.valid() || !right->domain.valid())
+        return std::nullopt;
+      const auto select = [minimum = expression.callee == "min"](std::int64_t a, std::int64_t b) {
+        return minimum ? std::min(a, b) : std::max(a, b);
+      };
+      const ExactIntegralDomain domain{select(left->domain.minimum, right->domain.minimum),
+                                       select(left->domain.maximum, right->domain.maximum), true};
+      // A narrow result cannot repair earlier rounding. Either operand
+      // could supply a zero, including on a tie.
+      return abstract_value(domain,
+                            left->decimal_derivation_exact && right->decimal_derivation_exact &&
+                                within_exact_eight_digit_integer_range(domain),
+                            left->zero_canonical_positive && right->zero_canonical_positive);
+    }
     if (pure_results_ && expression.args.size() == 1U) {
       const auto pure = pure_results_->find(expression.callee);
       if (pure != pure_results_->end())

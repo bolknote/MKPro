@@ -78,9 +78,77 @@ program Ranges {
   const auto& finished = domains.at("finish");
   require(finished.valid && finished.domain.minimum == 4 && finished.domain.maximum == 4,
           "the loop exit must use the false paths of the final test");
+
+  const auto domain_of = [](const std::string& expression) {
+    const auto sample = parse_program(R"mkpro(
+program Limits {
+  state {
+    key: packed
+    a: packed = -8
+    b: packed = -2
+    selected: packed
+    result: packed
+  }
+  fn record(value) { result = value }
+  if key == 0 { a = 4 }
+  if key == 1 { b = 9 }
+  selected = )mkpro" + expression + R"mkpro(
+  record(selected)
+  halt(result)
+}
+)mkpro");
+    return core::prove_flow_sensitive_call_domains(*sample.v2, {"record"}).at("record");
+  };
+  const auto expect = [&](const std::string& expression, int low, int high) {
+    const auto proof = domain_of(expression);
+    require(proof.valid && proof.decimal_derivation_exact && proof.domain.minimum == low &&
+                proof.domain.maximum == high,
+            "wrong interval for " + expression);
+  };
+  expect("min(a, b)", -8, 4);
+  expect("min(b, a)", -8, 4);
+  expect("max(a, b)", -2, 9);
+  expect("max(b, a)", -2, 9);
+  expect("max(-5, min(a, 2))", -5, 2);
+  expect("min(0, max(0, b))", 0, 0);
+  const auto signed_zero = domain_of("min(-a, 2)");
+  require(signed_zero.valid && !signed_zero.zero_canonical_positive,
+          "selection must not certify the sign of a possible negative zero");
+  const auto rounded = domain_of("max(99999999 + 2 - 99999999, 3)");
+  require(!rounded.valid || !rounded.decimal_derivation_exact,
+          "a narrow extremum cannot repair an inexact intermediate");
+  require(!domain_of("min(random(), 2)").valid && !domain_of("max(2, random())").valid,
+          "an unknown operand is not an integer interval");
+  require(!domain_of("min0(a, b)").valid && !domain_of("max0(a, b)").valid,
+          "raw extrema must not inherit mathematical zero ordering");
+
+  auto loop = parse_program(R"mkpro(
+program Capped {
+  state { n: counter -2..15 = 1 }
+  loop {
+    preview(frame("22222222", n))
+    n = min(n + 2, 7)
+  }
+}
+)mkpro");
+  core::FrameFieldDomains fields;
+  core::fold_finite_return_tables(*loop.v2, true, fields);
+  require(fields.contains({"frame", "n"}) &&
+              fields.at({"frame", "n"}) == std::pair{1, 7},
+          "the frame range must include every iteration, not just initialization");
 }
 
 void emulator_logical_conditions() {
+  const auto clamp = compile_probe(R"mkpro(
+program Clamp {
+  state { x: packed }
+  halt(min(7, max(x, -2)))
+}
+)mkpro");
+  for (const int value : {-3, -2, -1, 0, 1, 7, 8})
+    check_display(clamp, {{"x", value}}, value < -2 ? -2 : value > 7 ? 7 : value,
+                  "nested min/max at " + std::to_string(value));
+
   const auto negation = compile_probe(R"mkpro(
 program Negation {
   state {
