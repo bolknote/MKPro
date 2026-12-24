@@ -7,7 +7,7 @@
    03 |  18  | F ln                    | expected_mode("grd") domain guard
    04 |  02  | 2                       |
    05 |  00  | 0                       |
-   06 |  44  | X→П 4                   | setup R4
+   06 |  43  | X→П 3                   | setup R3
    07 |  00  | 0                       |
    08 |  0A  | .                       |
    09 |  03  | 3                       |
@@ -17,12 +17,12 @@
    13 |  05  | 5                       |
    14 |  09  | 9                       |
    15 |  02  | 2                       |
-   16 |  47  | X→П 7                   | setup R7
+   16 |  46  | X→П 6                   | setup R6
    17 |  00  | 0                       |
-   18 |  46  | X→П 6                   | setup R6
-   19 |  4B  | X→П b                   | setup Rb
-   20 |  49  | X→П 9                   | setup R9
-   21 |  4A  | X→П a                   | setup Ra
+   18 |  45  | X→П 5                   | setup R5
+   19 |  4A  | X→П a                   | setup Ra
+   20 |  48  | X→П 8                   | setup R8
+   21 |  49  | X→П 9                   | setup R9
    22 |  02  | 2                       |
    23 |  15  | F 10ˣ                   | setup constant 100
    24 |  4C  | X→П c                   | setup Rc
@@ -44,240 +44,214 @@
    40 |  4E  | X→П e                   | setup Re
    41 |  00  | 0                       |
    42 |  0A  | .                       |
-   43 |  05  | 5                       |
-   44 |  4D  | X→П d                   | setup Rd
-   45 |  50  | С/П                     | setup complete
+   43 |  02  | 2                       |
+   44 |  05  | 5                       |
+   45 |  4D  | X→П d                   | setup Rd
+   46 |  01  | 1                       |
+   47 |  05  | 5                       |
+   48 |  05  | 5                       |
+   49 |  05  | 5                       |
+   50 |  05  | 5                       |
+   51 |  05  | 5                       |
+   52 |  07  | 7                       |
+   53 |  05  | 5                       |
+   54 |  3A  | К ИНВ                   | setup Rb body
+   55 |  4B  | X→П b                   | setup Rb body scratch
+   56 |  6B  | П→X b                   | setup Rb body scratch
+   57 |  54  | К НОП                   | setup Rb first digit reuse
+   58 |  0C  | ВП                      | setup Rb first digit reuse
+   59 |  0C  | ВП                      | setup Rb exponent
+   60 |  00  | 0                       | setup Rb exponent
+   61 |  4B  | X→П b                   | setup Rb
+   62 |  50  | С/П                     | setup complete
 
 # Main Listing
- Step | Code        | Command                 | Comment
-------+-------------+-------------------------+----------------
-   00 | 6E          | П→X e                   | recall __const_8_neg_neg_neg_neg_neg_neg_neg_
-   01 | 43          | X→П 3                   | frame body
-   02 | 01 05       | 15                      |
-   04 | 3A          | К ИНВ                   | frame first cell
-   05 | 35          | К {x}                   | frame first cell
-   06 | 40          | X→П 0                   | frame first cell
-   07 | 66          | П→X 6                   | recall depth
-   08 | 32          | К ЗН                    | sign()
-   09 | 34          | К [x]                   | frame integer field
-   10 | 42          | X→П 2                   | frame field
-   11 | 01          | 1                       |
-   12 | 11          | −                       | frame visible-position test
-   13 | 5E          | F x=0                   | off-screen overlay
-   14 | 19          | 19                      | off-screen overlay
-   15 | 66          | П→X 6                   | recall depth
-   16 | 34          | К [x]                   | frame integer field
-   17 | 41          | X→П 1                   | frame field
-   18 | 40          | X→П 0                   | frame overlay first cell
-   19 | 07          | 7                       |
-   20 | 0E          | В↑                      | separate adjacent number entry
-   21 | 01          | 1                       |
-   22 | 66          | П→X 6                   | recall depth
-   23 | 32          | К ЗН                    | sign()
-   24 | 11          | −                       | expr -
-   25 | 12          | ×                       | expr *
-   26 | 34          | К [x]                   | frame integer field
-   27 | 42          | X→П 2                   | frame field
-   28 | 07          | 7                       |
-   29 | 11          | −                       | frame visible-position test
-   30 | 5E          | F x=0                   | off-screen overlay
-   31 | 46          | 46                      | off-screen overlay
-   32 | 06 0B       | -6                      | negative number
-   34 | 15          | F 10ˣ                   | frame position scale
-   35 | 42          | X→П 2                   | frame position scale
-   36 | 07          | 7                       |
-   37 | 0E          | В↑                      | separate adjacent number entry
-   38 | 02          | 2                       |
-   39 | 62          | П→X 2                   | recall __display_position_22
-   40 | 12          | ×                       | expr *
-   41 | 10          | +                       | expr +
-   42 | 3A          | К ИНВ                   | bit_not()
-   43 | 63          | П→X 3                   | recall __display_value_22
-   44 | 37          | К ∧                     | replace frame cell using known bits
-   45 | 43          | X→П 3                   | frame body with overlay
-   46 | 6B          | П→X b                   | recall ship
-   47 | 34          | К [x]                   | frame integer field
-   48 | 42          | X→П 2                   | frame field
-   49 | 57          | F x≠0                   | off-screen overlay
-   50 | 81          | 81                      | off-screen overlay
-   51 | 59          | F x≥0                   | off-screen overlay
-   52 | 81          | 81                      | off-screen overlay
-   53 | 09          | 9                       |
-   54 | 11          | −                       | frame position bound
-   55 | 5C          | F x<0                   | off-screen overlay
-   56 | 81          | 81                      | off-screen overlay
-   57 | 62          | П→X 2                   | recall __display_position_22
-   58 | 01          | 1                       |
-   59 | 11          | −                       | frame first-cell test
-   60 | 57          | F x≠0                   | frame first-cell overlay
-   61 | 76          | 76                      | frame first-cell overlay
-   62 | 0B          | /-/                     | frame position scale
-   63 | 15          | F 10ˣ                   | frame position scale
-   64 | 42          | X→П 2                   | frame position scale
-   65 | 08          | 8                       |
-   66 | 0E          | В↑                      | separate adjacent number entry
-   67 | 06          | 6                       |
-   68 | 62          | П→X 2                   | recall __display_position_22
-   69 | 12          | ×                       | expr *
-   70 | 10          | +                       | expr +
-   71 | 63          | П→X 3                   | recall __display_value_22
-   72 | 38          | К ∨                     | replace frame cell using known bits
-   73 | 43          | X→П 3                   | frame body with overlay
-   74 | 51          | БП                      | frame overlay complete
-   75 | 81          | 81                      | frame overlay complete
-   76 | 01 01       | 11                      |
-   78 | 3A          | К ИНВ                   | frame overlay first cell
-   79 | 35          | К {x}                   | frame overlay first cell
-   80 | 40          | X→П 0                   | frame overlay first cell
-   81 | 64          | П→X 4                   | recall air
-   82 | 34          | К [x]                   | frame integer field
-   83 | 41          | X→П 1                   | frame field
-   84 | 59          | F x≥0                   | negative frame order
-   85 | @113        | @113                    | negative frame order; logical address; requires final physical layout
-   86 | 61          | П→X 1                   | recall __display_loop_22
-   87 | 01 00 00    | 100                     |
-   90 | 11          | −                       | frame field bound
-   91 | 5C          | F x<0                   | frame field out of range
-   92 | @113        | @113                    | frame field out of range; logical address; requires final physical layout
-   93 | 61          | П→X 1                   | recall __display_loop_22
-   94 | 57          | F x≠0                   | zero frame order
-   95 | A3          | A3                      | zero frame order
-   96 | 63          | П→X 3                   | recall __display_value_22
-   97 | 0E          | В↑                      | frame order entry
-   98 | 0C 01       | 0E1                     | frame order entry
-   A0 | 5B          | F L1                    | frame order loop
-   A1 | 98          | 98                      | frame order loop
-   A2 | 43          | X→П 3                   | frame body with order
-   A3 | 60          | П→X 0                   | recall __display_leader_22
-   A4 | 63          | П→X 3                   | recall __display_value_22
-  >69 | 14          | ↔                       | display first-cell splice
-  >6A | 54          | К НОП                   | display first-cell splice
-  >6B | 0C          | ВП                      | display first-cell splice
-  >6C | 0E          | В↑                      | running frame presentation
-  >6D | 0E          | В↑                      | running frame presentation
-  >6E | 0E          | В↑                      | running frame presentation
-  >6F | 51          | БП                      | frame complete
-  >70 | @114        | @114                    | frame complete; logical address; requires final physical layout
-  >71 | 29          | К ÷                     | invalid frame field
-  >72 | 66          | П→X 6                   | recall depth
-  >73 | 6C          | П→X c                   | preload const 100
-  >74 | 1D          | F cos                   | cos()
-  >75 | 32          | К ЗН                    | sign()
-  >76 | 10          | +                       | expr +
-  >77 | 4A          | X→П a                   | set next_depth
-  >78 | 5C          | F x<0                   | false branch for <
-  >79 | @124        | @124                    | false branch for <; logical address; requires final physical layout
-  >7A | 00          | 0                       | set next_depth
-  >7B | 4A          | X→П a                   | set next_depth
-  >7C | 03          | 3                       |
-  >7D | 6A          | П→X a                   | recall next_depth
-  >7E | 11          | −                       | condition compare
-  >7F | 5C          | F x<0                   | false branch for >
-  >80 | @131        | @131                    | false branch for >; logical address; requires final physical layout
-  >81 | 03          | 3                       |
-  >82 | 4A          | X→П a                   | set next_depth
-  >83 | 6A          | П→X a                   | recall next_depth
-  >84 | 66          | П→X 6                   | recall depth
-  >85 | 11          | −                       | expr -
-  >86 | 49          | X→П 9                   | set movement
-  >87 | 6A          | П→X a                   | recall next_depth
-  >88 | 46          | X→П 6                   | set depth
-  >89 | 48          | X→П 8                   | arg level for air_change
-  >8A | 53          | ПП                      | call function air_change
-  >8B | @204        | @204                    | call function air_change; logical address; requires final physical layout
-  >8C | 64          | П→X 4                   | recall air
-  >8D | 10          | +                       | expr +
-  >8E | 0B          | /-/                     | current-X unary minus
-  >8F | 0E          | В↑                      | separate adjacent number entry
-  >90 | 05 00 0B    | -50                     | negative number
-  >93 | 36          | К max                   | max0()
-  >94 | 0B          | /-/                     | unary minus
-  >95 | 44          | X→П 4                   | arithmetic-if-min air
-  >96 | 0B          | /-/                     | negate air for zero test
-  >97 | 59          | F x≥0                   | false branch for <=
-  >98 | @154        | @154                    | false branch for <=; logical address; requires final physical layout
-  >99 | 29          | К ÷                     | halt literal ЕГГ0Г
-  >9A | 67          | П→X 7                   | recall draw
-  >9B | 0E          | В↑                      | explicit random seed in Y
-  >9C | 3B          | К СЧ                    | random(min, max, seed)
-  >9D | 02          | 2                       | random range
-  >9E | 12          | ×                       | random range
-  >9F | 47          | X→П 7                   | set draw
-  >A0 | 6B          | П→X b                   | recall ship
-  >A1 | 5E          | F x=0                   | false branch for ==
-  >A2 | @170        | @170                    | false branch for ==; logical address; requires final physical layout
-  >A3 | 67          | П→X 7                   | recall draw
-  >A4 | 6D          | П→X d                   | preload const 0.5
-  >A5 | 11          | −                       | condition compare
-  >A6 | CC          | К x<0 c                 | false branch for <; preloaded Rc=100 indirect-target=0 shifted-forward indirect flow
-  >A7 | 01          | 1                       |
-  >A8 | 4B          | X→П b                   | set ship
-  >A9 | 8C          | К БП c                  | if end; preloaded Rc=100 indirect-target=0 shifted-forward indirect flow
-  >AA | 01          | 1                       |
-  >AB | 67          | П→X 7                   | recall draw
-  >AC | 34          | К [x]                   | int()
-  >AD | 10          | +                       | expr +
-  >AE | 10          | +                       | expr +
-  >AF | 4B          | X→П b                   | set ship
-  >B0 | 08          | 8                       |
-  >B1 | 6B          | П→X b                   | recall ship
-  >B2 | 11          | −                       | condition compare
-  >B3 | 5C          | F x<0                   | false branch for >
-  >B4 | @184        | @184                    | false branch for >; logical address; requires final physical layout
-  >B5 | 00          | 0                       | set ship
-  >B6 | 4B          | X→П b                   | set ship
-  >B7 | 8C          | К БП c                  | if end; preloaded Rc=100 indirect-target=0 shifted-forward indirect flow
-  >B8 | 69          | П→X 9                   | recall movement
-  >B9 | 57          | F x≠0                   | false branch for !=
-  >BA | @195        | @195                    | false branch for !=; logical address; requires final physical layout
-  >BB | 00 0A 02 05 | 0.25                    |
-  >BF | 45          | X→П 5                   | arg chance for detect
-  >C0 | 53          | ПП                      | proc call detect
-  >C1 | @227        | @227                    | proc call detect; logical address; requires final physical layout
-  >C2 | 8C          | К БП c                  | if end; preloaded Rc=100 indirect-target=0 shifted-forward indirect flow
-  >C3 | 66          | П→X 6                   | recall depth
-  >C4 | 02          | 2                       |
-  >C5 | 11          | −                       | condition compare
-  >C6 | CC          | К x<0 c                 | false branch for <; preloaded Rc=100 indirect-target=0 shifted-forward indirect flow
-  >C7 | 6D          | П→X d                   | preload const 0.5
-  >C8 | 45          | X→П 5                   | arg chance for detect
-  >C9 | 53          | ПП                      | proc call detect
-  >CA | @227        | @227                    | proc call detect; logical address; requires final physical layout
-  >CB | 8C          | К БП c                  | loop back; preloaded Rc=100 indirect-target=0 shifted-forward indirect flow
-  >CC | 5E          | F x=0                   | false branch for ==
-  >CD | @208        | @208                    | false branch for ==; logical address; requires final physical layout
-  >CE | 02          | 2                       |
-  >CF | 52          | В/О                     | return value
-  >D0 | 01          | 1                       |
-  >D1 | 11          | −                       | condition compare
-  >D2 | 5E          | F x=0                   | false branch for ==
-  >D3 | @215        | @215                    | false branch for ==; logical address; requires final physical layout
-  >D4 | 02 0B       | -2                      | negative number
-  >D6 | 52          | В/О                     | return value
-  >D7 | 68          | П→X 8                   | recall level
-  >D8 | 02          | 2                       |
-  >D9 | 11          | −                       | condition compare
-  >DA | 5E          | F x=0                   | false branch for ==
-  >DB | @223        | @223                    | false branch for ==; logical address; requires final physical layout
-  >DC | 05 0B       | -5                      | negative number
-  >DE | 52          | В/О                     | return value
-  >DF | 01 00 0B    | -10                     | negative number
-  >E2 | 52          | В/О                     | return value
-  >E3 | 6B          | П→X b                   | recall ship
-  >E4 | 06          | 6                       |
-  >E5 | 11          | −                       | condition compare
-  >E6 | 5C          | F x<0                   | false branch for <
-  >E7 | @243        | @243                    | false branch for <; logical address; requires final physical layout
-  >E8 | 6B          | П→X b                   | recall ship
-  >E9 | 05          | 5                       |
-  >EA | 11          | −                       | condition compare
-  >EB | 5E          | F x=0                   | false branch for ==
-  >EC | @244        | @244                    | false branch for ==; logical address; requires final physical layout
-  >ED | 67          | П→X 7                   | recall draw
-  >EE | 35          | К {x}                   | frac()
-  >EF | 65          | П→X 5                   | recall chance
-  >F0 | 11          | −                       | condition compare
-  >F1 | 5C          | F x<0                   | false branch for <
-  >F2 | @244        | @244                    | false branch for <; logical address; requires final physical layout
-  >F3 | 29          | К ÷                     | halt literal ЕГГ0Г
-  >F4 | 52          | В/О                     | implicit return from proc
+ Step | Code     | Command                 | Comment
+------+----------+-------------------------+----------------
+   00 | 65       | П→X 5                   | recall depth
+   01 | 5E       | F x=0                   | select frame plane
+   02 | 11       | 11                      | select frame plane
+   03 | 01 05    | 15                      |
+   05 | 3A       | К ИНВ                   | frame plane leader
+   06 | 35       | К {x}                   | frame plane leader
+   07 | 40       | X→П 0                   | frame plane leader
+   08 | 6B       | П→X b                   | recall __const_8_neg_neg_neg_neg_neg_8neg_
+   09 | 51       | БП                      | frame plane ready
+   10 | 13       | 13                      | frame plane ready
+   11 | 40       | X→П 0                   | frame plane leader
+   12 | 6E       | П→X e                   | recall __const_8_neg_neg_neg_neg_neg_neg_neg_
+   13 | 42       | X→П 2                   | frame body
+   14 | 6A       | П→X a                   | recall ship
+   15 | 41       | X→П 1                   | frame field
+   16 | 57       | F x≠0                   | off-screen overlay
+   17 | 43       | 43                      | off-screen overlay
+   18 | 09       | 9                       |
+   19 | 11       | −                       | frame position bound
+   20 | 5C       | F x<0                   | off-screen overlay
+   21 | 43       | 43                      | off-screen overlay
+   22 | 61       | П→X 1                   | recall __display_loop_22
+   23 | 01       | 1                       |
+   24 | 11       | −                       | frame first-cell test
+   25 | 57       | F x≠0                   | frame first-cell overlay
+   26 | 38       | 38                      | frame first-cell overlay
+   27 | 0B       | /-/                     | frame position scale
+   28 | 15       | F 10ˣ                   | frame position scale
+   29 | 06       | 6                       |
+   30 | 12       | ×                       | frame bit offset
+   31 | 08       | 8                       |
+   32 | 10       | +                       | frame mask anchor
+   33 | 62       | П→X 2                   | recall __display_value_22
+   34 | 38       | К ∨                     | replace frame cell using known bits
+   35 | 42       | X→П 2                   | frame body with overlay
+   36 | 51       | БП                      | frame overlay complete
+   37 | 43       | 43                      | frame overlay complete
+   38 | 01 01    | 11                      |
+   40 | 3A       | К ИНВ                   | frame overlay first cell
+   41 | 35       | К {x}                   | frame overlay first cell
+   42 | 40       | X→П 0                   | frame overlay first cell
+   43 | 63       | П→X 3                   | recall air
+   44 | 41       | X→П 1                   | frame field
+   45 | 59       | F x≥0                   | negative frame order
+   46 | 66       | 66                      | negative frame order
+   47 | 57       | F x≠0                   | zero frame order
+   48 | 56       | 56                      | zero frame order
+   49 | 62       | П→X 2                   | recall __display_value_22
+   50 | 0E       | В↑                      | frame order entry
+   51 | 0C 01    | 0E1                     | frame order entry
+   53 | 5B       | F L1                    | frame order loop
+   54 | 51       | 51                      | frame order loop
+   55 | 42       | X→П 2                   | frame body with order
+   56 | 60       | П→X 0                   | recall __display_leader_22
+   57 | 62       | П→X 2                   | recall __display_value_22
+   58 | 14       | ↔                       | display first-cell splice
+   59 | 54       | К НОП                   | display first-cell splice
+   60 | 0C       | ВП                      | display first-cell splice
+   61 | 0E       | В↑                      | running frame presentation
+   62 | 0E       | В↑                      | running frame presentation
+   63 | 0E       | В↑                      | running frame presentation
+   64 | 51       | БП                      | frame complete
+   65 | 67       | 67                      | frame complete
+   66 | 29       | К ÷                     | invalid frame field
+   67 | 65       | П→X 5                   | recall depth
+   68 | 6C       | П→X c                   | preload const 100
+   69 | 1D       | F cos                   | cos()
+   70 | 32       | К ЗН                    | sign()
+   71 | 10       | +                       | expr +
+   72 | 49       | X→П 9                   | set next_depth
+   73 | 5C       | F x<0                   | false branch for <
+   74 | 77       | 77                      | false branch for <
+   75 | 00       | 0                       | set next_depth
+   76 | 49       | X→П 9                   | set next_depth
+   77 | 03       | 3                       |
+   78 | 69       | П→X 9                   | recall next_depth
+   79 | 11       | −                       | condition compare
+   80 | 5C       | F x<0                   | false branch for >
+   81 | 84       | 84                      | false branch for >
+   82 | 03       | 3                       |
+   83 | 49       | X→П 9                   | set next_depth
+   84 | 69       | П→X 9                   | recall next_depth
+   85 | 65       | П→X 5                   | recall depth
+   86 | 11       | −                       | expr -
+   87 | 48       | X→П 8                   | set movement
+   88 | 69       | П→X 9                   | recall next_depth
+   89 | 45       | X→П 5                   | set depth
+   90 | 47       | X→П 7                   | arg level for air_change
+   91 | 53       | ПП                      | call function air_change
+   92 | @158     | @158                    | call function air_change; logical address; requires final physical layout
+   93 | 63       | П→X 3                   | recall air
+   94 | 10       | +                       | expr +
+   95 | 0B       | /-/                     | current-X unary minus
+   96 | 0E       | В↑                      | separate adjacent number entry
+   97 | 05 00 0B | -50                     | negative number
+   A0 | 36       | К max                   | max0()
+   A1 | 0B       | /-/                     | unary minus
+   A2 | 43       | X→П 3                   | arithmetic-if-min air
+   A3 | 0B       | /-/                     | negate air for zero test
+   A4 | 59       | F x≥0                   | false branch for <=
+  >69 | @107     | @107                    | false branch for <=; logical address; requires final physical layout
+  >6A | 29       | К ÷                     | halt literal ЕГГ0Г
+  >6B | 66       | П→X 6                   | recall draw
+  >6C | 0E       | В↑                      | explicit random seed in Y
+  >6D | 3B       | К СЧ                    | random(min, max, seed)
+  >6E | 02       | 2                       | random range
+  >6F | 12       | ×                       | random range
+  >70 | 46       | X→П 6                   | set draw
+  >71 | 6A       | П→X a                   | recall ship
+  >72 | 5E       | F x=0                   | false branch for ==
+  >73 | @125     | @125                    | false branch for ==; logical address; requires final physical layout
+  >74 | 66       | П→X 6                   | recall draw
+  >75 | 00 0A 05 | 0.5                     |
+  >78 | 11       | −                       | condition compare
+  >79 | CC       | К x<0 c                 | false branch for <; preloaded Rc=100 indirect-target=0 shifted-forward indirect flow
+  >7A | 01       | 1                       |
+  >7B | 4A       | X→П a                   | set ship
+  >7C | 8C       | К БП c                  | if end; preloaded Rc=100 indirect-target=0 shifted-forward indirect flow
+  >7D | 01       | 1                       |
+  >7E | 66       | П→X 6                   | recall draw
+  >7F | 34       | К [x]                   | int()
+  >80 | 10       | +                       | expr +
+  >81 | 10       | +                       | expr +
+  >82 | 4A       | X→П a                   | set ship
+  >83 | 08       | 8                       |
+  >84 | 6A       | П→X a                   | recall ship
+  >85 | 11       | −                       | condition compare
+  >86 | 5C       | F x<0                   | false branch for >
+  >87 | @139     | @139                    | false branch for >; logical address; requires final physical layout
+  >88 | 00       | 0                       | set ship
+  >89 | 4A       | X→П a                   | set ship
+  >8A | 8C       | К БП c                  | if end; preloaded Rc=100 indirect-target=0 shifted-forward indirect flow
+  >8B | 68       | П→X 8                   | recall movement
+  >8C | 57       | F x≠0                   | false branch for !=
+  >8D | @147     | @147                    | false branch for !=; logical address; requires final physical layout
+  >8E | 6D       | П→X d                   | preload const 0.25
+  >8F | 44       | X→П 4                   | arg chance for detect
+  >90 | 53       | ПП                      | proc call detect
+  >91 | @182     | @182                    | proc call detect; logical address; requires final physical layout
+  >92 | 8C       | К БП c                  | if end; preloaded Rc=100 indirect-target=0 shifted-forward indirect flow
+  >93 | 65       | П→X 5                   | recall depth
+  >94 | 02       | 2                       |
+  >95 | 11       | −                       | condition compare
+  >96 | CC       | К x<0 c                 | false branch for <; preloaded Rc=100 indirect-target=0 shifted-forward indirect flow
+  >97 | 00 0A 05 | 0.5                     |
+  >9A | 44       | X→П 4                   | arg chance for detect
+  >9B | 53       | ПП                      | proc call detect
+  >9C | @182     | @182                    | proc call detect; logical address; requires final physical layout
+  >9D | 8C       | К БП c                  | loop back; preloaded Rc=100 indirect-target=0 shifted-forward indirect flow
+  >9E | 0E       | В↑                      | current-X forwarding with preserved stack lift
+  >9F | 5E       | F x=0                   | false branch for ==
+  >A0 | @163     | @163                    | false branch for ==; logical address; requires final physical layout
+  >A1 | 02       | 2                       |
+  >A2 | 52       | В/О                     | return value
+  >A3 | 01       | 1                       |
+  >A4 | 11       | −                       | condition compare
+  >A5 | 5E       | F x=0                   | false branch for ==
+  >A6 | @170     | @170                    | false branch for ==; logical address; requires final physical layout
+  >A7 | 02 0B    | -2                      | negative number
+  >A9 | 52       | В/О                     | return value
+  >AA | 67       | П→X 7                   | recall level
+  >AB | 02       | 2                       |
+  >AC | 11       | −                       | condition compare
+  >AD | 5E       | F x=0                   | false branch for ==
+  >AE | @178     | @178                    | false branch for ==; logical address; requires final physical layout
+  >AF | 05 0B    | -5                      | negative number
+  >B1 | 52       | В/О                     | return value
+  >B2 | 01 00 0B | -10                     | negative number
+  >B5 | 52       | В/О                     | return value
+  >B6 | 6A       | П→X a                   | recall ship
+  >B7 | 06       | 6                       |
+  >B8 | 11       | −                       | condition compare
+  >B9 | 5C       | F x<0                   | false branch for <
+  >BA | @198     | @198                    | false branch for <; logical address; requires final physical layout
+  >BB | 6A       | П→X a                   | recall ship
+  >BC | 05       | 5                       |
+  >BD | 11       | −                       | condition compare
+  >BE | 5E       | F x=0                   | false branch for ==
+  >BF | @199     | @199                    | false branch for ==; logical address; requires final physical layout
+  >C0 | 66       | П→X 6                   | recall draw
+  >C1 | 35       | К {x}                   | frac()
+  >C2 | 64       | П→X 4                   | recall chance
+  >C3 | 11       | −                       | condition compare
+  >C4 | 5C       | F x<0                   | false branch for <
+  >C5 | @199     | @199                    | false branch for <; logical address; requires final physical layout
+  >C6 | 29       | К ÷                     | halt literal ЕГГ0Г
+  >C7 | 52       | В/О                     | implicit return from proc

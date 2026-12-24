@@ -61,12 +61,18 @@ std::optional<std::pair<int, int>> decimal_display_field_bounds(const LoweringCo
   return coord_field_bounds(context, field);
 }
 
+struct FrameBinding {
+  const std::string& field;
+  int value;
+};
+
 // A bounded set, rather than just an interval, preserves holes in selectors
-// such as k * (1 - sign(x)). Values are used only to specialize painting;
-// the original position expression is still evaluated exactly once.
+// such as k * (1 - sign(x)). With a binding we require an exact,
+// side-effect-free result rather than just a conservative set.
 std::optional<std::set<int>> frame_integer_values(const LoweringContext& context,
                                                   const Expression& expression,
-                                                  unsigned depth = 0) {
+                                                  unsigned depth = 0,
+                                                  const FrameBinding* binding = nullptr) {
   if (depth > 16)
     return std::nullopt;
   if (expression.kind == "number") {
@@ -79,7 +85,12 @@ std::optional<std::set<int>> frame_integer_values(const LoweringContext& context
   if (expression.kind == "identifier") {
     if (const auto constant = context.constants.find(expression.name);
         constant != context.constants.end())
-      return frame_integer_values(context, constant->second, depth + 1);
+      return frame_integer_values(context, constant->second, depth + 1, binding);
+    if (binding) {
+      if (expression.name != binding->field)
+        return std::nullopt;
+      return std::set<int>{binding->value};
+    }
     const auto field = context.state_fields.find(expression.name);
     if (field == context.state_fields.end() ||
         (field->second->type != "counter" && field->second->type != "coord"))
@@ -109,9 +120,9 @@ std::optional<std::set<int>> frame_integer_values(const LoweringContext& context
     operand = &expression.args.front();
   }
   if (operand != nullptr) {
-    const auto inputs = frame_integer_values(context, *operand, depth + 1);
+    const auto inputs = frame_integer_values(context, *operand, depth + 1, binding);
     if (!inputs.has_value()) {
-      if (operation == "sign")
+      if (!binding && operation == "sign")
         return std::set<int>{-1, 0, 1};
       return std::nullopt;
     }
@@ -126,8 +137,8 @@ std::optional<std::set<int>> frame_integer_values(const LoweringContext& context
       expression.right == nullptr ||
       (expression.op != "+" && expression.op != "-" && expression.op != "*"))
     return std::nullopt;
-  const auto left = frame_integer_values(context, *expression.left, depth + 1);
-  const auto right = frame_integer_values(context, *expression.right, depth + 1);
+  const auto left = frame_integer_values(context, *expression.left, depth + 1, binding);
+  const auto right = frame_integer_values(context, *expression.right, depth + 1, binding);
   if (!left.has_value() || !right.has_value())
     return std::nullopt;
   std::set<int> values;
@@ -145,6 +156,21 @@ std::optional<std::set<int>> frame_integer_values(const LoweringContext& context
     }
   }
   return values;
+}
+
+// A position and a computed glyph overlap only when painting the body.
+// The first-cell path consumes the position before computing its glyph.
+// Order entry uses the same register strictly after the last overlay.
+bool needs_frame_position(const LoweringContext& context, const Expression& frame) {
+  for (std::size_t i = 2; i < frame.args.size(); ++i) {
+    const auto& args = frame.args[i].args;
+    if (args.size() != 2 || args[1].kind == "string")
+      continue;
+    const auto positions = frame_integer_values(context, args[0]);
+    if (!positions || positions->lower_bound(2) != positions->upper_bound(8))
+      return true;
+  }
+  return false;
 }
 
 bool display_field_fits_unsigned_width(const LoweringContext& context, const DisplayItem& item,
@@ -771,7 +797,8 @@ bool literal_needs_first_splice_scratch(const std::string& literal) {
          first_splice_display_literal_program(literal).has_value();
 }
 
-void collect_display_scratch_register_names(const V2Statement& statement,
+void collect_display_scratch_register_names(const LoweringContext& shape,
+                                            const V2Statement& statement,
                                             std::vector<std::string>& names) {
   if (statement.kind == "v2_preview" && statement.expr.has_value()) {
     const Expression expression = parse_expression(*statement.expr, statement.line);
@@ -780,7 +807,8 @@ void collect_display_scratch_register_names(const V2Statement& statement,
       names.push_back(display_template_value_scratch_name(suffix));
       names.push_back(display_template_loop_scratch_name(suffix));
       names.push_back("__display_leader_" + suffix);
-      names.push_back("__display_position_" + suffix);
+      if (needs_frame_position(shape, expression))
+        names.push_back("__display_position_" + suffix);
     }
   }
   if (statement.items && looks_like_mantissa_exponent_display_template(*statement.items)) {
@@ -798,17 +826,17 @@ void collect_display_scratch_register_names(const V2Statement& statement,
       names.push_back(first_splice_display_scratch_name());
   }
   for (const V2Statement& child : statement.body)
-    collect_display_scratch_register_names(child, names);
+    collect_display_scratch_register_names(shape, child, names);
   for (const V2Statement& child : statement.then_body)
-    collect_display_scratch_register_names(child, names);
+    collect_display_scratch_register_names(shape, child, names);
   for (const V2Statement& child : statement.else_body)
-    collect_display_scratch_register_names(child, names);
+    collect_display_scratch_register_names(shape, child, names);
   for (const V2MatchCase& match_case : statement.cases) {
     if (match_case.action != nullptr)
-      collect_display_scratch_register_names(*match_case.action, names);
+      collect_display_scratch_register_names(shape, *match_case.action, names);
   }
   if (statement.otherwise != nullptr)
-    collect_display_scratch_register_names(*statement.otherwise, names);
+    collect_display_scratch_register_names(shape, *statement.otherwise, names);
 }
 
 void collect_display_template_mask_scratch_register_names(const V2Statement& statement,
@@ -830,6 +858,21 @@ void collect_display_template_mask_scratch_register_names(const V2Statement& sta
     collect_display_template_mask_scratch_register_names(*statement.otherwise, names);
 }
 
+std::optional<std::string> frame_body_word(const std::vector<int>& cells) {
+  // Register literals use Cyrillic E for nibble 14; Latin E is reserved for
+  // the exponent marker. Keep the numeric anchor and the order explicit.
+  static const std::string glyphs[] = {
+      "0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "-", "L", "С", "Г", "Е", "_"};
+  std::string value = "8,";
+  for (std::size_t i = 1; i < cells.size(); ++i) {
+    const int cell = cells.at(i);
+    if (cell < 0 || cell > 15)
+      return std::nullopt;
+    value += glyphs[cell];
+  }
+  return value;
+}
+
 std::optional<std::string> running_frame_background_preload(const Expression& frame) {
   if (frame.kind != "call" || frame.callee != "frame" || frame.args.size() < 2U ||
       frame.args.front().kind != "string")
@@ -837,18 +880,166 @@ std::optional<std::string> running_frame_background_preload(const Expression& fr
   const auto cells = display_literal_mantissa_cells(frame.args.front().text);
   if (!cells.has_value() || cells->size() != 8U || cells->front() == 15)
     return std::nullopt;
-  // Register literals use Cyrillic E for nibble 14; Latin E is reserved for
-  // the exponent marker. Keep the numeric anchor and the order explicit.
-  static const std::string glyphs[] = {
-      "0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "-", "L", "С", "Г", "Е", "_"};
-  std::string value = "8,";
-  for (std::size_t i = 1; i < cells->size(); ++i) {
-    const int cell = cells->at(i);
-    if (cell < 0 || cell > 15)
+  return frame_body_word(*cells);
+}
+
+// A leading cell is spliced separately from the other seven nibbles. It
+// can be a literal or the unchanged selector, even when each input would
+// otherwise need its own display word.
+struct FramePlane {
+  std::vector<int> cells;
+  bool forward_leader = false;
+  std::string preload;
+};
+
+struct FramePrefix {
+  std::string selector;
+  int pivot = 0;
+  bool equality = false;
+  FramePlane taken;
+  FramePlane other;
+  std::size_t end = 2;
+  int cost = 0;
+};
+
+using FrameRows = std::map<int, std::vector<int>>;
+
+std::optional<FramePlane> merge_frame_rows(const FrameRows& rows, int pivot, bool equality,
+                                           bool taken) {
+  FramePlane plane;
+  bool fixed = true;
+  bool forward = true;
+  for (const auto& [key, cells] : rows) {
+    if ((equality ? key == pivot : key >= pivot) != taken)
+      continue;
+    if (plane.cells.empty())
+      plane.cells = cells;
+    if (!std::equal(cells.begin() + 1, cells.end(), plane.cells.begin() + 1))
       return std::nullopt;
-    value += glyphs[cell];
+    fixed &= cells.front() == plane.cells.front();
+    forward &= cells.front() == key;
+    if (!fixed && !forward)
+      return std::nullopt;
   }
-  return value;
+  if (plane.cells.empty())
+    return std::nullopt;
+  plane.forward_leader = forward && (!fixed || pivot == 0);
+  return plane;
+}
+
+// Evaluate only closed, exact expressions of one bounded field. A hidden
+// glyph is never evaluated. In particular, sign(random()) has a small
+// range but is not a closed expression and cannot be removed.
+bool apply_frame_layer(const LoweringContext& context, const std::string& field,
+                       const Expression& overlay, FrameRows& rows) {
+  const auto& glyph = overlay.args.at(1);
+  for (auto& [key, cells] : rows) {
+    const FrameBinding binding{field, key};
+    const auto sample = [&](const Expression& expression) -> std::optional<int> {
+      const auto values = frame_integer_values(context, expression, 0, &binding);
+      if (!values || values->size() != 1)
+        return std::nullopt;
+      return *values->begin();
+    };
+    const auto position = sample(overlay.args.front());
+    if (!position)
+      return false;
+    if (*position < 1 || *position > 8)
+      continue;
+    auto& cell = cells.at(static_cast<std::size_t>(*position - 1));
+    if (glyph.kind == "string") {
+      cell = display_literal_mantissa_cells(glyph.text)->front();
+    } else {
+      const auto digit = sample(glyph);
+      if (!digit || *digit < 0 || *digit > 9)
+        return false;
+      cell = *digit;
+    }
+  }
+  return true;
+}
+
+std::optional<FramePrefix> frame_prefix(const LoweringContext& context, const Expression& frame,
+                                        const std::vector<int>& background) {
+  if (frame.args.size() < 3 || !context.deferred_values.empty())
+    return std::nullopt;
+  std::optional<FramePrefix> best;
+  for (const auto& [name, field] : context.state_fields) {
+    if (field->bank || !context.register_index_by_name.contains(name) ||
+        context.stack_only_state_fields.contains(name) || context.scaled_coord_variables.contains(name))
+      continue;
+    const auto domain = frame_integer_values(context, identifier_expression(name));
+    if (!domain || domain->size() < 2)
+      continue;
+    FrameRows rows;
+    for (const int key : *domain)
+      rows.emplace(key, background);
+    for (std::size_t i = 2; i < frame.args.size(); ++i) {
+      if (!apply_frame_layer(context, name, frame.args[i], rows))
+        break;
+      // Try both point and interval partitions. Never merge across a
+      // different body, or substitute a varying leader by a constant.
+      for (const int pivot : *domain) {
+        for (const bool equality : {true, false}) {
+          const auto taken = merge_frame_rows(rows, pivot, equality, true);
+          if (!taken)
+            continue;
+          const auto other = merge_frame_rows(rows, pivot, equality, false);
+          if (!other || (taken->cells == other->cells &&
+                         taken->forward_leader == other->forward_leader))
+            continue;
+          const auto leader_cost = [&](const FramePlane& plane) {
+            if (plane.forward_leader)
+              return pivot == 0 ? 0 : 1;
+            return plane.cells.front() < 10 ? 1 : 4;
+          };
+          const int cost = (pivot == 0 ? 0 : 1 + static_cast<int>(std::to_string(pivot).size())) +
+                           leader_cost(*taken) + leader_cost(*other);
+          if (!best || i + 1 > best->end || (i + 1 == best->end && cost < best->cost))
+            best = FramePrefix{name, pivot, equality, *taken, *other, i + 1, cost};
+        }
+      }
+    }
+  }
+  return best;
+}
+
+bool emit_frame_prefix(DisplayEmitApi& api, LoweringContext& context, const FramePrefix& plan,
+                       const std::string& leader, int line) {
+  const auto alternative = api.emitter.fresh_label("frame_alternative");
+  const auto join = api.emitter.fresh_label("frame_selected");
+  api.emit_recall(plan.selector);
+  if (plan.pivot != 0) {
+    api.emitter.emit_number(std::to_string(plan.pivot));
+    api.emitter.emit_op(0x11, "-", "frame selector comparison", line);
+  }
+  api.emitter.emit_jump(plan.equality ? 0x5e : 0x59, plan.equality ? "F x=0" : "F x>=0",
+                        alternative, "select frame plane", line);
+  const auto emit_arm = [&](const FramePlane& arm) {
+    if (arm.forward_leader) {
+      if (plan.pivot != 0)
+        api.emit_recall(plan.selector);
+    } else if (!emit_display_first_digit(context, arm.cells.front(), line, "frame plane leader")) {
+      return false;
+    }
+    api.emit_store(leader, "frame plane leader");
+    api.emit_recall(arm.preload);
+    return true;
+  };
+  if (!emit_arm(plan.taken))
+    return false;
+  api.emitter.emit_jump(0x51, "БП", join, "frame plane ready", line);
+  api.emitter.emit_label(alternative, {.hidden = true});
+  if (!emit_arm(plan.other))
+    return false;
+  api.emitter.emit_label(join, {.hidden = true});
+  context.optimizations.push_back(OptimizationReport{
+      .name = "running-frame-plane-selection",
+      .detail = "Folded " + std::to_string(plan.end - 2) +
+                " ordered layers into a choice of display words over the full domain of " +
+                plan.selector + ".",
+  });
+  return true;
 }
 
 void collect_display_constant_preload_values(const LoweringContext& context,
@@ -955,11 +1146,14 @@ bool program_uses_formatted_coord_report(const V2Program& program) {
 
 std::vector<std::string> display_scratch_register_names_for_program(const V2Program& program) {
   std::vector<std::string> names;
+  LoweringContext shape;
+  for (const auto& rule : program.rules)
+    shape.rules.emplace(rule.name, &rule);
   for (const V2Statement& statement : program.body)
-    collect_display_scratch_register_names(statement, names);
+    collect_display_scratch_register_names(shape, statement, names);
   for (const V2Rule& rule : program.rules) {
     for (const V2Statement& statement : rule.body)
-      collect_display_scratch_register_names(statement, names);
+      collect_display_scratch_register_names(shape, statement, names);
   }
   return names;
 }
@@ -2170,7 +2364,8 @@ bool lower_running_frame(DisplayEmitApi& api, LoweringContext& context,
   const std::string body = display_template_value_scratch_name(suffix);
   const std::string counter = display_template_loop_scratch_name(suffix);
   const std::string leader = "__display_leader_" + suffix;
-  const std::string position = "__display_position_" + suffix;
+  const std::string position = needs_frame_position(context, frame)
+      ? "__display_position_" + suffix : counter;
   for (const auto& name : {body, counter, leader, position}) {
     if (!api.ensure_hidden_register(name))
       return false;
@@ -2182,38 +2377,65 @@ bool lower_running_frame(DisplayEmitApi& api, LoweringContext& context,
   const std::size_t begin = api.emitter.items.size();
   const std::string invalid = api.emitter.fresh_label("frame_invalid");
   const std::string done = api.emitter.fresh_label("frame_done");
-  std::vector<int> body_cells = *background;
-  body_cells.front() = 8;
-  const auto background_value = running_frame_background_preload(frame);
-  const auto background_preload = background_value.has_value() && api.ensure_preloaded_number
-      ? api.ensure_preloaded_number(*background_value) : std::nullopt;
-  if (background_preload.has_value()) {
-    api.emit_recall(*background_preload);
-    context.optimizations.push_back(OptimizationReport{
-        .name = "running-frame-background-preload",
-        .detail = "Reused a compiler-owned order-zero background word; preserved its display nibbles without arithmetic.",
-    });
-  } else {
-    const auto body_program = display_literal_program_from_cells(body_cells, false);
-    if (!body_program.has_value() ||
-        !emit_display_literal_program_to_x(api.emitter, *body_program, source_line, "frame background"))
-      return reject("Cannot encode the frame background");
-    api.emitter.emit_op(0x0e, "В↑", "commit frame background to X2", source_line, true);
-    emit_display_exponent(api.emitter, 0, source_line, "frame body order");
+  auto prefix = frame_prefix(context, frame, *background);
+  if (prefix) {
+    for (auto* plane : {&prefix->taken, &prefix->other}) {
+      const auto word = frame_body_word(plane->cells);
+      const auto home = word && api.ensure_preloaded_number
+          ? api.ensure_preloaded_number(*word) : std::nullopt;
+      if (!home) {
+        prefix.reset();
+        break;
+      }
+      plane->preload = *home;
+    }
   }
-  api.emit_store(body, "frame body");
-  if (!emit_display_first_digit(context, background->front(), source_line, "frame first cell"))
-    return false;
-  api.emit_store(leader, "frame first cell");
+  if (prefix) {
+    if (!emit_frame_prefix(api, context, *prefix, leader, source_line))
+      return false;
+    api.emit_store(body, "frame body");
+  } else {
+    std::vector<int> body_cells = *background;
+    body_cells.front() = 8;
+    const auto background_value = running_frame_background_preload(frame);
+    const auto background_preload = background_value.has_value() && api.ensure_preloaded_number
+        ? api.ensure_preloaded_number(*background_value) : std::nullopt;
+    if (background_preload.has_value()) {
+      api.emit_recall(*background_preload);
+      context.optimizations.push_back(OptimizationReport{
+          .name = "running-frame-background-preload",
+          .detail = "Reused a compiler-owned order-zero background word; preserved its display nibbles without arithmetic.",
+      });
+    } else {
+      const auto body_program = display_literal_program_from_cells(body_cells, false);
+      if (!body_program.has_value() ||
+          !emit_display_literal_program_to_x(api.emitter, *body_program, source_line, "frame background"))
+        return reject("Cannot encode the frame background");
+      api.emitter.emit_op(0x0e, "В↑", "commit frame background to X2", source_line, true);
+      emit_display_exponent(api.emitter, 0, source_line, "frame body order");
+    }
+    api.emit_store(body, "frame body");
+    if (!emit_display_first_digit(context, background->front(), source_line, "frame first cell"))
+      return false;
+    api.emit_store(leader, "frame first cell");
+  }
 
+  bool may_fail = false;
+  const auto field_bounds = [&](const Expression& e) -> std::optional<IntegerBounds> {
+    if (e.kind != "identifier" || context.scaled_coord_variables.contains(e.name))
+      return std::nullopt;
+    return integer_bounds(e, context.constants, context.state_fields, &context);
+  };
   const auto load_integer = [&](const Expression& expression, const std::string& target) {
     if (!api.lower_expression_to_x(expression))
       return false;
-    api.emitter.emit_op(0x34, "К [x]", "frame integer field", source_line);
+    if (!field_bounds(expression))
+      api.emitter.emit_op(0x34, "К [x]", "frame integer field", source_line);
     api.emit_store(target, "frame field");
     return true;
   };
   const auto upper_guard = [&](const std::string& name, int exclusive) {
+    may_fail = true;
     api.emit_recall(name);
     api.emitter.emit_number(std::to_string(exclusive));
     api.emitter.emit_op(0x11, "-", "frame field bound", source_line);
@@ -2223,10 +2445,14 @@ bool lower_running_frame(DisplayEmitApi& api, LoweringContext& context,
   // Track possible nibbles, not just the initial background: an earlier
   // conditional overlay may have changed any one of its reachable cells.
   std::vector<std::set<int>> cell_values;
-  for (const int cell : *background)
-    cell_values.push_back({cell});
+  for (std::size_t j = 0; j < background->size(); ++j) {
+    if (prefix && j > 0)
+      cell_values.push_back({prefix->taken.cells[j], prefix->other.cells[j]});
+    else
+      cell_values.push_back({background->at(j)});
+  }
 
-  for (std::size_t i = 2; i < frame.args.size(); ++i) {
+  for (std::size_t i = prefix ? prefix->end : 2; i < frame.args.size(); ++i) {
     const Expression& overlay = frame.args.at(i);
     const Expression& glyph = overlay.args.at(1);
     const std::string skip = api.emitter.fresh_label("frame_overlay_skip");
@@ -2263,11 +2489,15 @@ bool lower_running_frame(DisplayEmitApi& api, LoweringContext& context,
           .detail = "Specialized an overlay with one proved visible cell; preserved selector evaluation and clipping.",
       });
     } else {
-      api.emitter.emit_jump(0x57, "F x!=0", skip, "off-screen overlay", source_line);
-      api.emitter.emit_jump(0x59, "F x>=0", skip, "off-screen overlay", source_line);
-      api.emitter.emit_number("9");
-      api.emitter.emit_op(0x11, "-", "frame position bound", source_line);
-      api.emitter.emit_jump(0x5c, "F x<0", skip, "off-screen overlay", source_line);
+      if (!positions || positions->contains(0))
+        api.emitter.emit_jump(0x57, "F x!=0", skip, "off-screen overlay", source_line);
+      if (!positions || *positions->begin() < 0)
+        api.emitter.emit_jump(0x59, "F x>=0", skip, "off-screen overlay", source_line);
+      if (!positions || *positions->rbegin() > 8) {
+        api.emitter.emit_number("9");
+        api.emitter.emit_op(0x11, "-", "frame position bound", source_line);
+        api.emitter.emit_jump(0x5c, "F x<0", skip, "off-screen overlay", source_line);
+      }
     }
 
     std::optional<int> literal_glyph;
@@ -2343,7 +2573,9 @@ bool lower_running_frame(DisplayEmitApi& api, LoweringContext& context,
       api.emitter.emit_op(0x0b, "/-/", "frame position scale", source_line);
     }
     api.emitter.emit_op(0x15, "F 10^x", "frame position scale", source_line);
-    api.emit_store(position, "frame position scale");
+    const bool direct_mask = bit_update && bit_update->second < 10;
+    if (!direct_mask)
+      api.emit_store(position, "frame position scale");
     const auto scaled = [&](int anchor, Expression digit) {
       return add_expression(number_expression(std::to_string(anchor)),
                             multiply_expression(std::move(digit), identifier_expression(position)));
@@ -2359,11 +2591,22 @@ bool lower_running_frame(DisplayEmitApi& api, LoweringContext& context,
     if (bit_update.has_value()) {
       const auto [opcode, bits] = *bit_update;
       if (bits != 0) {
-        Expression mask = constant_mask(opcode == 0x37 ? 7 : 8, bits);
-        if (opcode == 0x37)
-          mask = call_expression("bit_not", {std::move(mask)});
-        if (!api.lower_expression_to_x(mask))
-          return false;
+        if (direct_mask) {
+          // The scale is already in X. A single decimal mask digit needs
+          // neither a saved scale nor a reload around the anchor.
+          api.emitter.emit_number(std::to_string(bits));
+          api.emitter.emit_op(0x12, "*", "frame bit offset", source_line);
+          api.emitter.emit_number(opcode == 0x37 ? "7" : "8");
+          api.emitter.emit_op(0x10, "+", "frame mask anchor", source_line);
+          if (opcode == 0x37)
+            api.emitter.emit_op(0x3a, "К ИНВ", "frame clear mask", source_line);
+        } else {
+          Expression mask = constant_mask(opcode == 0x37 ? 7 : 8, bits);
+          if (opcode == 0x37)
+            mask = call_expression("bit_not", {std::move(mask)});
+          if (!api.lower_expression_to_x(mask))
+            return false;
+        }
         api.emit_recall(body);
         api.emitter.emit_op(opcode, opcode == 0x37 ? "К ∧" : "К ∨",
                             "replace frame cell using known bits", source_line);
@@ -2413,13 +2656,21 @@ bool lower_running_frame(DisplayEmitApi& api, LoweringContext& context,
     emit_display_exponent(api.emitter, *fixed_order, source_line, "frame literal order");
     api.emit_store(body, "frame body with order");
   } else {
+    const auto order = field_bounds(frame.args.at(1));
     if (!load_integer(frame.args.at(1), counter))
       return false;
-    api.emitter.emit_jump(0x59, "F x>=0", invalid, "negative frame order", source_line);
-    upper_guard(counter, 100);
+    if (!order || order->first < 0) {
+      may_fail = true;
+      api.emitter.emit_jump(0x59, "F x>=0", invalid, "negative frame order", source_line);
+    }
+    if (!order || order->second > 99)
+      upper_guard(counter, 100);
     const std::string zero = api.emitter.fresh_label("frame_zero_order");
-    api.emit_recall(counter);
-    api.emitter.emit_jump(0x57, "F x!=0", zero, "zero frame order", source_line);
+    if (!order || (order->first <= 0 && order->second >= 0)) {
+      if (!order || order->second > 99)
+        api.emit_recall(counter);
+      api.emitter.emit_jump(0x57, "F x!=0", zero, "zero frame order", source_line);
+    }
     api.emit_recall(body);
     api.emitter.emit_op(0x0e, "В↑", "frame order entry", source_line, true);
     const std::string loop = api.emitter.fresh_label("frame_order_loop");
@@ -2437,10 +2688,12 @@ bool lower_running_frame(DisplayEmitApi& api, LoweringContext& context,
   emit_first_digit_splice(api.emitter, source_line);
   for (int i = 0; i < 3; ++i)
     api.emitter.emit_op(0x0e, "В↑", "running frame presentation", source_line, true);
-  api.emitter.emit_jump(0x51, "БП", done, "frame complete", source_line);
-  api.emitter.emit_label(invalid, {.hidden = true});
-  api.emitter.emit_error_stop(StopDisposition::Terminal, "К ÷", "invalid frame field", source_line, true);
-  api.emitter.emit_label(done, {.hidden = true});
+  if (may_fail) {
+    api.emitter.emit_jump(0x51, "БП", done, "frame complete", source_line);
+    api.emitter.emit_label(invalid, {.hidden = true});
+    api.emitter.emit_error_stop(StopDisposition::Terminal, "К ÷", "invalid frame field", source_line, true);
+    api.emitter.emit_label(done, {.hidden = true});
+  }
   // The live indicator and entry state are observable inside this sequence.
   // Keep its internal instruction order until there is a dedicated proof
   // that a replacement preserves the complete live-frame contract.

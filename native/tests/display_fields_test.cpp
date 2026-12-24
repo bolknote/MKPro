@@ -37,9 +37,70 @@ void check_screen(const std::string& body, const std::string& expected, int b = 
   }
 }
 
+void check_frame_planes() {
+  const auto compile = [](const std::string& layers) {
+    const std::string source = R"mkpro(
+program Signal {
+  state {
+    mode: counter 0..4 = 1
+    marker: counter 0..10 = 0
+    count: counter -2..45 = 20
+  }
+  preview(frame("--------", count, )mkpro" + layers + R"mkpro())
+  pause()
+  halt(7)
+}
+)mkpro";
+    CompileOptions options;
+    options.disable_candidate_search = true;
+    const auto result = compile_source(source, options);
+    require(result.implemented && result.diagnostics.empty(), "frame fixture should compile");
+    return result;
+  };
+  const auto selected = [](const CompileResult& result) {
+    return std::any_of(result.optimizations.begin(), result.optimizations.end(),
+                       [](const auto& entry) { return entry.name == "running-frame-plane-selection"; });
+  };
+  const auto screen_at = [](const CompileResult& program, int mode, int marker,
+                            const std::string& expected) {
+    emulator::MK61 calc;
+    initialize(calc, program, "running frame");
+    calc.set_register(program.registers.at("mode"), std::to_string(mode));
+    calc.set_register(program.registers.at("marker"), std::to_string(marker));
+    control_flow::run_listing(calc, program.steps, "running frame");
+    require(calc.display_text() == expected,
+            "frame expected '" + expected + "', got '" + calc.display_text() + "'");
+  };
+  // The new glyph must cover either old body, including a cell which
+  // sometimes has fewer bits set than the initial background.
+  const auto moving = compile(R"(at(3 + 2 * sign(mode), "8"), at(1, mode), at(marker, "E"))");
+  require(selected(moving), "finite correlated layers must select a precomputed plane");
+  screen_at(moving, 1, 1, "Е,---8--- 20");
+  screen_at(moving, 4, 5, "4,---Е--- 20");
+  screen_at(moving, 2, 2, "2,Е--8--- 20");
+  screen_at(moving, 3, 8, "3,---8--Е 20");
+  screen_at(moving, 4, 9, "4,---8--- 20");
+
+  const auto conditional = compile(
+      R"(at(4 * (1 - sign(mode)), "8"), at(sign(mode), mode), at(marker, "E"))");
+  require(selected(conditional), "both clipped layers should be evaluated on the same input");
+  screen_at(conditional, 0, 0, "-,--8---- 20");
+  screen_at(conditional, 0, 3, "-,-Е8---- 20");
+  screen_at(conditional, 4, 10, "4,------- 20");
+
+  const auto independent = compile("at(marker, mode)");
+  require(!selected(independent), "independent numeric glyph and position are both live");
+  screen_at(independent, 4, 5, "-,---4--- 20");
+  const auto effect = compile(R"(at(3 + 2 * sign(random()), "8"))");
+  require(!selected(effect) && std::any_of(effect.steps.begin(), effect.steps.end(),
+                                          [](const auto& step) { return step.opcode == 0x3b; }),
+          "finite sign range must not eliminate a random sample");
+}
+
 } // namespace
 
 void emulator_display_formats() {
+  check_frame_planes();
   for (const auto& [fields, expected] :
        std::map<std::string, std::string>{{"a,b", "120,"},
                                           {"a,(b)", "120,"},

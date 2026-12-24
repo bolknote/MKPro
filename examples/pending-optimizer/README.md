@@ -15,7 +15,7 @@ with a raw listing: the goal is to make the high-level source fit.
 
 | File | Current | Target | Gap | Status |
 | --- | ---: | ---: | ---: | --- |
-| `podvodnaya-lodka-lazarev.mkpro` | 245 | 105 | +140 | pending optimizer, continuous symbolic display |
+| `podvodnaya-lodka-lazarev.mkpro` | 200 | 105 | +95 | pending optimizer, continuous symbolic display |
 
 The `Current` number is the local `--analysis` size. Strict `mk-pro compile`
 mode may reject over-window programs earlier than the analysis path.
@@ -29,6 +29,10 @@ The measurements below describe earlier intermediate artifacts and proof
 models. They explain the techniques, not the current sizes in the table.
 Corrections can invalidate a formerly smaller artifact.
 
+- Finite frame-plane selection, temporary reuse and bounded clipping reduce
+  the running display from 114 to 67 cells. Two preloaded body words replace
+  repeated coordinate calculations. The separate installer grows from 46 to
+  63 cells; the main listing drops from 245 to 200 after register allocation.
 - Selector-charge literal sinking reduces the unchanged, behavior-correct 4x4
   port from 143 to 141 cells. The general pass moves a literal through a
   compiler-owned selector store only after proving every incoming continuation;

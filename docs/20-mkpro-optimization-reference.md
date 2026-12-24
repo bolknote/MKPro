@@ -839,6 +839,16 @@ the same generalized lowering strategy.
     overlapping writes or a missing proof keep the original branches.
     The emitter uses the function's normal stack entry and can reuse a
     selector after its indirect update has finished.
+- `running-frame-plane-selection` evaluates an ordered prefix of display
+  layers over the entire finite domain of one field (at most 32 values).
+  Each side of an equality or threshold test must have one constant
+  seven-cell body. Its first cell must be a constant or the selector itself.
+  Only exact, side-effect-free expressions may be folded; clipped glyphs
+  remain unevaluated. Later overlays use the union of possible nibbles
+  from both planes when choosing a bit mask. If no preloaded word is
+  available, normal painting remains available. A position register can
+  double as the order counter when the position and a computed body glyph
+  are never live at the same time.
 - With exact terminal reachability, `jump-thread` can redirect the taken
   edge of an FL loop through an ordinary symbolic jump. Its counter and exit
   edge stay intact; only the CFG pass may remove an unreachable trampoline.
