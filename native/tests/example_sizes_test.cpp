@@ -13,6 +13,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <initializer_list>
 #include <iostream>
 #include <map>
 #include <sstream>
@@ -60,23 +61,61 @@ void require_first_round(const CompileResult& result) {
 }
 
 void require_raja_yoga_moves(const CompileResult& result) {
-  emulator::MK61 calc({.extended = true, .angle_mode = "grad"});
   require(result.setup_program.has_value(), "Raja Yoga must initialize the life line");
-  control_flow::run_listing(calc, result.setup_program->steps, "Raja Yoga setup");
-  control_flow::run_listing(calc, result.steps, "Raja Yoga first turn");
-  const auto opening = calc.display_text();
-  const auto move = [&](const std::string& effort) {
-    calc.input_number(effort, true);
+  const auto start = [&] {
+    emulator::MK61 calc({.extended = true, .angle_mode = "grad"});
+    control_flow::run_listing(calc, result.setup_program->steps, "Raja Yoga setup");
+    control_flow::run_listing(calc, result.steps, "Raja Yoga first turn");
+    require(calc.display_text() == "160267,", "start at the right edge with 16 goals left");
+    return calc;
+  };
+  auto calc = start();
+  const auto resume = [&] {
     calc.press("С/П");
     require(calc.run_until_stable(2000, 6).stopped, "Raja Yoga must stop after a move");
+  };
+  const auto play = [&](std::initializer_list<int> efforts) {
+    for (const int effort : efforts) {
+      calc.input_number(std::to_string(std::abs(effort)), true);
+      if (effort < 0)
+        calc.press("/-/");
+      resume();
+    }
     return calc.display_text();
   };
-  require(move("9") == opening, "invalid effort must keep the position and age");
-  // With the initial ROM draw the new obstacle is away from cell four.
-  calc.set_register(result.registers.at("obstacles"), "0");
-  require(move("0") == opening.substr(0, 3) + "2,", "a clear cell must advance age");
-  calc.set_register(result.registers.at("obstacles"), "8.0001");
-  require(move("0") == "-999,", "an obstacle in cell four must stop the game");
+
+  // Replay both halves of all eight stages with Anvarov's example seed.
+  // The old port always lost on the seventh valid move, even on a clear path.
+  require(play({-2}) == "152017,", "a goal resets age and redraws Laziness");
+  require(play({-1, 3}) == "140357,", "the second goal completes stage one");
+  require(play({-3, 3, -3, -3, 1, 3}) == "122047,", "survive stage two");
+  require(play({2, 0, 0, -2, -3}) == "105247,", "survive stage three");
+  require(play({3, 0, -1, 3}) == "80267,", "survive stage four");
+  require(play({-2, 1, 1, -3}) == "63447,", "survive stage five");
+  require(play({1, 1, -3, 1, 3}) == "40327,", "survive stage six");
+  require(play({0, -3, 2}) == "21537,", "survive stage seven");
+  require(play({0, 1, -3, -2, 3}) == "35,", "all 16 goals must yield the move count");
+
+  calc = start();
+  require(play({4}) == "160267,", "out-of-range effort must leave the board unchanged");
+  calc.input_number("1.5", true);
+  resume();
+  require(calc.display_text() == "160267," &&
+              calc.read_register(result.registers.at("moves")) == "3,",
+          "both rejected inputs must count without advancing age or Laziness");
+  require(play({3}) == "160256,", "crossing the edge must cost a turn in place");
+
+  calc = start();
+  require(play({-3, -2}) == "-999,", "landing on Laziness must lose");
+  calc = start();
+  require(play({-2, 2}) == "-999,", "Laziness can catch the adept even on the goal");
+  calc = start();
+  require(play({-2, -1, -3}) == "-999,", "landing on Old Age must lose");
+  calc = start();
+  require(play({-2, -1, -2}) == "-999,", "advancing Old Age can catch the adept");
+  calc = start();
+  require(play({0, 0, 0, 0, 0, -3, -1}) == "164230,", "Old Age can reach the right edge");
+  require(play({-1}) == "-999,", "the next move must lose when Old Age leaves the board");
 }
 
 // The mask for a cell at the start of a nibble needs 2^0. The MK-61's
@@ -314,7 +353,7 @@ void example_sizes_match_typescript_baselines() {
       {"minesweeper-9x7", 72},
       {"minesweeper-9x9", 72},
       {"nekromant", 104},
-      {"raja-yoga", 83},
+      {"raja-yoga", 97},
       {"rambo-iii", 103},
       {"river-battle", 90},
       {"sea-battle", 66},

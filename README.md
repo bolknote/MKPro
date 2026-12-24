@@ -158,8 +158,8 @@ All top-level `examples/*.mkpro` programs are runnable MK-Pro programs. They cov
   board-hit helpers and fitting the original.
 - [Nekromant](examples/nekromant.mkpro): Anvarov's game fits in 104 cells on a
   stock MK-61, with a separate 51-cell setup program.
-- `examples/raja-yoga.mkpro`: Anvarov one-dimensional mask game port that fits
-  the original.
+- [Raja Yoga](examples/raja-yoga.mkpro) fits Anvarov's eight stages in 97 cells.
+  See [how to read the display and play](examples/README.md#raja-yoga).
 - `examples/rambo-iii.mkpro`: Lord_BSS Rambo-III three-front defense port that
   now fits the original 105-cell MK-61 budget without raw code.
 - `examples/sea-battle.mkpro`: board/cell-set game port that fits the original.

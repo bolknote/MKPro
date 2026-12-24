@@ -1,53 +1,68 @@
 reference anvarov_raja_yoga
 
 // Source: games/adventure/raja-yoga.txt
-// The original life line is a compact seven-cell display maintained with KINV
-// and K XOR. In MK-Pro it is a small board with explicit obstacle masks.
+// As in the listing, cell 0 is on the right, cell 6 on the left.
+// The first one or two digits count the goals left (two per stage).
+// The last four show the adept, goal, Laziness and Old Age, in that order.
 
 program RajaYoga {
-  board life(1..7, 1..1)
-
   state {
     expected_mode_only("grd")
 
-    adept: coord(life) = 4
-    goal: coord(life) = random(life)
-    old_age: counter 1..8 = 1
-    obstacles: cells(life) = random()
+    adept: counter 0..6 = 0
+    goal: counter 0..6
+    laziness: counter 0..6
+    old_age: counter 0..7
+    remaining: counter 0..16 = 16
+    moves: packed = 0
 
-    stage: counter 1..8 = 1
-    effort: packed = 0
-    remaining: counter 0..99 = 99
-  }
-
-  fn attained() {
-    halt(888)
+    seed: packed = 0.3234636  // Anvarov's playable example, register C.
+    place: counter 0..6
+    effort: packed
+    next_cell: counter -3..9
   }
 
   fn failed() {
     halt(-999)
   }
 
-  fn draw() { return random(life) }
+  // Steps 82..97. The goal and Laziness may coincide with each other.
+  fn draw() {
+    loop {
+      seed = frac(seed * 7 + pi())
+      place = int(seed * 7)
+      if place != adept { break }
+    }
+    return place
+  }
 
   loop {
-    pause(stage, adept, goal, old_age)
-    effort = read()
+    goal = draw()
+    laziness = draw()
+    old_age = 7  // Off the left edge at the start of each half-stage.
 
-    // Every entry costs an attempt. Only a valid move advances age.
-    remaining--
-    if remaining == 0 { failed() }
-    if abs(effort) > 3 { continue }
+    loop {
+      moves++
+      pause(remaining, adept, goal, laziness, old_age)
+      effort = read()
+      if abs(effort) >= 4 || frac(effort) { continue }
 
-    adept += effort
-    old_age++
-    obstacles += draw()
-    if adept in obstacles || old_age > 7 { failed() }
+      // Going past either edge counts as standing still.
+      next_cell = adept - effort
+      if next_cell >= 0 && next_cell < 7 {
+        adept = next_cell
+      }
 
-    if adept == goal {
-      if stage == 8 { attained() }
-      stage++
-      goal = draw()
+      // sign(0) keeps a direct hit lethal. A goal beats advancing Old Age
+      // only if the adept survived the pursuit and the current age cell.
+      laziness += sign(adept - laziness)
+      if laziness == adept || old_age == adept { failed() }
+      if adept == goal { break }
+      old_age--
+      if old_age < 0 || old_age == adept { failed() }
     }
+
+    remaining--
+    if remaining == 0 { halt(moves) }
   }
 }
