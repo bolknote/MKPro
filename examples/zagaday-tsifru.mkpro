@@ -21,9 +21,12 @@ program ZagadayTsifru {
 
     ones: counter 0..21 = 0
     remaining: counter 0..7 = 0
-    neuron_index: counter 1..3 = 1
+    neuron_index: counter 0..4 = 1
+    place: counter 1..8 = 1
     digit: counter 0..7 = 0
     half: counter 0..3 = 0
+    player_bit: flag = 0
+    predicted_bit: flag = 0
     correction: packed = 0
   }
 
@@ -49,7 +52,8 @@ program ZagadayTsifru {
 
   loop {
     prediction = 0
-    for neuron_index in 3..1 step -1 {
+    // Horner appends the most significant bit first (weights 1, 2, 3).
+    for neuron_index in 1..3 {
       prediction = prediction * 2 + hamming_distance(weights[neuron_index])
     }
 
@@ -63,28 +67,26 @@ program ZagadayTsifru {
     // A miss earns one point. A correct prediction costs seven.
     score += (player != prediction) * 8 - 7
 
-    // Form the correction mask for every neuron. A matching output bit makes
-    // its mismatch mask zero. The final revision replaces К СЧ with a
-    // deterministic BCD mask obtained from sin(correction).
-    ones = 4
+    // Learn from the low bit up (weights 3, 2, 1). Extract the scalar
+    // bits arithmetically. MK-61 bit_and skips the leading mantissa digit.
+    // Only differing bits enable the deterministic sin(correction) update.
+    place = 1
     for neuron_index in 3..1 step -1 {
+      player_bit = int(player / place) % 2
+      predicted_bit = int(prediction / place) % 2
       correction = bit_and(
-        bit_xor(
-          bit_xor(history, weights[neuron_index]),
-          FULL_BITS * bit_and(player, ones) / ones
-        ),
-        FULL_BITS * bit_and(bit_xor(player, prediction), ones) / ones
+        bit_xor(bit_xor(history, weights[neuron_index]), FULL_BITS * player_bit),
+        FULL_BITS * (player_bit != predicted_bit)
       )
       weights[neuron_index] = bit_xor(
         bit_and(correction, sin(correction)),
         weights[neuron_index]
       )
-      ones /= 2
+      place *= 2
     }
 
-    // Adding 2 to the anchored 8.NNNNNNN value normalizes it to 10.NNNNNNN,
-    // which shifts the seven payload digits exactly before the new digit is
-    // merged. Unlike the old 1.9999996 carry, an all-zero history stays zero.
-    history = bit_or(history + 2, 10 + player)
+    // Clear the oldest digit before adding 2 so that normalization cannot
+    // round it into the next digit. Training still sees all seven old moves.
+    history = bit_or(bit_and(history, frac(FULL_BITS)) + 2, 10 + player)
   }
 }

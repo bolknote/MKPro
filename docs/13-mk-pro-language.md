@@ -1102,8 +1102,11 @@ the dividend, so `-7 % 3` gives `-1` and `7 % -3` gives `1`.
 `x % 1` is equivalent to `frac(x)`. In general, `frac(7 / 2)` gives `0.5`
 while `7 % 2` gives `1`. Testing `n % 2 == 0` only requires checking the
 fractional part of the quotient. The compiler skips the final multiplication.
-Use `%` for parity. The `К ∧` instruction in `bit_and` acts on the digits of
-the decimal mantissa, so `bit_and(n, 1)` is unsuitable for this test.
+Use `%` for parity. The `К ∧` instruction in `bit_and` acts on the seven
+mantissa digits after the leading digit. Both `bit_and(1, 1)` and
+`bit_and(0, 1)` give `8`. For an octal digit, use `int(n / mask) % 2`
+with `mask` set to `1`, `2` or `4`, as in the training loop in
+[Guess the digit](../examples/zagaday-tsifru.mkpro).
 
 Formula helpers expose useful calculator-shaped operations without requiring
 raw opcodes:

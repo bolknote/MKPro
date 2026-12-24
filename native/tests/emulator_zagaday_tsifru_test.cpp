@@ -223,62 +223,7 @@ std::vector<int> step_opcodes(const CompileResult& result) {
   return step_opcodes(result.steps);
 }
 
-} // namespace
-
-void emulator_packed_bcd_partial_horner_preserves_threshold() {
-  const std::string source = R"mkpro(
-program IndependentPackedThreshold {
-  const OCTAL_DIGITS = 7.7777777
-  state {
-    masks: packed[1..3] = [0, 8.1111111, 8.7777777]
-    sample: packed = 8
-    answer: counter 0..7 = 0
-    total: counter 0..21 = 0
-    remaining: counter 0..7 = 0
-    index: counter 1..3 = 1
-    digit: counter 0..7 = 0
-    half: counter 0..3 = 0
-  }
-  fn classify(word) {
-    word = frac(bit_and(bit_xor(sample, word), OCTAL_DIGITS))
-    total = 0
-    remaining = 7
-    while remaining >= 1 {
-      word *= 10
-      digit = int(word)
-      half = int(digit / 2)
-      total += digit - half - int(half / 2)
-      word = frac(word)
-      remaining--
-    }
-    return int((total + 8) / 19)
-  }
-  loop {
-    sample = read()
-    answer = 0
-    index = 3
-    while index >= 1 {
-      answer = answer * 2 + classify(masks[index])
-      index--
-    }
-    pause(answer)
-  }
-}
-)mkpro";
-  CompileOptions options;
-  options.analysis = true;
-  options.budget = 999;
-  const CompileResult compiled = compile_source(source, options);
-  const auto reports = [](const CompileResult& result, std::string_view name) {
-    return std::any_of(result.optimizations.begin(), result.optimizations.end(),
-                       [&](const OptimizationReport& report) { return report.name == name; });
-  };
-  require(compiled.implemented && compiled.diagnostics.empty() &&
-              compiled.steps.size() <= 105U,
-          "standalone packed threshold must compile within the stock MK-61 window");
-  require(reports(compiled, "packed-bcd-horner-threshold-loop") &&
-              !reports(compiled, "packed-bcd-one-hot-bitplane-loop"),
-          "the test must exercise partial Horner folding without a companion update kernel");
+void check_packed_threshold(const CompileResult& compiled, const std::vector<unsigned>& masks) {
   emulator::MK61 calculator;
   if (compiled.setup_program.has_value()) {
     require(calculator.load_program(step_opcodes(compiled.setup_program->steps))
@@ -324,7 +269,7 @@ program IndependentPackedThreshold {
   histories.push_back("8.1234567");
   for (const std::string& history : histories) {
     int expected = 0;
-    for (const unsigned mask : {7U, 1U, 0U}) {
+    for (const unsigned mask : masks) {
       int ones = 0;
       for (std::size_t index = 2U; index < history.size(); ++index)
         ones += std::popcount(static_cast<unsigned>(history.at(index) - '0') ^ mask);
@@ -340,6 +285,78 @@ program IndependentPackedThreshold {
     calculator.press("С/П");
     require_stop(calculator, "standalone packed threshold next input");
   }
+}
+
+} // namespace
+
+void emulator_packed_bcd_partial_horner_preserves_threshold() {
+  const std::string source = R"mkpro(
+program IndependentPackedThreshold {
+  const OCTAL_DIGITS = 7.7777777
+  state {
+    masks: packed[1..3] = [0, 8.1111111, 8.7777777]
+    sample: packed = 8
+    answer: counter 0..7 = 0
+    total: counter 0..21 = 0
+    remaining: counter 0..7 = 0
+    index: counter 0..4 = 1
+    digit: counter 0..7 = 0
+    half: counter 0..3 = 0
+  }
+  fn classify(word) {
+    word = frac(bit_and(bit_xor(sample, word), OCTAL_DIGITS))
+    total = 0
+    remaining = 7
+    while remaining >= 1 {
+      word *= 10
+      digit = int(word)
+      half = int(digit / 2)
+      total += digit - half - int(half / 2)
+      word = frac(word)
+      remaining--
+    }
+    return int((total + 8) / 19)
+  }
+  loop {
+    sample = read()
+    answer = 0
+    index = 3
+    while index >= 1 {
+      answer = answer * 2 + classify(masks[index])
+      index--
+    }
+    pause(answer)
+  }
+}
+)mkpro";
+  CompileOptions options;
+  options.analysis = true;
+  options.budget = 999;
+  const CompileResult compiled = compile_source(source, options);
+  const auto reports = [](const CompileResult& result, std::string_view name) {
+    return std::any_of(result.optimizations.begin(), result.optimizations.end(),
+                       [&](const OptimizationReport& report) { return report.name == name; });
+  };
+  require(compiled.implemented && compiled.diagnostics.empty() &&
+              compiled.steps.size() <= 105U,
+          "standalone packed threshold must compile within the stock MK-61 window");
+  require(reports(compiled, "packed-bcd-horner-threshold-loop") &&
+              !reports(compiled, "packed-bcd-one-hot-bitplane-loop"),
+          "the test must exercise partial Horner folding without a companion update kernel");
+  check_packed_threshold(compiled, {7U, 1U, 0U});
+
+  // Unlike the game, this ascending loop cannot borrow the input register.
+  // It must initialize the advancing selector on each new sample.
+  std::string ascending = source;
+  const std::string countdown = "index = 3\n    while index >= 1";
+  ascending.replace(ascending.find(countdown), countdown.size(), "index = 1\n    while index <= 3");
+  ascending.replace(ascending.find("index--"), 7U, "index++");
+  const CompileResult forward = compile_source(ascending, options);
+  require(forward.implemented && forward.diagnostics.empty() &&
+              reports(forward, "packed-bcd-horner-threshold-loop") &&
+              !reports(forward, "packed-bcd-loop-zero-reset"),
+          "ascending standalone threshold should initialize its own selector");
+  check_packed_threshold(forward, {0U, 1U, 7U});
 
   std::string unproved = source;
   const std::size_t mask = unproved.find("7.7777777");
@@ -348,6 +365,15 @@ program IndependentPackedThreshold {
   const CompileResult rejected = compile_source(unproved, options);
   require(!reports(rejected, "packed-bcd-horner-threshold-loop"),
           "non-octal input digits must not acquire the packed threshold proof");
+
+  // Isolate the majority threshold from the register needs of the update loop.
+  std::string unsafe = source;
+  const std::string threshold = "(total + 8) / 19";
+  unsafe.replace(unsafe.find(threshold), threshold.size(), "(total + 12) / 19");
+  const CompileResult unsafe_bias = compile_source(unsafe, options);
+  require(unsafe_bias.implemented && unsafe_bias.diagnostics.empty() &&
+              !reports(unsafe_bias, "packed-bcd-horner-threshold-loop"),
+          "a non-majority bias must not acquire the packed threshold proof");
 }
 
 
@@ -451,59 +477,64 @@ void emulator_zagaday_tsifru_corrected_revision_preserves_history_and_ui() {
           "corrected Zagaday Tsifru semantic source should compile into the MK-61 window");
   const std::vector<int> semantic_opcodes = step_opcodes(semantic);
   require(std::count(semantic_opcodes.begin(), semantic_opcodes.end(), 0x1c) == 1 &&
-              std::count(semantic_opcodes.begin(), semantic_opcodes.end(), 0x3b) == 0 &&
-              semantic_source.find("HISTORY_SHIFT") == std::string::npos &&
-              semantic_source.find("history = bit_or(history + 2, 10 + player)") !=
-                  std::string::npos,
-          "semantic source should retain deterministic learning and the corrected history shift");
-
+              std::count(semantic_opcodes.begin(), semantic_opcodes.end(), 0x3b) == 0,
+          "semantic source should retain deterministic learning");
   require(semantic.setup_program.has_value(), "semantic source should provide a setup program");
-  const auto history_store =
-      std::find_if(semantic.steps.begin(), semantic.steps.end(), [](const ResolvedStep& step) {
-        return step.comment == "set history" && step.opcode >= 0x40 && step.opcode <= 0x4e;
-      });
-  require(history_store != semantic.steps.end(),
-          "semantic listing should expose its allocated history register");
-  const int history_register_index = history_store->opcode & 0x0f;
-  const std::string history_register =
-      history_register_index < 10
-          ? std::to_string(history_register_index)
-          : std::string(1, static_cast<char>('a' + history_register_index - 10));
-  emulator::MK61 semantic_calculator({.extended = true, .angle_mode = "grad"});
-  const emulator::ProgramLoadResult semantic_setup =
-      semantic_calculator.load_program(step_opcodes(semantic.setup_program->steps));
-  require(semantic_setup.diagnostics.empty(), "semantic setup should load");
-  semantic_calculator.press_sequence({"В/О", "С/П"});
-  require_stop(semantic_calculator, "semantic setup", 20000);
-  const emulator::ProgramLoadResult semantic_main =
-      semantic_calculator.load_program(semantic_opcodes);
-  require(semantic_main.diagnostics.empty(), "104-cell semantic program should load");
-  semantic_calculator.press_sequence({"В/О", "С/П"});
-  require_stop(semantic_calculator, "semantic initial score");
-  for (int turn = 1; turn <= 2; ++turn) {
-    semantic_calculator.input_number("0", true);
-    semantic_calculator.press("С/П");
-    require_stop(semantic_calculator, "semantic zero prediction " + std::to_string(turn));
-    require(trim_ascii(semantic_calculator.display_text()) == "0,",
-            "semantic zero history should predict zero");
-    semantic_calculator.press("С/П");
-    require_stop(semantic_calculator, "semantic zero score " + std::to_string(turn));
-    require(trim_ascii(semantic_calculator.read_register(history_register)) == "8,",
-            "semantic history must remain exactly zero after a zero input");
-  }
-  for (int digit = 1; digit <= 7; ++digit) {
-    semantic_calculator.input_number(std::to_string(digit), true);
-    semantic_calculator.press("С/П");
-    require_stop(semantic_calculator, "semantic mixed prediction " + std::to_string(digit));
-    semantic_calculator.press("С/П");
-    require_stop(semantic_calculator, "semantic mixed score " + std::to_string(digit));
-    const std::string actual_history =
-        trim_ascii(semantic_calculator.read_register(history_register));
-    const std::string& expected_history = shifted_histories.at(static_cast<std::size_t>(digit - 1));
-    require(actual_history == expected_history,
-            "semantic history should insert mixed digits from the left: expected=" +
-                expected_history + ", actual=" + actual_history);
-  }
+
+  const auto start = [](emulator::MK61& machine, const std::vector<int>& program,
+                        const std::string& phase) {
+    require(machine.load_program(program).diagnostics.empty(), phase + " should load");
+    machine.press_sequence({"В/О", "С/П"});
+    require_stop(machine, phase);
+  };
+  const std::vector<std::pair<std::string, std::string>> reference_registers{
+      {"prediction", "7"}, {"history", "8"}, {"weights_1", "1"},
+      {"weights_2", "2"}, {"weights_3", "3"}};
+  const auto compare_turns = [&](const std::string& moves) {
+    emulator::MK61 reference({.extended = true, .angle_mode = "grad"});
+    emulator::MK61 port({.extended = true, .angle_mode = "grad"});
+    start(reference, setup_program(), "reference setup");
+    start(reference, listing, "reference initial score");
+    start(port, step_opcodes(semantic.setup_program->steps), "semantic setup");
+    start(port, semantic_opcodes, "semantic initial score");
+    require(trim_ascii(port.display_text()) == "0,", "a new game should start at zero");
+
+    std::string played;
+    for (const char digit : moves) {
+      played += digit;
+      const auto compare = [&](const std::string& name, const std::string& actual,
+                               const std::string& reg) {
+        const auto expected = trim_ascii(reference.read_register(reg));
+        require(trim_ascii(actual) == expected, name + " after " + played + " expected " +
+                    expected + ", got " + trim_ascii(actual));
+      };
+      for (auto* machine : {&reference, &port}) {
+        machine->input_number(std::string(1, digit), true);
+        machine->press("С/П");
+        require_stop(*machine, "input " + played);
+      }
+      // The reference combines both screens and keeps the used prediction
+      // in Y. The port displays it separately before updating the weights.
+      compare("used prediction", port.display_text(), "y");
+      port.press("С/П");
+      require_stop(port, "semantic score " + played);
+      compare("score", port.display_text(), "x");
+      for (const auto& [name, reg] : reference_registers) {
+        compare(name, port.read_register(semantic.registers.at(name)), reg);
+      }
+      if (played == "1") {
+        require(trim_ascii(port.read_register(semantic.registers.at("weights_3"))) ==
+                    "8,3744453",
+                "a first one must train the low bit");
+      } else if (played == "11") {
+        require(trim_ascii(port.display_text()) == "-6,",
+                "the learned prediction should cost seven points on the second one");
+      }
+    }
+  };
+  compare_turns("1111");
+  compare_turns("000000000123456701234567");
+  compare_turns("7744112255663300");
 
   for (int ones = 0; ones <= 21; ++ones) {
     const int published = static_cast<int>(std::floor((ones + 8) * 0.054000098));

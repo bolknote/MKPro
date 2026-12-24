@@ -2,6 +2,8 @@
 #include "example_input_contract.hpp"
 #include "mkpro/compiler.hpp"
 #include "mkpro/core/opcodes.hpp"
+#include "mkpro/core/packed_bcd_popcount.hpp"
+#include "mkpro/core/parser.hpp"
 #include "mkpro/emulator/mk61.hpp"
 
 #include "test_support.hpp"
@@ -678,9 +680,9 @@ void example_sizes_match_typescript_baselines() {
       const CompileResult result = compile_example(path, /*analysis_budgeted=*/true);
       require(result.steps.size() == 104U,
               "corrected zagaday-tsifru semantic source should fit in addresses 00..A4");
-      require(!has_optimization(result, "borrowed-entry-phase-selector"),
-              "zagaday-tsifru must not borrow R9 only for its first iteration: input overwrites "
-              "R9 before the program loops back to the same branch");
+      require(!has_optimization(result, "borrowed-entry-phase-selector") &&
+                  has_optimization(result, "packed-bcd-loop-zero-reset"),
+              "the input register must be reset before every ascending prediction loop");
       require(has_optimization(result, "packed-bcd-horner-threshold-loop"),
               "zagaday-tsifru should select the proved packed-BCD majority threshold");
       require(std::any_of(result.steps.begin(), result.steps.end(), [](const ResolvedStep& step) {
@@ -748,22 +750,64 @@ void example_sizes_match_typescript_baselines() {
               "zagaday-tsifru semantic source should show a positive octal prediction after "
               "bounded input");
 
-      std::string unsafe_source = read_file(path);
-      const std::string proved_threshold = "return int((ones + 8) / 19)";
-      const std::size_t threshold = unsafe_source.find(proved_threshold);
-      require(threshold != std::string::npos,
-              "zagaday-tsifru fixture should contain the biased threshold under test");
-      unsafe_source.replace(threshold, proved_threshold.size(),
-                            "return int((ones + 12) / 19)");
-      CompileOptions unsafe_options;
-      unsafe_options.analysis = true;
-      unsafe_options.budget = 999999;
-      unsafe_options.disable_candidate_search = true;
-      const CompileResult unsafe_bias = compile_source(unsafe_source, unsafe_options);
+      require(has_optimization(result, "packed-bcd-one-hot-bitplane-loop") &&
+                  has_optimization(result, "packed-bcd-history-prepend") &&
+                  !result.registers.contains("player_bit") &&
+                  !result.registers.contains("predicted_bit"),
+              "training and history should share the encoded digit without extra bit registers");
+
+      const auto original = read_file(path);
+      const auto changed = [&](const std::string& before, const std::string& after) {
+        auto source = original;
+        const auto pos = source.find(before);
+        require(pos != std::string::npos, "missing proof fixture " + before);
+        source.replace(pos, before.size(), after);
+        return source;
+      };
+      CompileOptions options;
+      options.analysis = true;
+      options.budget = 999999;
+      options.disable_candidate_search = true;
+      const auto unsafe_bias = compile_source(changed("(ones + 8) / 19", "(ones + 12) / 19"),
+                                              options);
       require(unsafe_bias.implemented && !has_error_diagnostic(unsafe_bias) &&
                   !has_optimization(unsafe_bias, "packed-bcd-horner-threshold-loop"),
-              "packed BCD threshold recognition should reject a bias whose effective threshold "
-              "is not a proved majority bit");
+              "the packed threshold requires a proved majority bit");
+
+      // Check the proof before register allocation. An unfused training
+      // expression may require more temporary registers than the MK-61 has.
+      const auto rejects = [&](const std::string& before, const std::string& after,
+                               const std::string& optimization) {
+        auto ast = parse_program(changed(before, after));
+        std::vector<OptimizationReport> reports;
+        core::fold_proved_packed_bcd_popcount_loops(*ast.v2, reports);
+        require(std::none_of(reports.begin(), reports.end(), [&](const OptimizationReport& r) {
+                  return r.name == optimization;
+                }), "unexpected " + optimization + " after changing " + before);
+      };
+      rejects("place *= 2", "place /= 2", "packed-bcd-one-hot-bitplane-loop");
+      rejects("bit_and(correction, sin(correction))", "bit_and(correction, sin(history))",
+              "packed-bcd-one-hot-bitplane-loop");
+      rejects("int(player / place) % 2", "bit_and(player, place) / place",
+              "packed-bcd-one-hot-bitplane-loop");
+      rejects("history = bit_or", "pause(correction)\n    history = bit_or",
+              "packed-bcd-one-hot-bitplane-loop");
+      rejects("history = bit_or", "pause(place)\n    history = bit_or",
+              "packed-bcd-one-hot-bitplane-loop");
+      rejects("history = bit_or", "pause(player_bit)\n    history = bit_or",
+              "packed-bcd-one-hot-bitplane-loop");
+      rejects("player_bit != predicted_bit", "player_bit != player_bit",
+              "packed-bcd-one-hot-bitplane-loop");
+      rejects("pause(score)", "pause(neuron_index)", "packed-bcd-horner-threshold-loop");
+      rejects("pause(score)", "pause(player)", "packed-bcd-history-prepend");
+      rejects("entered(0, 7)", "entered()", "packed-bcd-history-prepend");
+
+      const auto skipped = compile_source(
+          changed("pause(score)", "if score == 7 { continue }\n    pause(score)"), options);
+      require(skipped.implemented && !has_error_diagnostic(skipped) &&
+                  has_optimization(skipped, "packed-bcd-one-hot-bitplane-loop") &&
+                  !has_optimization(skipped, "packed-bcd-loop-zero-reset"),
+              "a continue before input can skip the reset, so initialization must stay at entry");
     }
     if (name == "fox-hunt-mk61") {
       const CompileResult result = compile_example(path, /*analysis_budgeted=*/true);

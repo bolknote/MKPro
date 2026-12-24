@@ -208,9 +208,10 @@ bool matches_source_fraction(const V2Statement& statement, const std::string& so
   return expression.has_value() && call_has_identifier_arg(*expression, "frac", source);
 }
 
-bool matches_unit_decrement(const V2Statement& statement, const std::string& counter) {
+bool matches_unit_step(const V2Statement& statement, const std::string& counter,
+                       bool ascending = false) {
   if (statement.kind != "v2_update" || identifier_target(statement) != counter ||
-      statement.op != "-=" || !statement.expr.has_value()) {
+      statement.op != (ascending ? "+=" : "-=") || !statement.expr.has_value()) {
     return false;
   }
   const std::optional<Expression> expression =
@@ -421,15 +422,16 @@ bool state_bank_is(const V2Program& program, const std::string& name, int min, i
          field->bank->min == min && field->bank->max == max;
 }
 
-bool compare_loop_from_one(const V2Statement& loop, const std::string& counter) {
+bool compare_loop_bound(const V2Statement& loop, const std::string& counter,
+                        const std::string& op, int bound) {
   if (loop.kind != "v2_while" || loop.negated || !loop.predicate.has_value())
     return false;
   const V2Predicate& predicate = *loop.predicate;
   const std::optional<Expression> left = parse_expression_safe(predicate.left, loop.line);
   const std::optional<Expression> right = parse_expression_safe(predicate.right, loop.line);
-  return predicate.kind == "v2_compare" && predicate.op == ">=" && left.has_value() &&
+  return predicate.kind == "v2_compare" && predicate.op == op && left.has_value() &&
          right.has_value() && expression_is_identifier(*left, counter) &&
-         expression_is_number(*right, 1.0);
+         expression_is_number(*right, bound);
 }
 
 struct PackedHammingKernel {
@@ -453,7 +455,9 @@ std::optional<PackedHammingKernel> match_hamming_kernel(const V2Program& program
     return std::nullopt;
   const std::optional<PackedBcdPopcountMatch> fold = match_packed_bcd_popcount(
       program, rule.body.at(0), rule.body.at(1), rule.body.at(2), rule.body.at(3));
-  if (!fold.has_value() || fold->source != rule.params.front())
+  if (!fold.has_value() || fold->source != rule.params.front() ||
+      program_reads_name_outside(program, fold->accumulator,
+                                 {&rule.body.at(3), &rule.body.back()}))
     return std::nullopt;
 
   const V2Statement& ret = rule.body.back();
@@ -580,6 +584,26 @@ bool match_horner_term(const Expression& expression, const std::string& target,
   return product_ok && indexed_bank_expression(call->args.front(), bank, index);
 }
 
+// FL0 counts down regardless of the source direction. A later loop may reuse
+// the index if it initializes it independently, but a read of the exit value
+// must keep the original loop.
+bool private_loop_counter(const V2Program& program, const std::vector<V2Statement>& statements,
+                          const std::string& counter) {
+  std::set<const V2Statement*> independent;
+  for (std::size_t i = 0; i < statements.size(); ++i) {
+    const auto& statement = statements.at(i);
+    if (statement.kind == kPackedBcdHornerThresholdStatement &&
+        statement.args.at(1) == counter) {
+      independent.insert(&statement);
+    } else if (i > 0 && statement.kind == "v2_while" &&
+               identifier_target(statements.at(i - 1U)) == counter &&
+               integer_assignment(statements.at(i - 1U))) {
+      independent.insert(&statement);
+    }
+  }
+  return !program_reads_name_outside(program, counter, independent);
+}
+
 bool rewrite_horner_block(V2Program& program, std::vector<V2Statement>& statements,
                           const PackedHammingKernel& kernel,
                           std::vector<OptimizationReport>& optimizations) {
@@ -588,12 +612,12 @@ bool rewrite_horner_block(V2Program& program, std::vector<V2Statement>& statemen
     if (index + 2U < statements.size()) {
       const std::optional<std::string> target = identifier_target(statements.at(index));
       const std::optional<std::string> counter = identifier_target(statements.at(index + 1U));
-      const std::optional<int> iterations = integer_assignment(statements.at(index + 1U));
+      const std::optional<int> start = integer_assignment(statements.at(index + 1U));
       const V2Statement& loop = statements.at(index + 2U);
-      if (target.has_value() && counter.has_value() && iterations.has_value() &&
-          integer_assignment(statements.at(index)) == 0 && *iterations >= 1 &&
-          *iterations <= 3 && compare_loop_from_one(loop, *counter) && loop.body.size() == 2U &&
-          matches_unit_decrement(loop.body.back(), *counter) &&
+      const bool ascending = start == 1 && loop.predicate && loop.predicate->op == "<=";
+      if (target && counter && start && *target != *counter && *target != kernel.sample &&
+          integer_assignment(statements.at(index)) == 0 && loop.body.size() == 2U &&
+          matches_unit_step(loop.body.back(), *counter, ascending) &&
           loop.body.front().kind == "v2_assign" &&
           identifier_target(loop.body.front()) == target && loop.body.front().expr.has_value()) {
         const std::optional<Expression> recurrence =
@@ -602,10 +626,21 @@ bool rewrite_horner_block(V2Program& program, std::vector<V2Statement>& statemen
         std::string call_index;
         if (recurrence.has_value() &&
             match_horner_term(*recurrence, *target, kernel, bank, call_index) &&
-            call_index == *counter && state_bank_is(program, bank, 1, *iterations)) {
+            call_index == *counter) {
+          const auto* field = state_field(program, bank);
+          if (!field || !field->bank)
+            continue;
+          const int iterations = field->bank->max;
+          if (iterations < 1 || iterations > 3 || !state_bank_is(program, bank, 1, iterations) ||
+              *start != (ascending ? 1 : iterations) ||
+              !compare_loop_bound(loop, *counter, ascending ? "<=" : ">=",
+                                  ascending ? iterations : 1) ||
+              !private_loop_counter(program, statements, *counter))
+            continue;
           V2Statement packed{
               .kind = kPackedBcdHornerThresholdStatement,
               .target = *target,
+              .op = ascending ? "ascending" : "descending",
               .args = {*target,
                        *counter,
                        indexed_text(bank, *counter),
@@ -614,7 +649,7 @@ bool rewrite_horner_block(V2Program& program, std::vector<V2Statement>& statemen
                        std::to_string(kernel.divisor),
                        "1111111.1",
                        kernel.counter,
-                       std::to_string(*iterations),
+                       std::to_string(iterations),
                        kernel.accumulator,
                        "0",
                        std::to_string(kernel.bias)},
@@ -625,7 +660,7 @@ bool rewrite_horner_block(V2Program& program, std::vector<V2Statement>& statemen
                            statements.begin() + static_cast<std::ptrdiff_t>(index + 3U));
           optimizations.push_back(OptimizationReport{
               .name = "packed-bcd-horner-threshold-loop",
-              .detail = "Lowered a " + std::to_string(*iterations) +
+              .detail = "Lowered a " + std::to_string(iterations) +
                         "-term indexed Horner recurrence through a proved packed-BCD "
                         "popcount threshold at line " + std::to_string(loop.line) + ".",
           });
@@ -644,49 +679,34 @@ bool rewrite_horner_block(V2Program& program, std::vector<V2Statement>& statemen
   return rewritten;
 }
 
-struct BitPlaneMask {
-  Expression value;
-  Expression selector;
-  Expression full;
-};
-
-std::optional<BitPlaneMask> match_bit_plane_mask(const Expression& expression) {
-  if (!binary_named(expression, "*"))
-    return std::nullopt;
-  const Expression* quotient = expression.left.get();
-  const Expression* full = expression.right.get();
-  if (!binary_named(*quotient, "/")) {
-    quotient = expression.right.get();
-    full = expression.left.get();
-  }
-  if (!binary_named(*quotient, "/") || !call_named(*quotient->left, "bit_and", 2U))
-    return std::nullopt;
-  const Expression& bit_and = *quotient->left;
-  const Expression* value = &bit_and.args.at(0);
-  const Expression* selector = &bit_and.args.at(1);
-  if (!expression_same(*selector, *quotient->right)) {
-    value = &bit_and.args.at(1);
-    selector = &bit_and.args.at(0);
-  }
-  if (!expression_same(*selector, *quotient->right))
-    return std::nullopt;
-  return BitPlaneMask{.value = *value, .selector = *selector, .full = *full};
+// K logical operations skip the leading mantissa digit. Only arithmetic
+// extraction from a bounded integer proves a scalar bit. In particular,
+// bit_and(value, selector) / selector does not implement this operation.
+const Expression* scalar_bit_value(const Expression& expression, const std::string& selector) {
+  if (!binary_named(expression, "%") || !expression_is_number(*expression.right, 2.0) ||
+      !call_named(*expression.left, "int", 1U))
+    return nullptr;
+  const Expression& quotient = expression.left->args.front();
+  if (!binary_named(quotient, "/") || !expression_is_identifier(*quotient.right, selector) ||
+      quotient.left->kind != "identifier")
+    return nullptr;
+  return quotient.left.get();
 }
 
-bool unordered_binary_parts(const Expression& expression, const std::string& op,
-                            const Expression& expected, const Expression*& other) {
-  if (!binary_named(expression, op))
-    return false;
-  if (expression_same(*expression.left, expected)) {
-    other = expression.right.get();
-    return true;
-  }
-  if (expression_same(*expression.right, expected)) {
-    other = expression.left.get();
-    return true;
-  }
-  return false;
+const Expression* other_call_argument(const Expression& call, const std::string& callee,
+                                      const Expression& expected) {
+  if (!call_named(call, callee, 2U))
+    return nullptr;
+  if (expression_same(call.args.front(), expected))
+    return &call.args.back();
+  if (expression_same(call.args.back(), expected))
+    return &call.args.front();
+  return nullptr;
 }
+
+bool packed_program_mentions_identifier_outside(
+    const V2Program& program, const std::string& identifier,
+    const std::vector<const V2Statement*>& ignored);
 
 bool random_octet_mask(const Expression& expression) {
   if (!binary_named(expression, "+"))
@@ -700,11 +720,11 @@ bool random_octet_mask(const Expression& expression) {
 struct OneHotUpdateMatch {
   std::string bank;
   std::string index;
-  std::string selector;
   std::string sample;
   std::string desired;
   std::string observed;
   std::string full;
+  bool sine = false;
   int iterations = 0;
 };
 
@@ -716,24 +736,27 @@ std::optional<OneHotUpdateMatch> match_one_hot_update(const V2Program& program,
   const std::optional<std::string> selector = identifier_target(selector_init);
   const std::optional<std::string> index = identifier_target(index_init);
   const std::optional<int> iterations = integer_assignment(index_init);
-  if (!selector.has_value() || !index.has_value() || !iterations.has_value() ||
-      *iterations < 1 || *iterations > 3 ||
-      integer_assignment(selector_init) != (1 << (*iterations - 1)) ||
-      *selector != kernel.accumulator || !compare_loop_from_one(loop, *index) ||
-      loop.body.size() != 3U || !matches_unit_decrement(loop.body.back(), *index)) {
+  // The two scalar bits may be named once per iteration or used inline.
+  const bool named_bits = loop.body.size() == 5U || loop.body.size() == 6U;
+  const std::size_t first = named_bits ? 2U : 0U;
+  const bool sine = loop.body.size() == first + 4U;
+  if (!selector || !index || !iterations || *iterations < 1 || *iterations > 3 ||
+      integer_assignment(selector_init) != 1 ||
+      !compare_loop_bound(loop, *index, ">=", 1) || (!sine && loop.body.size() != first + 3U) ||
+      !matches_unit_step(loop.body.back(), *index)) {
     return std::nullopt;
   }
-  const V2Statement& selector_update = loop.body.at(1);
+  const V2Statement& selector_update = loop.body.at(loop.body.size() - 2U);
   if (selector_update.kind != "v2_update" || identifier_target(selector_update) != selector ||
-      selector_update.op != "/=" || !selector_update.expr.has_value())
+      selector_update.op != "*=" || !selector_update.expr)
     return std::nullopt;
-  const std::optional<Expression> selector_divisor =
-      parse_expression_safe(*selector_update.expr, selector_update.line);
-  if (!selector_divisor.has_value() || !expression_is_number(*selector_divisor, 2.0))
+  const auto factor = parse_expression_safe(*selector_update.expr, selector_update.line);
+  if (!factor || !expression_is_number(*factor, 2.0) ||
+      packed_program_mentions_identifier_outside(program, *selector, {&selector_init, &loop}))
     return std::nullopt;
 
-  const V2Statement& update = loop.body.front();
-  if (update.kind != "v2_assign" || !update.target.has_value() || !update.expr.has_value())
+  const V2Statement& update = loop.body.at(loop.body.size() - 3U);
+  if (update.kind != "v2_assign" || !update.target || !update.expr)
     return std::nullopt;
   const std::optional<Expression> target = parse_expression_safe(*update.target, update.line);
   const std::optional<Expression> rhs = parse_expression_safe(*update.expr, update.line);
@@ -745,111 +768,90 @@ std::optional<OneHotUpdateMatch> match_one_hot_update(const V2Program& program,
       !state_bank_is(program, bank, 1, *iterations))
     return std::nullopt;
 
-  const Expression* stochastic = nullptr;
-  if (!unordered_binary_parts(*rhs, "", *target, stochastic)) {
-    if (!call_named(*rhs, "bit_xor", 2U))
-      return std::nullopt;
-    if (expression_same(rhs->args.at(0), *target))
-      stochastic = &rhs->args.at(1);
-    else if (expression_same(rhs->args.at(1), *target))
-      stochastic = &rhs->args.at(0);
-    else
-      return std::nullopt;
-  }
+  const Expression* change = other_call_argument(*rhs, "bit_xor", *target);
+  if (change == nullptr || !call_named(*change, "bit_and", 2U))
+    return std::nullopt;
+
+  std::optional<Expression> correction;
   const Expression* gated = nullptr;
-  const Expression* random_mask = nullptr;
-  if (!call_named(*stochastic, "bit_and", 2U))
-    return std::nullopt;
-  if (random_octet_mask(stochastic->args.at(0))) {
-    random_mask = &stochastic->args.at(0);
-    gated = &stochastic->args.at(1);
-  } else if (random_octet_mask(stochastic->args.at(1))) {
-    random_mask = &stochastic->args.at(1);
-    gated = &stochastic->args.at(0);
+  if (sine) {
+    const V2Statement& assign = loop.body.at(first);
+    const auto temp = identifier_target(assign);
+    if (assign.kind != "v2_assign" || !temp || !assign.expr || !state_is_packed(program, *temp) ||
+        packed_program_mentions_identifier_outside(program, *temp, {&loop}))
+      return std::nullopt;
+    const auto& args = change->args;
+    if (!((expression_is_identifier(args.front(), *temp) &&
+           call_has_identifier_arg(args.back(), "sin", *temp)) ||
+          (expression_is_identifier(args.back(), *temp) &&
+           call_has_identifier_arg(args.front(), "sin", *temp))))
+      return std::nullopt;
+    correction = parse_expression_safe(*assign.expr, assign.line);
+    if (!correction || expression_reads_name(*correction, *temp))
+      return std::nullopt;
+    gated = &*correction;
+  } else if (random_octet_mask(change->args.front())) {
+    gated = &change->args.back();
+  } else if (random_octet_mask(change->args.back())) {
+    gated = &change->args.front();
   }
-  if (random_mask == nullptr || !call_named(*gated, "bit_and", 2U))
+  if (gated == nullptr || !call_named(*gated, "bit_and", 2U))
     return std::nullopt;
 
-  const Expression* adjusted = nullptr;
-  const Expression* mismatch_expression = nullptr;
-  const std::optional<BitPlaneMask> first_mask = match_bit_plane_mask(gated->args.at(0));
-  const std::optional<BitPlaneMask> second_mask = match_bit_plane_mask(gated->args.at(1));
-  if (first_mask.has_value()) {
-    mismatch_expression = &gated->args.at(0);
-    adjusted = &gated->args.at(1);
-  } else if (second_mask.has_value()) {
-    mismatch_expression = &gated->args.at(1);
-    adjusted = &gated->args.at(0);
-  }
-  if (mismatch_expression == nullptr || adjusted == nullptr)
+  // (sample XOR bank[i] XOR (full * wanted_bit)) AND
+  // (full * (wanted_bit != observed_bit)). The split takes the low bit
+  // first, so the descending bank index must pair with a doubling selector.
+  const Expression& adjusted = gated->args.front();
+  const Expression& mismatch = gated->args.back();
+  if (!call_named(adjusted, "bit_xor", 2U) || !binary_named(mismatch, "*") ||
+      !binary_named(*mismatch.right, "!="))
     return std::nullopt;
-  const std::optional<BitPlaneMask> mismatch = match_bit_plane_mask(*mismatch_expression);
-  if (!mismatch.has_value() || !call_named(mismatch->value, "bit_xor", 2U) ||
-      !expression_is_identifier(mismatch->selector, *selector))
+  const Expression* sample = other_call_argument(adjusted.args.front(), "bit_xor", *target);
+  const Expression& desired = adjusted.args.back();
+  if (!sample || !expression_is_identifier(*sample, kernel.sample) ||
+      !binary_named(desired, "*") || !expression_same(*desired.left, *mismatch.left) ||
+      !expression_same(*desired.right, *mismatch.right->left))
     return std::nullopt;
-
-  const Expression* desired_expression = nullptr;
-  const Expression* base = nullptr;
-  if (!call_named(*adjusted, "bit_xor", 2U))
+  const auto full = resolved_const_expression(program, *desired.left);
+  const auto full_text = simple_expression_text(*desired.left);
+  const auto bit_expression = [&](const Expression& bit, std::size_t position)
+      -> std::optional<Expression> {
+    if (!named_bits)
+      return bit;
+    const auto& binding = loop.body.at(position);
+    const auto* field = state_field(program, bit.name);
+    if (bit.kind != "identifier" || !field || field->type != "flag" ||
+        binding.kind != "v2_assign" || identifier_target(binding) != bit.name || !binding.expr ||
+        packed_program_mentions_identifier_outside(program, bit.name, {&loop}))
+      return std::nullopt;
+    return parse_expression_safe(*binding.expr, binding.line);
+  };
+  const auto wanted_bit = bit_expression(*desired.right, 0);
+  const auto observed_bit = bit_expression(*mismatch.right->right, 1);
+  if (!wanted_bit || !observed_bit)
     return std::nullopt;
-  const std::optional<BitPlaneMask> adjusted_first =
-      match_bit_plane_mask(adjusted->args.at(0));
-  const std::optional<BitPlaneMask> adjusted_second =
-      match_bit_plane_mask(adjusted->args.at(1));
-  if (adjusted_first.has_value()) {
-    desired_expression = &adjusted->args.at(0);
-    base = &adjusted->args.at(1);
-  } else if (adjusted_second.has_value()) {
-    desired_expression = &adjusted->args.at(1);
-    base = &adjusted->args.at(0);
-  }
-  if (desired_expression == nullptr || !call_named(*base, "bit_xor", 2U))
-    return std::nullopt;
-  const std::optional<BitPlaneMask> desired = match_bit_plane_mask(*desired_expression);
-  if (!desired.has_value() || !expression_is_identifier(desired->selector, *selector) ||
-      !expression_same(desired->full, mismatch->full))
-    return std::nullopt;
-
-  const Expression bank_expression = *target;
-  const Expression* sample = nullptr;
-  if (expression_same(base->args.at(0), bank_expression))
-    sample = &base->args.at(1);
-  else if (expression_same(base->args.at(1), bank_expression))
-    sample = &base->args.at(0);
-  const std::optional<std::string> sample_text =
-      sample == nullptr ? std::nullopt : simple_expression_text(*sample);
-  const std::optional<std::string> desired_text = simple_expression_text(desired->value);
-  const std::optional<std::string> full_text = simple_expression_text(desired->full);
-  if (!sample_text.has_value() || !desired_text.has_value() || !full_text.has_value() ||
-      *sample_text != kernel.sample || !expression_is_seven_mask(program, desired->full,
-                                                                  kernel.digits)) {
-    return std::nullopt;
-  }
-
-  const Expression& mismatch_xor = mismatch->value;
-  const Expression* observed = nullptr;
-  if (expression_same(mismatch_xor.args.at(0), desired->value))
-    observed = &mismatch_xor.args.at(1);
-  else if (expression_same(mismatch_xor.args.at(1), desired->value))
-    observed = &mismatch_xor.args.at(0);
-  const std::optional<std::string> observed_text =
-      observed == nullptr ? std::nullopt : simple_expression_text(*observed);
-  if (!observed_text.has_value())
-    return std::nullopt;
+  const Expression* wanted = scalar_bit_value(*wanted_bit, *selector);
+  const Expression* observed = scalar_bit_value(*observed_bit, *selector);
   const int max_value = (1 << *iterations) - 1;
-  if (!state_range_is(program, *desired_text, 0, max_value) ||
-      !state_range_is(program, *observed_text, 0, max_value)) {
+  if (!full || !full_text || !expression_is_number(*full, 7.7777777) || !wanted || !observed ||
+      !state_range_is(program, wanted->name, 0, max_value) ||
+      !state_range_is(program, observed->name, 0, max_value))
     return std::nullopt;
-  }
+  std::set<std::string> operands{wanted->name, observed->name, *index, *selector, kernel.counter,
+                                 kernel.digit, kernel.half, kernel.sample};
+  if (operands.size() != 8U ||
+      (named_bits && (!operands.insert(desired.right->name).second ||
+                      !operands.insert(mismatch.right->right->name).second)))
+    return std::nullopt;
 
   return OneHotUpdateMatch{
       .bank = bank,
       .index = *index,
-      .selector = *selector,
-      .sample = *sample_text,
-      .desired = *desired_text,
-      .observed = *observed_text,
+      .sample = kernel.sample,
+      .desired = wanted->name,
+      .observed = observed->name,
       .full = *full_text,
+      .sine = sine,
       .iterations = *iterations,
   };
 }
@@ -862,7 +864,8 @@ std::optional<std::string> match_binary_score(const V2Statement& statement,
   const std::optional<std::string> target = identifier_target(statement);
   const std::optional<Expression> expression =
       parse_expression_safe(*statement.expr, statement.line);
-  if (!target.has_value() || !expression.has_value() || !binary_named(*expression, "-") ||
+  if (!target || target == update.desired || target == update.observed || target == update.sample ||
+      !expression || !binary_named(*expression, "-") ||
       !expression_is_number(*expression->right, (1 << update.iterations) - 1) ||
       !binary_named(*expression->left, "*")) {
     return std::nullopt;
@@ -873,16 +876,19 @@ std::optional<std::string> match_binary_score(const V2Statement& statement,
     magnitude = product.right.get();
   else if (expression_is_number(*product.right, 1 << update.iterations))
     magnitude = product.left.get();
-  if (magnitude == nullptr || !call_named(*magnitude, "abs", 1U) ||
-      !call_named(magnitude->args.front(), "sign", 1U) ||
-      !binary_named(magnitude->args.front().args.front(), "-")) {
+  if (magnitude == nullptr)
+    return std::nullopt;
+  const Expression* difference = magnitude;
+  if (call_named(*magnitude, "abs", 1U) && call_named(magnitude->args.front(), "sign", 1U) &&
+      binary_named(magnitude->args.front().args.front(), "-")) {
+    difference = &magnitude->args.front().args.front();
+  } else if (!binary_named(*magnitude, "!=")) {
     return std::nullopt;
   }
-  const Expression& difference = magnitude->args.front().args.front();
-  const bool same_order = expression_is_identifier(*difference.left, update.desired) &&
-                          expression_is_identifier(*difference.right, update.observed);
-  const bool reverse_order = expression_is_identifier(*difference.right, update.desired) &&
-                             expression_is_identifier(*difference.left, update.observed);
+  const bool same_order = expression_is_identifier(*difference->left, update.desired) &&
+                          expression_is_identifier(*difference->right, update.observed);
+  const bool reverse_order = expression_is_identifier(*difference->right, update.desired) &&
+                             expression_is_identifier(*difference->left, update.observed);
   return same_order || reverse_order ? target : std::nullopt;
 }
 
@@ -950,8 +956,8 @@ bool packed_statement_mentions_identifier(
   }
   if (statement.items.has_value()) {
     for (const DisplayItem& item : *statement.items) {
-      if (item.expr.has_value() &&
-          packed_expression_mentions_identifier(*item.expr, identifier)) {
+      if (item.name == identifier ||
+          (item.expr && packed_expression_mentions_identifier(*item.expr, identifier))) {
         return true;
       }
     }
@@ -1021,101 +1027,43 @@ bool packed_program_mentions_identifier_outside(
   });
 }
 
-std::optional<std::size_t> match_dead_entered_value_for_packed_register(
-    const V2Program& program, const std::vector<V2Statement>& statements,
-    std::size_t update_index, bool history, const PackedHammingKernel& kernel,
-    const OneHotUpdateMatch& update) {
-  if (update_index < 3U || kernel.digit == update.desired ||
-      !state_range_is(program, kernel.digit, 0, (1 << update.iterations) - 1)) {
-    return std::nullopt;
-  }
-  const std::size_t score_index = update_index - 1U;
-  const std::size_t entered_index = score_index - 2U;
-  const std::size_t display_index = score_index - 1U;
-  const V2Statement& entered = statements.at(entered_index);
-  const std::optional<std::string> target = identifier_target(entered);
-  const std::optional<Expression> input =
-      entered.expr.has_value() ? parse_expression_safe(*entered.expr, entered.line) : std::nullopt;
-  if (target != update.desired || !input.has_value() ||
-      (!call_named(*input, "entered", 0U) && !call_named(*input, "entered", 2U)) ||
-      statements.at(display_index).kind != "v2_show" ||
-      packed_statement_mentions_identifier(statements.at(display_index), kernel.digit, {})) {
-    return std::nullopt;
-  }
+bool can_retain_encoded_input(const V2Program& program, const std::vector<V2Statement>& statements,
+                              std::size_t index, const OneHotUpdateMatch& update) {
+  if (index < 3U || statements.at(index - 2U).kind != "v2_show")
+    return false;
+  const auto& entered = statements.at(index - 3U);
+  if (entered.kind != "v2_assign" || identifier_target(entered) != update.desired || !entered.expr)
+    return false;
+  const auto input = parse_expression_safe(*entered.expr, entered.line);
+  if (!input || !call_named(*input, "entered", 2U) ||
+      !expression_is_number(input->args.front(), 0) ||
+      !expression_is_number(input->args.back(), (1 << update.iterations) - 1))
+    return false;
 
-  std::vector<const V2Statement*> consumed = {
-      &entered,
-      &statements.at(score_index),
-      &statements.at(update_index),
-      &statements.at(update_index + 1U),
-      &statements.at(update_index + 2U),
-  };
-  if (history)
-    consumed.push_back(&statements.at(update_index + 3U));
-  if (packed_program_mentions_identifier_outside(program, update.desired, consumed))
-    return std::nullopt;
-  return entered_index;
+  // Only the score, weight update and history prepend may consume the digit.
+  return !packed_program_mentions_identifier_outside(
+      program, update.desired, {&entered, &statements.at(index - 1U), &statements.at(index + 2U),
+                                &statements.at(index + 3U)});
 }
 
-enum class HistoryPrependKind { MaskedFraction, DirectFraction };
-
-std::optional<HistoryPrependKind>
-match_history_prepend(const V2Program&, const V2Statement& statement,
-                      const OneHotUpdateMatch& update) {
-  if (statement.kind != "v2_assign" || !statement.target.has_value() ||
-      !statement.expr.has_value())
-    return std::nullopt;
-  const std::optional<Expression> target = parse_expression_safe(*statement.target, statement.line);
-  const std::optional<Expression> expression = parse_expression_safe(*statement.expr, statement.line);
-  if (!target.has_value() || !expression.has_value() || target->kind != "identifier" ||
-      target->name != update.sample || !call_named(*expression, "bit_or", 2U))
-    return std::nullopt;
-  const Expression* shifted = nullptr;
-  const Expression* encoded = nullptr;
-  for (int order = 0; order < 2; ++order) {
-    const Expression& first = expression->args.at(static_cast<std::size_t>(order));
-    const Expression& second = expression->args.at(static_cast<std::size_t>(1 - order));
-    if (binary_named(first, "+") && binary_named(second, "+")) {
-      shifted = &first;
-      encoded = &second;
-      break;
-    }
-  }
-  if (shifted == nullptr || encoded == nullptr)
-    return std::nullopt;
-  const Expression* fractional_history = nullptr;
-  if (expression_is_number(*shifted->left, 2.0))
-    fractional_history = shifted->right.get();
-  else if (expression_is_number(*shifted->right, 2.0))
-    fractional_history = shifted->left.get();
-  if (fractional_history == nullptr)
-    return std::nullopt;
-
-  std::optional<HistoryPrependKind> kind;
-  if (call_named(*fractional_history, "frac", 1U) &&
-      expression_is_identifier(fractional_history->args.front(), update.sample)) {
-    kind = HistoryPrependKind::DirectFraction;
-  } else if (call_named(*fractional_history, "bit_and", 2U)) {
-    const Expression* frac_mask = nullptr;
-    if (expression_is_identifier(fractional_history->args.at(0), update.sample))
-      frac_mask = &fractional_history->args.at(1);
-    else if (expression_is_identifier(fractional_history->args.at(1), update.sample))
-      frac_mask = &fractional_history->args.at(0);
-    const std::optional<Expression> full = parse_expression_safe(update.full, statement.line);
-    if (frac_mask != nullptr && full.has_value() && call_named(*frac_mask, "frac", 1U) &&
-        expression_same(frac_mask->args.front(), *full)) {
-      kind = HistoryPrependKind::MaskedFraction;
-    }
-  }
-  if (!kind.has_value())
-    return std::nullopt;
-
-  const bool encoded_desired =
-      (expression_is_number(*encoded->left, 10.0) &&
-       expression_is_identifier(*encoded->right, update.desired)) ||
-      (expression_is_number(*encoded->right, 10.0) &&
-       expression_is_identifier(*encoded->left, update.desired));
-  return encoded_desired ? kind : std::nullopt;
+bool match_history_prepend(const V2Statement& statement, const OneHotUpdateMatch& update) {
+  if (statement.kind != "v2_assign" || identifier_target(statement) != update.sample ||
+      !statement.expr)
+    return false;
+  const auto expression = parse_expression_safe(*statement.expr, statement.line);
+  const auto full = parse_expression_safe(update.full, statement.line);
+  if (!expression || !full || !call_named(*expression, "bit_or", 2U))
+    return false;
+  const Expression& shifted = expression->args.front();
+  const Expression& encoded = expression->args.back();
+  if (!binary_named(shifted, "+") || !expression_is_number(*shifted.right, 2.0) ||
+      !call_named(*shifted.left, "bit_and", 2U) ||
+      !expression_is_identifier(shifted.left->args.front(), update.sample))
+    return false;
+  const Expression& mask = shifted.left->args.back();
+  return call_named(mask, "frac", 1U) && expression_same(mask.args.front(), *full) &&
+         binary_named(encoded, "+") && expression_is_number(*encoded.left, 10.0) &&
+         expression_is_identifier(*encoded.right, update.desired);
 }
 
 bool rewrite_one_hot_block(V2Program& program, std::vector<V2Statement>& statements,
@@ -1127,130 +1075,100 @@ bool rewrite_one_hot_block(V2Program& program, std::vector<V2Statement>& stateme
       const std::optional<OneHotUpdateMatch> update = match_one_hot_update(
           program, statements.at(index), statements.at(index + 1U), statements.at(index + 2U),
           kernel);
-      if (update.has_value()) {
+      if (update && private_loop_counter(program, statements, update->index)) {
         const std::optional<std::string> score =
             index > 0 ? match_binary_score(statements.at(index - 1U), *update) : std::nullopt;
-        const std::optional<HistoryPrependKind> history_kind =
-            index + 3U < statements.size()
-                ? match_history_prepend(program, statements.at(index + 3U), *update)
-                : std::nullopt;
-        const bool history = history_kind.has_value();
-        const std::optional<std::size_t> coalesced_entered =
-            score.has_value()
-                ? match_dead_entered_value_for_packed_register(program, statements, index,
-                                                               history, kernel, *update)
-                : std::nullopt;
-        if (history) {
-          const auto field = std::find_if(
-              program.state.begin(), program.state.end(), [&](const V2StateField& item) {
-                return item.name == kernel.accumulator;
-              });
-          if (field != program.state.end())
-            field->initial = "10";
+        const bool keep_encoded = score && index + 3U < statements.size() &&
+                                  match_history_prepend(statements.at(index + 3U), *update) &&
+                                  can_retain_encoded_input(program, statements, index, *update);
+        const auto* desired = state_field(program, update->desired);
+        const auto* observed = state_field(program, update->observed);
+        V2Statement& first = statements.front();
+        // An ascending K indirect load increments its selector before reading.
+        // On this closed loop the input slot is dead until entered(), so it
+        // can start at zero and double as that selector. Check the first
+        // iteration separately from the reset performed on every backedge.
+        // A continue before input could skip that reset.
+        const bool rotate =
+            keep_encoded && index >= 4U && index + 4U == statements.size() &&
+            program.body.size() == 1U && program.body.front().kind == "v2_loop" &&
+            &statements == &program.body.front().body &&
+            first.kind == kPackedBcdHornerThresholdStatement && first.op == "ascending" &&
+            first.args.at(0) == update->observed && first.args.at(1) == update->index &&
+            desired && desired->initial == "0" && observed && observed->initial == "0" &&
+            std::all_of(statements.begin() + 1,
+                        statements.begin() + static_cast<std::ptrdiff_t>(index - 3U),
+                        [](const auto& item) { return item.kind == "v2_show"; });
+        if (rotate) {
+          first.args.at(9) = update->desired;
+          first.args.at(10) = "1";
         }
+        const std::size_t begin = score ? index - 1U : index;
         V2Statement prepare{
             .kind = kPackedBcdBinaryPrepareStatement,
             .target = kernel.half,
-            .args = {kernel.digit, kernel.half,
-                     coalesced_entered.has_value() ? kernel.digit : update->desired,
-                     update->observed,
-                     kernel.accumulator, update->sample, update->full, history ? "1" : "0"},
+            .op = keep_encoded ? "retain" : "temporary",
+            .args = {kernel.digit, kernel.half, update->desired, update->observed, "10"},
             .line = statements.at(index).line,
         };
-        if (history_kind == HistoryPrependKind::DirectFraction)
-          prepare.args.back() = "2";
         V2Statement packed_update{
             .kind = kPackedBcdOneHotUpdateStatement,
             .target = indexed_text(update->bank, update->index),
-            .args = {indexed_text(update->bank, update->index),
-                     update->index,
-                     update->sample,
-                     kernel.digit,
-                     kernel.half,
-                     update->full,
-                     kernel.accumulator,
-                     kernel.counter,
-                     "1111111.1",
-                     std::to_string(update->iterations)},
+            .op = update->sine ? "sin" : "random",
+            .args = {indexed_text(update->bank, update->index), update->index,
+                     update->sample, kernel.digit, kernel.half, update->full,
+                     kernel.counter, "1111111.1", std::to_string(update->iterations)},
             .line = statements.at(index + 2U).line,
         };
-        if (score.has_value()) {
-          const std::size_t begin = index - 1U;
-          if (coalesced_entered.has_value())
-            statements.at(*coalesced_entered).target = kernel.digit;
-          std::optional<std::size_t> rotated_horner;
-          const bool top_level_loop_body =
-              program.body.size() == 1U && program.body.front().kind == "v2_loop" &&
-              &statements == &program.body.front().body;
-          if (history && top_level_loop_body) {
-            for (std::size_t candidate = 0; candidate < begin; ++candidate) {
-              V2Statement& possible = statements.at(candidate);
-              if (possible.kind == kPackedBcdHornerThresholdStatement &&
-                  possible.args.size() == 12U && possible.args.at(0) == update->observed &&
-                  possible.args.at(1) == update->index) {
-                possible.args.at(10) = "1";
-                rotated_horner = candidate;
-                break;
-              }
-            }
-          }
-          V2Statement score_update{
+        const int line = packed_update.line;
+        if (score) {
+          statements.at(index) = V2Statement{
               .kind = kPackedBcdNonzeroScoreStatement,
               .target = *score,
               .args = {*score, kernel.half, std::to_string(1 << update->iterations),
                        std::to_string((1 << update->iterations) - 1)},
               .line = statements.at(begin).line,
           };
-          statements.at(begin) = std::move(prepare);
-          statements.at(index) = std::move(score_update);
-          statements.at(index + 1U) = std::move(packed_update);
-          statements.erase(statements.begin() + static_cast<std::ptrdiff_t>(index + 2U));
-          if (history) {
-            if (rotated_horner.has_value()) {
-              statements.at(index + 2U) = V2Statement{
-                  .kind = kPackedBcdLoopResetStatement,
-                  .target = update->observed,
-                  .args = {update->observed, update->index},
-                  .line = statements.at(index + 2U).line,
-              };
-            } else {
-              statements.erase(statements.begin() +
-                               static_cast<std::ptrdiff_t>(index + 2U));
-            }
-          }
-          index = begin + 2U;
           optimizations.push_back(OptimizationReport{
               .name = "packed-bcd-nonzero-score-reuse",
-              .detail = "Reused a proved packed XOR nonzero mask for a binary score update at "
-                        "line " + std::to_string(statements.at(begin + 1U).line) + ".",
+              .detail = "Reused the packed XOR mismatch for a binary score update.",
           });
-          if (coalesced_entered.has_value()) {
-            optimizations.push_back(OptimizationReport{
-                .name = "packed-bcd-dead-input-register-coalescing",
-                .detail = "Coalesced an entered value with its immediately replacing packed "
-                          "work value after proving that no other reads remain.",
-            });
+        }
+        statements.at(begin) = std::move(prepare);
+        statements.at(index + 1U) = std::move(packed_update);
+        if (keep_encoded) {
+          // The update reads the entire old sample, including the oldest
+          // digit. Only now may we shift in the saved, encoded input.
+          const int history_line = statements.at(index + 3U).line;
+          statements.at(index + 2U) = V2Statement{
+              .kind = kPackedBcdHistoryPrependStatement,
+              .target = update->sample,
+              .args = {update->sample, update->desired, update->full},
+              .line = history_line,
+          };
+          if (rotate) {
+            statements.at(index + 3U) = V2Statement{
+                .kind = kPackedBcdLoopResetStatement,
+                .target = update->observed,
+                .args = {update->observed, update->desired},
+                .line = history_line,
+            };
+          } else {
+            statements.erase(statements.begin() + static_cast<std::ptrdiff_t>(index + 3U));
           }
+          optimizations.push_back(OptimizationReport{
+              .name = "packed-bcd-history-prepend",
+              .detail = "Retained the encoded input until after the last sample read.",
+          });
         } else {
-          statements.at(index) = std::move(prepare);
-          statements.at(index + 1U) = std::move(packed_update);
           statements.erase(statements.begin() + static_cast<std::ptrdiff_t>(index + 2U));
-          if (history)
-            statements.erase(statements.begin() + static_cast<std::ptrdiff_t>(index + 2U));
         }
         optimizations.push_back(OptimizationReport{
             .name = "packed-bcd-one-hot-bitplane-loop",
             .detail = "Lowered a " + std::to_string(update->iterations) +
                       "-step indexed one-hot update through a shared proved BCD bit-plane "
-                      "split at line " + std::to_string(packed_update.line) + ".",
+                      "split at line " + std::to_string(line) + ".",
         });
-        if (history) {
-          optimizations.push_back(OptimizationReport{
-              .name = "packed-bcd-history-prepend",
-              .detail = "Lowered a proved packed octal history prepend without decimal "
-                        "multiply/divide scaling.",
-          });
-        }
         rewritten = true;
         continue;
       }
@@ -1328,7 +1246,7 @@ match_packed_bcd_popcount(const V2Program& program, const V2Statement& source_in
       !matches_half_extract(loop.body.at(2), *half, *digit) ||
       !matches_digit_popcount_update(loop.body.at(3), *accumulator, *digit, *half) ||
       !matches_source_fraction(loop.body.at(4), *source) ||
-      !matches_unit_decrement(loop.body.at(5), *counter)) {
+      !matches_unit_step(loop.body.at(5), *counter)) {
     return std::nullopt;
   }
 
