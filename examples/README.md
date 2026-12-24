@@ -88,9 +88,9 @@ program Slots {
 - [Treasure Cave](cave-treasure.mkpro) decrements the first resource with
   `resources[1]--`.
 - [Guess the digit](zagaday-tsifru.mkpro) uses `score += (player != prediction) * 8 - 7`,
-  scoring +1 for a miss and −7 for a correct prediction. In the correction
-  mask, `FULL_BITS * bit_and(player, ones) / ones` multiplies before dividing,
-  preserving the order of the calculator instructions.
+  scoring +1 for a miss and −7 for a correct prediction. Training extracts
+  each bit with `int(player / place) % 2` for `place` equal to 1, 2 and 4.
+  On a fresh start in GRD mode, entering 1 twice gives scores 1 and −6.
 - [Labyrinth777](labyrinth777.mkpro) keeps the player inside the maze with
   `min(max(room + delta, 1), SIDE)`. The compiler uses the original five-operation
   correction because the move changes an integer coordinate by at most one.
@@ -423,8 +423,9 @@ Its range includes zero even though the first roll displays one.
 ## Loops
 
 - [E to 94 digits](e-94-digits.mkpro) counts down with `for n in 65..1 step -1`.
-- [Guess the digit](zagaday-tsifru.mkpro) uses `for` to walk the weights in
-  reverse order.
+- [Guess the digit](zagaday-tsifru.mkpro) predicts from the high bit down
+  with `for neuron_index in 1..3` and trains from the low bit up with
+  `for neuron_index in 3..1 step -1`. Both loops use the same seven moves.
 - [Lunar Lander](lunar.mkpro) uses `break` to leave the flight loop before
   checking the landing speed.
 - [Clock](clock.mkpro) uses `continue` to skip the hour update until the

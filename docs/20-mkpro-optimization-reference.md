@@ -5423,11 +5423,37 @@ The horizontal fold's backedge enters the addition before `K[x]`, including
 the digit retained in Y in each reduction step. Jumping directly to `K[x]`
 would silently discard all but the last digit instead of computing a sum.
 
-`emulator_packed_bcd_partial_horner_preserves_threshold` compiles an independent
-masked-Hamming recurrence without a companion update loop, checks all reachable
-popcounts `0..21` and mixed seven-digit inputs against an integer reference on
-the stock ROM, and rejects the unproved non-octal-mask case. The corrected game
-contract is also registered in CTest rather than only in the native test binary.
+`emulator_packed_bcd_partial_horner_preserves_threshold` compiles a masked
+Hamming recurrence in both directions without a companion update loop. It
+checks all reachable popcounts `0..21` and mixed seven-digit inputs against
+an integer reference on the stock ROM. The compiler skips this optimization
+for a non-octal mask or a threshold below a strict majority.
+
+### Packed-BCD prediction and weight updates
+
+The Horner loop can visit the bank in either direction. An ascending traversal
+uses an auto-incrementing indirect load, starting from zero. The descending
+update consumes the low bit first. Both loops must be free to discard their
+index on exit. When input storage doubles as the ascending selector, the
+compiler checks its initial zero and resets it with the prediction on each
+trip around the outer loop.
+
+For bounded octal digits, `int(value / place) % 2` extracts one bit as
+`place` doubles from 1. The compiler adds 10 before applying the MK-61
+logical instructions so the digit occupies the first position after the
+leading mantissa digit. Each split saves the quotient for the next iteration.
+The low plane is `8.0` or `8.1`. Its fractional part times `7.7777777` gives
+zero or the mask `0.77777777` with seven payload digits.
+
+The deterministic update keeps the correction in X for `sin(correction)`
+only when no later code needs the temporary. It retains the encoded input
+until all weights have read the old history. Clearing the oldest digit before
+the decimal shift prevents rounding into the retained digits.
+
+`emulator_zagaday_tsifru_corrected_revision_preserves_history_and_ui` runs
+the handwritten listing and the compiled example on the ROM in GRD mode.
+It compares the score, all weights, history and both predictions after every
+move, accounting for the two different stop sequences.
 
 ### Independent post-layout deletion candidates
 
