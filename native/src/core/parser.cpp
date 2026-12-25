@@ -1841,6 +1841,16 @@ class ValueExpressions {
   }
 
   void value(Expression& e, Statements& before, int line) {
+    if (e.kind == "call" && e.callee == "read" && e.args.empty()) {
+      // Keyboard entry (in particular Сх) replaces X. Give each input its
+      // own stop before evaluating the containing arithmetic, so no pending
+      // operand has to survive in X. Conditions own their own preludes.
+      const auto name = temporary("packed", line);
+      before.push_back(V2Statement{.kind = "v2_read", .target = name, .line = line,
+                                   .expression_input = true});
+      e = Expression{.kind = "identifier", .name = name};
+      return;
+    }
     if (logical(e)) {
       // Fold a constant test before it acquires a flag and a branch.
       // At this stage calls still need validation and ordering.
@@ -1870,12 +1880,25 @@ class ValueExpressions {
         preserve_left(*e.left, *e.right, before, line);
       value(*e.right, before, line);
     }
-    arguments(e.args, before, line);
+    arguments(e.args, before, line, e.callee);
   }
 
-  void arguments(std::vector<Expression>& args, Statements& before, int line) {
+  void arguments(std::vector<Expression>& args, Statements& before, int line,
+                 const std::string& callee = {}) {
+    // These arithmetic expansions reuse or reorder their operands. Save
+    // observable arguments in source order before expanding the formula.
+    const bool expand = callee == "digit_set" || callee == "digit_add" ||
+                        callee == "packed_add" || callee == "near_any" ||
+                        (callee == "eq_any" && args.size() > 2) ||
+                        callee == "diag_left_index" || callee == "diag_right_index" ||
+                        callee == "bit_mask" || callee == "bit_has" || callee == "bit_set" ||
+                        callee == "bit_clear" || callee == "bit_toggle";
     for (auto it = args.begin(); it != args.end(); ++it) {
       value(*it, before, line);
+      if (expand && core::expression_calls_any(*it, observable_calls_)) {
+        capture(*it, before, line);
+        continue;
+      }
       for (auto next = it + 1; next != args.end(); ++next) {
         const auto start = before.size();
         preserve_left(*it, *next, before, line);
@@ -1899,14 +1922,17 @@ class ValueExpressions {
   }
 
   bool needs_ordering(const std::string& text) const {
-    return may_contain_test(text) ||
-           (!effectful_functions_.empty() && text.find('(') != std::string::npos);
+    return may_contain_test(text) || text.find('(') != std::string::npos;
   }
 
-  void rewrite(std::string& text, Statements& before, int line) {
+  void rewrite(std::string& text, Statements& before, int line, bool scalar_assignment = false) {
     if (!needs_ordering(text))
       return;
     auto expression = parse_expression(text, line);
+    // A standalone x = int(read()) has no pending operand. Keep the
+    // transform next to its input for fusion with a preceding pause.
+    if (scalar_assignment && core::emit::expression_leads_with_read(expression))
+      return;
     const auto start = before.size();
     const bool had_test = contains_test(expression);
     value(expression, before, line);
@@ -2281,11 +2307,18 @@ class ValueExpressions {
       if (needs_ordering(p.right)) {
         auto left = parse_expression(p.left, s.line);
         auto right = parse_expression(p.right, s.line);
-        if (contains_test(right) || core::expression_calls_any(right, effectful_functions_)) {
+        const bool had_test = contains_test(right);
+        if (had_test || core::expression_calls_any(right, effectful_functions_)) {
+          const auto start = before.size();
           preserve_left(left, right, before, s.line);
+          if (before.size() != start)
+            p.left = core::expression_source(left);
+          const auto saved = before.size();
           value(right, before, s.line);
-          p.left = core::expression_source(left);
-          p.right = core::expression_source(right);
+          // Keep the original range syntax (e.g. random(0..1)) unless we
+          // actually lifted part of this operand into the prelude.
+          if (had_test || before.size() != saved)
+            p.right = core::expression_source(right);
         }
       }
       rewrite(p.item, before, s.line);
@@ -2305,7 +2338,7 @@ class ValueExpressions {
     if (s.target && s.kind != "v2_update" && s.kind != "v2_assign")
       rewrite(*s.target, before, s.line);
     if (s.expr)
-      rewrite(*s.expr, before, s.line);
+      rewrite(*s.expr, before, s.line, s.kind == "v2_assign" && is_identifier_text(*s.target));
     if (s.kind == "v2_match")
       match(s, before);
     if (std::any_of(s.args.begin(), s.args.end(),
@@ -2403,6 +2436,7 @@ public:
       check_assignments(rule.body);
 
     observable_calls_.insert({"random", "read", "entered"});
+    effectful_functions_.insert({"random", "read", "entered"});
     for (const auto& rule : program_.rules) {
       // Include writes through nested calls, even if a callee is defined later.
       visit_statements(rule.body, [&](const V2Statement& s) {
@@ -2581,6 +2615,7 @@ private:
           const std::string name = match[1].str();
           if (!core::emit::calculator_builtin_arity(name) && name != "random" &&
               name != "entered" && name != "sum" && !core::emit::is_grid_norm_name(name) &&
+              !core::emit::is_small_set_macro_name(name) &&
               name != "cell_at" && name != "contains" && name != "has")
             continue;
           std::string internal = "__mkpro_user_" + name;

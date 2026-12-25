@@ -1,9 +1,11 @@
 #include "mkpro/core/v2_const.hpp"
 
 #include "mkpro/core/constant_folder.hpp"
+#include "mkpro/core/emit/lowering/expr.hpp"
 #include "mkpro/core/expression_operators.hpp"
 #include "mkpro/core/parser.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <functional>
 #include <iomanip>
@@ -219,12 +221,41 @@ host_constant_value(const Expression& expression,
       return std::max(args.at(0), args.at(1));
     if (expression.callee == "min" && args.size() == 2)
       return std::min(args.at(0), args.at(1));
+    // Arithmetic macros have no separate floating-point implementation.
+    // Ask the same evaluator that checks bank indices and match labels.
+    if (auto literal = validation_literal(expression, constants))
+      return host_constant_value(*literal, constants);
   }
   return std::nullopt;
 }
 
 bool is_numeric_constant(const Expression& expression,
                          const std::map<std::string, Expression>& constants) {
+  // An unrepresentable intermediate in a macro does not turn a constant
+  // index into a dynamic one. Keep this proof separate from its value.
+  const auto constant = [&](const Expression& e) { return is_numeric_constant(e, constants); };
+  if (expression.kind == "unary" && expression.expr)
+    return constant(*expression.expr);
+  if (expression.kind == "binary" && expression.left && expression.right) {
+    if (expression.op != "&&" && expression.op != "||")
+      return constant(*expression.left) && constant(*expression.right);
+    // A short-circuited operand need not be constant.
+    return host_constant_value(expression, constants).has_value() ||
+           (constant(*expression.left) && constant(*expression.right));
+  }
+  if (expression.kind == "call") {
+    const auto& name = expression.callee;
+    const auto count = expression.args.size();
+    // These builtins also depend on keyboard, board or angle switch state.
+    if (name == "read" || name == "line_count" || name == "neighbor_count" ||
+        name == "sin" || name == "cos" || name == "tg" || name == "asin" ||
+        name == "acos" || name == "atg")
+      return false;
+    return (name == "sum" || name == "grid_norm" || name == "grid_wrap" ||
+            emit::small_set_macro_arity_ok(name, count) ||
+            emit::calculator_builtin_arity(name) == count) &&
+           std::all_of(expression.args.begin(), expression.args.end(), constant);
+  }
   return host_constant_value(expression, constants).has_value();
 }
 

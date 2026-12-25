@@ -1162,7 +1162,7 @@ These transformations run on source constructs before machine lowering:
 - `if-chain-dispatch-canonicalization` — turns long `if` / inverted `if !=` chains that test the same deterministic expression against constants into a single dispatch template.
 - `constant-guarded-call-inline` — inlines a guarded call when used once and safe.
 - `common-branch-tail-hoisting` — merges identical tails from similar branches.
-- `scalar-return-inline` — substitutes a single-use scalar formula before allocating parameter registers. The formula must read its sole argument exactly once, unconditionally, and access no other state. Multiple calls can also share an X-argument helper if the compiler proves the formula implements the same signed fractional remainder for every possible rounded quotient.
+- `scalar-return-inline` — substitutes a scalar formula before allocating parameter registers. The formula must read its sole argument exactly once, unconditionally, and access no other state. A single call can inline the entire formula. Multiple calls can inline simple transformations costing at most two cells per use after loading X, such as `-x`, `abs(x)` and `x + 1`. Multiple calls can also share an X-argument helper if the compiler proves the formula implements the same signed fractional remainder for every possible rounded quotient.
 - `single-use-tail-inline` — inlines a one-time tail instead of emitting a separate call.
 - `expression-helper` — builds a shared helper for a pure, expensive expression when repeated use count makes it profitable after cost gating.
 - `expression-helper-call` — replaces repeated inline compilation of the same pure expression with a helper call (`ПП`) when that helper already exists.
@@ -1184,7 +1184,7 @@ These transformations run on source constructs before machine lowering:
 - `guarded-prologue-gadget` — creates one guarded prologue for multiple branches where logic is equivalent.
 - `dead-state-elimination` — removes state fields that do not affect outcomes.
 - `identity-assignment-elimination` — removes useless assignments like `x = x`.
-- `terminal-display-fusion` — merges final `pause+HALT` into a shorter block.
+- `terminal-display-fusion` — merges duplicate terminal displays when evaluating them has no side effects. Using a field's initial literal as proof requires checking writes to the field throughout the program, including in functions and raw blocks.
 
 ## 5) Control-flow and jump strategy rewriting
 

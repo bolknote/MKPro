@@ -1234,18 +1234,30 @@ bool match_reads_only_input_target(const V2Program& program, const V2Statement& 
                                    const std::string& target) {
   if (match.kind != "v2_match" || !match.expr.has_value())
     return false;
-  const int dispatch_reads = count_identifier_reads_in_text(*match.expr, target, match.line);
-  return dispatch_reads > 0 &&
-         count_ephemeral_read_count_program(program, target) == dispatch_reads;
+  return expression_can_consume_identifier_from_x(parse_expression(*match.expr, match.line),
+                                                   target) &&
+         count_ephemeral_read_count_program(program, target) == 1;
 }
 
 bool branch_reads_only_input_target(const V2Program& program, const V2Statement& branch,
                                     const std::string& target) {
   if (branch.kind != "v2_if" || !branch.predicate.has_value())
     return false;
-  const int branch_reads =
-      count_identifier_reads_in_predicate(*branch.predicate, target, branch.line);
-  return branch_reads > 0 && count_ephemeral_read_count_program(program, target) == branch_reads;
+  const auto& test = *branch.predicate;
+  if (count_identifier_reads_in_predicate(test, target, branch.line) != 1 ||
+      count_ephemeral_read_count_program(program, target) != 1)
+    return false;
+  // A single use is insufficient if an earlier operand displaces the
+  // keyboard value. Keep storage for expressions such as K == K - read().
+  if (test.kind == "v2_contains")
+    return test.item == target;
+  if (test.kind != "v2_compare")
+    return false;
+  const auto left = parse_expression(test.left, branch.line);
+  const auto right = parse_expression(test.right, branch.line);
+  return expression_can_consume_identifier_from_x(left, target) ||
+         ((left.kind == "number" || left.kind == "identifier") &&
+          right.kind == "identifier" && right.name == target);
 }
 
 std::set<std::string> collect_ephemeral_input_targets(const V2Program& program) {
@@ -5286,6 +5298,18 @@ bool residual_temp_statements_may_write_identifier(
   });
 }
 
+bool program_may_write_scalar(const LoweringContext& context, const std::string& name) {
+  if (!context.program)
+    return true;
+  std::set<std::string> seen;
+  const auto written = [&](const auto& body) {
+    return residual_temp_statements_may_write_identifier(body, name, context.rules, seen);
+  };
+  return written(context.program->body) ||
+         std::any_of(context.program->rules.begin(), context.program->rules.end(),
+                     [&](const auto& rule) { return written(rule.body); });
+}
+
 bool residual_temp_display_reads_identifier(const V2Statement& statement,
                                             const std::string& name) {
   if (statement.target.has_value() &&
@@ -6964,58 +6988,12 @@ int guarded_estimate_negative_zero_threshold_raw_cost(const Expression& value,
   return guarded_estimate_expression_cost(divide_expression(value, bound)) + 4;
 }
 
-bool is_small_set_macro_name(const std::string& name) {
-  return name == "near_any" || name == "eq_any";
-}
-
-bool small_set_macro_arity_ok(const std::string& name, std::size_t arg_count) {
-  return name == "near_any" ? arg_count >= 3U : arg_count >= 2U;
-}
+using core::emit::is_small_set_macro_name;
+using core::emit::small_set_expression_macro;
+using core::emit::small_set_macro_arity_ok;
 
 std::string small_set_macro_arity_text(const std::string& name) {
   return name == "near_any" ? "at least three arguments" : "at least two arguments";
-}
-
-Expression product_expressions(const std::vector<Expression>& expressions) {
-  if (expressions.empty())
-    return number_expression("1");
-  Expression product = expressions.front();
-  for (std::size_t index = 1; index < expressions.size(); ++index)
-    product = multiply_expression(std::move(product), expressions.at(index));
-  return product;
-}
-
-Expression max_expression_list(const std::vector<Expression>& expressions) {
-  if (expressions.empty())
-    return number_expression("0");
-  Expression best = expressions.front();
-  for (std::size_t index = 1; index < expressions.size(); ++index)
-    best = max0_expression(std::move(best), expressions.at(index));
-  return best;
-}
-
-std::optional<Expression> small_set_expression_macro(const std::string& name,
-                                                     const std::vector<Expression>& args) {
-  if (!is_small_set_macro_name(name) || !small_set_macro_arity_ok(name, args.size()))
-    return std::nullopt;
-  if (name == "near_any") {
-    const Expression& value = args.at(0);
-    const Expression& radius = args.at(1);
-    std::vector<Expression> distances;
-    for (std::size_t index = 2; index < args.size(); ++index)
-      distances.push_back(abs_expression(subtract_expression(value, args.at(index))));
-    if (distances.size() == 1U)
-      return subtract_expression(radius, distances.front());
-    std::vector<Expression> negated_distances;
-    for (const Expression& distance : distances)
-      negated_distances.push_back(unary_expression("-", distance));
-    return add_expression(radius, max_expression_list(negated_distances));
-  }
-  const Expression& value = args.front();
-  std::vector<Expression> differences;
-  for (std::size_t index = 1; index < args.size(); ++index)
-    differences.push_back(subtract_expression(value, args.at(index)));
-  return product_expressions(differences);
 }
 
 int guarded_estimate_call_cost(const Expression& expression) {
@@ -7808,7 +7786,10 @@ struct XParamStackStopRiskRule {
 };
 
 std::optional<XParamStackStopRiskRule> match_x_param_stack_stop_risk_rule(const V2Rule& rule) {
-  if (rule.params.size() != 1 || rule.body.size() != 2)
+  // The parser can lift a nested read() into a private input immediately
+  // before the return. The fused listing already protects the parameter in Y.
+  const bool lifted = rule.body.size() == 3 && rule.body[1].expression_input;
+  if (rule.params.size() != 1 || (rule.body.size() != 2 && !lifted))
     return std::nullopt;
   const std::string& param = rule.params.front();
   const V2Statement& show = rule.body.front();
@@ -7819,7 +7800,8 @@ std::optional<XParamStackStopRiskRule> match_x_param_stack_stop_risk_rule(const 
   if (!displayed.has_value() || *displayed != param)
     return std::nullopt;
   const Expression expression = parse_expression(*ret.expr, ret.line);
-  const std::optional<StackStopRiskMatch> risk = match_stack_stop_risk(expression, param);
+  const auto risk = match_stack_stop_risk(expression, param,
+                                         lifted ? rule.body[1].target : std::nullopt);
   if (!risk.has_value())
     return std::nullopt;
   return XParamStackStopRiskRule{.param = param, .risk = *risk};
@@ -7838,6 +7820,8 @@ void elide_x_param_return_state_fields(V2Program& program,
             match_x_param_stack_stop_risk_rule(rule);
         risk.has_value() && !identifier_read_outside_proc(program, rule.name, risk->param)) {
       params.insert(risk->param);
+      if (rule.body.size() == 3)
+        params.insert(*rule.body[1].target);
     }
   }
 
@@ -12565,6 +12549,15 @@ bool materialize_deferred_value_through(LoweringContext& context,
   return true;
 }
 
+void push_register(LoweringContext& context, const std::string& name) {
+  const int index = register_index_for(context, name);
+  context.emitter.emit_op(0x60 + index, "П->X " + register_text_for(context, name),
+                          "recall " + name);
+  context.emitter.items.back().logical_register_name = name;
+  mark_current_x(context, name);
+  context.current_x_memory_aliases.insert(name);
+}
+
 void emit_recall(LoweringContext& context, const std::string& name) {
   const auto deferred = context.deferred_values.find(name);
   if (deferred != context.deferred_values.end() && deferred->second.evaluated) {
@@ -12580,12 +12573,7 @@ void emit_recall(LoweringContext& context, const std::string& name) {
       context.emitter.current_x_aliases.contains(name)) {
     return;
   }
-  const int index = register_index_for(context, name);
-  context.emitter.emit_op(0x60 + index, "П->X " + register_text_for(context, name),
-                          "recall " + name);
-  context.emitter.items.back().logical_register_name = name;
-  mark_current_x(context, name);
-  context.current_x_memory_aliases.insert(name);
+  push_register(context, name);
 }
 
 void invalidate_bank_selector_cache_for_store(LoweringContext& context, const std::string& name,
@@ -13148,7 +13136,9 @@ void emit_number_or_preload(LoweringContext& context, const std::string& value,
   const auto preload_it = context.preloaded_numbers.find(preload_key);
   if (preload_it != context.preloaded_numbers.end() &&
       (!is_stack_literal_preload_only_constant(key) || stack_literal)) {
-    emit_recall(context, preload_it->second);
+    // A literal is a new stack operand even when the previous operand
+    // happens to use the same preload, as in K - (K - x).
+    push_register(context, preload_it->second);
     if (comment.has_value()) {
       context.emitter.items.back().comment = *comment;
     } else if (selector.has_value() && selector_value.has_value()) {
@@ -18405,14 +18395,7 @@ packed_storage_reuse_display_fields(const LoweringContext& context,
       first_state->second->type != "packed" || first_state->second->initial != "0") {
     return std::nullopt;
   }
-  const auto& name = first_state->first;
-  std::set<std::string> seen;
-  const auto written = [&](const auto& body) {
-    return residual_temp_statements_may_write_identifier(body, name, context.rules, seen);
-  };
-  if (written(context.program->body) ||
-      std::any_of(context.program->rules.begin(), context.program->rules.end(),
-                  [&](const auto& rule) { return written(rule.body); })) {
+  if (program_may_write_scalar(context, first_state->first)) {
     return std::nullopt;
   }
   return fields;
@@ -39154,10 +39137,11 @@ bool show_target_equals_halt_target(const V2Statement& show, const V2Statement& 
     return false;
   }
   try {
-    return expression_equals(parse_expression(*show.target, show.line),
-                             parse_expression(*halt.target, halt.line));
+    const auto value = parse_expression(*show.target, show.line);
+    return core::expression_is_call_free(value) &&
+           expression_equals(value, parse_expression(*halt.target, halt.line));
   } catch (const std::exception&) {
-    return trim_ascii(*show.target) == trim_ascii(*halt.target);
+    return false;
   }
 }
 
@@ -39185,12 +39169,13 @@ bool show_displays_same_initial_value_as_halt(LoweringContext& context, const V2
     return false;
   const auto field_it = context.state_fields.find(*source);
   if (field_it == context.state_fields.end() || field_it->second == nullptr ||
-      !field_it->second->initial.has_value()) {
+      !field_it->second->initial.has_value() || program_may_write_scalar(context, *source)) {
     return false;
   }
   try {
-    return expression_equals(parse_expression(*field_it->second->initial, field_it->second->line),
-                             parse_expression(*halt.target, halt.line));
+    const auto initial = parse_expression(*field_it->second->initial, field_it->second->line);
+    return initial.kind == "number" &&
+           expression_equals(initial, parse_expression(*halt.target, halt.line));
   } catch (const std::exception&) {
     return false;
   }
@@ -39451,16 +39436,6 @@ bool lower_stack_only_show_read_consumer_run(LoweringContext& context,
 bool lower_read_transform_tail_from_current_x(LoweringContext& context,
                                               const Expression& expression, int source_line);
 
-bool expression_leads_with_read(const Expression& expression) {
-  if (expression.kind != "call")
-    return false;
-  const std::string callee = lower_ascii(expression.callee);
-  if (callee == "read")
-    return expression.args.empty();
-  return expression.args.size() == 1U && x_transform_unary_opcode(callee).has_value() &&
-         expression_leads_with_read(expression.args.front());
-}
-
 bool lower_show_read_assign_fusion(LoweringContext& context, const V2Statement& show,
                                    const V2Statement& input) {
   if ((show.kind != "v2_show" && show.kind != "v2_invoke") ||
@@ -39475,7 +39450,7 @@ bool lower_show_read_assign_fusion(LoweringContext& context, const V2Statement& 
   } catch (const std::exception&) {
     return false;
   }
-  if (!expression_leads_with_read(input_expression))
+  if (!core::emit::expression_leads_with_read(input_expression))
     return false;
 
   if (!lower_input_prompt(context, show, input))
@@ -54895,7 +54870,7 @@ synthesize_parametric_sibling_functions(V2Program& program) {
 // Inline before allocating parameter registers. A single use of the argument
 // in an unconditional formula preserves its evaluation, even for read() or
 // an effectful call. Do not move reads of other state across the argument.
-int inline_scalar_returns(V2Program& program, bool inline_single_use) {
+int inline_scalar_returns(V2Program& program, bool inline_formulas) {
   struct Formula {
     std::string parameter;
     Expression body;
@@ -54912,14 +54887,19 @@ int inline_scalar_returns(V2Program& program, bool inline_single_use) {
     const auto& param = rule.params.front();
     int reads = 0;
     bool safe = true;
+    bool simple = true;
     core::visit_expression_nodes(*body, [&](const Expression& node) {
       if (node.kind == "identifier" && node.name == param)
         ++reads;
       else if (node.kind == "call")
         safe &= node.args.size() == 1 && x_transform_unary_opcode(node.callee).has_value();
-      else if (node.kind == "binary")
+      else if (node.kind == "binary") {
         safe &= node.op != "&&" && node.op != "||" && node.op != "in";
-      else if (node.kind != "number" && node.kind != "unary")
+        simple &= binary_opcode(node.op).has_value() ||
+                  (node.op == "^" && node.right && is_numeric_literal_value(*node.right, 2));
+      } else if (node.kind == "unary")
+        simple &= node.op == "-";
+      else if (node.kind != "number")
         safe = false;
     });
     if (!safe || reads != 1)
@@ -54930,8 +54910,13 @@ int inline_scalar_returns(V2Program& program, bool inline_single_use) {
       formulas.emplace(rule.name, Formula{param, call_expression(
           std::string(core::emit::kFractionalResidue),
           {identifier_expression(param), number_expression(std::to_string(*width))}), true});
-    } else if (inline_single_use) {
-      formulas.emplace(rule.name, Formula{param, *body});
+    } else if (inline_formulas) {
+      // The argument is already in X in either version. Repeating at most
+      // two operations costs no more than a two-cell call per use, even
+      // before counting the shared body and return. Comparisons, powers
+      // and remainders can cost much more than a binary instruction.
+      formulas.emplace(rule.name, Formula{param, *body,
+          simple && guarded_estimate_expression_cost(*body) - 1 <= 2});
     }
   }
   if (formulas.empty())
@@ -55074,10 +55059,10 @@ CompileResult compile_source_once(std::string source, const CompileOptions& requ
   lower_small_case_matches(*ast.v2);
   // Explicit stack-entry and sibling-sharing candidates need the original
   // functions. The ordinary candidate competes with their emitted size.
-  const bool inline_single_use =
+  const bool inline_formulas =
       !options.stack_argument_function_entries && !options.synthesize_parametric_siblings;
   const int inlined = options.disable_interprocedural_opts
-                          ? 0 : inline_scalar_returns(*ast.v2, inline_single_use);
+                          ? 0 : inline_scalar_returns(*ast.v2, inline_formulas);
   core::detail::canonicalize_guarded_copies(*ast.v2, options.guarded_copy_order.value_or(0));
   const bool factored_witnessed_processor = options.witnessed_bitmap_processors &&
       core::factor_witnessed_bitmap_processors(*ast.v2, options.ordinary_decimal_keyboard_input);

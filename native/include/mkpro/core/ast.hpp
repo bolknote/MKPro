@@ -180,6 +180,8 @@ struct V2Statement {
   V2StatementPtr otherwise;
   int line = 0;
   bool has_else_body = false;
+  // A v2_read lifted from an expression has a private, single-consumer target.
+  bool expression_input = false;
 
   bool has_logical_condition() const {
     return kind == "v2_logical_if" || kind == "v2_logical_while";

@@ -7,6 +7,7 @@
 #include <functional>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace mkpro::core::emit {
@@ -41,6 +42,15 @@ std::optional<bool> lower_current_xy_leading_packed_digit_rmw_to_x(
     ExpressionEmitApi& api, LoweringContext& context, const Expression& expression,
     const std::string& current_y_name);
 std::optional<std::pair<int, std::string>> x_transform_unary_opcode(const std::string& name);
+bool expression_leads_with_read(const Expression& expression);
+inline bool is_small_set_macro_name(std::string_view name) {
+  return name == "near_any" || name == "eq_any";
+}
+inline bool small_set_macro_arity_ok(std::string_view name, std::size_t count) {
+  return name == "near_any" ? count >= 3U : name == "eq_any" && count >= 2U;
+}
+std::optional<Expression> small_set_expression_macro(const std::string& name,
+                                                     const std::vector<Expression>& args);
 std::optional<std::size_t> calculator_builtin_arity(const std::string& name);
 std::optional<std::size_t> packed_grid_macro_arity(const std::string& name);
 std::optional<Expression> packed_grid_expression_macro(const std::string& name,

@@ -199,6 +199,8 @@ void emulator_finite_return_tables();
 void emulator_bounded_updates();
 void compiler_display_contract();
 void compiler_bounded_values();
+void emulator_repeated_literals();
+void emulator_input_operands_and_stops();
 void emulator_scalar_returns_and_numeric_labels();
 void parser_random_ranges();
 void emulator_random_ranges();
@@ -528,6 +530,8 @@ int main(int argc, char** argv) {
       MKPRO_TEST(emulator_bounded_updates),
       MKPRO_TEST(compiler_display_contract),
       MKPRO_TEST(compiler_bounded_values),
+      MKPRO_TEST(emulator_repeated_literals),
+      MKPRO_TEST(emulator_input_operands_and_stops),
       MKPRO_TEST(emulator_scalar_returns_and_numeric_labels),
       MKPRO_TEST(parser_random_ranges),
       MKPRO_TEST(emulator_random_ranges),

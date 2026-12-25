@@ -78,9 +78,15 @@ a local `fn` that uses `frac` on a rounded quotient. The oracle computes
 the surviving decimal digits independently and checks both results on
 the same calculator, including repeated calls.
 
-Some programs have an invalid companion that changes a square root or
-a divisor in a constant expression. The runner requires the corresponding
-diagnostic for a flag, counter, bank index or duplicate label in both modes.
+Some programs have an invalid companion that changes a square root,
+a divisor or a constant argument of `sum`, `grid_norm` or `digit_at`.
+The runner checks for the corresponding diagnostic in both modes for
+a flag, counter, bank index or duplicate label.
+
+Keyboard expressions check repeated constants, a pair of reads, updates,
+inlined functions and the arguments of `digit_set`, `eq_any` and `near_any`.
+Each case pauses on the calculated value and then displays the initial
+literal to check that both stops survive optimization.
 
 Precision cases add a small integer to a power of ten large enough to
 discard it on the MK-61. The expected result follows from the grouping.

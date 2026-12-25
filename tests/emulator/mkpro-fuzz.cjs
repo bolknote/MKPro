@@ -159,7 +159,11 @@ function generate(seed, index, expanded = false) {
     }
     if (family === 16 || family === 17)
       return { form: 'static', target: pick(['flag', 'counter', 'index', 'duplicate']),
-        root: 2 + next(7), divisor: pick([3, 6, 7, 9]), named: !!next(2), marker: 1 + next(99) };
+        root: 2 + next(7), divisor: pick([3, 6, 7, 9]), named: !!next(2), marker: 1 + next(99),
+        macro: family === 17 ? pick(['sum', 'digit_at', 'grid_norm']) : undefined };
+    if (family === 18)
+      return { form: 'operands', variant: pick(['cancel', 'offset', 'equal', 'subtract', 'update',
+        'digit', 'set', 'near', 'inline']), k: 10 + next(990), inputs: [next(10), next(10)] };
   }
   const form = pick(['halt', 'pause', 'assign', 'update', 'if', 'loop']);
   if (form === 'loop') {
@@ -599,11 +603,41 @@ function normalizeProgram({ value, width, shared, mixed }) {
 ` };
 }
 
-function staticProgram({ target, root, divisor, named, marker }) {
+function operandProgram({ variant, k, inputs: [a, b] }) {
+  const index = 1 + b % 3;
+  const place = 10 ** (index - 1);
+  const digit = Math.trunc(k / place) % 10;
+  const [body, inputs, value] = {
+    cancel: [`x = ${k} - (${k} - read())`, [a], a],
+    offset: [`x = ${k} + (${k} + read())`, [a], 2 * k + a],
+    equal: [`x = ${k} == ${k} - read()`, [a], +(a === 0)],
+    subtract: ['x = read() - read()', [a, b], a - b],
+    update: ['x += read()', [a], k + a],
+    digit: [`x = digit_set(${k}, read(), ${a})`, [index], k + (a - digit) * place],
+    set: [`x = eq_any(read(), ${b}, 5)`, [a], (a - b) * (a - 5)],
+    near: [`x = near_any(read(), 1, ${b}, 5)`, [a], 1 - Math.min(Math.abs(a - b), Math.abs(a - 5))],
+    inline: ['fn f(v) { return -v }\n  x = f(read()) - f(read())', [a, b], b - a],
+  }[variant];
+  // The initial value reappears after the pause. It must not hide a write to x.
+  return { inputs, expected: [value, k], source: `program Fuzz {
+  state { x: packed = ${k} }
+  ${body}
+  pause(x)
+  halt(${k})
+}
+` };
+}
+
+function staticProgram({ target, root, divisor, named, marker, macro }) {
   const square = `sqrt(${root * root})`;
   const fraction = `1 / ${divisor}`;
   const source = invalid => {
-    const formula = invalid ? (target === 'index' ? fraction : square) : 'sqrt(1)';
+    const value = invalid ? root : 1;
+    const formula = {
+      sum: `sum(1, ${value - 1})`,
+      grid_norm: `grid_norm(${value + 9}, 9)`,
+      digit_at: `digit_at(${40 + value}, 1)`,
+    }[macro] ?? (invalid ? (target === 'index' ? fraction : square) : 'sqrt(1)');
     const k = named ? 'K' : formula;
     const body = {
       flag: `state { f: flag = ${k} }\n  halt(f * ${marker})`,
@@ -624,6 +658,7 @@ function program(test) {
   if (form === 'dispatch') return dispatchProgram(test);
   if (form === 'normalize') return normalizeProgram(test);
   if (form === 'static') return staticProgram(test);
+  if (form === 'operands') return operandProgram(test);
   if (form === 'precision') return precisionProgram(test);
   if (form === 'grouping') return groupingProgram(test);
   if (form === 'constant' || form === 'bound') return constantProgram(test);

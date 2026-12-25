@@ -44,7 +44,7 @@ test('expanded corpus includes distinct deep, indexed, fractional and loop progr
   for (const target of ['array', 'group', 'nested', 'loop', 'if', 'assign', 'update',
     'match', 'typed', 'bank', 'while', 'board', 'grid', 'prompt', 'read',
     'shadow', 'precision', 'popcount', 'grouping', 'constant', 'bound', 'threshold', 'preview',
-    'return', 'dispatch', 'normalize', 'static'])
+    'return', 'dispatch', 'normalize', 'static', 'operands'])
     assert.ok(forms.has(target));
   assert.ok(deep && power && variableDivisor && fractional);
 });
@@ -98,6 +98,24 @@ test('normalization uses integer residue and invalid companions isolate static c
     assert.equal(sample.source.split('\n').slice(2).join('\n'),
       sample.rejection.source.split('\n').slice(2).join('\n'));
     assert.ok(sample.rejection.message);
+  }
+});
+
+test('input operands and constant macros have independent display and diagnostic checks', () => {
+  const operands = { form: 'operands', k: 1234, inputs: [7, 4] };
+  for (const [variant, value] of Object.entries({
+    cancel: 7, offset: 2475, equal: 0, subtract: 3, update: 1241, digit: 1274,
+    set: 6, near: -1, inline: -3,
+  })) {
+    const sample = program({ ...operands, variant });
+    assert.deepEqual(sample.expected, [value, 1234]);
+    assert.equal(sample.inputs.length, sample.source.match(/read\(\)/g).length);
+  }
+  for (const macro of ['sum', 'grid_norm', 'digit_at']) {
+    const sample = program({ form: 'static', macro, target: 'index', root: 2, marker: 5 });
+    assert.deepEqual(sample.expected, [5]);
+    assert.ok(sample.source.includes(macro) && sample.rejection.source.includes(macro));
+    assert.notEqual(sample.source, sample.rejection.source);
   }
 });
 

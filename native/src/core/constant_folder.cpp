@@ -1,11 +1,13 @@
 #include "mkpro/core/constant_folder.hpp"
 
+#include "mkpro/core/emit/lowering/expr.hpp"
 #include "mkpro/core/expression_operators.hpp"
 #include "mkpro/core/int128.hpp"
 #include "mkpro/core/integer_bounds.hpp"
 #include "mkpro/core/parser.hpp"
 #include "mkpro/core/rule_cfg.hpp"
 #include "mkpro/core/statement_expressions.hpp"
+#include "mkpro/core/v2_const.hpp"
 
 #include <algorithm>
 #include <iterator>
@@ -869,8 +871,6 @@ std::optional<LinearForm> scale_linear_form(const LinearForm& form, DecimalValue
 }
 
 std::optional<LinearForm> linearize_expression(const Expression& expression) {
-  if (!can_reassociate(expression))
-    return std::nullopt;
   if (expression.kind == "string")
     return std::nullopt;
   if (expression.kind == "number") {
@@ -956,7 +956,9 @@ std::optional<long long> exact_integer_magnitude(const Expression& e,
 
 std::optional<Expression> fold_linear_expression(const Expression& expression,
                                                  const BoundedFields& fields) {
-  if (!can_reassociate(expression))
+  // Parentheses normally preserve a rounding point. An exact integer
+  // tree has no such rounding, and contains only total, call-free reads.
+  if (!can_reassociate(expression) && !exact_integer_magnitude(expression, fields))
     return std::nullopt;
   std::optional<LinearForm> form = linearize_expression(expression);
   if (!form.has_value())
@@ -1125,6 +1127,10 @@ std::optional<Expression> fold_pure_constant_call(const std::string& callee,
                                                   bool grd_angle_mode,
                                                   int& grd_assumptions, bool validate) {
   const std::string name = lower_ascii(callee);
+  // Keep the compact calculator instructions in emitted code. Diagnostics
+  // use the eight digits returned by F π and 1 F e^x, not host constants.
+  if (validate && args.empty() && (name == "pi" || name == "e"))
+    return number_expression(name == "pi" ? "3.1415926" : "2.7182818");
   if (name == "int" && args.size() == 1 && args.front().kind == "binary" &&
       args.front().op == "/") {
     // A repeating quotient need not be representable to truncate it. For
@@ -1157,7 +1163,16 @@ std::optional<Expression> fold_pure_constant_call(const std::string& callee,
   }
 
   std::optional<DecimalValue> result;
-  if (name == "abs" && values.size() == 1U)
+  if (name == "grid_norm" || name == "grid_wrap") {
+    const auto width = emit::grid_norm_call_width(args);
+    if (!width)
+      return std::nullopt;
+    const auto integer = truncate_decimal(values.front());
+    if (!integer || abs_int128(integer->num) > 99'999'999)
+      return std::nullopt;
+    const auto remainder = integer->num % *width;
+    result = decimal(static_cast<int>(remainder > 0 ? remainder : remainder + *width));
+  } else if (name == "abs" && values.size() == 1U)
     result = abs_decimal(values.front());
   else if (name == "sign" && values.size() == 1U)
     result = decimal(decimal_sign(values.front()));
@@ -1211,6 +1226,7 @@ class ConstantFolder {
   ConstantFoldResult fold_program(V2Program& program) {
     for (const auto& rule : program.rules) {
       functions_.insert(rule.name);
+      written_.insert(rule.params.begin(), rule.params.end());
       if (mode_ == ConstantFoldMode::Full && rule.params.empty() && rule.body.size() == 1 &&
           rule.body.front().kind == "v2_return" && rule.body.front().expr) {
         auto value = parse_expression(*rule.body.front().expr, rule.line);
@@ -1229,6 +1245,7 @@ class ConstantFolder {
         written_.insert(*s.target);
       for (const auto& output : s.outputs)
         written_.insert(output.target);
+      written_.insert(s.clobbers.begin(), s.clobbers.end());
     };
     visit_statements(program.body, record_writes);
     for (const auto& rule : program.rules)
@@ -1236,6 +1253,16 @@ class ConstantFolder {
     for (V2StateField& field : program.state) {
       if (field.initial.has_value())
         fold_expression_text(*field.initial, field.line);
+    }
+    if (mode_ == ConstantFoldMode::Full) {
+      for (const auto& [name, field] : fields_) {
+        if (field->type != "packed" || written_.contains(name) || !field->initial ||
+            field->initial_stack)
+          continue;
+        const auto initial = parse_expression(*field->initial, field->line);
+        if (initial.kind == "number")
+          fixed_values_.emplace(name, initial);
+      }
     }
     fold_statements(program.body);
     for (auto& rule : program.rules)
@@ -1265,6 +1292,7 @@ class ConstantFolder {
   std::set<std::string> functions_;
   std::map<std::string, Expression> literal_returns_;
   std::set<std::string> written_;
+  std::map<std::string, Expression> fixed_values_;
   BoundedFields fields_;
   ConstantFoldResult result_;
 
@@ -1320,10 +1348,38 @@ class ConstantFolder {
     return std::nullopt;
   }
 
-  // Every comparison yields exactly 0 or 1. Test the outer relation against
-  // both values, using the same decimal comparison as literal folding.
-  std::optional<Expression> fold_boolean_comparison(const std::string& op, const Expression& left,
-                                                    const Expression& right) const {
+  // Evaluate the original grouped expression if all its operands are fixed.
+  // Avoid replacing individual register reads with expensive literals.
+  std::optional<Expression> fold_fixed_expression(const std::string& op, const Expression& left,
+                                                 const Expression& right) const {
+    const auto grouped = [](const Expression& e) { return e.kind == "binary" || e.kind == "call"; };
+    if (fixed_values_.empty() || (!grouped(left) && !grouped(right)) ||
+        !is_numeric_constant(left, fixed_values_) || !is_numeric_constant(right, fixed_values_))
+      return std::nullopt;
+    auto value = fold_numeric_constant(binary_expression(left, op, right), fixed_values_);
+    if (value && estimate_expression_cost(*value) <= estimate_binary_cost(left, right))
+      return value;
+    return std::nullopt;
+  }
+
+  std::optional<Expression> fold_comparison(const std::string& op, const Expression& left,
+                                           const Expression& right) const {
+    if (auto result = fold_fixed_expression(op, left, right))
+      return result;
+    if (op == "==" || op == "!=") {
+      // K == K - i becomes i == 0 only if the subtraction is exact.
+      const auto cancel = [&](const Expression& k, const Expression& sum) {
+        return sum.kind == "binary" && (sum.op == "+" || sum.op == "-") &&
+               sum.left && sum.right && expression_key(k) == expression_key(*sum.left) &&
+               exact_integer_magnitude(sum, fields_);
+      };
+      if (cancel(left, right))
+        return binary_expression(*right.right, op, number_expression("0"));
+      if (cancel(right, left))
+        return binary_expression(*left.right, op, number_expression("0"));
+    }
+    // Every comparison yields exactly 0 or 1. Test the outer relation against
+    // both values, using the same decimal comparison as literal folding.
     const bool swapped = is_comparison_operator(right.op);
     const auto& test = swapped ? right : left;
     const auto& literal = swapped ? left : right;
@@ -1423,6 +1479,41 @@ class ConstantFolder {
                       .args = {fold_expression(*bank), fold_expression(*index)}};
   }
 
+  std::optional<Expression> fold_macro(const std::string& name,
+                                       const std::vector<Expression>& args) {
+    const bool digits = name == "digit_at" || name == "digit_set" || name == "digit_add" ||
+                        name == "packed_digit" || name == "packed_add";
+    const bool small_set = emit::small_set_macro_arity_ok(name, args.size());
+    if (name != "sum" && !small_set &&
+        ((!digits && !validating_) || emit::packed_grid_macro_arity(name) != args.size()))
+      return std::nullopt;
+    auto literals = args;
+    for (auto& arg : literals) {
+      if (arg.kind == "identifier" && fixed_values_.contains(arg.name))
+        arg = fixed_values_.at(arg.name);
+      if (arg.kind != "number")
+        return std::nullopt;
+    }
+    if (name == "sum") {
+      // Check every intermediate, in the same order as the emitted + chain.
+      Expression result = number_expression("0");
+      for (const auto& arg : literals) {
+        auto next = fold_numeric_binary("+", result, arg);
+        if (!next)
+          return std::nullopt;
+        result = std::move(*next);
+      }
+      return result;
+    }
+    // Expand through the same arithmetic as emission. Use a separate
+    // evaluator so a partial expansion cannot change optimization reports.
+    const auto expanded = small_set ? emit::small_set_expression_macro(name, literals)
+                                    : emit::packed_grid_expression_macro(name, literals);
+    if (!expanded)
+      return std::nullopt;
+    return validating_ ? validation_literal(*expanded, {}) : fold_numeric_constant(*expanded, {});
+  }
+
   Expression fold_expression(Expression expression) {
     if (expression.kind == "number" || expression.kind == "string") {
       return expression;
@@ -1476,6 +1567,8 @@ class ConstantFolder {
            is_numeric_value(expression.args.front(), 10));
       if (mode_ == ConstantFoldMode::DecimalPowersOnly && !decimal_power)
         return expression;
+      if (auto macro = fold_macro(callee, expression.args))
+        return folded(*macro);
       int grd_assumptions = 0;
       if (std::optional<Expression> constant =
               fold_pure_constant_call(expression.callee, expression.args, grd_angle_mode_,
@@ -1498,7 +1591,7 @@ class ConstantFolder {
       }
       Expression right = fold_expression(*expression.right);
       if (mode_ == ConstantFoldMode::Full && is_comparison_operator(expression.op)) {
-        if (auto result = fold_boolean_comparison(expression.op, left, right))
+        if (auto result = fold_comparison(expression.op, left, right))
           return folded(*result);
       }
       // Absorbing the sign preserves evaluation order even with two calls.
@@ -1529,6 +1622,8 @@ class ConstantFolder {
     }
     if (is_comparison_operator(op))
       return fold_bounded_comparison(op, left, right);
+    if (auto value = fold_fixed_expression(op, left, right))
+      return value;
     if (op == "%" && is_numeric_value(right, 1) && scalar_bounds(left))
       return number_expression("0");
 
@@ -1771,7 +1866,7 @@ class ConstantFolder {
       const auto rhs = parse_expression(p.right, statement.line);
       auto result = fold_numeric_binary(p.op, lhs, rhs);
       if (!result && mode_ == ConstantFoldMode::Full) {
-        result = fold_boolean_comparison(p.op, lhs, rhs);
+        result = fold_comparison(p.op, lhs, rhs);
         if (result && result->kind == "binary") {
           p.left = expression_to_source(*result->left);
           p.op = result->op;

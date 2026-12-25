@@ -11,6 +11,7 @@ program FunctionsDemo {
     result: counter 0..99 = 0
   }
 
+  // Both calls can use the single square instruction directly in X.
   // This declaration shadows the builtin sqr. Try returning 7 here.
   // The result for inputs 3 and 4 will change from 25 to 14.
   fn sqr(n) {

@@ -1261,6 +1261,37 @@ std::optional<std::pair<int, std::string>> x_transform_unary_opcode(const std::s
   return it->second;
 }
 
+bool expression_leads_with_read(const Expression& expression) {
+  if (expression.kind != "call")
+    return false;
+  const std::string callee = lower_ascii(expression.callee);
+  if (callee == "read")
+    return expression.args.empty();
+  return expression.args.size() == 1U && x_transform_unary_opcode(callee).has_value() &&
+         expression_leads_with_read(expression.args.front());
+}
+
+std::optional<Expression> small_set_expression_macro(const std::string& name,
+                                                     const std::vector<Expression>& args) {
+  if (!small_set_macro_arity_ok(name, args.size()))
+    return std::nullopt;
+  const auto difference = [&](std::size_t i) { return subtract_expression(args[0], args[i]); };
+  if (name == "near_any") {
+    auto distance = abs_expression(difference(2));
+    if (args.size() == 3)
+      return subtract_expression(args[1], std::move(distance));
+    auto nearest = unary_expression("-", std::move(distance));
+    for (std::size_t i = 3; i < args.size(); ++i)
+      nearest = max0_expression(std::move(nearest),
+                                unary_expression("-", abs_expression(difference(i))));
+    return add_expression(args[1], std::move(nearest));
+  }
+  auto product = difference(1);
+  for (std::size_t i = 2; i < args.size(); ++i)
+    product = multiply_expression(std::move(product), difference(i));
+  return product;
+}
+
 std::optional<std::size_t> calculator_builtin_arity(const std::string& name) {
   if (name == "read" || name == "pi" || name == "e")
     return 0;

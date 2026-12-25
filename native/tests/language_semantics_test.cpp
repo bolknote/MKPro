@@ -678,7 +678,11 @@ void compiler_source_validation() {
   require(compile("state { a: packed[1..3] = [stack.Y, 4, 0] }\nhalt(a[2])").implemented,
           "stack slots are valid initializers inside an array");
   for (const std::string index : {"0.9", "1.5", "-0.1", "3 / 2", "1 + 3", "0", "1E20", "BAD",
-                                  "1 / 3", "inv(7)", "sqrt(16)", "1 + 1 / 3"}) {
+                                  "1 / 3", "inv(7)", "sqrt(16)", "1 + 1 / 3", "sum(1,-2)",
+                                  "grid_norm(0)", "digit_at(54,1)", "digit_set(0,1,7)",
+                                  "pi()", "e()", "bit_mask(0)", "grid_norm(1E9)",
+                                  "sum(99999999,2)", "1 + sum(99999999,2)",
+                                  "abs(sum(99999999,2))", "int(sum(1 / 7 * 7, 8))"}) {
     const auto source = bank + "const BAD = 1 / 3\n";
     rejected(source + "halt(a[" + index + "])", "integer in 1..3");
     rejected(source + "a[" + index + "] = 8\nhalt(b)", "integer in 1..3", false);
@@ -696,6 +700,17 @@ void compiler_source_validation() {
     require(result.implemented && result.diagnostics.empty(), "clean compilation of " + body);
     check_display(result, {}, expected, body);
   };
+  for (const std::string expr : {"sum(1,1)", "grid_norm(2)", "grid_wrap(-2)", "digit_at(42,1)",
+                                 "digit_add(0,1,2)", "digit_set(9,1,2)", "eq_any(3,1,2)",
+                                 "near_any(2,2,2,4)"}) {
+    rejected("state { f: flag }\nf = " + expr + "\nhalt(f)", "integer in 0..1");
+    rejected("match 2 {\n" + expr + " => halt(1)\n2 => halt(0)\notherwise => halt(3)\n}",
+             "Duplicate match value");
+  }
+  good("const K = sum(grid_wrap(-5.9),-1)\n" + bank + "halt(a[K])", 5);
+  rejected("state { f: flag }\nf = sum(1 / 7 * 7, 1)\nhalt(f)", "integer in 0..1");
+  good("fn sum(x,y) { return x }\nstate { f: flag }\nf = sum(1,1)\nhalt(f)", 1);
+  good("fn eq_any(x,y) { return 1 }\nstate { f: flag }\nf = eq_any(1,4)\nhalt(f)", 1);
   for (const auto& use : {"halt(typo(1))", "bogus()", "halt(abs(1,2))", "halt(pow(3))",
                           "halt(bit_set(1))", "halt(random(1,2,3,4))", "halt(entered(1))"}) {
     rejected("if 0 { " + std::string(use) + " }\nhalt(1)", "at line 2");
@@ -1065,6 +1080,114 @@ void compiler_bounded_values() {
                       "x = int(1 / 7 * 7)\nhalt(x)\n}");
 }
 
+void emulator_repeated_literals() {
+  for (const bool no_search : {false, true}) {
+    CompileOptions options;
+    options.strict = true;
+    options.disable_candidate_search = no_search;
+    const auto test = [&](const std::string& type, const std::string& expr) {
+      auto result = compile_source("program Repeat {\nconst K = 1234\nstate { i: " + type +
+                                       " }\nhalt(" + expr + ")\n}", options);
+      require(result.implemented && result.diagnostics.empty(), "compile " + expr);
+      return result;
+    };
+    for (const auto& [expr, expected] : std::map<std::string, int>{
+             {"10 - (10 - i)", 1}, {"12 + (12 + i)", 25}, {"K == K - i", 0},
+             {"K != K - i", 1}, {"K - K / i", 0}, {"digit_set(1234,i,7)", 1237},
+             {"K * (K - i)", 1521522}, {"K - int(K / i)", 0}, {"K - abs(K - i)", 1},
+             {"sum(K, K, i)", 2469}}) {
+      const auto fixed = test("packed = 1", expr);
+      require(fixed.steps.size() == 2, "constant result plus stop for " + expr);
+      check_display(fixed, {}, expected, expr);
+      // Exercise the stack path independently of compile-time folding.
+      check_display(test("packed", expr), {{"i", 1}}, expected, "dynamic " + expr);
+    }
+    const auto cancel = test("counter 0..9", "10 - (10 - i)");
+    require(cancel.steps.size() == 2, "exact cancellation should cost a single recall");
+    check_display(cancel, {{"i", 8}}, 8, "exact cancellation");
+    const auto sum = test("counter 0..9", "12 + (12 + i)");
+    require(sum.steps.size() == 4, "combine both exact offsets into one addition");
+    check_display(sum, {{"i", 8}}, 32, "exact offsets");
+    check_display(test("packed = 1E-10", "10 - (10 - i)"), {}, 0, "inner subtraction rounds");
+    check_display(test("packed = 1E-10", "K == K - i"), {}, 1, "rounded equality");
+    check_display_text(test("packed", "12 + (12 + i)"), {{"i", 99999991}}, "1,0000001 08",
+                       "regrouping the offsets would give 100000020");
+  }
+}
+
+void emulator_input_operands_and_stops() {
+  for (const bool no_search : {false, true}) {
+    CompileOptions options;
+    options.strict = true;
+    options.disable_candidate_search = no_search;
+    const auto check = [&](const std::string& body, std::initializer_list<int> inputs,
+                           std::initializer_list<int> screens, bool clear = true) {
+      const auto result = compile_source("program Inputs {\n" + body + "\n}", options);
+      require(result.implemented && result.diagnostics.empty(), "compile " + body);
+      emulator::MK61 calc;
+      if (result.setup_program)
+        run_listing(calc, result.setup_program->steps, body + " setup");
+      else
+        for (const auto& preload : result.preloads)
+          calc.set_register(preload.register_name, preload.value);
+      run_listing(calc, result.steps, body);
+      const auto resume = [&] {
+        calc.press("С/П");
+        require(calc.run_until_stable(2000, 6).stopped, "resume " + body);
+      };
+      for (const int input : inputs) {
+        calc.input_number(std::to_string(input), clear);
+        resume();
+      }
+      bool first = true;
+      for (const int expected : screens) {
+        if (!first)
+          resume();
+        first = false;
+        require(calc.display_text() == std::to_string(expected) + ",",
+                body + " expected " + std::to_string(expected) + " got " + calc.display_text());
+      }
+      return result;
+    };
+    for (const bool clear : {false, true}) {
+      check("halt(read() - read())", {3, 2}, {1}, clear);
+      check("state { a: packed = 5 }\na += read()\nhalt(a)", {3}, {8}, clear);
+    }
+    check("halt(10 + read())", {3}, {13});
+    check("halt(read() == read())", {3, 3}, {1});
+    check("if 1234 == 1234 - read() { halt(7) }\nhalt(0)", {0}, {7});
+    check("state { i: counter 0..9 }\ni = read()\nif 1234 - i == 1234 { halt(7) }\nhalt(0)",
+          {0}, {7});
+    check("state { f: flag }\nf = sum(read(),1)\nhalt(f)", {0}, {1});
+    check("halt(read() && read())", {0}, {0});
+    check("halt(read() && read())", {1, 2}, {1});
+    check("halt(9 + (read() && read()))", {0}, {9});
+    check("fn ask() { return read() }\nhalt(ask() - ask())", {3, 2}, {1});
+    check("state { a: packed[0..1] = [8, 9] }\na[read()] += read()\nhalt(a[1])", {1, 2}, {11});
+    check("state { i: packed = 1 }\nwhile read() > 0 { i++ }\nhalt(i)", {2, 0}, {2});
+    check("fn sub(x) { return 9 - x }\nhalt(sub(read()))", {3}, {6});
+    for (const std::string expr : {"eq_any(read(),1,2)", "near_any(read(),0,1,2)",
+                                   "digit_set(read(),1,0)"}) {
+      const auto input = check("halt(" + expr + ")", {2}, {0});
+      require(std::ranges::count(input.steps, 0x50, &ResolvedStep::opcode) == 2,
+              "one input and one stop for " + expr);
+    }
+    check("halt(digit_set(1234,read(),7))", {2}, {1274});
+    check("halt(digit_set(read(),read(),read()))", {1234, 2, 7}, {1274});
+    for (const std::string expr : {"digit_set(random(1..9),1,0)", "eq_any(random(1..2),1,2)",
+                                   "near_any(random(1..2),0,1,2)"}) {
+      const auto draw = check("halt(" + expr + ")", {}, {0});
+      require(std::ranges::count(draw.steps, 0x3b, &ResolvedStep::opcode) == 1,
+              "one random draw for " + expr);
+    }
+    for (const std::string write : {"x = 7", "x += 7", "fn set() { x = 7 }\nset()"})
+      check("state { x: packed = 0 }\n" + write + "\npause(x)\nhalt(0)", {}, {7, 0});
+    check("state { x: packed = 0 }\nx = read()\npause(x)\nhalt(0)", {7}, {7, 0});
+    check("state { n: packed = 0 }\nfn tick() {\nn++\nreturn n\n}\n"
+          "pause(tick())\nhalt(tick())", {}, {1, 2});
+  }
+}
+
 void emulator_scalar_returns_and_numeric_labels() {
   for (const bool no_search : {false, true}) {
     CompileOptions options;
@@ -1094,6 +1217,26 @@ void emulator_scalar_returns_and_numeric_labels() {
     check("state { n: packed = 0 }\nfn tick() {\nn++\nreturn n\n}\n"
           "fn f(x) { return x + 7 }\nhalt(f(tick()) + n)", 9);
     check("fn id(x) { return x }\nfn f(y) { return y + 7 }\nhalt(id(f(1)))", 8);
+    for (const auto& [expr, cells] : std::map<std::string, std::size_t>{
+             {"v", 4}, {"-v", 6}, {"abs(v)", 6}, {"sqr(v)", 6}, {"v + 1", 8}}) {
+      const auto result = compile_source("program Tiny {\nstate {\na: packed\nb: packed\n}\n"
+                                         "fn f(v) { return " + expr + " }\npause(f(a))\nhalt(f(b))\n}",
+                                         options);
+      require(result.implemented && result.steps.size() <= cells && !result.registers.contains("v"),
+              "multiple calls should cost no more than the direct formula " + expr);
+    }
+    std::string fields, total;
+    for (int i = 0; i < 15; ++i) {
+      const auto name = "n" + std::to_string(i);
+      fields += name + ": packed\n";
+      if (i >= 2)
+        total += (i == 2 ? "" : " + ") + name;
+    }
+    const auto full = compile_source("program Full {\nstate {\n" + fields +
+                                     "}\nfn f(v) { return v }\npause(f(n0))\npause(f(n1))\nhalt(" +
+                                     total + ")\n}", options);
+    require(full.implemented && !full.registers.contains("v") && full.steps.size() <= 30U,
+            "an identity helper must still fit with all 15 registers live");
     const auto dispatch = [&](const std::string& x, const std::string& first,
                               const std::string& second, int expected) {
       check("state { x: packed = " + x + " }\nmatch x {\n" + first + " => halt(7)\n" +

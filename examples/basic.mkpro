@@ -10,11 +10,11 @@ program BasicSum {
   }
 
   loop {
-    // The whole observable story is "enter two digits, see their sum"; there is
-    // no persistent game state hidden behind the display.
+    // Enter 3 and 4 for a result of 7. The two inputs can also be written
+    // directly as sum(read(), read()). Each read waits for one number.
     x = read()
     y = read()
-    result = x + y
+    result = sum(x, y)
     halt(result)
   }
 }

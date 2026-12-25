@@ -239,6 +239,16 @@ pause(score:03)
 move_number = read()
 ```
 
+Each `read()` that executes requests one number. Inputs are evaluated
+from left to right. In `halt(read() - read())`, entering `3` then `2`
+gives `1` even if you press `Сх` before typing the second number.
+With `a = 5`, entering `3` for `a += read()` gives `8`. In
+`read() && read()`, a first input of zero skips the second prompt.
+
+`pause(x)` displays the current value of `x`. If `x` starts at zero
+and you assign `x = 7`, the sequence `pause(x)` followed by `halt(0)`
+shows `7` first and `0` after you press `С/П`.
+
 A function that ends in `pause` supplies the stop for a following `read()`.
 Enter `3` and `7` in this example. The calculator shows `42` twice, then `37`.
 Press `С/П` once for each reply. A function ending in an `if` must pause on
@@ -385,6 +395,12 @@ Your program is responsible for values from `read()`, the stack, and
 runtime arithmetic. The compiler emits no extra checks for them. If a
 counter resets to zero, include zero in its range as in
 [Game 100 Pig](../examples/game-100-pig.mkpro).
+
+The same checks apply to computed indices and `match` labels. For
+`a: packed[0..1]`, the compiler rejects `a[sum(1, -2)] = 8` because
+the index is `-1`. Each of `sum(1, 1)`, `grid_norm(2)` and
+`digit_at(42, 1)` is `2`. Any pair in the same `match` produces a
+duplicate label, including when a `const` names one of the expressions.
 
 The range belongs to the declared variable. With `a: flag = 1` and
 `x: packed`, the assignment `x = a + 0.5` stores `1.5` in `x`.
@@ -827,7 +843,9 @@ A return value can be a comparison or a remainder. With
 `fn large(x) { return x > 4 }`, the call `large(2)` yields `0`. With
 `fn remainder(x) { return x % 2 }`, `remainder(7)` yields `1`. The compiler
 can inline the expression before reserving a parameter register. The argument
-is still evaluated once.
+is still evaluated once. With several calls to a short function such
+as `sqr` below, the compiler can inline each call. Each square takes
+one instruction in X.
 
 ```mkpro
 fn sqr(n) {
@@ -854,10 +872,9 @@ the result to 32 and leave the field `x` at 3.
 
 Semantics and rules:
 
-- The returned value is delivered in the calculator's X register. A call lowers
-  to `ПП` (subroutine call); the function body ends with `В/О`, which returns to
-  the caller with the result in X. The caller then consumes X directly (for
-  example `result = f(x)` stores X into `result`, and `a + f(x)` adds X).
+- A function returns its value in X. When the compiler keeps a separate
+  subroutine, `ПП` calls it and `В/О` returns to the caller. The expression
+  `result = f(x)` stores X in `result` and `a + f(x)` adds X to `a`.
 - A value-returning function must `return` on **every** control path. End each
   branch of an `if`/`match` with `return` (or `halt`); a function that can fall
   off the end is a compile error.
@@ -1105,6 +1122,17 @@ to subtract the equal values first and obtain `1`.
 The compiler combines the two minus signs in `a - -(b - c)` to produce
 `a + (b - c)`, preserving the evaluation order of `b` and `c`.
 
+When all intermediate results are exact, the compiler can regroup terms.
+For `i: counter 0..9`, it can simplify `10 - (10 - i)` to `i`,
+`12 + (12 + i)` to `i + 24`, and `1234 == 1234 - i` to `i == 0`.
+If `i` is known to stay at `1`, the results are `1`, `25` and `0`.
+In that case `digit_set(1234, i, 7)` also has a known result of `1237`.
+
+For arbitrary `packed` values both operations matter. At `i = 1E-10`
+the inner subtraction gives `10` and the outer subtraction gives `0`.
+At `i = 99999991` the calculator gives `100000010` for `12 + (12 + i)`
+and `100000020` for `i + 24`.
+
 The table lists operators from highest to lowest precedence.
 
 | Operators | Grouping | Example |
@@ -1334,6 +1362,12 @@ Packed digit helpers use one-based indexes from the right: `digit_at(value, 1)`
 is the units digit, `digit_at(value, 2)` is the tens digit. `digit_add` adds a
 digit at that position, while `digit_set` first removes the old digit at that
 position and then inserts the new one.
+
+`digit_set`, `eq_any` and `near_any` evaluate each argument once, from
+left to right. In `digit_set(1234, read(), 7)`, entering `2` at the
+single prompt gives `1274`. The expression `digit_set(random(1..9), 1, 0)`
+draws one random number and always returns zero.
+
 For source-shaped four-line registers whose units digit is reserved and line
 digits begin at `10^1`, `packed_digit(value, index)` reads through
 `frac(value / pow10(index))`, `packed_add(value, index, delta)` adds

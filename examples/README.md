@@ -77,6 +77,7 @@ program Slots {
 
 - [Functions Demo](functions-demo.mkpro) defines its own `sqr(n)` using `n ^ 2`.
   The equivalent spelling `n ** 2` uses the same calculator instruction.
+  In `sqr(x) + sqr(y)` both calls can inline the square directly in X.
   Try inputs 3 and 4 for a result of 25. Changing the body of `sqr` to
   `return 7` gives 14 for the same inputs. With the original `sqr`,
   adding `x++` at the start of
@@ -197,6 +198,50 @@ program Rounding {
   pause(K)
   pause(bank[K])
   halt(3 ^ K)
+}
+```
+
+## Repeated operands and keyboard input
+
+The four screens show `1`, `25`, `0` and `1237`. Here the compiler can
+compute each result before the first instruction runs. Change `i` to a
+`counter 0..9` and read it from the keyboard to try other positions from
+1 through 4. The first expression still reduces to `i`.
+
+```mkpro
+program Repeated {
+  state { i: packed = 1 }
+  pause(10 - (10 - i))
+  pause(12 + (12 + i))
+  pause(1234 == 1234 - i)
+  halt(digit_set(1234, i, 7))
+}
+```
+
+For addition, see [Basic Sum](basic.mkpro). For subtraction, try the
+following program. Enter `9` and `2`, pressing `С/П` after each. You can
+press `Сх` before typing the second number. The calculator displays `7`, then `0` at the
+next press of `С/П`. To try a single input, replace the subtraction
+with `digit_set(1234, read(), 7)` and enter `2` for a result of `1274`.
+
+```mkpro
+program Difference {
+  state { x: packed = 0 }
+  x = read() - read()
+  pause(x)
+  halt(0)
+}
+```
+
+The next program returns `7`. Changing `LAST` to `sum(1, -2)` makes the
+index `-1` and the compiler rejects the access. In a `match` the labels
+`grid_norm(2)` and `digit_at(42, 1)` would both mean `2`.
+
+```mkpro
+program Index {
+  const LAST = sum(0, 1)
+  state { slots: packed[0..1] = [3, 7] }
+  halt(slots[LAST])
 }
 ```
 
