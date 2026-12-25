@@ -9264,18 +9264,23 @@ void apply_packed_bcd_kernel_register_hints_from_statement(const V2Statement& st
   if (statement.kind == core::kPackedBcdHornerThresholdStatement &&
       statement.args.size() == 12U) {
     hints[statement.args.at(1)] = RegisterHint{.mode = RegisterHintMode::Fixed, .index = 0x0};
-    hints[statement.args.at(7)] = RegisterHint{.mode = RegisterHintMode::Fixed, .index = 0xe};
+    if (statement.op == "ascending")
+      hints[statement.args.at(9)] = RegisterHint{.mode = RegisterHintMode::Fixed, .index = 0x4};
+    else
+      hints[statement.args.at(7)] = RegisterHint{.mode = RegisterHintMode::Fixed, .index = 0xe};
   } else if (statement.kind == core::kPackedBcdBinaryPrepareStatement &&
-             statement.args.size() == 8U) {
+             statement.args.size() == 5U) {
     hints[statement.args.at(0)] = RegisterHint{.mode = RegisterHintMode::Fixed, .index = 0x9};
     hints[statement.args.at(1)] = RegisterHint{.mode = RegisterHintMode::Fixed, .index = 0xa};
   } else if (statement.kind == core::kPackedBcdOneHotUpdateStatement &&
-             statement.args.size() == 10U) {
+             statement.args.size() == 9U) {
     hints[statement.args.at(1)] = RegisterHint{.mode = RegisterHintMode::Fixed, .index = 0x0};
     hints[statement.args.at(3)] = RegisterHint{.mode = RegisterHintMode::Fixed, .index = 0x9};
     hints[statement.args.at(4)] = RegisterHint{.mode = RegisterHintMode::Fixed, .index = 0xa};
-    hints[statement.args.at(6)] = RegisterHint{.mode = RegisterHintMode::Fixed, .index = 0x4};
-    hints[statement.args.at(7)] = RegisterHint{.mode = RegisterHintMode::Fixed, .index = 0xe};
+    hints[statement.args.at(6)] = RegisterHint{.mode = RegisterHintMode::Fixed, .index = 0xe};
+  } else if (statement.kind == core::kPackedBcdLoopResetStatement &&
+             statement.args.size() == 2U) {
+    hints[statement.args.at(0)] = RegisterHint{.mode = RegisterHintMode::Fixed, .index = 0x7};
   }
   for (const V2Statement* child : {&statement}) {
     for (const V2Statement& item : child->body)
@@ -28202,6 +28207,12 @@ bool lower_negative_zero_threshold_flow_false_branch(LoweringContext& context,
   return true;
 }
 
+Expression invert_threshold_selector(Expression selector) {
+  // В↑ in the selector leaves a copy of the raw product in Y. Always
+  // compute the selector first, before placing any operand on the stack.
+  return unary_expression("-", subtract_expression(std::move(selector), number_expression("1")));
+}
+
 std::optional<Expression>
 negative_zero_threshold_selector_expression(const LoweringContext& context,
                                             const V2Predicate& predicate, int line) {
@@ -28214,7 +28225,7 @@ negative_zero_threshold_selector_expression(const LoweringContext& context,
       {threshold->value, number_expression(format_number_literal(threshold->bound))});
   if (threshold->truth == "ge")
     return selector;
-  return one_minus_expression(std::move(selector));
+  return invert_threshold_selector(std::move(selector));
 }
 
 bool range_cannot_trap_below_minus_one(const LoweringContext& context,
@@ -30826,31 +30837,37 @@ plain_terminal_if_stop_expressions(const V2Statement& statement) {
   return std::pair<Expression, Expression>{*then_expression, *else_expression};
 }
 
-Expression terminal_select_expression(const Expression& then_expression,
-                                      const Expression& else_expression, Expression selector) {
+std::optional<Expression> terminal_select_expression(const Expression& then_expression,
+                                                     const Expression& else_expression,
+                                                     Expression selector) {
   const std::optional<double> then_value = numeric_literal_value(then_expression);
   const std::optional<double> else_value = numeric_literal_value(else_expression);
   if (then_value.has_value() && else_value.has_value()) {
-    const double delta = *then_value - *else_value;
-    if (std::fabs(delta) < 1e-12)
-      return number_expression(format_number_literal(*then_value));
-    if (std::fabs(*else_value) < 1e-12 && std::fabs(delta - 1.0) < 1e-12)
+    // The exponent is independent of the eight mantissa digits. Even 1E-13
+    // is distinct from zero. Keep both results exact when removing a branch.
+    if (*then_value == *else_value)
+      return then_expression;
+    if (*else_value == 0 && *then_value == 1)
       return selector;
-    if (std::fabs(*else_value - 1.0) < 1e-12 && std::fabs(delta + 1.0) < 1e-12)
-      return one_minus_expression(std::move(selector));
-    if (std::fabs(*else_value) < 1e-12)
-      return multiply_expression(number_expression(format_number_literal(delta)),
-                                 std::move(selector));
-    if (std::fabs(delta - 1.0) < 1e-12)
-      return add_expression(number_expression(format_number_literal(*else_value)),
-                            std::move(selector));
-    return add_expression(
-        number_expression(format_number_literal(*else_value)),
-        multiply_expression(number_expression(format_number_literal(delta)), std::move(selector)));
+    if (*else_value == 1 && *then_value == 0)
+      return invert_threshold_selector(std::move(selector));
+    if (*else_value == 0)
+      return multiply_expression(std::move(selector), then_expression);
+    if (*then_value == 0)
+      return multiply_expression(invert_threshold_selector(std::move(selector)), else_expression);
+    const auto delta =
+        core::fold_numeric_constant(subtract_expression(then_expression, else_expression), {});
+    if (!delta)
+      return std::nullopt;
+    const auto restored = core::fold_numeric_constant(add_expression(else_expression, *delta), {});
+    if (!restored || numeric_literal_value(*restored) != then_value)
+      return std::nullopt;
+    if (numeric_literal_value(*delta) != 1)
+      selector = multiply_expression(std::move(selector), *delta);
+    return add_expression(std::move(selector), else_expression);
   }
-  return add_expression(
-      multiply_expression(then_expression, selector),
-      multiply_expression(else_expression, one_minus_expression(std::move(selector))));
+  // Evaluating both arms would also evaluate any effects in the skipped arm.
+  return std::nullopt;
 }
 
 std::optional<TerminalSelectCandidate>
@@ -30867,9 +30884,12 @@ build_negative_zero_terminal_select_candidate(LoweringContext& context,
       negative_zero_threshold_selector_expression(context, *predicate, statement.line);
   if (!selector.has_value())
     return std::nullopt;
+  auto selected =
+      terminal_select_expression(terminals->first, terminals->second, std::move(*selector));
+  if (!selected)
+    return std::nullopt;
   return TerminalSelectCandidate{
-      .expression =
-          terminal_select_expression(terminals->first, terminals->second, std::move(*selector)),
+      .expression = std::move(*selected),
       .name = "negative-zero-threshold-terminal-select",
       .detail = "Replaced threshold halt if/else with negative-zero selection",
   };
@@ -31130,12 +31150,10 @@ std::optional<Expression> arithmetic_if_boolean_selector(const LoweringContext& 
   }
 
   Expression variable_expression = identifier_expression(*variable);
-  if ((predicate.op == "==" && std::fabs(*value - 1.0) < 1e-12) ||
-      (predicate.op == "!=" && std::fabs(*value) < 1e-12)) {
+  if ((predicate.op == "==" && *value == 1) || (predicate.op == "!=" && *value == 0)) {
     return variable_expression;
   }
-  if ((predicate.op == "==" && std::fabs(*value) < 1e-12) ||
-      (predicate.op == "!=" && std::fabs(*value - 1.0) < 1e-12)) {
+  if ((predicate.op == "==" && *value == 0) || (predicate.op == "!=" && *value == 1)) {
     return one_minus_expression(std::move(variable_expression));
   }
   return std::nullopt;
@@ -31234,12 +31252,8 @@ std::optional<ArithmeticIfCandidate> build_arithmetic_if_comparison_boolean_cand
   }
   const std::optional<double> then_value = numeric_literal_value(then_assign->second);
   const std::optional<double> else_value = numeric_literal_value(else_assign->second);
-  const bool then_true_else_false = then_value.has_value() && else_value.has_value() &&
-                                    std::fabs(*then_value - 1.0) < 1e-12 &&
-                                    std::fabs(*else_value) < 1e-12;
-  const bool then_false_else_true = then_value.has_value() && else_value.has_value() &&
-                                    std::fabs(*then_value) < 1e-12 &&
-                                    std::fabs(*else_value - 1.0) < 1e-12;
+  const bool then_true_else_false = then_value == 1 && else_value == 0;
+  const bool then_false_else_true = then_value == 0 && else_value == 1;
   if (!then_true_else_false && !then_false_else_true)
     return std::nullopt;
   std::optional<Expression> truth = arithmetic_if_comparison_mask(predicate, statement.line);
@@ -31283,7 +31297,7 @@ std::optional<ArithmeticIfCandidate> build_arithmetic_if_boolean_algebra_candida
   const std::optional<double> then_value = numeric_literal_value(then_assign->second);
   const std::optional<double> else_value = numeric_literal_value(else_assign->second);
 
-  if (other_then.has_value() && else_value.has_value() && std::fabs(*else_value) < 1e-12) {
+  if (other_then.has_value() && else_value == 0) {
     return ArithmeticIfCandidate{
         .target = then_assign->first,
         .expression = multiply_expression(std::move(*selector), *other_then),
@@ -31291,7 +31305,7 @@ std::optional<ArithmeticIfCandidate> build_arithmetic_if_boolean_algebra_candida
         .detail = "Replaced boolean AND branch with arithmetic expression",
     };
   }
-  if (then_value.has_value() && std::fabs(*then_value - 1.0) < 1e-12 && other_else.has_value()) {
+  if (then_value == 1 && other_else.has_value()) {
     if (context.rules.contains("sign"))
       return std::nullopt;
     return ArithmeticIfCandidate{
@@ -35864,21 +35878,16 @@ bool configure_packed_bcd_split_helper(LoweringContext& context, const std::stri
 }
 
 bool configure_packed_bcd_full_helper(LoweringContext& context, const std::string& low_mask,
-                                      const std::string& full_mask,
-                                      const std::string& selector) {
+                                      const std::string& full_mask) {
   if (!configure_packed_bcd_split_helper(context, low_mask))
     return false;
-  if ((context.packed_bcd_full_mask.has_value() &&
-       *context.packed_bcd_full_mask != full_mask) ||
-      (context.packed_bcd_full_selector.has_value() &&
-       *context.packed_bcd_full_selector != selector)) {
+  if (context.packed_bcd_full_mask && *context.packed_bcd_full_mask != full_mask) {
     context.diagnostics.push_back(diagnostic(
         DiagnosticSeverity::Error, "native-unsupported",
-        "Internal packed-BCD broadcast requested with incompatible mask or selector."));
+        "Internal packed-BCD broadcast requested with incompatible masks."));
     return false;
   }
   context.packed_bcd_full_mask = full_mask;
-  context.packed_bcd_full_selector = selector;
   if (!context.packed_bcd_full_helper_label.has_value())
     context.packed_bcd_full_helper_label = context.emitter.fresh_label("packed_bcd_broadcast");
   return true;
@@ -35961,9 +35970,14 @@ void emit_packed_bcd_indirect_store(LoweringContext& context, const std::string&
   clear_current_x_facts(context);
 }
 
-void emit_packed_bcd_horizontal_threshold(LoweringContext& context,
-                                          const std::string& divisor,
-                                          int bias, int line) {
+// X contains a masked 8.ddddddd word. Keep the leading 8 throughout both
+// splits: taking frac first normalizes away leading zeroes and K AND would
+// then skip the first nonzero digit. The sum left in X includes the anchor.
+void emit_packed_bcd_sum(LoweringContext& context, int bias, int line) {
+  context.emitter.emit_jump(0x53, "ПП", *context.packed_bcd_split_helper_label,
+                            "packed BCD first split", line);
+  context.emitter.emit_jump(0x53, "ПП", *context.packed_bcd_split_helper_label,
+                            "packed BCD second split", line);
   context.emitter.emit_op(0x35, "К {x}", "packed BCD high bit plane", line);
   context.emitter.emit_op(0x10, "+", "packed BCD add middle bit plane", line);
   context.emitter.emit_op(0x35, "К {x}", "packed BCD merged high planes", line);
@@ -35995,10 +36009,17 @@ void emit_packed_bcd_horizontal_threshold(LoweringContext& context,
     context.emitter.emit_number(std::to_string(bias - anchor));
     context.emitter.emit_op(0x10, "+", "packed BCD apply threshold bias", line);
   }
-  emit_number_or_preload(context, divisor);
-  context.emitter.emit_op(0x13, "/", "packed BCD threshold quotient", line);
-  context.emitter.emit_op(0x34, "К [x]", "packed BCD threshold bit", line);
   clear_current_x_facts(context);
+}
+
+bool lower_packed_bcd_popcount(LoweringContext& context, const V2Statement& statement) {
+  if (!statement.target || !statement.expr || !packed_bcd_internal_arity(context, statement, 2U) ||
+      !configure_packed_bcd_split_helper(context, statement.args.front()) ||
+      !lower_packed_bcd_argument(context, *statement.expr, statement.line))
+    return false;
+  emit_packed_bcd_sum(context, 0, statement.line);
+  emit_store(context, *statement.target, "packed BCD population count");
+  return true;
 }
 
 bool lower_packed_bcd_horner_threshold(LoweringContext& context,
@@ -36019,18 +36040,21 @@ bool lower_packed_bcd_horner_threshold(LoweringContext& context,
   const std::string& target = statement.args.at(0);
   const std::string& counter = statement.args.at(1);
   const std::string& sample = statement.args.at(3);
-  const std::string& bank_selector = statement.args.at(7);
+  const bool ascending = statement.op == "ascending";
+  const std::string& bank_selector = statement.args.at(ascending ? 9 : 7);
   if (register_index_for(context, counter) != 0x0 ||
-      register_index_for(context, bank_selector) != 0xe) {
+      register_index_for(context, bank_selector) != (ascending ? 0x4 : 0xe)) {
     context.diagnostics.push_back(diagnostic(
         DiagnosticSeverity::Error, "native-unsupported",
-        "Packed-BCD Horner lowering requires its counter in R0 and bank selector in RE."));
+        "Packed-BCD Horner lowering did not receive its proved register layout."));
     return false;
   }
 
   if (statement.args.at(10) != "1") {
     context.emitter.emit_number("0");
     emit_store(context, target, "packed BCD Horner accumulator");
+    if (ascending)
+      emit_store(context, bank_selector, "packed BCD advancing bank selector");
   }
   context.emitter.emit_number(std::to_string(*iterations));
   emit_store(context, counter, "packed BCD Horner counter");
@@ -36039,8 +36063,10 @@ bool lower_packed_bcd_horner_threshold(LoweringContext& context,
   // The backedge carries the computed output in X, not the FL counter.
   // Facts from the one-time initialization do not hold at this join.
   clear_current_x_facts(context);
-  emit_recall(context, counter);
-  emit_store(context, bank_selector, "packed BCD bank selector");
+  if (!ascending) {
+    emit_recall(context, counter);
+    emit_store(context, bank_selector, "packed BCD bank selector");
+  }
   std::vector<int> bank_targets;
   for (int index = 1; index <= *iterations; ++index)
     bank_targets.push_back(index);
@@ -36049,11 +36075,16 @@ bool lower_packed_bcd_horner_threshold(LoweringContext& context,
   if (!lower_packed_bcd_argument(context, sample, statement.line))
     return false;
   context.emitter.emit_op(0x39, "К ⊕", "packed BCD difference", statement.line);
-  context.emitter.emit_jump(0x53, "ПП", *context.packed_bcd_split_helper_label,
-                            "packed BCD first split", statement.line);
-  context.emitter.emit_jump(0x53, "ПП", *context.packed_bcd_split_helper_label,
-                            "packed BCD second split", statement.line);
-  emit_packed_bcd_horizontal_threshold(context, statement.args.at(5), *bias, statement.line);
+  if (statement.expr) {
+    if (!lower_packed_bcd_argument(context, *statement.expr, statement.line))
+      return false;
+    context.emitter.emit_op(0x37, "К ∧", "mask packed BCD difference", statement.line);
+  }
+  emit_packed_bcd_sum(context, *bias, statement.line);
+  emit_number_or_preload(context, statement.args.at(5));
+  context.emitter.emit_op(0x13, "/", "packed BCD threshold quotient", statement.line);
+  context.emitter.emit_op(0x34, "К [x]", "packed BCD threshold bit", statement.line);
+  clear_current_x_facts(context);
   context.emitter.emit_number("2");
   emit_recall(context, target);
   context.emitter.emit_op(0x12, "*", "packed BCD Horner shift", statement.line);
@@ -36073,44 +36104,24 @@ bool lower_packed_bcd_horner_threshold(LoweringContext& context,
 
 bool lower_packed_bcd_binary_prepare(LoweringContext& context,
                                      const V2Statement& statement) {
-  if (!packed_bcd_internal_arity(context, statement, 8U))
+  if (!packed_bcd_internal_arity(context, statement, 5U))
     return false;
   const std::string& work_value = statement.args.at(0);
   const std::string& work_mismatch = statement.args.at(1);
   const std::string& left = statement.args.at(2);
   const std::string& right = statement.args.at(3);
-  if (register_index_for(context, work_value) != 0x9 ||
-      register_index_for(context, work_mismatch) != 0xa ||
-      !lower_packed_bcd_argument(context, left, statement.line)) {
+  const std::string& anchor = statement.args.at(4);
+  if (!lower_packed_bcd_argument(context, left, statement.line))
     return false;
-  }
-  emit_recall(context, statement.args.at(4));
+  emit_number_or_preload(context, anchor);
   context.emitter.emit_op(0x10, "+", "encode packed binary value", statement.line);
   emit_store(context, work_value, "packed binary value");
-  if (statement.args.at(7) != "0") {
-    if (!lower_packed_bcd_argument(context, statement.args.at(5), statement.line))
-      return false;
-    if (statement.args.at(7) == "1") {
-      if (!lower_packed_bcd_argument(context, statement.args.at(6), statement.line))
-        return false;
-      context.emitter.emit_op(0x35, "К {x}", "packed history digit mask", statement.line);
-      context.emitter.emit_op(0x37, "К ∧", "drop oldest packed history digit", statement.line);
-    } else if (statement.args.at(7) == "2") {
-      context.emitter.emit_op(0x35, "К {x}", "drop packed history anchor", statement.line);
-    } else {
-      return false;
-    }
-    context.emitter.emit_number("2");
-    context.emitter.emit_op(0x10, "+", "packed history anchor", statement.line);
-    context.emitter.emit_op(0x38, "К ∨", "prepend packed history digit", statement.line);
-    emit_store(context, statement.args.at(5), "packed history");
-  }
+  if (statement.op == "retain")
+    emit_store(context, left, "retain encoded input for history");
   if (!lower_packed_bcd_argument(context, right, statement.line))
     return false;
-  emit_recall(context, statement.args.at(4));
+  emit_number_or_preload(context, anchor);
   context.emitter.emit_op(0x10, "+", "encode packed binary prediction", statement.line);
-  if (statement.args.at(7) != "0")
-    emit_recall(context, work_value);
   context.emitter.emit_op(0x39, "К ⊕", "packed binary mismatch", statement.line);
   emit_store(context, work_mismatch, "packed binary mismatch");
   return true;
@@ -36138,40 +36149,24 @@ bool lower_packed_bcd_nonzero_score(LoweringContext& context,
 
 bool lower_packed_bcd_one_hot_update(LoweringContext& context,
                                      const V2Statement& statement) {
-  if (!packed_bcd_internal_arity(context, statement, 10U))
+  if (!packed_bcd_internal_arity(context, statement, 9U))
     return false;
-  const std::optional<int> iterations = packed_bcd_internal_integer(statement.args.at(9));
-  if (!iterations.has_value() || *iterations < 1 || *iterations > 3 ||
-      !configure_packed_bcd_full_helper(context, statement.args.at(8), statement.args.at(5),
-                                        statement.args.at(6))) {
+  const auto iterations = packed_bcd_internal_integer(statement.args.at(8));
+  if (!iterations || *iterations < 1 || *iterations > 3 ||
+      !configure_packed_bcd_full_helper(context, statement.args.at(7), statement.args.at(5)))
     return false;
-  }
   const std::string& counter = statement.args.at(1);
   const std::string& sample = statement.args.at(2);
   const std::string& work_value = statement.args.at(3);
   const std::string& work_mismatch = statement.args.at(4);
-  const std::string& helper_selector = statement.args.at(6);
-  const std::string& bank_selector = statement.args.at(7);
+  const std::string& bank_selector = statement.args.at(6);
   if (register_index_for(context, counter) != 0x0 ||
-      register_index_for(context, work_value) != 0x9 ||
-      register_index_for(context, work_mismatch) != 0xa ||
-      register_index_for(context, helper_selector) != 0x4 ||
       register_index_for(context, bank_selector) != 0xe) {
     context.diagnostics.push_back(diagnostic(
         DiagnosticSeverity::Error, "native-unsupported",
         "Packed-BCD one-hot lowering did not receive its proved register layout."));
     return false;
   }
-  const std::vector<int> full_store_targets = {
-      register_index_for(context, work_value), register_index_for(context, work_mismatch)};
-  if (!context.packed_bcd_full_store_targets.empty() &&
-      context.packed_bcd_full_store_targets != full_store_targets) {
-    context.diagnostics.push_back(diagnostic(
-        DiagnosticSeverity::Error, "native-unsupported",
-        "Packed-BCD broadcast helper received incompatible indirect store targets."));
-    return false;
-  }
-  context.packed_bcd_full_store_targets = full_store_targets;
   std::vector<int> bank_targets;
   for (int index = 1; index <= *iterations; ++index)
     bank_targets.push_back(index);
@@ -36183,26 +36178,35 @@ bool lower_packed_bcd_one_hot_update(LoweringContext& context,
   clear_current_x_facts(context);
   emit_recall(context, counter);
   emit_store(context, bank_selector, "packed BCD indexed bank selector");
-  context.emitter.emit_number("8");
-  emit_store(context, helper_selector, "packed BCD advancing work selector");
   emit_packed_bcd_indirect_recall(context, bank_selector, statement.line,
                                   "packed BCD current indexed value", bank_targets);
   if (!lower_packed_bcd_argument(context, sample, statement.line))
     return false;
   context.emitter.emit_op(0x39, "К ⊕", "packed BCD input/value difference", statement.line);
-  emit_recall(context, work_value);
-  context.emitter.emit_jump(0x53, "ПП", *context.packed_bcd_full_helper_label,
-                            "packed desired bit mask", statement.line);
+  const auto broadcast = [&](const std::string& word) {
+    emit_recall(context, word);
+    context.emitter.emit_jump(0x53, "ПП", *context.packed_bcd_split_helper_label,
+                              "packed BCD split", statement.line);
+    emit_store(context, word, "retain shifted packed word");
+    context.emitter.emit_jump(0x53, "ПП", *context.packed_bcd_full_helper_label,
+                              "broadcast packed bit", statement.line);
+  };
+  broadcast(work_value);
   context.emitter.emit_op(0x39, "К ⊕", "apply packed desired bit", statement.line);
-  emit_recall(context, work_mismatch);
-  context.emitter.emit_jump(0x53, "ПП", *context.packed_bcd_full_helper_label,
-                            "packed mismatch bit mask", statement.line);
+  broadcast(work_mismatch);
   context.emitter.emit_op(0x37, "К ∧", "gate packed mismatch", statement.line);
   context.emitter.emit_op(0x0e, "В↑", "preserve packed correction", statement.line);
-  context.emitter.emit_op(0x3b, "К СЧ", "packed stochastic update", statement.line);
-  context.emitter.emit_number("8");
-  context.emitter.emit_op(0x10, "+", "packed random mask anchor", statement.line);
-  context.emitter.emit_op(0x37, "К ∧", "apply packed random mask", statement.line);
+  if (statement.expr) {
+    if (!lower_packed_bcd_argument(context, *statement.expr, statement.line))
+      return false;
+  } else if (statement.op == "sin") {
+    context.emitter.emit_op(0x1c, "F sin", "packed deterministic update", statement.line);
+  } else {
+    context.emitter.emit_op(0x3b, "К СЧ", "packed stochastic update", statement.line);
+    context.emitter.emit_number("8");
+    context.emitter.emit_op(0x10, "+", "packed random mask anchor", statement.line);
+  }
+  context.emitter.emit_op(0x37, "К ∧", "apply packed correction mask", statement.line);
   emit_packed_bcd_indirect_recall(context, bank_selector, statement.line,
                                   "packed BCD current indexed value", bank_targets);
   context.emitter.emit_op(0x39, "К ⊕", "update packed indexed value", statement.line);
@@ -36238,12 +36242,14 @@ bool lower_packed_bcd_history_prepend(LoweringContext& context,
 
 bool lower_packed_bcd_loop_reset(LoweringContext& context, const V2Statement& statement) {
   if (!packed_bcd_internal_arity(context, statement, 2U) ||
-      register_index_for(context, statement.args.at(1)) != 0x0)
+      register_index_for(context, statement.args.at(0)) < 0x7 ||
+      register_index_for(context, statement.args.at(1)) != 0x4)
     return false;
-  // FL0 mutates R0 but preserves X, which still contains the last updated
-  // packed word. Rotation must establish its zero-address selector explicitly.
+  // Reset both the advancing bank selector and the accumulator. The latter
+  // is in a stable register, so K BP can use it without auto-increment.
   clear_current_x_facts(context);
   context.emitter.emit_number("0");
+  emit_store(context, statement.args.at(1), "reset packed bank selector");
   emit_store(context, statement.args.at(0), "rotate packed loop zero initialization");
   context.packed_bcd_loop_back_selector = statement.args.at(0);
   context.optimizations.push_back(OptimizationReport{
@@ -36255,6 +36261,8 @@ bool lower_packed_bcd_loop_reset(LoweringContext& context, const V2Statement& st
 
 bool lower_packed_bcd_internal_statement(LoweringContext& context,
                                          const V2Statement& statement) {
+  if (statement.kind == core::kPackedBcdPopcountStatement)
+    return lower_packed_bcd_popcount(context, statement);
   if (statement.kind == core::kPackedBcdHornerThresholdStatement)
     return lower_packed_bcd_horner_threshold(context, statement);
   if (statement.kind == core::kPackedBcdBinaryPrepareStatement)
@@ -36274,7 +36282,8 @@ bool lower_statement(LoweringContext& context, const V2Statement& statement,
                      const V2Statement* next_statement) {
   const bool entered_with_errors = has_errors(context.diagnostics);
 
-  if (statement.kind == core::kPackedBcdHornerThresholdStatement ||
+  if (statement.kind == core::kPackedBcdPopcountStatement ||
+      statement.kind == core::kPackedBcdHornerThresholdStatement ||
       statement.kind == core::kPackedBcdBinaryPrepareStatement ||
       statement.kind == core::kPackedBcdNonzeroScoreStatement ||
       statement.kind == core::kPackedBcdOneHotUpdateStatement ||
@@ -42071,7 +42080,7 @@ struct PriorRandomFractionalDecrementPlan {
 bool expression_is_numeric_value(const LoweringContext& context, const Expression& expression,
                                  double expected) {
   const std::optional<double> value = numeric_value_of_expression(context, expression);
-  return value.has_value() && std::fabs(*value - expected) < 1e-12;
+  return value == expected;
 }
 
 bool fractional_decrement_update_matches(const V2Statement& update, const Expression& amount,
@@ -43248,9 +43257,8 @@ bool lower_stack_resident_expression_to_x(LoweringContext& context, const Expres
   if (expression.kind != "binary" || expression.left == nullptr || expression.right == nullptr)
     return false;
 
-  // With X=b and Y=a, duplicate b and evaluate f(b) from the duplicate:
-  //   a - b - f(b) => B^; f; +; -
-  // This is a general shared-subexpression schedule for the four-level stack.
+  // X=b, Y=a. Subtract in source order so the first difference rounds
+  // before the second. F Вx pushes the saved right operand back onto X.
   if (temps.size() == 2U && expression.op == "-" &&
       expression.left->kind == "binary" && expression.left->op == "-" &&
       expression.left->left != nullptr && expression.left->right != nullptr &&
@@ -43261,11 +43269,12 @@ bool lower_stack_resident_expression_to_x(LoweringContext& context, const Expres
       core::emit::count_identifier_reads(*expression.right, temps.at(0)) == 0 &&
       core::emit::count_identifier_reads(*expression.right, temps.at(1)) == 1 &&
       core::emit::can_lower_stack_resident_expression(*expression.right, {temps.at(1)})) {
-    context.emitter.emit_op(0x0e, "В↑", "duplicate shared stack operand", line);
+    context.emitter.emit_op(0x11, "-", "first stack difference", line);
+    context.emitter.emit_op(0x0f, "F Вx", "restore shared stack operand", line);
+    mark_current_x(context, temps.at(1));
     if (!lower_stack_resident_expression_to_x(context, *expression.right, {temps.at(1)}, line,
                                               temps_materialized))
       return false;
-    context.emitter.emit_op(0x10, "+", "combine shared stack operand", line);
     context.emitter.emit_op(0x11, "-", "expr -", line);
     clear_current_x_facts(context);
     context.optimizations.push_back(OptimizationReport{
@@ -45290,10 +45299,21 @@ bool lower_stack_resident_temps(LoweringContext& context,
           return core::emit::count_identifier_reads(expression, prior) > 0;
         });
     if (depends_on_prior) {
+      const auto begin = context.emitter.items.size();
       if (!lower_stack_resident_expression_to_x(context, expression, prior_temps,
                                                 segment.assign.line,
                                                 materialize_for_register_abi))
         return false;
+      // В↑ duplicates the prior temp, but inhibits the next digit's normal
+      // stack lift. A typed literal would overwrite the copy needed by the
+      // arithmetic. A register recall already lifts X and needs no separator.
+      auto& items = context.emitter.items;
+      if (begin < items.size() && items[begin].kind == MachineItemKind::Op &&
+          items[begin].opcode >= 0 && items[begin].opcode <= 0x0a) {
+        auto lift = MachineItem::op(0x0e, "В↑");
+        lift.comment = "separate stack-resident literal";
+        items.insert(items.begin() + static_cast<std::ptrdiff_t>(begin), std::move(lift));
+      }
     } else if (!lower_expression_to_x(context, expression)) {
       return false;
     }
@@ -46854,24 +46874,12 @@ bool lower_packed_bcd_helpers(LoweringContext& context) {
     const std::string& label = *context.packed_bcd_full_helper_label;
     context.emitter.emit_label(
         label, {.procedure_boundary = "start", .procedure_name = label, .hidden = true});
-    context.emitter.emit_jump(0x53, "ПП", *context.packed_bcd_split_helper_label,
-                              "packed BCD split");
-    const int selector = register_index_for(context, *context.packed_bcd_full_selector);
-    context.emitter.emit_op(0xb0 + selector,
-                            "К X->П " + register_text_for(context,
-                                                           *context.packed_bcd_full_selector),
-                            packed_bcd_indirect_memory_comment(
-                                context,
-                                "store packed BCD quotient through advancing selector",
-                                context.packed_bcd_full_store_targets));
-    context.emitter.items.back().indirect_memory_targets =
-        context.packed_bcd_full_store_targets;
-    context.emitter.items.back().logical_register_name = *context.packed_bcd_full_selector;
-    context.emitter.items.back().logical_indirect_memory_targets =
-        logical_register_names_for_targets(context, context.packed_bcd_full_store_targets);
+    // The split leaves the low plane in Y as 8.0 or 8.1. Multiplication
+    // by the full mask maps its fraction to zero or seven payload sevens.
     context.emitter.emit_op(0x25, "F reverse", "expose packed BCD low bit plane");
+    context.emitter.emit_op(0x35, "К {x}", "isolate packed BCD low bit");
     emit_number_or_preload(context, *context.packed_bcd_full_mask);
-    context.emitter.emit_op(0x37, "К ∧", "broadcast anchored packed BCD bit");
+    context.emitter.emit_op(0x12, "*", "broadcast packed BCD bit");
     context.emitter.emit_op(0x52, "В/О", "packed BCD broadcast return");
   }
   return true;
@@ -48572,6 +48580,10 @@ bool preload_is_display_literal_setup(const PreloadReport& preload, AddressSpace
 
 bool preload_requires_generated_setup_program(const PreloadReport& preload,
                                               AddressSpaceModel model) {
+  // The negative-zero exponent cannot be entered as a decimal literal.
+  // The setup emitter constructs it on the machine, even for a lone selector.
+  if (preload.value == kNegativeZeroDegreePreloadValue)
+    return true;
   if (preload.setup_expression || preload.setup_target_name.has_value())
     return true;
   if (stack_preload_source(preload.value).has_value())

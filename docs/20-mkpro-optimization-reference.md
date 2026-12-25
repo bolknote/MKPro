@@ -913,8 +913,10 @@ the same generalized lowering strategy.
   No intervening read is bypassed. Raw extrema keep their raw semantics.
 - `bounded-unit-step` replaces two clamps and a displacement subtraction
   when a loop-invariant range proof keeps the old value in [L, H] and the
-  proposed step is integral and in [-1, 1]. Only the two overshoots make
-  (old + step - L + 1) / (H - L + 2) integral. The divisor must give exact
+  proposed step is integral and in [-1, 1]. A literal step of `+1` needs
+  only `sign(H - old)` and a step of `-1` needs only `sign(L - old)`.
+  For a variable step, only the two overshoots make
+  `(old + step - L + 1) / (H - L + 2)` integral. The divisor must give exact
   decimal arithmetic across the whole interval. The step is evaluated once.
 - `guarded-call-selection` joins mutually exclusive calls of one procedure
   with fixed-point arguments. The second guard stays short-circuited. A
@@ -5508,11 +5510,17 @@ The horizontal fold's backedge enters the addition before `K[x]`, including
 the digit retained in Y in each reduction step. Jumping directly to `K[x]`
 would silently discard all but the last digit instead of computing a sum.
 
-`emulator_packed_bcd_partial_horner_preserves_threshold` compiles an independent
-masked-Hamming recurrence without a companion update loop, checks all reachable
-popcounts `0..21` and mixed seven-digit inputs against an integer reference on
-the stock ROM, and rejects the unproved non-octal-mask case. The corrected game
-contract is also registered in CTest rather than only in the native test binary.
+`emulator_packed_bcd_partial_horner_preserves_threshold` checks both traversal
+directions on the stock ROM. It covers counts from `0` to `21`, mixed seven-digit
+inputs and rejection of an unproved non-octal mask.
+
+An ascending prediction loop advances its bank selector from zero, while a
+descending update takes the low bit first. The update must use the previous
+history for every weight. Only after the last weight can it discard the oldest
+digit and prepend the saved input. When the input register also serves as the
+ascending selector, the loop resets it together with the prediction.
+`emulator_zagaday_tsifru_corrected_revision_preserves_history_and_ui` compares
+the compiled program with the handwritten listing after each move.
 
 ### Independent post-layout deletion candidates
 
