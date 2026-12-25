@@ -376,6 +376,7 @@ const std::vector<IrPass>& pass_pipeline() {
       dead_store_elimination_pass(),
       last_x_reuse_pass(),
       redundant_literal_reload_pass(),
+      constant_expression_pool_pass(),
       r0_fractional_sentinel_pass(),
       indirect_selector_integer_part_pass(),
       vp_splice_pass(),

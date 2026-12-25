@@ -21,6 +21,8 @@ PassResult redundant_literal_reload(const std::vector<IrOp>& ops,
 PassResult finalization_redundant_literal_reload(
     const std::vector<IrOp>& ops, const PassContext& context);
 
+IrPass constant_expression_pool_pass();
+
 // Pre-layout data-pool candidate. Reserved setup registers and every possible
 // direct/indirect memory observer remain unavailable. Rf is never a spare
 // standard register. Numeric entry, X2 and fixed flow geometry fail closed.

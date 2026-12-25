@@ -1,18 +1,25 @@
 #include "mkpro/core/passes/redundant_literal_reload.hpp"
 
+#include "mkpro/core/callee_hole_boundary_normalization.hpp"
+#include "mkpro/core/emit/lowering/proc_raw_setup.hpp"
+#include "mkpro/core/feature_profile.hpp"
+#include "mkpro/core/formal_address.hpp"
+#include "mkpro/core/passes/cfg.hpp"
 #include "mkpro/core/post_layout_control_flow.hpp"
 #include "mkpro/core/register_allocator.hpp"
-#include "mkpro/core/callee_hole_boundary_normalization.hpp"
 #include "mkpro/core/stack_value_equivalence.hpp"
 
 #include <algorithm>
 #include <array>
+#include <cstddef>
+#include <cstdint>
 #include <cstdlib>
 #include <deque>
 #include <iostream>
 #include <map>
 #include <optional>
 #include <set>
+#include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
@@ -719,13 +726,11 @@ post_layout_single_digit_late_selector_plan(const std::vector<MachineItem>& item
   return std::nullopt;
 }
 
-PassResult late_literal_preloads(const std::vector<IrOp>& ops,
-                                 const PassContext& context,
-                                 const std::set<std::string>& reserved_registers) {
-  const auto unchanged = [&] { return PassResult{.ops = ops}; };
-  if (!context.options.late_literal_preloads)
-    return unchanged();
+namespace {
 
+std::vector<std::string> spare_literal_registers(
+    const std::vector<IrOp>& ops, const PassContext& context,
+    const std::set<std::string>& reserved_registers, bool allow_scheduled) {
   std::set<std::string> used = reserved_registers;
   const auto reserve = [&](const std::string& name) {
     if (name.empty())
@@ -735,23 +740,34 @@ PassResult late_literal_preloads(const std::vector<IrOp>& ops,
     if (name == "f")
       used.insert("0");
   };
+  if (used.contains("f"))
+    reserve("0");
   for (const auto& [name, value] : context.options.preloaded_constant_registers) {
     (void)value;
     reserve(name);
   }
   for (const IrOp& op : ops) {
-    if (op.meta.raw || op.kind == IrKind::OrphanAddress ||
+    if ((op.meta.raw && !(allow_scheduled && op.meta.compiler_scheduled)) ||
+        op.kind == IrKind::OrphanAddress ||
         op.target_meta.formal_opcode.has_value() || op.meta.logical_register_analysis ||
         op.meta.logical_register_name.has_value() ||
         op.meta.logical_indirect_memory_targets.has_value()) {
-      return unchanged();
+      return {};
     }
     reserve(op.register_name);
     reserve(op.counter);
+    if (op.kind == IrKind::Loop)
+      reserve(loop_counter_register(op.counter));
+    if (allow_scheduled &&
+        (op.meta.manual_interaction || op.kind == IrKind::Return ||
+         op.kind == IrKind::Call || op.kind == IrKind::IndirectCall ||
+         ((op.opcode == 0x29 || op.kind == IrKind::Stop) &&
+          op.meta.stop_disposition != StopDisposition::Terminal)))
+      return {};
     if (op.kind == IrKind::IndirectRecall || op.kind == IrKind::IndirectStore) {
       const auto targets = known_indirect_memory_targets(op);
       if (!targets.has_value() || targets->empty())
-        return unchanged();
+        return {};
       for (const std::string& target : *targets)
         reserve(target);
     }
@@ -762,6 +778,236 @@ PassResult late_literal_preloads(const std::vector<IrOp>& ops,
     if (!used.contains(name))
       spare.push_back(name);
   }
+  return spare;
+}
+
+// The setup may leave different values in all six lanes. At a pooled
+// expression only X1 and X2 can differ: the recipe pushes a single word,
+// just like recall. Demand full convergence, on every successor.
+bool pool_stack_converges(const std::vector<IrOp>& ops, const ControlFlowGraph& graph,
+                          std::size_t start, bool program_entry) {
+  StackValueEqualityState initial;
+  initial.stack_equal.fill(!program_entry);
+  initial.x1_equal = initial.x2_equal = false;
+  struct Cursor {
+    std::size_t index;
+    StackValueEqualityState state;
+    bool fresh_digit;
+  };
+  std::vector<Cursor> pending{{start, initial, false}};
+  std::vector<std::array<std::uint64_t, 2>> seen(ops.size());
+  while (!pending.empty()) {
+    auto [i, state, fresh] = pending.back();
+    pending.pop_back();
+    if (i >= ops.size())
+      return false;
+    auto& mask = seen[i][fresh ? 1 : 0];
+    const auto bit = std::uint64_t{1} << stack_value_equality_key(state);
+    if (mask & bit)
+      continue;
+    mask |= bit;
+    const auto& op = ops[i];
+    if (op.kind == IrKind::CondJump) {
+      if (!state.stack_equal[0])
+        return false;
+      fresh = false;
+    } else if (op.kind == IrKind::Jump) {
+      fresh = false;
+    } else if (op.kind != IrKind::Label) {
+      StackValueEqualityTransfer step;
+      if (op.kind == IrKind::Plain && op.opcode >= 0 && op.opcode <= 9 && fresh) {
+        step = transfer_decimal_digit_equality(state, false);
+        fresh = false;
+      } else {
+        StackValueEqualityStepKind kind;
+        if (op.kind == IrKind::Recall)
+          kind = StackValueEqualityStepKind::Recall;
+        else if (op.kind == IrKind::Store)
+          kind = StackValueEqualityStepKind::Store;
+        else if (op.kind == IrKind::Plain &&
+                 ((op.opcode >= 0x10 && op.opcode <= 0x26) ||
+                  (op.opcode >= 0x31 && op.opcode <= 0x35) || op.opcode == 0x3a))
+          kind = StackValueEqualityStepKind::Plain;
+        else
+          return false;
+        step = transfer_stack_value_equality(state, op.opcode, kind);
+        fresh = op.kind == IrKind::Recall || op.kind == IrKind::Store || op.opcode == 0x14;
+      }
+      if (step == StackValueEqualityTransfer::Rejected)
+        return false;
+      if (step == StackValueEqualityTransfer::Converged)
+        continue;
+    }
+    if (graph.edges[i].empty())
+      return false;
+    for (const auto& edge : graph.edges[i])
+      pending.push_back({static_cast<std::size_t>(edge.target), state, fresh});
+  }
+  return true;
+}
+
+// Only pure, angle-independent, non-trapping operations. The recipe is
+// executed on the calculator, not evaluated using host floating point.
+const char* pool_unary(int opcode) {
+  switch (opcode) {
+  case 0x31: return "abs";
+  case 0x32: return "sign";
+  case 0x34: return "int";
+  case 0x35: return "frac";
+  case 0x3a: return "bit_not";
+  default: return nullptr;
+  }
+}
+
+bool pool_cell(const IrOp& op) {
+  return op.kind == IrKind::Plain && !op.procedure_boundary && op.semantic.empty() &&
+         op.meta.roles.empty() && op.target_meta.roles.empty() &&
+         op.meta.semantic_call_origins.empty() && !op.meta.tactic &&
+         !op.meta.discarded_indirect_recall_value && !op.meta.borrowed_entry_phase_selector &&
+         !op.meta.logical_register_name && !op.meta.indirect_memory_targets &&
+         !op.meta.indirect_flow_targets && !op.meta.manual_interaction &&
+         (op.meta.compiler_scheduled || (!op.meta.raw && !is_display_focus_sensitive(op)));
+}
+
+// Match the complete emitted setup: no folding to a host approximation,
+// setup scratch register, conditional entry or unaccounted instruction.
+bool same_pool_recipe(const PreloadReport& word, const CompileOptions& options,
+                      const std::vector<IrOp>& ops, std::size_t start, std::size_t end) {
+  SetupProgramReport setup;
+  try {
+    setup = emit::lowering::compile_setup_program_with_preloads({}, {}, {word}, options);
+  } catch (const std::invalid_argument&) {
+    return false;
+  }
+  const auto& steps = setup.steps;
+  if (steps.size() != end - start + 2 || steps.back().opcode != 0x50 ||
+      steps[end - start].opcode != 0x40 + register_index(word.register_name))
+    return false;
+  for (auto i = start; i < end; ++i)
+    if (steps[i - start].address_target || steps[i - start].opcode != ops[i].opcode)
+      return false;
+  return true;
+}
+
+PassResult pool_constant_expression(const std::vector<IrOp>& ops, const PassContext& context) {
+  const auto& options = context.options;
+  const auto unchanged = [&] { return PassResult{.ops = ops}; };
+  if (options.preloaded_constant_registers.empty() ||
+      std::none_of(ops.begin(), ops.end(), [](const auto& op) {
+        return op.kind == IrKind::Plain && pool_unary(op.opcode);
+      }))
+    return unchanged();
+  // Do not grow setup for an already resident program unless the caller
+  // is explicitly competing a late pool against an unmodified candidate.
+  const auto model = address_space_model_for_feature_profile(
+      effective_optimizer_feature_profile(options));
+  const int capacity = official_program_step_limit(model);
+  if (!options.late_literal_preloads) {
+    int cells = 0;
+    for (const auto& op : ops)
+      cells += cells_per_op(op);
+    if (cells <= capacity)
+      return unchanged();
+  }
+  const auto homes = spare_literal_registers(ops, context, {}, true);
+  if (homes.empty())
+    return unchanged();
+  const auto graph = build_control_flow_graph(ops);
+  if (!graph.targets_are_exact() || !pool_stack_converges(ops, graph, 0, true))
+    return unchanged();
+
+  std::size_t first = 0;
+  std::size_t limit = 0;
+  PreloadReport best;
+  for (std::size_t i = 1; i + 1 < ops.size(); ++i) {
+    const auto& producer = ops[i];
+    if (!pool_cell(producer))
+      continue;
+    const auto& previous = ops[i - 1];
+    if (previous.kind != IrKind::Recall && previous.kind != IrKind::Store &&
+        !(previous.kind == IrKind::Plain &&
+          (previous.opcode == 0x14 || previous.opcode == 0x25)))
+      continue;
+    const auto member = [&](std::size_t j) {
+      return j < ops.size() && pool_cell(ops[j]) && same_linear_scope(producer, ops[j]) &&
+             ops[j].meta.compiler_scheduled == producer.meta.compiler_scheduled;
+    };
+    std::string expr;
+    auto j = i;
+    if (producer.opcode == 0x20) {
+      expr = "pi()";
+      ++j;
+    } else {
+      if (previous.kind == IrKind::Plain && previous.opcode != 0x14)
+        continue;
+      while (member(j) && ops[j].opcode >= 0 && ops[j].opcode <= 9) {
+        expr += static_cast<char>('0' + ops[j].opcode);
+        ++j;
+      }
+      if (expr.empty() || expr.size() > 8 || (expr.size() > 1 && expr.front() == '0'))
+        continue;
+    }
+    const auto base = j;
+    while (member(j) && j - i < static_cast<std::size_t>(capacity - 2)) {
+      const auto* name = pool_unary(ops[j].opcode);
+      if (!name)
+        break;
+      expr = std::string(name) + "(" + expr + ")";
+      ++j;
+    }
+    if (j == base || j - i <= limit - first || options.suppress_constant_preloads.contains(expr) ||
+        !physical_flow_targets_stay_stable(ops, static_cast<int>(i)) ||
+        !pool_stack_converges(ops, graph, j, false))
+      continue;
+    PreloadReport word;
+    word.register_name = homes.front();
+    word.value = expr;
+    word.setup_expression = true;
+    if (!same_pool_recipe(word, options, ops, i, j))
+      continue;
+    first = i;
+    limit = j;
+    best = std::move(word);
+  }
+  if (first == limit)
+    return unchanged();
+  auto result = ops;
+  auto& recall = result[first];
+  recall.kind = IrKind::Recall;
+  recall.register_name = best.register_name;
+  recall.opcode = 0x60 + register_index(best.register_name);
+  recall.meta.mnemonic = opcode_by_code(recall.opcode).name;
+  recall.meta.comment = "preloaded " + best.value;
+  result.erase(result.begin() + static_cast<std::ptrdiff_t>(first + 1),
+               result.begin() + static_cast<std::ptrdiff_t>(limit));
+  return PassResult{
+      .ops = std::move(result),
+      .applied = static_cast<int>(limit - first - 1),
+      .optimizations = {{.name = "constant-expression-pool",
+                         .detail = "Moved " + best.value + " into setup R" + best.register_name +
+                                   " with identical opcodes and proved stack convergence."}},
+      .preloads = {std::move(best)},
+  };
+}
+
+} // namespace
+
+IrPass constant_expression_pool_pass() {
+  return IrPass{
+      .name = "constant-expression-pool",
+      .run = pool_constant_expression,
+      .layout_safe = false,
+  };
+}
+
+PassResult late_literal_preloads(const std::vector<IrOp>& ops,
+                                 const PassContext& context,
+                                 const std::set<std::string>& reserved_registers) {
+  const auto unchanged = [&] { return PassResult{.ops = ops}; };
+  if (!context.options.late_literal_preloads)
+    return unchanged();
+
+  const auto spare = spare_literal_registers(ops, context, reserved_registers, false);
   if (spare.empty())
     return unchanged();
 

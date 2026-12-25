@@ -911,6 +911,15 @@ the same generalized lowering strategy.
   of compound assignments before expression substitution. Require exact
   integer bounds, positive incoming value and limit, and pure operands.
   No intervening read is bypassed. Raw extrema keep their raw semantics.
+- `constant-expression-pool` moves a closed, angle-independent expression
+  into setup and recalls its word from an unused standard register. It
+  considers a numeric literal or pi followed by pure unary operations.
+  The generated setup recipe must reproduce the original opcodes exactly;
+  no host arithmetic approximates the result. Prove convergence of the
+  full stack, X1 and X2 both at program entry and after the replacement.
+  A compiler-fixed schedule may substitute the complete expression but
+  retains its ordering and protection. Opaque raw code blocks pooling.
+  By default only oversized programs trade setup space for main cells.
 - `guarded-stack-operand-forwarding` traces Y backwards from a recall
   through the exact symbolic CFG. The incoming paths may store different
   values and compute guards of different depths. If each path carries its
