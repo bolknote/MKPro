@@ -895,6 +895,22 @@ the same generalized lowering strategy.
 - When a bounded step copies the proposal back into the original scalar,
   write the new value there first. Keep the reverse copy until dead-state
   elimination proves that no other consumer needs the proposal.
+- `finite-return-arithmetic` considers small, pure integer decision trees
+  alongside decimal table packing. Over the proved all-call input domain
+  it searches shifted linear and squared terms, a decimal multiplier, an
+  optional truncation and a signed output offset. Input and output shifts
+  are limited to one digit. For each nonnegative term `t`, desired group
+  `y` and decimal scale `S`, intersect the integer constraints
+  `y*S <= t*M < (y+1)*S` on the multiplier numerator `M`. A candidate
+  must fit the eight-digit mantissa at every intermediate step, preserve
+  canonical zero, and pay for both inline and preloaded literals.
+  Unproved or unprofitable cases keep the existing lowering.
+- `reflected-capped-update` combines a scalar difference and an adjacent
+  upper bound. For example, `v += a - b; v = min(v, k)` can become
+  `v = -max((b - a) - v, -k)`. The range analysis records both sides
+  of compound assignments before expression substitution. Require exact
+  integer bounds, positive incoming value and limit, and pure operands.
+  No intervening read is bypassed. Raw extrema keep their raw semantics.
 - `bounded-unit-step` replaces two clamps and a displacement subtraction
   when a loop-invariant range proof keeps the old value in [L, H] and the
   proposed step is integral and in [-1, 1]. Only the two overshoots make
@@ -5492,37 +5508,11 @@ The horizontal fold's backedge enters the addition before `K[x]`, including
 the digit retained in Y in each reduction step. Jumping directly to `K[x]`
 would silently discard all but the last digit instead of computing a sum.
 
-`emulator_packed_bcd_partial_horner_preserves_threshold` compiles a masked
-Hamming recurrence in both directions without a companion update loop. It
-checks all reachable popcounts `0..21` and mixed seven-digit inputs against
-an integer reference on the stock ROM. The compiler skips this optimization
-for a non-octal mask or a threshold below a strict majority.
-
-### Packed-BCD prediction and weight updates
-
-The Horner loop can visit the bank in either direction. An ascending traversal
-uses an auto-incrementing indirect load, starting from zero. The descending
-update consumes the low bit first. Both loops must be free to discard their
-index on exit. When input storage doubles as the ascending selector, the
-compiler checks its initial zero and resets it with the prediction on each
-trip around the outer loop.
-
-For bounded octal digits, `int(value / place) % 2` extracts one bit as
-`place` doubles from 1. The compiler adds 10 before applying the MK-61
-logical instructions so the digit occupies the first position after the
-leading mantissa digit. Each split saves the quotient for the next iteration.
-The low plane is `8.0` or `8.1`. Its fractional part times `7.7777777` gives
-zero or the mask `0.77777777` with seven payload digits.
-
-The deterministic update keeps the correction in X for `sin(correction)`
-only when no later code needs the temporary. It retains the encoded input
-until all weights have read the old history. Clearing the oldest digit before
-the decimal shift prevents rounding into the retained digits.
-
-`emulator_zagaday_tsifru_corrected_revision_preserves_history_and_ui` runs
-the handwritten listing and the compiled example on the ROM in GRD mode.
-It compares the score, all weights, history and both predictions after every
-move, accounting for the two different stop sequences.
+`emulator_packed_bcd_partial_horner_preserves_threshold` compiles an independent
+masked-Hamming recurrence without a companion update loop, checks all reachable
+popcounts `0..21` and mixed seven-digit inputs against an integer reference on
+the stock ROM, and rejects the unproved non-octal-mask case. The corrected game
+contract is also registered in CTest rather than only in the native test binary.
 
 ### Independent post-layout deletion candidates
 

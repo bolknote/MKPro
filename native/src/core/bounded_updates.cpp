@@ -114,7 +114,8 @@ bool fold_step(Block& block, std::size_t i, const ScalarSiteBounds& bounds) {
     return false;
   if (!lo->lower)
     std::swap(lo, hi);
-  if (lo->value >= hi->value)
+  const int span = hi->value - lo->value + 2;
+  if (span < 3 || !exact_decimal_division(span, static_cast<double>(span)))
     return false;
   const auto change = scalar(*delta.expr, delta.line);
   const auto sum = scalar(*update.expr, update.line);
@@ -136,23 +137,6 @@ bool fold_step(Block& block, std::size_t i, const ScalarSiteBounds& bounds) {
   if (operand->kind != "identifier" || operand->name != base || !unit_step(*step, bounds))
     return false;
   const auto& diff = *delta.target;
-  const auto tail = block.begin() + static_cast<std::ptrdiff_t>(i + 4);
-  if (const auto literal = small_integer(expression_source(*step))) {
-    // A known direction can only cross one endpoint. Its signed distance
-    // gives the displacement directly, including zero at that endpoint.
-    const int direction = sum->op == "+" ? *literal : -*literal;
-    const int endpoint = direction > 0 ? hi->value : lo->value;
-    delta.expr = direction == 0 ? "0" : "sign(" + std::to_string(endpoint) + " - " + base + ")";
-    delta.line = update.line;
-    update.expr = base + " + " + diff;
-    block[i + 1] = std::move(update);
-    block[i] = std::move(delta);
-    block.erase(tail - 2, tail);
-    return true;
-  }
-  const int span = hi->value - lo->value + 2;
-  if (!exact_decimal_division(span, static_cast<double>(span)))
-    return false;
   const int offset = 1 - lo->value;
   const std::string shift = offset == 0 ? "" : (offset > 0 ? " + " : " - ") +
                                                   std::to_string(offset > 0 ? offset : -offset);
@@ -178,7 +162,6 @@ bool fold_step(Block& block, std::size_t i, const ScalarSiteBounds& bounds) {
   block[i + 2] = std::move(update);
   block[i + 1] = std::move(mask);
   block[i] = std::move(initial);
-  block.erase(tail - 1);
   return true;
 }
 
@@ -268,6 +251,7 @@ struct UpdatePlan {
   std::map<std::string, int> staged_calls;
   std::map<std::string, ThresholdOffset> offsets;
   const V2Statement* entry = nullptr;
+  bool reflect_caps = false;
 };
 
 // P ? f(a) : (Q ? f(b) : skip) can share the entire continuation. The
@@ -511,6 +495,77 @@ bool compare_successor(const V2Statement& previous, V2Statement& branch,
   return true;
 }
 
+bool distance_builtin(const std::string& name) {
+  return name == "int" || name == "sqr" || name == "frac" || name == "abs" ||
+         name == "sign" || name == "sin" || name == "cos";
+}
+
+// Reflect an exact accumulated difference before an upper bound:
+//   v += a - b; v = min(v, k)  ->  v = -max((b - a) - v, -k)
+//   v -= b;     v = min(v, k)  ->  v = -max(b - v, -k)
+// No change of association through a rounded operation. The pre-update
+// value is positive, so cancellation in the reflected subtraction is
+// between positive equals. Only pure, directly addressed operands move.
+bool pure_distance(const Expression& e, const ScalarSiteBounds& bounds) {
+  if (e.kind == "number")
+    return true;
+  if (e.kind == "identifier")
+    return bounds.integers.contains(e.name);
+  if (e.kind == "unary" && e.op == "-" && e.expr)
+    return pure_distance(*e.expr, bounds);
+  if (e.kind == "binary" && e.left && e.right &&
+      (e.op == "+" || e.op == "-" || e.op == "*" || e.op == "/"))
+    return pure_distance(*e.left, bounds) && pure_distance(*e.right, bounds);
+  return e.kind == "call" && e.args.size() == 1 && distance_builtin(e.callee) &&
+         pure_distance(e.args.front(), bounds);
+}
+
+bool reflect_capped_update(V2Statement& update, const V2Statement& cap,
+                           const ScalarSiteDomains& sites, const ScalarSiteBounds& after) {
+  if (cap.kind != "v2_assign" || !cap.expr || !cap.target || update.target != cap.target ||
+      update.kind != "v2_update" || !update.expr || !cap.body.empty() || !update.body.empty() ||
+      (update.op != "+=" && update.op != "-="))
+    return false;
+  const auto& target = *cap.target;
+  const auto before = sites.find(&update);
+  if (before == sites.end() || !after.integers.contains(target))
+    return false;
+  const auto input = before->second.integers.find(target);
+  if (input == before->second.integers.end() || input->second.minimum <= 0)
+    return false;
+  const auto bound = scalar(*cap.expr, cap.line);
+  if (!bound || bound->kind != "call" || bound->args.size() != 2 ||
+      (bound->callee != "min" && bound->callee != "min0"))
+    return false;
+  const auto& a = bound->args[0];
+  const auto& b = bound->args[1];
+  const bool first = a.kind == "identifier" && a.name == target;
+  if (!first && (b.kind != "identifier" || b.name != target))
+    return false;
+  const auto limit = small_integer(expression_source(first ? b : a));
+  if (!limit || *limit <= 0)
+    return false;
+  const auto term = scalar(*update.expr, update.line);
+  if (!term || !pure_distance(*term, before->second))
+    return false;
+  std::string distance;
+  if (update.op == "-=")
+    distance = expression_source(*term);
+  else if (term->kind == "binary" && term->op == "-")
+    distance = "(" + expression_source(*term->right) + ") - (" +
+               expression_source(*term->left) + ")";
+  else if (term->kind == "unary" && term->op == "-")
+    distance = expression_source(*term->expr);
+  else
+    return false;
+  const std::string maximum = bound->callee == "min" ? "max" : "max0";
+  update.kind = "v2_assign";
+  update.expr = "-" + maximum + "((" + distance + ") - " + target +
+                ", -" + std::to_string(*limit) + ")";
+  update.op.reset();
+  return true;
+}
+
 void rewrite(Block& block, const ScalarSiteDomains& sites, std::vector<OptimizationReport>& reports,
              UpdatePlan& plan, const std::string& caller) {
   // Process children first. Erasing a tail statement cannot invalidate the
@@ -529,7 +584,15 @@ void rewrite(Block& block, const ScalarSiteDomains& sites, std::vector<Optimizat
     const auto facts = sites.find(&s);
     if (facts == sites.end())
       continue;
+    if (plan.reflect_caps && i > 0 &&
+        reflect_capped_update(block[i - 1], s, sites, facts->second)) {
+      block.erase(block.begin() + static_cast<std::ptrdiff_t>(i));
+      reports.push_back({"reflected-capped-update",
+                         "Absorbed the upper-bound negation into an exact accumulated difference."});
+      continue;
+    }
     if (i + 3 < block.size() && fold_step(block, i, facts->second)) {
+      block.erase(block.begin() + static_cast<std::ptrdiff_t>(i + 3));
       reports.push_back({"bounded-unit-step",
                          "Computed the actual displacement with one exact endpoint test."});
     } else if (share_guarded_call(s, facts->second, plan, caller)) {
@@ -566,10 +629,17 @@ void drop_staged_arguments(Block& block, const std::string& callee, const std::s
 
 void fold_bounded_updates(V2Program& program, std::vector<OptimizationReport>& reports,
                           const BoundedUpdateOptions& options) {
-  const auto facts = prove_scalar_site_domains(program);
+  const auto inferred = options.input_sites ? ScalarSiteDomains{} : prove_scalar_site_domains(program);
+  const auto& facts = options.input_sites ? *options.input_sites : inferred;
   if (facts.empty())
     return;
   UpdatePlan plan{options, {}, {}};
+  plan.reflect_caps = options.sink_accumulators &&
+      std::none_of(program.rules.begin(), program.rules.end(), [](const auto& rule) {
+        const auto& name = rule.name;
+        return name == "min" || name == "min0" || name == "max" || name == "max0" ||
+               distance_builtin(name);
+      });
   for (auto& rule : program.rules) {
     plan.entry = rule.body.empty() ? nullptr : &rule.body.front();
     rewrite(rule.body, facts, reports, plan, rule.name);

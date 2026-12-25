@@ -1037,8 +1037,8 @@ private:
                                std::vector<std::string>& call_stack) {
     if (!input.reachable)
       return FlowResult{.fallthrough = input};
-    if (track_sites_ && (statement.kind == "v2_assign" || statement.is_if() ||
-                         statement.kind == "v2_logical_if")) {
+    if (track_sites_ && (statement.kind == "v2_assign" || statement.kind == "v2_update" ||
+                         statement.is_if() || statement.kind == "v2_logical_if")) {
       const auto [it, inserted] = inputs_.try_emplace(&statement, input);
       if (!inserted)
         it->second = join(it->second, input);
@@ -1190,9 +1190,9 @@ prove_finite_expression_domains(
   return Analyzer(program, {}, targets, &pure_results).run();
 }
 
-ScalarSiteDomains prove_scalar_site_domains(const V2Program& program) {
-  const std::map<std::string, ExactIntegralDomain> pure;
-  return Analyzer(program, {}, {}, &pure).scalar_sites();
+ScalarSiteDomains prove_scalar_site_domains(
+    const V2Program& program, const std::map<std::string, ExactIntegralDomain>& pure_results) {
+  return Analyzer(program, {}, {}, &pure_results).scalar_sites();
 }
 
 } // namespace mkpro::core

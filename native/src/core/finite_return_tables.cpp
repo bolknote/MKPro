@@ -114,6 +114,115 @@ std::optional<int> lookup(const std::vector<Decision>& nodes, int x) {
   return std::nullopt;
 }
 
+// A small, completely enumerated integer function can be cheaper than
+// digit extraction. Search the instruction vocabulary, not source shapes:
+// one-digit translations, a linear or squared argument, a positive decimal
+// multiplier, truncation, and either orientation of the output translation.
+struct ArithmeticMap {
+  int shift;
+  bool square;
+  std::string factor;
+  bool truncate;
+  int bias;
+  bool reflected;
+  int cells;
+  int loaded_cells;
+
+  std::string read(const std::string& argument) const {
+    auto add = [](std::string x, int n) {
+      if (n == 0)
+        return x;
+      return "(" + x + (n > 0 ? " + " : " - ") + std::to_string(n > 0 ? n : -n) + ")";
+    };
+    auto x = add(argument, shift);
+    if (square)
+      x = "sqr(" + x + ")";
+    if (factor != "1")
+      x = "(" + x + " * " + factor + ")";
+    if (truncate)
+      x = "int(" + x + ")";
+    if (!reflected)
+      return add(x, bias);
+    if (bias > 0)
+      return "(" + std::to_string(bias) + " - " + x + ")";
+    return "(-" + add(x, -bias) + ")";
+  }
+};
+
+std::string decimal_multiplier(std::int64_t n, std::size_t places) {
+  auto digits = std::to_string(n);
+  if (places > 0) {
+    if (digits.size() <= places)
+      digits.insert(0, places + 1 - digits.size(), '0');
+    digits.insert(digits.size() - places, ".");
+  }
+  return digits;
+}
+
+std::optional<ArithmeticMap> fit_arithmetic(int first, const std::vector<int>& values) {
+  constexpr std::int64_t limit = 99999999;
+  std::optional<ArithmeticMap> best;
+  const bool zero = std::find(values.begin(), values.end(), 0) != values.end();
+  for (const bool square : {false, true}) {
+    for (int shift = -9; shift <= 9; ++shift) {
+      // Only nonnegative products: truncation is floor. Check the
+      // addition and square *before* using the decimal product bound.
+      std::vector<std::int64_t> inputs;
+      for (std::size_t i = 0; i < values.size(); ++i) {
+        const auto x = first + static_cast<std::int64_t>(i) + shift;
+        if (square ? (x < -9999 || x > 9999) : (x < 0 || x > limit))
+          break;
+        inputs.push_back(square ? x * x : x);
+      }
+      if (inputs.size() != values.size())
+        continue;
+      for (const bool reflected : {false, true}) {
+        for (int bias = -9; bias <= 9; ++bias) {
+          // A returned literal zero must be canonical. Only cancellation
+          // of equal positive values is certified for this spelling.
+          if (zero && (reflected ? bias <= 0 : bias >= 0))
+            continue;
+          std::int64_t scale = 1;
+          for (std::size_t places = 0; places <= 7; ++places, scale *= 10) {
+            // For a fixed scale S, every row imposes
+            // y*S <= input*M < (y+1)*S. Intersect the integer intervals
+            // for M, also requiring input*M to fit the ROM mantissa.
+            std::int64_t lo = 1, hi = limit;
+            for (std::size_t i = 0; i < inputs.size(); ++i) {
+              const auto x = inputs[i];
+              const auto y = reflected ? bias - values[i] : values[i] - bias;
+              if (y < 0 || (x == 0 && y != 0)) {
+                hi = 0;
+                break;
+              }
+              if (x == 0)
+                continue;
+              lo = std::max(lo, (y * scale + x - 1) / x);
+              hi = std::min(hi, std::min(limit, (y + 1) * scale - 1) / x);
+              if (lo > hi)
+                break;
+            }
+            if (lo > hi)
+              continue;
+            const auto factor = decimal_multiplier(lo, places);
+            const int output = (bias == 0 ? 0 : 2) + (reflected && bias <= 0 ? 1 : 0);
+            const int fixed = 1 + (shift == 0 ? 0 : 2) + (square ? 1 : 0) +
+                              (places == 0 ? 0 : 1) + output;
+            const int loaded = fixed + (factor == "1" ? 0 : 2);
+            const int cells = fixed + (factor == "1" ? 0 : 1 + static_cast<int>(factor.size()));
+            if (!best || loaded < best->loaded_cells ||
+                (loaded == best->loaded_cells && cells < best->cells))
+              best = ArithmeticMap{shift, square, factor, places != 0, bias, reflected, cells, loaded};
+            // More fractional places cannot make this translation cheaper.
+            break;
+          }
+        }
+      }
+    }
+  }
+  return best;
+}
+
 struct DecimalTable {
   int first;
   int width;
@@ -136,7 +245,8 @@ struct DecimalTable {
   }
 };
 
-std::optional<DecimalTable> pack(const DecisionTree& tree, const FlowSensitiveCallDomainProof& proof) {
+std::optional<std::vector<int>> enumerate(const DecisionTree& tree,
+                                          const FlowSensitiveCallDomainProof& proof) {
   const auto& domain = proof.domain;
   if (!proof.valid || !proof.decimal_derivation_exact || !domain.valid() ||
       domain.minimum < -99999999 || domain.maximum > 99999999 ||
@@ -151,6 +261,11 @@ std::optional<DecimalTable> pack(const DecisionTree& tree, const FlowSensitiveCa
       return std::nullopt;
     values.push_back(*value);
   }
+  return values;
+}
+
+std::optional<DecimalTable> pack(const DecisionTree& tree, int first,
+                                 const std::vector<int>& values) {
   const auto [low, high] = std::minmax_element(values.begin(), values.end());
   if (*low == *high)
     return std::nullopt;
@@ -182,7 +297,8 @@ std::optional<DecimalTable> pack(const DecisionTree& tree, const FlowSensitiveCa
 
 // Substitute only direct scalar arguments. Each occurrence reads the same
 // argument once. An unmatched site leaves the entire function unmodified.
-void find_sites(std::vector<V2Statement>& block, const std::string& name, const DecimalTable& table,
+template <typename Encoding>
+void find_sites(std::vector<V2Statement>& block, const std::string& name, const Encoding& table,
                 std::vector<std::pair<std::string*, std::string>>& rewrites) {
   for (auto& s : block) {
     if (s.expr && (s.kind == "v2_assign" || s.kind == "v2_update" || s.kind == "v2_return")) {
@@ -199,7 +315,8 @@ void find_sites(std::vector<V2Statement>& block, const std::string& name, const 
 
 } // namespace
 
-int fold_finite_return_tables(V2Program& program, bool frames, FrameFieldDomains& fields) {
+int fold_finite_return_tables(V2Program& program, bool frames, FrameFieldDomains& fields,
+                              FiniteReturnPlan* alternatives) {
   std::map<std::string, DecisionTree> trees;
   std::map<std::string, ExactIntegralDomain> pure_results;
   std::vector<FlowSensitiveExpressionCallTarget> targets;
@@ -228,6 +345,15 @@ int fold_finite_return_tables(V2Program& program, bool frames, FrameFieldDomains
   if (targets.empty())
     return 0;
   const auto proofs = prove_finite_expression_domains(program, targets, pure_results);
+  // Both representations preserve every scalar result. Keep the proofs
+  // from before substitution: the general interval analyzer need not
+  // reverse-engineer integer ranges from a lowered decimal expression.
+  const bool search = alternatives && !trees.empty() &&
+      std::none_of(program.rules.begin(), program.rules.end(), [](const auto& rule) {
+        return rule.name == "sqr" || rule.name == "int";
+      });
+  if (search)
+    alternatives->input_sites = prove_scalar_site_domains(program, pure_results);
   int applied = 0;
   for (const auto& target : targets) {
     const auto& proof = proofs.at(target.proof_key);
@@ -243,19 +369,42 @@ int fold_finite_return_tables(V2Program& program, bool frames, FrameFieldDomains
       continue;
     }
     const auto& tree = trees.at(target.callee);
-    const auto table = pack(tree, proof);
-    if (!table || table->cells * static_cast<long long>(proof.call_sites) >=
-                      tree.cells + 2LL * proof.call_sites)
+    const auto values = enumerate(tree, proof);
+    if (!values)
+      continue;
+    const auto first = static_cast<int>(proof.domain.minimum);
+    const auto table = pack(tree, first, *values);
+    const auto arithmetic = search ? fit_arithmetic(first, *values) : std::nullopt;
+    // Compare both literal-entry cost and a fully preloaded estimate.
+    // The ordinary candidate remains available for final layout selection.
+    const bool use_arithmetic = arithmetic && (!table ||
+        (arithmetic->cells <= table->cells &&
+         arithmetic->loaded_cells < 7 + (first == 0 ? 0 : 2) +
+                                        (table->width == 1 ? 0 : 2) +
+                                        (table->bias == 0 ? 0 : 2)));
+    if (!use_arithmetic && !table)
+      continue;
+    const int cost = use_arithmetic ? arithmetic->cells : table->cells;
+    if (cost * static_cast<long long>(proof.call_sites) >= tree.cells + 2LL * proof.call_sites)
       continue;
     std::vector<std::pair<std::string*, std::string>> rewrites;
-    find_sites(program.body, target.callee, *table, rewrites);
-    for (auto& rule : program.rules)
-      find_sites(rule.body, target.callee, *table, rewrites);
+    const auto collect = [&](const auto& encoding) {
+      find_sites(program.body, target.callee, encoding, rewrites);
+      for (auto& rule : program.rules)
+        find_sites(rule.body, target.callee, encoding, rewrites);
+    };
+    if (use_arithmetic)
+      collect(*arithmetic);
+    else
+      collect(*table);
     if (rewrites.size() != static_cast<std::size_t>(proof.call_sites))
       continue;
     for (auto& [expr, replacement] : rewrites)
       *expr = std::move(replacement);
-    ++applied;
+    if (use_arithmetic)
+      ++alternatives->synthesized;
+    else
+      ++applied;
   }
   return applied;
 }

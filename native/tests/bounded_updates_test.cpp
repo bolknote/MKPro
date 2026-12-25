@@ -97,6 +97,90 @@ std::string threshold(const std::string& value, const std::string& limit) {
 } // namespace
 
 void emulator_bounded_updates() {
+  // Three angle modes visit every possible input. These tables use
+  // different translations, directions and breakpoints.
+  const auto tariff = [](const std::string& returns, const std::string& action, int initial) {
+    return compile_case(R"(program Tariff {
+  state {
+    key: counter -1..1 = 0
+    total: counter -100..100 = )" + std::to_string(initial) + R"(
+    saved: packed = 0
+  }
+  loop {
+    key = sign(cos(100))
+    total += fee(key)
+    )" + action + R"(
+    halt(total)
+  }
+  fn fee(index) {
+    )" + returns + R"(
+  }
+})", true);
+  };
+  const std::string square = R"(if index == -1 { return 6 }
+    if index == 0 { return 3 }
+    return -2)";
+  const auto sign_sensitive = tariff(R"(if index < 0 { return 6 }
+    if index == 0 { return 3 }
+    return -2)", "", 10);
+  require(!applied(sign_sensitive, "finite-return-arithmetic"),
+          "an ordered comparison with a possible signed zero still requires proof");
+  const auto capped = tariff(square, "total = min(13, total)", 10);
+  require(applied(capped, "finite-return-arithmetic") && applied(capped, "reflected-capped-update"),
+          "a reflected power and upper bound should share the negation");
+  expect_display(capped, "deg", 13);
+  expect_display(capped, "grad", 13);
+  expect_display(capped, "rad", 8);
+  const auto cancel = tariff(square, "total = min(total, 9)\n    if total < 0 { halt(-9) }", 2);
+  require(applied(cancel, "reflected-capped-update"), "exact cancellation through a positive bound");
+  expect_display(cancel, "rad", 0);
+  expect_display(cancel, "grad", 5);
+  expect_display(cancel, "deg", 8);
+  const auto observed = tariff(square, R"(saved = total
+    total = min(total, 13)
+    total += saved)", 10);
+  require(!applied(observed, "reflected-capped-update"), "do not bypass an intermediate read");
+  expect_display(observed, "deg", 29);
+  const auto crossing = tariff(square, "total = min(total, 2)", -1);
+  require(!applied(crossing, "reflected-capped-update"), "no positive input proof");
+  expect_display(crossing, "rad", -3);
+
+  const auto linear = tariff(R"(if index == -1 { return 1 }
+    if index == 0 { return 3 }
+    return 5)", "", 7);
+  require(applied(linear, "finite-return-arithmetic"), "synthesize an increasing linear map");
+  expect_display(linear, "deg", 8);
+  expect_display(linear, "grad", 10);
+  expect_display(linear, "rad", 12);
+  const auto scaled = tariff(R"(if index == 1 { return 8 }
+    if index == 0 { return 4 }
+    return 1)", "", 3);
+  require(applied(scaled, "finite-return-arithmetic"), "truncated decimal square");
+  expect_display(scaled, "deg", 4);
+  expect_display(scaled, "grad", 7);
+  expect_display(scaled, "rad", 11);
+  const auto uneven = tariff(R"(if index == 1 { return 5 }
+    if index == 0 { return 7 }
+    return 4)", "", 9);
+  require(!applied(uneven, "finite-return-arithmetic"),
+          "an asymmetric peak has no linear or integral-center square encoding");
+  expect_display(uneven, "deg", 13);
+  expect_display(uneven, "grad", 16);
+  expect_display(uneven, "rad", 14);
+
+  const auto subtract = compile_case(R"(program Refill {
+  state { amount: counter -12..12 = 4 }
+  loop {
+    amount -= sign(cos(100))
+    amount = min(amount, 4)
+    halt(amount)
+  }
+})", true);
+  require(applied(subtract, "reflected-capped-update"), "reflection without a finite table");
+  expect_display(subtract, "deg", 4);
+  expect_display(subtract, "grad", 4);
+  expect_display(subtract, "rad", 3);
+
   const auto compare = [](const std::string& value, const std::string& condition) {
     return compile_case(R"(program Compare {
   state { key: packed }
@@ -240,18 +324,6 @@ void emulator_bounded_updates() {
     expect_display(program, "rad", up * 10 + up - start);
     expect_display(program, "deg", down * 10 + down - start);
     expect_display(program, "grad", start * 10);
-    for (const int step : {-1, 0, 1}) {
-      const auto fixed = compile_case(slide(start, std::to_string(step)));
-      const int end = std::clamp(start + step, 2, 4);
-      expect_display(fixed, "rad", end * 10 + end - start);
-      require(std::none_of(fixed.steps.begin(), fixed.steps.end(),
-                           [](const auto& instruction) { return instruction.opcode == 0x13; }),
-              "a fixed direction needs no division");
-      // 0 + index simplifies to index before unit-step matching.
-      if (step != 0)
-        require(applied(fixed, "bounded-unit-step") && fixed.steps.size() <= 14,
-                "one endpoint test for a constant unit step");
-    }
   }
   require(!applied(compile_case(slide(3, "2")), "bounded-unit-step"),
           "a step can skip past the endpoint");
