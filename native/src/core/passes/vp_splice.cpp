@@ -1,4 +1,5 @@
 #include "mkpro/core/passes/vp_splice.hpp"
+#include "ir_analysis.hpp"
 
 #include "mkpro/core/passes/helpers.hpp"
 
@@ -138,8 +139,7 @@ PassResult vp_splice(const std::vector<IrOp>& ops, const PassContext& context) {
   if (ops.empty())
     return PassResult{.ops = ops, .applied = 0, .optimizations = {}};
 
-  const std::vector<std::optional<X2ValueDataflowState>> x2_value_states =
-      compute_x2_value_states(ops, X2ValueStatesOptions{.track_register_memory = true});
+  const auto x2_value_states = shared_x2_values(ops, {.track_register_memory = true});
   const DirectReturnAnalysisContext analysis_context = direct_return_analysis_context(ops);
 
   X2VpSplicePlannerOptions planner_options;
@@ -154,7 +154,7 @@ PassResult vp_splice(const std::vector<IrOp>& ops, const PassContext& context) {
   std::vector<VpSpliceSelection> candidates;
   for (int i = 1; i < static_cast<int>(ops.size()); ++i) {
     std::vector<X2VpSpliceCandidate> planned =
-        x2_plan_vp_splice_candidates_at(ops, i, x2_value_states, analysis_context, planner_options);
+        x2_plan_vp_splice_candidates_at(ops, i, *x2_value_states, analysis_context, planner_options);
     for (X2VpSpliceCandidate& candidate : planned) {
       if (candidate.removable_indexes.empty())
         continue;

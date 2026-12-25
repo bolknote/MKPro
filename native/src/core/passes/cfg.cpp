@@ -1,4 +1,5 @@
 #include "mkpro/core/passes/cfg.hpp"
+#include "ir_analysis.hpp"
 
 #include "mkpro/core/passes/helpers.hpp"
 
@@ -33,7 +34,7 @@ bool return_acts_as_address_one_jump(const IrOp& op) {
 
 } // namespace
 
-CfgTargetIndexes build_target_indexes(const std::vector<IrOp>& ops) {
+static CfgTargetIndexes compute_target_indexes(const std::vector<IrOp>& ops) {
   CfgTargetIndexes indexes;
   int address = 0;
   for (std::size_t index = 0; index < ops.size(); ++index) {
@@ -45,6 +46,25 @@ CfgTargetIndexes build_target_indexes(const std::vector<IrOp>& ops) {
     indexes.address_index[address] = static_cast<int>(index);
     address += cells_per_op(op);
   }
+  return indexes;
+}
+
+static const CfgTargetIndexes& target_indexes(const std::vector<IrOp>& ops,
+                                               CfgTargetIndexes& scratch) {
+  if (auto* facts = IrAnalysisScope::current(ops)) {
+    if (!facts->targets)
+      facts->targets = compute_target_indexes(ops);
+    return *facts->targets;
+  }
+  scratch = compute_target_indexes(ops);
+  return scratch;
+}
+
+CfgTargetIndexes build_target_indexes(const std::vector<IrOp>& ops) {
+  CfgTargetIndexes scratch;
+  const auto& indexes = target_indexes(ops, scratch);
+  if (&indexes == &scratch)
+    return scratch;
   return indexes;
 }
 
@@ -71,7 +91,8 @@ std::optional<std::vector<IrTarget>> indirect_flow_targets_for_analysis(const Ir
 
 std::optional<NumericFlowTargetLayoutGuard>
 numeric_flow_target_layout_guard(const std::vector<IrOp>& ops) {
-  const CfgTargetIndexes indexes = build_target_indexes(ops);
+  CfgTargetIndexes scratch;
+  const auto& indexes = target_indexes(ops, scratch);
   int latest_target_index = -1;
   for (const IrOp& op : ops) {
     const std::optional<int> target = numeric_flow_target(op);
@@ -85,8 +106,10 @@ numeric_flow_target_layout_guard(const std::vector<IrOp>& ops) {
   return NumericFlowTargetLayoutGuard{.latest_target_index = latest_target_index};
 }
 
-ControlFlowGraph build_control_flow_graph(const std::vector<IrOp>& ops, BuildCfgOptions options) {
-  const CfgTargetIndexes indexes = build_target_indexes(ops);
+static ControlFlowGraph compute_control_flow_graph(const std::vector<IrOp>& ops,
+                                                   BuildCfgOptions options) {
+  CfgTargetIndexes scratch;
+  const auto& indexes = target_indexes(ops, scratch);
   ControlFlowGraph graph{.edges = std::vector<std::vector<CfgEdge>>(ops.size())};
 
   std::vector<int> call_returns;
@@ -235,15 +258,44 @@ ControlFlowGraph build_control_flow_graph(const std::vector<IrOp>& ops, BuildCfg
   return graph;
 }
 
+static const ControlFlowGraph* revision_graph(const std::vector<IrOp>& ops,
+                                               BuildCfgOptions options) {
+  auto* facts = IrAnalysisScope::current(ops);
+  if (!facts)
+    return nullptr;
+  const auto key = std::make_tuple(options.indirect_call_fallthrough,
+                                   options.unknown_indirect_flow_to_all,
+                                   options.unresolved_direct_flow_to_all,
+                                   options.terminal_stop_fallthrough);
+  if (const auto it = facts->graphs.find(key); it != facts->graphs.end())
+    return &it->second;
+  return &facts->graphs.emplace(key, compute_control_flow_graph(ops, options)).first->second;
+}
+
+ControlFlowGraph build_control_flow_graph(const std::vector<IrOp>& ops, BuildCfgOptions options) {
+  if (const auto* graph = revision_graph(ops, options))
+    return *graph;
+  return compute_control_flow_graph(ops, options);
+}
+
 std::vector<std::vector<CfgEdge>> build_cfg_edges(const std::vector<IrOp>& ops,
                                                   BuildCfgOptions options) {
-  return build_control_flow_graph(ops, options).edges;
+  if (const auto* graph = revision_graph(ops, options))
+    return graph->edges;
+  return compute_control_flow_graph(ops, options).edges;
 }
 
 std::vector<std::vector<int>> build_cfg_successors(const std::vector<IrOp>& ops,
                                                    BuildCfgOptions options) {
+  ControlFlowGraph scratch;
+  const auto* graph = revision_graph(ops, options);
+  if (!graph) {
+    scratch = compute_control_flow_graph(ops, options);
+    graph = &scratch;
+  }
   std::vector<std::vector<int>> successors;
-  for (const std::vector<CfgEdge>& edges : build_cfg_edges(ops, options)) {
+  successors.reserve(graph->edges.size());
+  for (const std::vector<CfgEdge>& edges : graph->edges) {
     std::vector<int> row;
     row.reserve(edges.size());
     for (const CfgEdge& edge : edges)

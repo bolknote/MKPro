@@ -1,4 +1,5 @@
 #include "mkpro/core/passes/index.hpp"
+#include "ir_analysis.hpp"
 
 #include "mkpro/core/formal_address.hpp"
 #include "mkpro/core/joint_representation_search.hpp"
@@ -214,7 +215,8 @@ bool direct_flow_labels_resolve(const std::vector<IrOp>& ops) {
 
 RunOnIrResult run_passes_on_ir(std::vector<IrOp> initial, const CompileOptions& options,
                                bool layout_only) {
-  std::vector<IrOp> current = std::move(initial);
+  IrAnalysisScope revision(std::move(initial));
+  const auto& current = revision.ops();
   RunOnIrResult aggregate;
   const auto run_pipeline = [&](const std::vector<IrPass>& pipeline,
                                 int maximum_iterations = kMaxFixpointIterations) {
@@ -248,7 +250,7 @@ RunOnIrResult run_passes_on_ir(std::vector<IrOp> initial, const CompileOptions& 
         }
         aggregate.preloads.insert(aggregate.preloads.end(), result.preloads.begin(),
                                   result.preloads.end());
-        current = std::move(result.ops);
+        revision.replace(std::move(result.ops));
       }
     }
   };
@@ -312,7 +314,7 @@ RunOnIrResult run_passes_on_ir(std::vector<IrOp> initial, const CompileOptions& 
   }
   run_pipeline(pass_pipeline());
 
-  aggregate.ops = std::move(current);
+  aggregate.ops = revision.release();
   return aggregate;
 }
 

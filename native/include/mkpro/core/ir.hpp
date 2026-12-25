@@ -189,6 +189,7 @@ struct IrMeta {
   bool borrowed_entry_phase_selector = false;
   std::vector<std::uint64_t> semantic_call_origins;
   std::optional<std::string> tactic;
+  bool operator==(const IrMeta&) const = default;
 };
 
 struct IrTargetMeta {
@@ -196,6 +197,7 @@ struct IrTargetMeta {
   std::optional<int> source_line;
   std::vector<CellRole> roles;
   std::optional<int> formal_opcode;
+  bool operator==(const IrTargetMeta&) const = default;
 };
 
 struct IrOp {
@@ -212,6 +214,7 @@ struct IrOp {
   std::string semantic;
   IrMeta meta;
   IrTargetMeta target_meta;
+  bool operator==(const IrOp&) const = default;
 };
 
 struct LowerLayoutOptions {

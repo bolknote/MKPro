@@ -1,4 +1,5 @@
 #include "mkpro/core/passes/helpers.hpp"
+#include "ir_analysis.hpp"
 #include "mkpro/core/detail/decimal_mantissa_syntax.hpp"
 
 #include "mkpro/core/formal_address.hpp"
@@ -24,6 +25,58 @@
 #include <vector>
 
 namespace mkpro::core::passes {
+
+namespace {
+
+// A cheap bucket selector, never a proof of identity. unordered_map compares
+// the complete op vectors, including metadata, on every matching bucket.
+struct IrBucket {
+  std::size_t operator()(const std::vector<IrOp>& ops) const noexcept {
+    std::size_t hash = ops.size();
+    for (const auto& op : ops) {
+      hash = hash * 16777619U + static_cast<std::size_t>(op.kind);
+      hash = hash * 16777619U + static_cast<std::size_t>(op.opcode);
+      hash = hash * 16777619U + std::hash<std::string>{}(op.register_name);
+    }
+    return hash;
+  }
+};
+
+// Two generations keep recent candidates across pipeline invocations. Bound
+// retained IR volume as well as entry count; eviction cannot revoke a borrow.
+std::shared_ptr<IrAnalysisFacts> lookup_ir_facts(const std::vector<IrOp>& ops) {
+  struct Generation {
+    std::unordered_map<std::vector<IrOp>, std::shared_ptr<IrAnalysisFacts>, IrBucket> entries;
+    std::size_t cells = 0;
+  };
+  static thread_local Generation recent, older;
+  constexpr std::size_t max_ops = 8192;
+  if (ops.size() > max_ops)
+    return std::make_shared<IrAnalysisFacts>();
+  for (const auto* generation : {&recent, &older}) {
+    const auto it = generation->entries.find(ops);
+    if (it != generation->entries.end())
+      return it->second;
+  }
+  if (recent.cells + ops.size() > max_ops || recent.entries.size() >= 256) {
+    older = std::move(recent);
+    recent = Generation{};
+  }
+  auto facts = std::make_shared<IrAnalysisFacts>();
+  recent.entries.emplace(ops, facts);
+  recent.cells += ops.size();
+  return facts;
+}
+
+} // namespace
+
+IrAnalysisFacts* IrAnalysisScope::current(const std::vector<IrOp>& ops) {
+  if (!active_ || &active_->ops_ != &ops)
+    return nullptr;
+  if (!active_->facts_)
+    active_->facts_ = lookup_ir_facts(ops);
+  return active_->facts_.get();
+}
 
 namespace {
 
@@ -963,6 +1016,38 @@ std::vector<int> stack_difference_call_return_indexes(const std::vector<IrOp>& o
   return returns;
 }
 
+const ExposureIndexes& exposure_indexes(const std::vector<IrOp>& ops,
+                                         std::optional<ExposureIndexes>& indexes) {
+  if (!indexes)
+    indexes.emplace(ExposureIndexes{label_indexes(ops), address_indexes(ops),
+                                    stack_difference_call_return_indexes(ops)});
+  return *indexes;
+}
+
+// Depth 1..3 denotes Y/Z/T. The restore scan uses depth 0. Keep one bit
+// per (depth, entry mode) for the common empty-stack path. For nested calls
+// compare the entire return sequence, not merely its depth or a hash.
+class ExposureVisits {
+ public:
+  explicit ExposureVisits(std::size_t count) : local_(count) {}
+
+  bool first(int index, int depth, bool mode, const std::vector<int>& returns) {
+    const unsigned state = 2U * static_cast<unsigned>(depth) + static_cast<unsigned>(mode);
+    if (!returns.empty())
+      return nested_.emplace(index, state, returns).second;
+    auto& bits = local_.at(static_cast<std::size_t>(index));
+    const unsigned bit = 1U << state;
+    if ((bits & bit) != 0U)
+      return false;
+    bits |= bit;
+    return true;
+  }
+
+ private:
+  std::vector<unsigned> local_;
+  std::set<std::tuple<int, unsigned, std::vector<int>>> nested_;
+};
+
 std::optional<int> address_stable_flow_target_index(const std::map<int, int>& addresses,
                                                     std::optional<int> target,
                                                     std::optional<int> must_be_before) {
@@ -993,10 +1078,17 @@ std::optional<int> stable_indirect_flow_target_index(
 bool stack_difference_can_reach_consumer(
     const std::vector<IrOp>& ops, int start, StackDifferenceDepth initial_depth,
     std::optional<int> numeric_target_must_be_before_index = std::nullopt) {
-  const std::map<std::string, int> labels = label_indexes(ops);
-  const std::map<int, int> addresses = address_indexes(ops);
-  const std::vector<int> call_return_indexes = stack_difference_call_return_indexes(ops);
-  std::set<std::string> visited;
+  auto* facts = IrAnalysisScope::current(ops);
+  const auto key = std::make_tuple(start, initial_depth, numeric_target_must_be_before_index);
+  if (facts) {
+    const auto it = facts->stack_queries.find(key);
+    if (it != facts->stack_queries.end())
+      return it->second;
+  }
+  std::optional<ExposureIndexes> scratch;
+  const auto& [labels, addresses, call_return_indexes] =
+      exposure_indexes(ops, facts ? facts->exposure : scratch);
+  ExposureVisits visited(ops.size());
   const int direct_numeric_limit = numeric_target_must_be_before_index.value_or(start);
   const std::optional<int> indirect_numeric_limit = numeric_target_must_be_before_index;
 
@@ -1018,13 +1110,8 @@ bool stack_difference_can_reach_consumer(
     for (int index = visit_start; index < static_cast<int>(ops.size()); ++index) {
       if (!depth.has_value())
         return false;
-      std::string key = std::to_string(index) + ":" + std::to_string(*depth) +
-                        (digit_lifts ? ":lift:" : ":entry:");
-      for (const int value : return_stack)
-        key += std::to_string(value) + ",";
-      if (visited.contains(key))
+      if (!visited.first(index, *depth, digit_lifts, return_stack))
         return false;
-      visited.insert(std::move(key));
 
       const IrOp& op = ops.at(static_cast<std::size_t>(index));
       if (has_rewrite_barrier(op)) {
@@ -1188,8 +1275,11 @@ bool stack_difference_can_reach_consumer(
     return false;
   };
 
-  return scan(start, initial_depth, {},
-              start > 0 && enables_digit_lift(ops[static_cast<std::size_t>(start - 1)]));
+  const bool exposed = scan(start, initial_depth, {},
+                            start > 0 && enables_digit_lift(ops[static_cast<std::size_t>(start - 1)]));
+  if (facts)
+    facts->stack_queries.emplace(key, exposed);
+  return exposed;
 }
 
 bool is_context_sensitive_x2_restore(const IrOp& op) {
@@ -1223,22 +1313,29 @@ bool replacing_number_entry_can_expose_stack_lift(
 
 bool x2_sync_can_expose_context_sensitive_restore(const std::vector<IrOp>& ops, int sync_index,
                                                   const X2RestoreExposureOptions& options) {
-  const std::map<std::string, int> labels = label_indexes(ops);
-  const std::map<int, int> addresses = address_indexes(ops);
-  std::set<std::string> visited;
+  auto* facts = IrAnalysisScope::current(ops);
+  const auto key = std::make_tuple(sync_index, options.numeric_target_must_be_before_index,
+                                   options.redundant_sync_register, options.redundant_sync_value,
+                                   options.redundant_sync_display_value, options.redundant_sync_shape,
+                                   options.redundant_sync_vp_shape);
+  if (facts) {
+    const auto it = facts->restore_queries.find(key);
+    if (it != facts->restore_queries.end())
+      return it->second;
+  }
+  std::optional<ExposureIndexes> scratch;
+  const auto& indexes = exposure_indexes(ops, facts ? facts->exposure : scratch);
+  const auto& labels = indexes.labels;
+  const auto& addresses = indexes.addresses;
+  ExposureVisits visited(ops.size());
   const int direct_numeric_limit = options.numeric_target_must_be_before_index.value_or(sync_index);
   const std::optional<int> indirect_numeric_limit = options.numeric_target_must_be_before_index;
 
   std::function<bool(int, std::vector<int>, bool)> visit =
       [&](int visit_start, std::vector<int> return_stack, bool saw_executable_after_sync) -> bool {
     for (int index = visit_start; index < static_cast<int>(ops.size()); ++index) {
-      std::string key = std::to_string(index) + ":" +
-                        (saw_executable_after_sync ? std::string{"1"} : std::string{"0"}) + ":";
-      for (const int value : return_stack)
-        key += std::to_string(value) + ",";
-      if (visited.contains(key))
+      if (!visited.first(index, 0, saw_executable_after_sync, return_stack))
         return false;
-      visited.insert(std::move(key));
 
       const IrOp& op = ops.at(static_cast<std::size_t>(index));
       if (has_rewrite_barrier(op))
@@ -1371,7 +1468,10 @@ bool x2_sync_can_expose_context_sensitive_restore(const std::vector<IrOp>& ops, 
     return false;
   };
 
-  return visit(sync_index + 1, {}, false);
+  const bool exposed = visit(sync_index + 1, {}, false);
+  if (facts)
+    facts->restore_queries.emplace(key, exposed);
+  return exposed;
 }
 
 bool removing_recall_can_expose_x2_restore(const std::vector<IrOp>& ops, int recall_index,
@@ -14651,8 +14751,8 @@ std::vector<int> compute_x2_noop_restore_removed(const std::vector<IrOp>& ops) {
   }
   if (!any_dot)
     return {};
-  const std::vector<std::optional<X2ValueDataflowState>> value_states =
-      compute_x2_value_states(ops, {.track_register_memory = true});
+  const auto values = shared_x2_values(ops, {.track_register_memory = true});
+  const auto& value_states = *values;
   const std::vector<bool> dot_safe_states = compute_x2_dot_restore_gap_states(ops);
   const std::vector<bool> immediate_sync_states = compute_x2_immediate_sync_states(ops);
   const DirectReturnAnalysisContext direct_return_context = direct_return_analysis_context(ops);
@@ -15555,9 +15655,10 @@ bool recall_removal_preserves_immediate_vp_restore_context(
 }
 
 std::vector<X2HiddenTempReplacement> compute_x2_hidden_temp_restore(const std::vector<IrOp>& ops) {
-  const std::vector<std::optional<RegisterValueSet>> register_states = compute_x2_register_states(ops);
-  const std::vector<std::optional<X2ValueDataflowState>> value_states =
-      compute_x2_value_states(ops, {.track_register_memory = true});
+  const auto registers = shared_x2_registers(ops);
+  const auto& register_states = *registers;
+  const auto values = shared_x2_values(ops, {.track_register_memory = true});
+  const auto& value_states = *values;
   const std::vector<std::vector<RegisterValueEdge>> register_value_graph =
       build_register_value_graph(ops);
   const std::vector<bool> dot_safe_states = compute_x2_dot_restore_gap_states(ops);
@@ -17523,8 +17624,8 @@ bool x2_value_set_has_any_fact(const X2ValueSet* input, const std::vector<X2Valu
 }
 
 std::vector<X2LiteralReplacement> compute_x2_literal_restore(const std::vector<IrOp>& ops) {
-  const std::vector<std::optional<X2ValueDataflowState>> x2_value_states =
-      compute_x2_value_states(ops, X2ValueStatesOptions{.track_register_memory = true});
+  const auto values = shared_x2_values(ops, {.track_register_memory = true});
+  const auto& x2_value_states = *values;
   const std::vector<bool> dot_safe_states = compute_x2_dot_restore_gap_states(ops);
   const std::vector<bool> immediate_sync_states = compute_x2_immediate_sync_states(ops);
   const DirectReturnAnalysisContext direct_return_context = direct_return_analysis_context(ops);
@@ -17780,6 +17881,15 @@ compute_x2_value_states_impl(const std::vector<IrOp>& ops, const X2ValueStatesOp
         edge_target_starts_with_vp(ops, static_cast<int>(target)) ? 1 : 0;
   }
 
+  // Keep the original sweep order, including joins at loop headers. An edge
+  // need not replay a transfer and join that already left the same pair of
+  // endpoint states unchanged. A change at either endpoint invalidates it.
+  std::vector<std::size_t> changed_at(ops.size(), 1);
+  std::vector<std::size_t> edge_start(ops.size() + 1U);
+  for (std::size_t i = 0; i < ops.size(); ++i)
+    edge_start[i + 1U] = edge_start[i] + edges[i].size();
+  std::vector<std::size_t> checked_at(edge_start.back());
+  std::size_t revision = 1;
   bool changed = true;
   int iterations = 0;
   while (changed && iterations < 200) {
@@ -17790,9 +17900,14 @@ compute_x2_value_states_impl(const std::vector<IrOp>& ops, const X2ValueStatesOp
       if (!in_states[index].has_value()) {
         continue;
       }
+      std::size_t edge_index = edge_start[index];
       for (const RegisterValueEdge& edge : edges[index]) {
         const std::size_t target = static_cast<std::size_t>(edge.target);
-        const std::optional<X2ValueDataflowState> outgoing =
+        auto& checked = checked_at[edge_index++];
+        if (checked >= changed_at[index] && checked >= changed_at.at(target))
+          continue;
+        checked = revision;
+        auto outgoing =
             transfer_x2_value_state_for_edge(
                 in_states[index], ops[index], edge.kind,
                 {.track_register_memory = options.track_register_memory,
@@ -17803,16 +17918,15 @@ compute_x2_value_states_impl(const std::vector<IrOp>& ops, const X2ValueStatesOp
         if (!outgoing.has_value()) {
           continue;
         }
-        const X2ValueDataflowState dropped =
-            x2eval::x2_value_edge_drops_unstable_opaque_expression_facts(
-                ops[index], edge, static_cast<int>(index))
-                ? x2eval::drop_unstable_opaque_expression_x2_value_facts(
-                      *outgoing, options.track_register_memory)
-                : *outgoing;
-        const X2ValueDataflowState joined = join_x2_value_dataflow_states(
-            in_states.at(target), dropped, options.track_register_memory);
+        if (x2eval::x2_value_edge_drops_unstable_opaque_expression_facts(
+                ops[index], edge, static_cast<int>(index)))
+          *outgoing = x2eval::drop_unstable_opaque_expression_x2_value_facts(
+              *outgoing, options.track_register_memory);
+        auto joined = join_x2_value_dataflow_states(
+            in_states.at(target), *outgoing, options.track_register_memory);
         if (!same_x2_value_dataflow_state(in_states.at(target), joined)) {
-          in_states.at(target) = joined;
+          in_states.at(target) = std::move(joined);
+          changed_at[target] = ++revision;
           changed = true;
         }
       }
@@ -17822,28 +17936,36 @@ compute_x2_value_states_impl(const std::vector<IrOp>& ops, const X2ValueStatesOp
   return in_states;
 }
 
-// compute_x2_value_states is a pure function of (ops, track_register_memory):
-// it only reads the op stream and the memory-tracking flag. The pass pipeline
-// invokes it from many passes across several fixpoint iterations, almost always
-// on the same (unchanged) IR, so the TS reference memoizes it via
-// x2ValueStatesCache. We mirror that here with a thread_local content-keyed
-// cache (full ir_ops_to_json key => no collisions) to keep golden_listing /
-// regression compiles fast. The cache is capped to bound memory.
+std::shared_ptr<const X2Registers> shared_x2_registers(const std::vector<IrOp>& ops) {
+  auto* facts = IrAnalysisScope::current(ops);
+  if (facts && facts->registers)
+    return facts->registers;
+  auto states = std::make_shared<const X2Registers>(compute_x2_register_states(ops));
+  if (facts)
+    facts->registers = states;
+  return states;
+}
+
+std::shared_ptr<const X2Values> shared_x2_values(const std::vector<IrOp>& ops,
+                                                X2ValueStatesOptions options) {
+  // Standalone callers can mutate their vectors between queries, so they
+  // always use content equality rather than the revision fast path.
+  auto* facts = IrAnalysisScope::current(ops);
+  std::shared_ptr<IrAnalysisFacts> owner;
+  if (!facts) {
+    owner = lookup_ir_facts(ops);
+    facts = owner.get();
+  }
+  auto& slot = facts->values[options.track_register_memory ? 1U : 0U];
+  if (!slot)
+    slot = std::make_shared<const X2Values>(compute_x2_value_states_impl(ops, options));
+  return slot;
+}
+
+// Preserve the independent, mutable result of the public value API.
 std::vector<std::optional<X2ValueDataflowState>>
 compute_x2_value_states(const std::vector<IrOp>& ops, const X2ValueStatesOptions& options) {
-  static thread_local std::unordered_map<std::string,
-                                         std::vector<std::optional<X2ValueDataflowState>>>
-      cache;
-  std::string key = (options.track_register_memory ? "1\n" : "0\n") + ir_ops_to_json(ops);
-  const auto found = cache.find(key);
-  if (found != cache.end())
-    return found->second;
-  if (cache.size() >= 8192)
-    cache.clear();
-  std::vector<std::optional<X2ValueDataflowState>> result =
-      compute_x2_value_states_impl(ops, options);
-  cache.emplace(std::move(key), result);
-  return result;
+  return *shared_x2_values(ops, options);
 }
 
 std::optional<X2ValueDataflowState>

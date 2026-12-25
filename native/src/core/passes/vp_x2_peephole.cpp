@@ -1,4 +1,5 @@
 #include "mkpro/core/passes/vp_x2_peephole.hpp"
+#include "ir_analysis.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -206,8 +207,7 @@ PassResult vp_x2_peephole(const std::vector<IrOp>& ops, const PassContext& conte
   std::set<int> remove;
   const std::set<int> label_entries = compute_label_entry_indexes(ops);
   const DirectReturnAnalysisContext analysis = direct_return_analysis_context(ops);
-  const std::vector<std::optional<X2ValueDataflowState>> states =
-      compute_x2_value_states(ops, X2ValueStatesOptions{.track_register_memory = true});
+  const auto states = shared_x2_values(ops, {.track_register_memory = true});
 
   for (int i = 0; i < static_cast<int>(ops.size()); ++i) {
     if (!is_vp_x2_boundary(ops.at(static_cast<std::size_t>(i))))
@@ -218,7 +218,7 @@ PassResult vp_x2_peephole(const std::vector<IrOp>& ops, const PassContext& conte
       remove.insert(*fraction_index);
   }
   for (int i = 0; i < static_cast<int>(ops.size()); ++i) {
-    if (remove.count(i) == 0 && is_known_noop_unary_op(ops, i, states, label_entries))
+    if (remove.count(i) == 0 && is_known_noop_unary_op(ops, i, *states, label_entries))
       remove.insert(i);
   }
 

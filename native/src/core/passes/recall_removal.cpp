@@ -1,4 +1,5 @@
 #include "mkpro/core/passes/recall_removal.hpp"
+#include "ir_analysis.hpp"
 
 #include <utility>
 #include <vector>
@@ -41,17 +42,16 @@ const std::set<int>& RecallRemovalEngine::removed() const {
 }
 
 std::optional<RegisterValueSet> RecallRemovalEngine::x2_register_state(int index) const {
-  if (!x2_register_states_.has_value())
-    x2_register_states_ = compute_x2_register_states(ops_);
+  if (!x2_register_states_)
+    x2_register_states_ = shared_x2_registers(ops_);
   if (index < 0 || index >= static_cast<int>(x2_register_states_->size()))
     return std::nullopt;
   return x2_register_states_->at(static_cast<std::size_t>(index));
 }
 
 std::optional<X2ValueDataflowState> RecallRemovalEngine::x2_value_state(int index) const {
-  if (!x2_value_states_.has_value())
-    x2_value_states_ =
-        compute_x2_value_states(ops_, X2ValueStatesOptions{.track_register_memory = true});
+  if (!x2_value_states_)
+    x2_value_states_ = shared_x2_values(ops_, {.track_register_memory = true});
   if (index < 0 || index >= static_cast<int>(x2_value_states_->size()))
     return std::nullopt;
   return x2_value_states_->at(static_cast<std::size_t>(index));

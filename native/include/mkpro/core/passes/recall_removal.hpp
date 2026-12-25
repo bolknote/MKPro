@@ -4,6 +4,7 @@
 #include "mkpro/core/passes/indirect_selector_liveness.hpp"
 
 #include <functional>
+#include <memory>
 
 namespace mkpro::core::passes {
 
@@ -43,8 +44,8 @@ private:
   IndirectSelectorWritebackLiveness selector_writeback_liveness_;
   std::set<int> removed_;
   std::set<int> required_lifts_;
-  mutable std::optional<std::vector<std::optional<RegisterValueSet>>> x2_register_states_;
-  mutable std::optional<std::vector<std::optional<X2ValueDataflowState>>> x2_value_states_;
+  mutable std::shared_ptr<const std::vector<std::optional<RegisterValueSet>>> x2_register_states_;
+  mutable std::shared_ptr<const std::vector<std::optional<X2ValueDataflowState>>> x2_value_states_;
   mutable std::optional<DirectReturnAnalysisContext> direct_return_context_;
 };
 
