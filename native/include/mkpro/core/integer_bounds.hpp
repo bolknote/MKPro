@@ -4,6 +4,7 @@
 
 #include <map>
 #include <optional>
+#include <set>
 #include <utility>
 
 namespace mkpro {
@@ -14,6 +15,9 @@ namespace mkpro::core {
 
 using IntegerBounds = std::pair<long long, long long>;
 using BoundedFields = std::map<std::string, const V2StateField*>;
+
+std::set<std::string> unstable_scalar_ranges(const V2Program& program,
+                                              const std::map<std::string, Expression>& constants);
 
 // Exact for every integer dividend up to the given magnitude, including
 // the intermediate digits required by the MK-61's eight-digit mantissa.

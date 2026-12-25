@@ -88,6 +88,20 @@ inlined functions and the arguments of `digit_set`, `eq_any` and `near_any`.
 Each case pauses on the calculated value and then displays the initial
 literal to check that both stops survive optimization.
 
+Two slots in each group of twenty expanded cases exercise seven additional
+families. Counter updates cross either limit and check a Boolean value,
+a clamp and a branch. Companion programs reach zero from a positive
+range or exceed the upper limit by more than one. Mixed-case calls
+check the same input order as their lowercase counterparts.
+Alignment cases compare a register and a literal
+near a power of ten in both operand orders. The evaluator counts integer
+ticks at the precision of the larger operand, including half-tick ties.
+Decimal preload cases replay the same eight-digit fraction through the
+installer. Initializer chains read a literal or a single deterministic
+draw, sometimes using an intermediate only in setup. The remaining cases
+call a square function twice or add two offsets with `sum`. The size
+snapshot tracks each spelling independently.
+
 Precision cases add a small integer to a power of ten large enough to
 discard it on the MK-61. The expected result follows from the grouping.
 Paired screens compare `a + (b - c)` with `a - -(b - c)` and the corresponding

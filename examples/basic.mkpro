@@ -10,9 +10,9 @@ program BasicSum {
   }
 
   loop {
-    // Enter 3 and 4 for a result of 7. The two inputs can also be written
-    // directly as sum(read(), read()). Each read waits for one number.
-    x = read()
+    // READ and read are the same builtin. Enter 4 and 3 for a result of 7.
+    // For --strict, replace the next three lines with result = sum(READ(), read()).
+    x = READ()
     y = read()
     result = sum(x, y)
     halt(result)

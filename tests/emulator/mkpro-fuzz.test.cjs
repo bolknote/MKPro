@@ -44,7 +44,8 @@ test('expanded corpus includes distinct deep, indexed, fractional and loop progr
   for (const target of ['array', 'group', 'nested', 'loop', 'if', 'assign', 'update',
     'match', 'typed', 'bank', 'while', 'board', 'grid', 'prompt', 'read',
     'shadow', 'precision', 'popcount', 'grouping', 'constant', 'bound', 'threshold', 'preview',
-    'return', 'dispatch', 'normalize', 'static', 'operands'])
+    'return', 'dispatch', 'normalize', 'static', 'operands', 'case', 'alignment',
+    'initializer', 'square', 'preload', 'offsets', 'rollover'])
     assert.ok(forms.has(target));
   assert.ok(deep && power && variableDivisor && fractional);
 });
@@ -250,6 +251,40 @@ test('indexed updates bind the target once before any reads on the right', () =>
   }
   assert.deepEqual(program({ form: 'nested', n: 0, rows: 3, columns: 4, skip: 1,
     stop: 3, outerSkip: 2, weight: 10 }).expected, [44, 4]);
+});
+
+test('expanded probes compare call spelling, live counters, initializers and exact formulas', () => {
+  const mixed = program({ form: 'case', variant: 'subtract', inputs: [3, 2], k: 15 });
+  assert.match(mixed.source, /ReAd\(\) - ReAd\(\)/);
+  assert.deepEqual(mixed.expected, [1, 15]);
+  const wrap = { form: 'rollover', high: 9, amount: 1 };
+  assert.deepEqual(program({ ...wrap, up: true }).expected, [10, 1, 9, 1]);
+  assert.deepEqual(program({ ...wrap, up: false }).expected, [-1, 1, 0, 1]);
+  assert.match(program({ ...wrap, up: true }).opposite.source, /i \+= 2/);
+  assert.deepEqual(program({ ...wrap, up: false }).opposite.expected, [9]);
+  const chain = { form: 'initializer', base: 1234, offset: 1, observe: true };
+  assert.deepEqual(program(chain).expected, [1235, 5]);
+  assert.deepEqual(program({ ...chain, draw: true, observe: false }).expected, [5]);
+  assert.deepEqual(program({ form: 'offsets', a: 7, k: 12, m: 12 }).expected, [31]);
+  for (const formula of ['v ^ 2', 'v ** 2', 'v * v', 'pow(v, 2)'])
+    assert.deepEqual(program({ form: 'square', a: 3, b: 4, formula }).expected, [9, 16]);
+});
+
+test('alignment keeps the sign of a half tick and direct loads keep eight digits', () => {
+  const at = { form: 'alignment', places: 7, gap: 5 };
+  assert.deepEqual(program(at).expected, [1e-6, 1e-6, 0, 0]);
+  assert.deepEqual(program({ ...at, reverse: true }).expected, [0, 0, 1, 1]);
+  assert.deepEqual(program({ ...at, gap: 1 }).expected, [0, 0, 1, 1]);
+  const literal = program({ form: 'preload', digits: 12345678, zeros: 2, negative: true });
+  assert.deepEqual(literal.expected, [-0.0012345678]);
+  assert.deepEqual(literal.expected, literal.opposite.expected);
+  assert.match(literal.opposite.source, /expected_mode_only/);
+  for (const value of ['0.12345678', '1.2345678E-1', '12345678E-8', '-0.00000001',
+    '0.00012345678', '12345678E-7', '001.2345678']) {
+    const steps = [{ opcode: 0x60 }, { opcode: 0x50 }];
+    const [screen] = execute({ steps, preloads: [{ register: '0', value }] }, 1);
+    assert.ok(matchesDisplay(screen, Number(value)), value + ' displayed ' + screen);
+  }
 });
 
 test('exact fractions include the scientific notation used below one', () => {

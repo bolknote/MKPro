@@ -4,7 +4,9 @@
 #include "mkpro/core/emit/integer_power.hpp"
 #include "mkpro/core/emit/lowering_context.hpp"
 #include "mkpro/core/expression_operators.hpp"
+#include "mkpro/core/parser.hpp"
 #include "mkpro/core/state_banks.hpp"
+#include "mkpro/core/statement_expressions.hpp"
 #include "mkpro/core/v2_const.hpp"
 
 #include <algorithm>
@@ -195,6 +197,8 @@ std::optional<IntegerBounds> integer_bounds(const Expression& e,
         return std::minmax({a->first / b->first, a->second / b->first});
     }
     const auto a = bounds(arg);
+    if (!a && name == "sign" && e.args.size() == 1)
+      return IntegerBounds{-1, 1};
     if (!a)
       return std::nullopt;
     if (name == "int")
@@ -331,6 +335,99 @@ std::optional<IntegerBounds> integer_bounds(const Expression& e,
                          std::min(limit, std::max(0LL, a->second))};
   }
   return std::nullopt;
+}
+
+std::set<std::string> unstable_scalar_ranges(
+    const V2Program& program, const std::map<std::string, Expression>& constants) {
+  BoundedFields stable;
+  for (const auto& field : program.state)
+    if (!field.bank && (field.type == "counter" || field.type == "flag"))
+      stable.emplace(field.name, &field);
+  if (stable.empty())
+    return {};
+
+  // After call lifting, direct calls store their arguments in the formal
+  // parameters. A parameter supplied only by sign(x) is a unit step even
+  // when x has no integer range. Check all stores to it below as usual.
+  const V2StateField unit{.type = "counter", .min = -1, .max = 1};
+  std::map<std::string, const V2Rule*> procedures;
+  std::set<std::string> supplied;
+  for (const auto& rule : program.rules) {
+    if (rule.params.empty())
+      continue;
+    procedures.emplace(rule.name, &rule);
+    for (const auto& param : rule.params)
+      stable.try_emplace(param, &unit);
+  }
+  std::set<std::string> invalid;
+  const auto invalidate = [&](const std::string& name) {
+    if (const auto it = stable.find(name); it != stable.end()) {
+      if (it->second != &unit)
+        invalid.insert(name);
+      stable.erase(it);
+    }
+  };
+  std::vector<std::pair<std::string, Expression>> stores;
+  std::set<const V2Statement*> guarded;
+  const auto collect = [&](const V2Statement& s) {
+    if (s.kind == "v2_invoke" && s.name && procedures.contains(*s.name)) {
+      const auto& params = procedures.at(*s.name)->params;
+      for (std::size_t i = 0; i < params.size(); ++i) {
+        if (i >= s.args.size()) {
+          invalidate(params[i]);
+          continue;
+        }
+        supplied.insert(params[i]);
+        stores.emplace_back(params[i], parse_expression(s.args[i], s.line));
+      }
+    }
+    if (s.kind == "v2_if" && !s.negated && s.body.empty() && s.predicate &&
+        s.predicate->kind == "v2_compare" && !s.then_body.empty()) {
+      const auto& p = *s.predicate;
+      const auto& step = s.then_body.front();
+      if (step.kind == "v2_update" && step.target == p.left && step.expr == "1" &&
+          stable.contains(p.left)) {
+        const auto& field = *stable.at(p.left);
+        if ((step.op == "-=" && p.op == ">" && field.min && p.right == std::to_string(*field.min)) ||
+            (step.op == "+=" && p.op == "<" && field.max && p.right == std::to_string(*field.max)))
+          guarded.insert(&step);
+      }
+    }
+    for (const auto& output : s.outputs)
+      invalidate(output.target);
+    for (const auto& name : s.clobbers)
+      invalidate(name);
+    if (!s.target || !stable.contains(*s.target))
+      return;
+    if (s.kind == "v2_assign" && s.expr)
+      stores.emplace_back(*s.target, parse_expression(*s.expr, s.line));
+    else if ((s.kind == "v2_update" && !guarded.contains(&s)) || s.kind == "v2_read")
+      invalidate(*s.target);
+  };
+  visit_statements(program.body, collect);
+  for (const auto& rule : program.rules)
+    visit_statements(rule.body, collect);
+  for (const auto& rule : program.rules)
+    for (const auto& param : rule.params)
+      if (!supplied.contains(param))
+        invalidate(param);
+
+  // An assignment can depend on a field invalidated later, including on
+  // the next loop iteration. Keep only inductive interval invariants.
+  std::size_t before;
+  do {
+    before = stable.size();
+    for (const auto& [name, value] : stores) {
+      if (!stable.contains(name))
+        continue;
+      const auto target = integer_bounds(Expression{.kind = "identifier", .name = name},
+                                         constants, stable);
+      const auto stored = integer_bounds(value, constants, stable);
+      if (!target || !stored || stored->first < target->first || stored->second > target->second)
+        invalidate(name);
+    }
+  } while (stable.size() != before);
+  return invalid;
 }
 
 } // namespace mkpro::core

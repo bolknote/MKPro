@@ -27,6 +27,14 @@ std::string run_trap(int opcode, const std::string& x) {
 }  // namespace
 
 void emulator_mk61_execution_matches_typescript_contract() {
+  for (const auto& pair : std::vector<std::pair<std::string, std::string>>{
+           {"0.12345678", "1.2345678E-1"}, {"-0,00000001", "-1E-8"},
+           {"0.0012345678", "12345678E-10"}, {"001.2345678", "12345678E-7"}}) {
+    emulator::MK61 calc;
+    calc.set_register("0", pair.first).set_register("1", pair.second);
+    require(calc.read_register("0") == calc.read_register("1"),
+            "preserve all eight significant digits of " + pair.first);
+  }
   {
     emulator::MK61 calc;
     const emulator::ProgramLoadResult loaded = calc.load_program({0x40, 0x50});

@@ -75,8 +75,9 @@ program Slots {
   The installer enters `81020088 ВП 7` to fit the eight-digit mantissa.
   At the other end of the scale, `halt(1.2 / 1E10)` displays `1.2E-10`.
 
-- [Functions Demo](functions-demo.mkpro) defines its own `sqr(n)` using `n ^ 2`.
-  The equivalent spelling `n ** 2` uses the same calculator instruction.
+- [Functions Demo](functions-demo.mkpro) defines its own `sqr(n)` using `n * n`.
+  The equivalent spellings `n ^ 2`, `n ** 2` and `pow(n, 2)` use the same
+  calculator instruction. The whole program occupies 11 cells.
   In `sqr(x) + sqr(y)` both calls can inline the square directly in X.
   Try inputs 3 and 4 for a result of 25. Changing the body of `sqr` to
   `return 7` gives 14 for the same inputs. With the original `sqr`,
@@ -100,6 +101,41 @@ program Slots {
 - [4x4 tic-tac-toe](tic-tac-toe-4x4.mkpro) uses `max0(score, best_score)` to
   preserve the MK-61 rule that zero wins. Both `max0` and `min0` return zero
   if either input is zero.
+
+### Initial values and rollover
+
+The installer draws one number. The starting digit depends on that draw.
+The counter starts at 9 and crosses its upper bound before the program
+clamps it. The first screen shows 1 and the second shows 9. The last
+screen shows the units digit of the draw plus 24.
+
+```mkpro
+program Rollover {
+  state {
+    ticket: packed = random(100..999)
+    digit: counter 0..9 = digit_at(ticket, 1)
+    i: counter 0..9 = 9
+  }
+  i++
+  pause(i > 9)
+  pause(min(i, 9))
+  halt(sum(digit, 12, 12))
+}
+```
+
+### Precision at a power of ten
+
+The first two screens both show 1. The last screen shows `1E-8`.
+Try `0.12345678` on the last line to see all eight mantissa digits.
+
+```mkpro
+program Precision {
+  state { x: packed = 9.9999999 }
+  pause(x == 10)
+  pause(9.9999999 == 10)
+  halt(0.00000001)
+}
+```
 
 ### Negation in arithmetic
 

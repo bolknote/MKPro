@@ -1080,6 +1080,76 @@ void compiler_bounded_values() {
                       "x = int(1 / 7 * 7)\nhalt(x)\n}");
 }
 
+void emulator_initial_values_and_alignment() {
+  for (const bool no_search : {false, true}) {
+    CompileOptions options;
+    options.strict = true;
+    options.disable_candidate_search = no_search;
+    const auto compile = [&](const std::string& body) {
+      return compile_source("program Startup {\n" + body + "\n}", options);
+    };
+    const auto screens = [&](const std::string& body, std::initializer_list<std::string> expected) {
+      const auto result = compile(body);
+      require(result.implemented && result.diagnostics.empty(), "compile " + body);
+      emulator::MK61 calc;
+      if (result.setup_program)
+        run_listing(calc, result.setup_program->steps, "installer for " + body);
+      else
+        for (const auto& preload : result.preloads)
+          calc.set_register(preload.register_name, preload.value);
+      run_listing(calc, result.steps, body);
+      for (auto it = expected.begin(); it != expected.end(); ++it) {
+        if (it != expected.begin()) {
+          calc.press("С/П");
+          require(calc.run_until_stable(2000, 6).stopped, "resume " + body);
+        }
+        require(calc.display_text() == *it, body + " expected " + *it + " got " + calc.display_text());
+      }
+      return result;
+    };
+    screens("state { i: counter 0..9 = 9 }\ni++\npause(i)\npause(i > 9)\n"
+            "pause(min(i, 9))\nif i > 9 { halt(1) }\nhalt(0)", {"10,", "1,", "9,", "1,"});
+    screens("state { i: counter 0..9 = 0 }\nfn dec() { i-- }\ndec()\n"
+            "pause(abs(i))\nhalt(max(i, 0))", {"1,", "0,"});
+    screens("state { i: counter 0..9 = 1 }\ni += 0.5\nhalt(frac(i))", {"5,       -01"});
+    screens("state { i: counter 1..9 = 1 }\ni--\nhalt(max(i, 1))", {"1,"});
+    screens("state { i: counter 1..9 = 9 }\ni += 4\nhalt(min(max(i, 1), 9))", {"9,"});
+    screens("state { i: counter 1..9 = 1 }\ni = i - 1\nhalt(max(i, 9))", {"9,"});
+    screens("state {\ni: counter 1..9 = 1\nj: counter 1..9 = 2\n}\n"
+            "i--\nj = i\nhalt(max(j, 1))", {"1,"});
+    const std::string effect = "state { n: packed = 2 }\nfn tick() {\nn++\nreturn n\n}\n";
+    const auto flag = screens(effect + "pause(n && tick())\nhalt(n)", {"1,", "3,"});
+    for (const std::string expr : {"abs(n && tick())", "max(0, n && tick())"}) {
+      const auto wrapped = screens(effect + "pause(" + expr + ")\nhalt(n)", {"1,", "3,"});
+      require(wrapped.steps.size() <= flag.steps.size(), "keep the temporary flag range in " + expr);
+    }
+    screens("state { x: packed = 9.9999999 }\npause(x == 10)\npause(9.9999999 == 10)\n"
+            "pause(x - 10)\nhalt(9.9999999 - 10)", {"1,", "1,", "0,", "0,"});
+    screens("const C = 9.9999995 - 10\npause(C)\npause(10 - 9.9999995)\n"
+            "pause(-9.9999995 + 10)\nhalt(9.9999995 + -10)",
+            {"0,", "1,       -06", "1,       -06", "0,"});
+    screens("if 9.9999999 == 10 { halt(1) }\nhalt(0)", {"1,"});
+    screens("pause(0.12345678)\nhalt(0.00000001)", {"1,2345678-01", "1,       -08"});
+    const auto direct = screens("state {\nx: packed = 1234\ny: packed = x + 1\n"
+                                "z: packed = digit_at(y, 1)\n}\nhalt(z)", {"5,"});
+    require(direct.steps.size() == 2, "known startup values need no main arithmetic");
+    const auto draw = screens("state {\nx: packed = random(3..3)\ny: packed = x + 1\n"
+                              "z: packed = sum(y, 1)\n}\nhalt(z)", {"5,"});
+    require(draw.setup_program &&
+                std::ranges::count(draw.setup_program->steps, 0x3b, &ResolvedStep::opcode) == 1,
+            "a dependency chain consumes just one draw");
+    screens("state {\nx: packed = random(34..34)\ny: packed = digit_at(x, 1)\n"
+            "z: packed = x % 10\n}\npause(y)\nhalt(z)", {"4,", "4,"});
+    screens("state {\nx: packed = 7\ny: packed = x\n}\nx = 3\nhalt(x + y)", {"10,"});
+    for (const std::string fields : {"x: packed = x", "x: packed = y\ny: packed = 1",
+                                     "x: packed\ny: packed = x", "x: packed = 9\ny: flag = x"})
+      require(!compile("state {\n" + fields + "\n}\nhalt(0)").implemented,
+              "reject invalid initializer " + fields);
+    require(!compile("state { a: packed[0..1] = 0 }\nhalt(a[SUM(99999999,2)])").implemented,
+            "case cannot bypass static index checks");
+  }
+}
+
 void emulator_repeated_literals() {
   for (const bool no_search : {false, true}) {
     CompileOptions options;
@@ -1108,6 +1178,13 @@ void emulator_repeated_literals() {
     const auto sum = test("counter 0..9", "12 + (12 + i)");
     require(sum.steps.size() == 4, "combine both exact offsets into one addition");
     check_display(sum, {{"i", 8}}, 32, "exact offsets");
+    for (const std::string expr : {"sum(i, 12, 12)", "sum(12, i, 12)", "sum(12, 12, i)"}) {
+      const auto added = test("counter 0..9", expr);
+      require(added.steps.size() <= sum.steps.size(), "combine exact offsets in " + expr);
+      check_display(added, {{"i", 8}}, 32, expr);
+    }
+    check_display_text(test("packed", "sum(i, 12, 12)"), {{"i", 99999991}}, "1,0000001 08",
+                       "sum must retain both rounding points without exact integer bounds");
     check_display(test("packed = 1E-10", "10 - (10 - i)"), {}, 0, "inner subtraction rounds");
     check_display(test("packed = 1E-10", "K == K - i"), {}, 1, "rounded equality");
     check_display_text(test("packed", "12 + (12 + i)"), {{"i", 99999991}}, "1,0000001 08",
@@ -1151,9 +1228,12 @@ void emulator_input_operands_and_stops() {
     };
     for (const bool clear : {false, true}) {
       check("halt(read() - read())", {3, 2}, {1}, clear);
+      check("halt(READ() - ReAd())", {3, 2}, {1}, clear);
       check("state { a: packed = 5 }\na += read()\nhalt(a)", {3}, {8}, clear);
     }
     check("halt(10 + read())", {3}, {13});
+    check("fn ABS(v) { return 7 }\nhalt(ABS(-3) + abs(-2))", {}, {9});
+    check("fn f(v) { return v * v }\nhalt(f(READ()) + f(read()))", {3, 4}, {25});
     check("halt(read() == read())", {3, 3}, {1});
     check("if 1234 == 1234 - read() { halt(7) }\nhalt(0)", {0}, {7});
     check("state { i: counter 0..9 }\ni = read()\nif 1234 - i == 1234 { halt(7) }\nhalt(0)",
@@ -1174,7 +1254,8 @@ void emulator_input_operands_and_stops() {
     }
     check("halt(digit_set(1234,read(),7))", {2}, {1274});
     check("halt(digit_set(read(),read(),read()))", {1234, 2, 7}, {1274});
-    for (const std::string expr : {"digit_set(random(1..9),1,0)", "eq_any(random(1..2),1,2)",
+    for (const std::string expr : {"DIGIT_SET(RaNdOm(1..9),1,0)", "EQ_ANY(RANDOM(1..2),1,2)",
+                                   "digit_set(random(1..9),1,0)", "eq_any(random(1..2),1,2)",
                                    "near_any(random(1..2),0,1,2)"}) {
       const auto draw = check("halt(" + expr + ")", {}, {0});
       require(std::ranges::count(draw.steps, 0x3b, &ResolvedStep::opcode) == 1,
@@ -1218,7 +1299,8 @@ void emulator_scalar_returns_and_numeric_labels() {
           "fn f(x) { return x + 7 }\nhalt(f(tick()) + n)", 9);
     check("fn id(x) { return x }\nfn f(y) { return y + 7 }\nhalt(id(f(1)))", 8);
     for (const auto& [expr, cells] : std::map<std::string, std::size_t>{
-             {"v", 4}, {"-v", 6}, {"abs(v)", 6}, {"sqr(v)", 6}, {"v + 1", 8}}) {
+             {"v", 4}, {"-v", 6}, {"abs(v)", 6}, {"sqr(v)", 6}, {"v + 1", 8},
+             {"v ^ 2", 6}, {"v ** 2", 6}, {"pow(v, 2)", 6}, {"v * v", 6}}) {
       const auto result = compile_source("program Tiny {\nstate {\na: packed\nb: packed\n}\n"
                                          "fn f(v) { return " + expr + " }\npause(f(a))\nhalt(f(b))\n}",
                                          options);

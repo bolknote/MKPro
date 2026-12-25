@@ -257,6 +257,9 @@ struct LoweringContext {
   std::set<std::string> stack_only_state_fields;
   std::set<std::string> inline_call_stack;
   std::map<std::string, const V2StateField*> state_fields;
+  // Counter declarations do not clamp writes. Instruction selection must
+  // only assume a declared interval if every store preserves it.
+  std::set<std::string> unstable_scalar_ranges;
   std::vector<ManualInteractionProtocolFact> interaction_protocols;
   std::map<const V2Statement*, ManualInteractionAnchor> prompt_interaction_anchors;
   std::map<const V2Statement*, ManualInteractionAnchor> entered_interaction_anchors;

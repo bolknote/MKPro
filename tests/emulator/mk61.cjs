@@ -773,14 +773,22 @@ function parseNumberLiteral(value) {
 
   const integerPart = match[2];
   const fractionalPart = match[3] || '';
-  let exponent = match[5] ? parseInt(match[5], 10) : 0;
-  exponent += (integerPart.length - 1) * (match[4] === '-' ? -1 : 1);
-  if (match[4] === '-') exponent = 100 - exponent;
-  if (exponent >= 100) throw new Error(`Number exponent is out of range: ${value}`);
+  let mantissa = integerPart + fractionalPart;
+  let order = (match[4] === '-' ? -1 : 1) * Number(match[5] || 0) + integerPart.length - 1;
+  // Leading zeros in a decimal literal locate the first significant digit.
+  // Preserve the positions of all nibbles in raw register words.
+  if (/^\d+$/.test(mantissa)) {
+    const first = mantissa.search(/[1-9]/);
+    if (first > 0) {
+      order -= first;
+      mantissa = mantissa.slice(first);
+    }
+  }
+  if (Math.abs(order) > 99) throw new Error(`Number exponent is out of range: ${value}`);
 
   return {
     mantissaSign: match[1] === '-' ? '-' : '+',
-    mantissa: (integerPart + fractionalPart)
+    mantissa: mantissa
       .replace(/-/g, 'A')
       .replace(/L/g, 'B')
       .replace(/С/g, 'C')
@@ -788,8 +796,8 @@ function parseNumberLiteral(value) {
       .replace(/Е/g, 'E')
       .replace(/_/g, 'F')
       .split(''),
-    exponentSign: match[4] === '-' ? '-' : '+',
-    exponent,
+    exponentSign: order < 0 ? '-' : '+',
+    exponent: order < 0 ? 100 + order : order,
   };
 }
 

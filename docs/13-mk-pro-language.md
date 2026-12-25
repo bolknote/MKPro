@@ -396,6 +396,12 @@ runtime arithmetic. The compiler emits no extra checks for them. If a
 counter resets to zero, include zero in its range as in
 [Game 100 Pig](../examples/game-100-pig.mkpro).
 
+When a field holds a keyboard command for `match`, the compiler can
+use the declared integer range of that command. For example, enter
+integers from −10 through 10 for `key: counter -10..10` in
+[Cave Treasure](../examples/cave-treasure.mkpro). For unrestricted
+input, use `packed`.
+
 The same checks apply to computed indices and `match` labels. For
 `a: packed[0..1]`, the compiler rejects `a[sum(1, -2)] = 8` because
 the index is `-1`. Each of `sum(1, 1)`, `grid_norm(2)` and
@@ -423,6 +429,30 @@ Some original MK-61 games store several related facts in one register as a singl
 decimal value, such as `5000.999` for strength and distance together. Express that
 as one `packed` field with the same literal; the compiler stores the value, not a
 separate game model.
+
+### Initializer dependencies
+
+An initializer can read the starting value of an earlier scalar field.
+This program displays `1235`, then `5`.
+
+```mkpro
+program Startup {
+  state {
+    x: packed = 1234
+    y: packed = x + 1
+    last: packed = digit_at(y, 1)
+  }
+  x = 0
+  pause(y)
+  halt(last)
+}
+```
+
+The compiler substitutes known values at compile time. Replace `1234`
+with `random(1000..1999)` and the installer draws once, computes `y`
+and extracts its last digit. Later writes to `x` leave `y` and `last`
+unchanged. You can also start with `x: packed = stack.X`. Referring to
+the field itself, a later field or a field without an initializer is an error.
 
 ### Indexed State Banks
 
@@ -679,6 +709,14 @@ The first line comes from [Guess the digit](../examples/zagaday-tsifru.mkpro).
 A miss earns the player one point (`1 * 8 - 7`). A correct prediction
 costs the player seven points (`0 * 8 - 7`).
 
+After an update a counter can briefly cross its declared limit, as in
+[Clock](../examples/clock.mkpro). With `i: counter 0..9 = 9`, the value
+just after `i++` is 10. The condition `if i > 9` succeeds, the expression
+`i > 9` returns 1 and `min(i, 9)` returns 9. At the other end, starting
+with `i: counter 1..9 = 1`, the value after `i--` is 0. Then `max(i, 1)`
+returns 1 and the hardware `max0(i, 1)` returns 0. The program decides
+when to reset the counter.
+
 The compiler can simplify a second test on a comparison result. It reduces
 `(n < 5) == 1` to `n < 5` and `0 == (n < 5)` to `n >= 5`.
 Since the result is either `0` or `1`, `(n < 5) <= -4` always gives `0`.
@@ -864,6 +902,11 @@ loop {
 }
 ```
 
+For a function such as `fn square(x) { return x ^ 2 }`, the compiler can
+inline the square as one `F x²` instruction in X at each call site.
+The same applies to `x ** 2`, `pow(x, 2)` and `x * x`. Even with the
+body `return x * x`, calling `square(read())` asks for just one input.
+
 A parameter holds a local copy of its argument. In
 [Functions Demo](../examples/functions-demo.mkpro), the `x` and `y` parameters
 of `sum_of_squares` shadow the fields of the same names in `state`. With inputs
@@ -911,7 +954,12 @@ program Calls {
 }
 ```
 
-When a function shares a name with a builtin, explicit calls use the
+Builtin function names are case-insensitive. With inputs 3 and 2, both
+`READ() - read()` and `read() - read()` give 1. The expression
+`DIGIT_SET(random(1..9), 1, 0)` draws once and returns 0.
+User function names are case-sensitive.
+
+When a function has the exact name of a builtin, explicit calls use the
 user definition for both literal and variable arguments. With
 `fn abs(x) { return 7 }`, both `abs(-3)` and `abs(n)` give `7`.
 The same rule applies inside loops. In the example above, both calls to
@@ -1110,8 +1158,17 @@ fn move_monster() {
 Use `E` for a decimal exponent. `1.2E-10`, `1.2 / 1E10` and a constant
 defined as `const SMALL = 1.2 / 1E10` give the same value.
 `1E-13 * 2` gives `2E-13`. The MK-61 stores eight mantissa digits.
+Leading zeros locate the decimal point. Loading a register with
+`0.12345678` or `1.2345678E-1` gives the same value, and `0.00000001`
+equals `1E-8`.
 The value `1E-13` is distinct from zero even when selecting between
 `halt(0)` and `halt(1E-13)`.
+
+The MK-61 aligns the operands before addition and subtraction. Comparisons
+test the sign of the difference. For example, `9.9999999 - 10` gives 0 and
+`9.9999999 == 10` gives 1. The compiler applies this rule to constants too.
+At a rounding boundary the order matters. The result of `10 - 9.9999995`
+is `1E-6`, while `9.9999995 - 10` gives 0.
 
 Parentheses control the order of operations, which matters for rounding
 on the MK-61. With `a` set to `1` and both `b` and `c` set to `1E12`,
@@ -1319,8 +1376,11 @@ low digits. In [4×4 tic-tac-toe](../examples/tic-tac-toe-4x4.mkpro) the
 local function `wrap` uses `frac` to reproduce the original program's
 quotient rounding. It returns `0.8` for `9999997`.
 
-`sum(a, b, ...)` is variadic addition sugar. It lowers like an ordinary `+`
-chain, but optimizer passes can recognize it as an explicit accumulator shape.
+`sum(a, b, c)` adds from left to right, like `a + b + c`.
+With `a: counter 0..9 = 7`, the compiler reduces `sum(a, 12, 12)` to
+`a + 24`. When the intermediate sum could round, it keeps both additions.
+For example, with `a: packed` set to `99999991`, the result is `100000010`.
+
 `1 / x` lowers through the MK-61 reciprocal opcode (`F 1/x`), matching
 `inv(x)`.
 

@@ -20,6 +20,7 @@
 #include <optional>
 #include <regex>
 #include <set>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -312,6 +313,35 @@ std::optional<DecimalValue> add_decimal(DecimalValue left, DecimalValue right) {
 
 std::optional<DecimalValue> subtract_decimal(DecimalValue left, DecimalValue right) {
   return add_decimal(left, negate_decimal(right));
+}
+
+// Unlike the exact arithmetic used to build linear forms, the MK-61
+// aligns the smaller signed operand one digit at a time *before* adding.
+// Each shift rounds a tie towards +infinity. Thus 10 - 9.9999995 is 1E-6
+// but 9.9999995 - 10 is zero. Comparisons test that same subtraction.
+std::optional<DecimalValue> calculator_sum(DecimalValue left, DecimalValue right) {
+  if (!left.num || !right.num)
+    return add_decimal(left, right);
+  const auto order = [](DecimalValue v) {
+    return static_cast<int>(int128_to_string(abs_int128(v.num)).size()) - v.scale;
+  };
+  if (order(left) < order(right))
+    std::swap(left, right);
+  const int scale = kMaxFoldedSignificantDigits - order(left);
+  while (right.scale > scale && right.num) {
+    const auto remainder = right.num % 10;
+    right.num = right.num / 10 + (remainder >= 5 ? 1 : remainder < -5 ? -1 : 0);
+    --right.scale;
+  }
+  if (!right.num)
+    return left;
+  if (right.scale < 0) {
+    const auto factor = pow10_int(-right.scale);
+    if (!factor || !checked_mul(right.num, *factor, right.num))
+      return std::nullopt;
+    right.scale = 0;
+  }
+  return add_decimal(left, right);
 }
 
 std::optional<DecimalValue> multiply_decimal(DecimalValue left, DecimalValue right) {
@@ -1241,15 +1271,24 @@ class ConstantFolder {
     // A counter can momentarily cross its declared limit before the guard
     // that resets it (e.g. minute++ followed by if minute >= 60).
     const auto record_writes = [&](const V2Statement& s) {
-      if (s.target && (s.kind == "v2_assign" || s.kind == "v2_update" || s.kind == "v2_read"))
-        written_.insert(*s.target);
-      for (const auto& output : s.outputs)
-        written_.insert(output.target);
-      written_.insert(s.clobbers.begin(), s.clobbers.end());
+      visit_writes(s, [&](const auto& name) { written_.insert(name); });
     };
-    visit_statements(program.body, record_writes);
     for (const auto& rule : program.rules)
       visit_statements(rule.body, record_writes);
+    // A call can occur inside an operand. For loops and branches invalidate
+    // writes across the whole region, including the loop back edge. For a
+    // straight-line assignment its RHS still sees the previous value.
+    for (const auto& s : program.body) {
+      if (!s.body.empty() || !s.then_body.empty() || !s.else_body.empty() ||
+          !s.cases.empty() || s.otherwise) {
+        const std::span region(&s, 1);
+        visit_statements(region, record_writes);
+      }
+    }
+    ranges_ = fields_;
+    for (const auto& name : written_)
+      ranges_.erase(name);
+    visit_statements(program.body, record_writes);
     for (V2StateField& field : program.state) {
       if (field.initial.has_value())
         fold_expression_text(*field.initial, field.line);
@@ -1265,6 +1304,8 @@ class ConstantFolder {
       }
     }
     fold_statements(program.body);
+    for (const auto& name : written_)
+      ranges_.erase(name);
     for (auto& rule : program.rules)
       fold_statements(rule.body);
     return result_;
@@ -1294,11 +1335,27 @@ class ConstantFolder {
   std::set<std::string> written_;
   std::map<std::string, Expression> fixed_values_;
   BoundedFields fields_;
+  BoundedFields ranges_;
   ConstantFoldResult result_;
 
   Expression folded(Expression expression) {
     ++result_.applied;
     return expression;
+  }
+
+  void visit_writes(const V2Statement& s, const auto& visit) const {
+    if (s.target && (s.kind == "v2_assign" || s.kind == "v2_update" || s.kind == "v2_read")) {
+      // Short-circuit expressions materialize their result by assigning
+      // 0 or 1 to a flag on each path. Both writes preserve its range.
+      const auto field = fields_.find(*s.target);
+      if (s.kind != "v2_assign" || (s.expr != "0" && s.expr != "1") ||
+          field == fields_.end() || field->second->type != "flag")
+        visit(*s.target);
+    }
+    for (const auto& output : s.outputs)
+      visit(output.target);
+    for (const auto& name : s.clobbers)
+      visit(name);
   }
 
   bool scalar_read(const Expression& e) const {
@@ -1308,15 +1365,14 @@ class ConstantFolder {
   // Calls (including singleton random ranges), indexed reads and partial
   // operations can have effects even if their result has a known range.
   std::optional<IntegerBounds> scalar_bounds(const Expression& e) const {
-    if (fields_.empty())
+    if (ranges_.empty())
       return std::nullopt;
     if (scalar_read(e))
-      return integer_bounds(e, constants_, fields_);
+      return integer_bounds(e, constants_, ranges_);
     if (e.kind != "binary" || (e.op != "+" && e.op != "-") || !e.left || !e.right ||
-        !scalar_read(*e.left) || !scalar_read(*e.right) || written_.contains(e.left->name) ||
-        written_.contains(e.right->name))
+        !scalar_read(*e.left) || !scalar_read(*e.right))
       return std::nullopt;
-    const auto range = integer_bounds(e, constants_, fields_);
+    const auto range = integer_bounds(e, constants_, ranges_);
     if (range && range->first >= -99999999 && range->second <= 99999999)
       return range;
     return std::nullopt;
@@ -1371,7 +1427,7 @@ class ConstantFolder {
       const auto cancel = [&](const Expression& k, const Expression& sum) {
         return sum.kind == "binary" && (sum.op == "+" || sum.op == "-") &&
                sum.left && sum.right && expression_key(k) == expression_key(*sum.left) &&
-               exact_integer_magnitude(sum, fields_);
+               exact_integer_magnitude(sum, ranges_);
       };
       if (cancel(left, right))
         return binary_expression(*right.right, op, number_expression("0"));
@@ -1393,8 +1449,10 @@ class ConstantFolder {
     if (!bound)
       return std::nullopt;
     const auto check = [&](int value) {
-      const auto order = compare_decimal(decimal(value), *bound);
-      return comparison_holds(op, swapped ? -order : order);
+      const auto a = swapped ? *bound : decimal(value);
+      const auto b = swapped ? decimal(value) : *bound;
+      const auto diff = calculator_sum(a, negate_decimal(b));
+      return comparison_holds(op, diff ? decimal_sign(*diff) : compare_decimal(a, b));
     };
     const bool zero = check(0), one = check(1);
     if (zero == one) {
@@ -1569,6 +1627,17 @@ class ConstantFolder {
         return expression;
       if (auto macro = fold_macro(callee, expression.args))
         return folded(*macro);
+      // Reuse the same proof as for a left-associated + chain. Keep the
+      // original sum for calls, unknown magnitudes and rounded intermediates.
+      if (callee == "sum" && expression.args.size() >= 2 && !ranges_.empty()) {
+        Expression chain = expression.args.front();
+        for (std::size_t i = 1; i < expression.args.size(); ++i)
+          chain = add_expression(std::move(chain), expression.args[i]);
+        if (exact_integer_magnitude(chain, ranges_))
+          if (auto compact = fold_linear_expression(chain, ranges_);
+              compact && estimate_expression_cost(*compact) < estimate_expression_cost(chain))
+            return folded(*compact);
+      }
       int grd_assumptions = 0;
       if (std::optional<Expression> constant =
               fold_pure_constant_call(expression.callee, expression.args, grd_angle_mode_,
@@ -1638,7 +1707,7 @@ class ConstantFolder {
           estimate_expression_cost(*signed_expr) < estimate_binary_cost(left, right)) {
         return signed_expr;
       }
-      if (std::optional<Expression> linear = fold_linear_expression(expression, fields_);
+      if (std::optional<Expression> linear = fold_linear_expression(expression, ranges_);
           linear.has_value() &&
           estimate_expression_cost(*linear) <= estimate_binary_cost(left, right)) {
         return linear;
@@ -1656,7 +1725,7 @@ class ConstantFolder {
           estimate_expression_cost(*signed_expr) < estimate_binary_cost(left, right)) {
         return signed_expr;
       }
-      if (std::optional<Expression> linear = fold_linear_expression(expression, fields_);
+      if (std::optional<Expression> linear = fold_linear_expression(expression, ranges_);
           linear.has_value() &&
           estimate_expression_cost(*linear) <= estimate_binary_cost(left, right)) {
         return linear;
@@ -1673,7 +1742,7 @@ class ConstantFolder {
       if (is_numeric_value(right, 0) && expression_safe_to_drop(left))
         return number_expression("0");
       Expression expression = multiply_expression(left, right);
-      if (std::optional<Expression> linear = fold_linear_expression(expression, fields_);
+      if (std::optional<Expression> linear = fold_linear_expression(expression, ranges_);
           linear.has_value() &&
           estimate_expression_cost(*linear) <= estimate_binary_cost(left, right)) {
         return linear;
@@ -1684,7 +1753,7 @@ class ConstantFolder {
       if (is_numeric_value(right, 1))
         return left;
       Expression expression = divide_expression(left, right);
-      if (std::optional<Expression> linear = fold_linear_expression(expression, fields_);
+      if (std::optional<Expression> linear = fold_linear_expression(expression, ranges_);
           linear.has_value() &&
           estimate_expression_cost(*linear) <= estimate_binary_cost(left, right)) {
         return linear;
@@ -1700,29 +1769,24 @@ class ConstantFolder {
     std::optional<DecimalValue> rhs = decimal_from_expression(right);
     if (!lhs.has_value() || !rhs.has_value())
       return std::nullopt;
-    if (is_comparison_operator(op))
-      return number_expression(comparison_holds(op, compare_decimal(*lhs, *rhs)) ? "1" : "0");
+    if (is_comparison_operator(op)) {
+      const auto diff = calculator_sum(*lhs, negate_decimal(*rhs));
+      if (!diff)
+        return std::nullopt;
+      return number_expression(comparison_holds(op, decimal_sign(*diff)) ? "1" : "0");
+    }
     if (op == "&&" || op == "||")
       return number_expression(is_decimal_zero(*rhs) ? "0" : "1");
     std::optional<DecimalValue> result;
     if (op == "+" || op == "-") {
-      // Alignment on the MK-61 discards a term beyond the eight mantissa
-      // digits and the guard digit. Preserve the larger literal's spelling
-      // (1E12 need not be expanded to a thirteen-digit integer).
-      if (lhs->num && rhs->num) {
-        const auto order = [](DecimalValue v) {
-          return static_cast<int>(int128_to_string(abs_int128(v.num)).size()) - v.scale;
-        };
-        const int gap = order(*lhs) - order(*rhs);
-        if (gap > kMaxFoldedSignificantDigits)
-          return left;
-        if (gap < -kMaxFoldedSignificantDigits) {
-          if (op == "+")
-            return right;
-          return negate_number_expression(right);
-        }
-      }
-      result = op == "+" ? add_decimal(*lhs, *rhs) : subtract_decimal(*lhs, *rhs);
+      result = calculator_sum(*lhs, op == "+" ? *rhs : negate_decimal(*rhs));
+      // Preserve the larger literal's spelling when alignment discarded
+      // the smaller operand (1E12 need not become a thirteen-digit integer).
+      if (result && result->num == lhs->num && result->scale == lhs->scale)
+        return left;
+      if (result && result->num == (op == "+" ? rhs->num : -rhs->num) &&
+          result->scale == rhs->scale)
+        return op == "+" ? right : negate_number_expression(right);
     } else if (op == "*")
       result = multiply_decimal(*lhs, *rhs);
     else if (op == "/")
@@ -1812,6 +1876,7 @@ class ConstantFolder {
     for (auto it = statements.begin(); it != statements.end(); ++it) {
       const bool conditional = it->kind == "v2_if" || it->kind == "v2_logical_if";
       fold_statement(*it);
+      visit_writes(*it, [&](const auto& name) { ranges_.erase(name); });
       // Selecting a branch with a terminal halt also makes the fallback
       // after the original if unreachable. A resumable pause must keep it.
       if (conditional && it->kind == "v2_block" && !it->body.empty() &&
@@ -1875,7 +1940,7 @@ class ConstantFolder {
           return;
         }
       }
-      if (!result && !written_.contains(lhs.name) && !written_.contains(rhs.name))
+      if (!result)
         result = fold_bounded_comparison(p.op, lhs, rhs);
       if (!result)
         return;

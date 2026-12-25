@@ -4590,6 +4590,22 @@ void eliminate_unobserved_state(V2Program& program,
   std::set<std::string> input_targets;
   std::map<std::string, std::vector<Expression>> assignments;
 
+  // The installer can be the sole reader of an intermediate state field.
+  // These reads happen before main, even for later keyboard input targets.
+  for (const auto& field : program.state) {
+    if (!field.initial)
+      continue;
+    if (field.bank && field.initial->starts_with('[')) {
+      const auto list = indexed_initializer_list_values(*field.initial,
+                                                        field.bank->max - field.bank->min + 1);
+      if (list)
+        for (const auto& item : *list)
+          visit_dead_state_expression_text(program, item, field.line, state_names, {}, externally_read);
+    } else {
+      visit_dead_state_expression_text(program, *field.initial, field.line, state_names, {},
+                                       externally_read);
+    }
+  }
   collect_dead_state_statements(program, program.body, state_names, ephemeral_inputs,
                                 externally_read, input_targets, assignments);
   for (const V2Rule& rule : program.rules) {
@@ -10198,6 +10214,7 @@ void plan_finite_domain_grid_norms(LoweringContext& context, const V2Program& pr
 }
 
 void index_program_metadata(LoweringContext& context, const V2Program& program) {
+  context.unstable_scalar_ranges = core::unstable_scalar_ranges(program, context.constants);
   for (const V2StateField& field : program.state)
     context.state_fields[field.name] = &field;
   for (const V2Board& board : program.boards)
@@ -28020,6 +28037,8 @@ bool is_safe_integer_value(double value) {
 
 std::optional<NumericRange> numeric_range_for_name(const LoweringContext& context,
                                                    const std::string& name) {
+  if (context.unstable_scalar_ranges.contains(name))
+    return std::nullopt;
   const auto field_it = context.state_fields.find(name);
   if (field_it == context.state_fields.end() || field_it->second == nullptr)
     return std::nullopt;
@@ -29485,7 +29504,14 @@ match_residual_guarded_update(const V2Statement& statement) {
 bool residual_guarded_update_saves(LoweringContext& context,
                                    const ResidualGuardedUpdateMatch& update) {
   const double correction = update.bound + update.delta;
-  if (update.reversed_residual) {
+  // For x > 1, -(1 - x) is x - 1 even if a previous update crossed
+  // the counter limit. Only the unit can shift during alignment and
+  // its mantissa cannot hit a half-digit tie. No correction follows.
+  const auto* target = state_field_named(context, update.target);
+  const bool unit_decrement = target && target->type == "counter" &&
+                              update.condition.op == ">" && update.bound == 1 &&
+                              update.delta == -1;
+  if (update.reversed_residual && !unit_decrement) {
     const auto field = context.state_fields.find(update.target);
     const auto range = numeric_range_for_name(context, update.target);
     const auto exact_integer = [](double value) {
@@ -32911,6 +32937,41 @@ bool numeric_value_is_integer(double value) {
   return std::isfinite(value) && std::trunc(value) == value;
 }
 
+// A typed keyboard command has an input contract just like stack.X.
+// The parser may have lifted read() out of a command expression. Do
+// not apply that contract after arithmetic updates or other writers.
+bool counter_from_keyboard(const LoweringContext& context, const std::string& name) {
+  const auto* field = state_field_named(context, name);
+  if (!context.program || !field || field->type != "counter")
+    return false;
+  std::set<std::string> inputs;
+  bool read = false, other = false;
+  const auto visit = [&](const V2Statement& s) {
+    if (s.kind == "v2_read" && s.expression_input && s.target)
+      inputs.insert(*s.target);
+    for (const auto& output : s.outputs)
+      other |= output.target == name;
+    other |= std::ranges::find(s.clobbers, name) != s.clobbers.end();
+    if (s.target != name)
+      return;
+    if (s.kind == "v2_read") {
+      read = true;
+    } else if (s.kind == "v2_assign" && s.expr) {
+      bool from_input = false;
+      core::visit_variable_names(parse_expression(*s.expr, s.line),
+                                 [&](const auto& n) { from_input |= inputs.contains(n); });
+      read |= from_input;
+      other |= !from_input;
+    } else if (s.kind == "v2_update") {
+      other = true;
+    }
+  };
+  core::visit_statements(context.program->body, visit);
+  for (const auto& rule : context.program->rules)
+    core::visit_statements(rule.body, visit);
+  return read && !other;
+}
+
 // A chain compares (selector - previous) - (next - previous). A rounded
 // intermediate can turn a miss into a hit. For an unrestricted selector,
 // moving away from zero through integer labels only decreases the magnitude
@@ -32925,8 +32986,13 @@ bool safe_residual_step(const LoweringContext& context, const Expression& select
     return false;
   if ((previous > 0 && next > previous) || (previous < 0 && next < previous))
     return true;
-  const auto bounds = minmax_integer_bounds(context, selector);
-  return bounds && bounds->first - previous >= -limit && bounds->second - previous <= limit;
+  if (const auto bounds = minmax_integer_bounds(context, selector))
+    return bounds->first - previous >= -limit && bounds->second - previous <= limit;
+  if (selector.kind != "identifier" || !counter_from_keyboard(context, selector.name))
+    return false;
+  const auto* field = state_field_named(context, selector.name);
+  return field->min && field->max && *field->min - previous >= -limit &&
+         *field->max - previous <= limit;
 }
 
 bool identifier_has_integer_domain(const LoweringContext& context, const std::string& name) {
@@ -47307,11 +47373,13 @@ std::vector<PreloadReport> build_preload_reports(const LoweringContext& context,
       return true;
     if (expression.kind == "number")
       return true;
+    if (expression.kind == "identifier")
+      return context.state_fields.contains(expression.name);
     if (expression.kind == "unary")
       return expression.op == "-" && expression.expr != nullptr && self(self, *expression.expr);
     if (expression.kind == "binary")
       return (expression.op == "+" || expression.op == "-" || expression.op == "*" ||
-              expression.op == "/") &&
+              expression.op == "/" || expression.op == "%") &&
              expression.left != nullptr && expression.right != nullptr &&
              self(self, *expression.left) && self(self, *expression.right);
     if (expression.kind != "call")
@@ -47322,6 +47390,11 @@ std::vector<PreloadReport> build_preload_reports(const LoweringContext& context,
     if (callee == "random")
       return expression.args.size() <= 2U &&
              std::all_of(expression.args.begin(), expression.args.end(),
+                         [&](const Expression& arg) { return self(self, arg); });
+    if (callee == "sum" || core::emit::is_grid_norm_name(callee) ||
+        core::emit::packed_grid_macro_arity(callee) == expression.args.size() ||
+        core::emit::small_set_macro_arity_ok(callee, expression.args.size()))
+      return std::all_of(expression.args.begin(), expression.args.end(),
                          [&](const Expression& arg) { return self(self, arg); });
     if (callee == "pow" || callee == "max0" || callee == "bit_and" || callee == "bit_or" ||
         callee == "bit_xor") {
@@ -54888,6 +54961,21 @@ int inline_scalar_returns(V2Program& program, bool inline_formulas) {
     if (!body)
       continue;
     const auto& param = rule.params.front();
+    const auto parameter = [&](const Expression& e) {
+      return e.kind == "identifier" && e.name == param;
+    };
+    // Both power spellings parse as pow. Recognize a product of the
+    // parameter with itself before substitution, so f(read()) still reads
+    // exactly once. The builtin sqr uses one instruction in X.
+    if (inline_formulas &&
+        ((body->kind == "call" && body->callee == "pow" && body->args.size() == 2 &&
+          parameter(body->args[0]) && is_numeric_literal_value(body->args[1], 2)) ||
+         (body->kind == "binary" && body->op == "*" && body->left && body->right &&
+          parameter(*body->left) && parameter(*body->right)))) {
+      formulas.emplace(rule.name, Formula{param, call_expression("sqr", {identifier_expression(param)}),
+                                          true});
+      continue;
+    }
     int reads = 0;
     bool safe = true;
     bool simple = true;
@@ -54898,8 +54986,7 @@ int inline_scalar_returns(V2Program& program, bool inline_formulas) {
         safe &= node.args.size() == 1 && x_transform_unary_opcode(node.callee).has_value();
       else if (node.kind == "binary") {
         safe &= node.op != "&&" && node.op != "||" && node.op != "in";
-        simple &= binary_opcode(node.op).has_value() ||
-                  (node.op == "^" && node.right && is_numeric_literal_value(*node.right, 2));
+        simple &= binary_opcode(node.op).has_value();
       } else if (node.kind == "unary")
         simple &= node.op == "-";
       else if (node.kind != "number")

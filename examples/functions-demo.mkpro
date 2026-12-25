@@ -11,11 +11,11 @@ program FunctionsDemo {
     result: counter 0..99 = 0
   }
 
-  // Both calls can use the single square instruction directly in X.
+  // n * n, n ^ 2 and n ** 2 all use one square instruction in X.
   // This declaration shadows the builtin sqr. Try returning 7 here.
   // The result for inputs 3 and 4 will change from 25 to 14.
   fn sqr(n) {
-    return n ^ 2
+    return n * n
   }
 
   fn sum_of_squares(x, y) { // These parameters are local copies of the inputs.

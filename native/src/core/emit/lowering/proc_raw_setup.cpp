@@ -5,6 +5,7 @@
 
 #include "mkpro/core/builtin_stack_effects.hpp"
 #include "mkpro/core/emit/integer_power.hpp"
+#include "mkpro/core/emit/lowering/expr.hpp"
 #include "mkpro/core/emit/lowering_helpers.hpp"
 #include "mkpro/core/expression_operators.hpp"
 #include "mkpro/core/formal_address.hpp"
@@ -1713,6 +1714,42 @@ bool lower_setup_expression_to_x(MachineEmitter& setup, const Expression& expres
     }
     if (callee == "random")
       return lower_setup_random_call_to_x(setup, expression, preloads, reserved);
+    if (callee == "sum") {
+      Expression total = expression.args.empty() ? number_expression("0") : expression.args.front();
+      for (std::size_t i = 1; i < expression.args.size(); ++i)
+        total = add_expression(std::move(total), expression.args[i]);
+      return lower_setup_expression_to_x(setup, total, preloads, reserved);
+    }
+    if (callee == "grid_norm" || callee == "grid_wrap") {
+      const auto width = grid_norm_call_width(expression.args);
+      if (!width)
+        return false;
+      const auto divisor = number_expression(std::to_string(*width));
+      const auto rem = binary_expression(int_expression(expression.args[0]), "%", divisor);
+      if (!lower_setup_expression_to_x(setup, rem, preloads, reserved))
+        return false;
+      const auto adjust = setup.fresh_label("setup_grid_adjust");
+      const auto done = setup.fresh_label("setup_grid_done");
+      setup.emit_jump(0x59, "F x>=0", adjust, "negative remainder");
+      setup.emit_jump(0x5e, "F x=0", done, "positive remainder");
+      setup.emit_label(adjust, {.hidden = true});
+      emit_setup_number_or_preload_or_pow10(setup, preloads, divisor.raw, "grid width");
+      setup.emit_op(0x10, "+", "one-based correction", std::nullopt, true);
+      setup.emit_label(done, {.hidden = true});
+      return true;
+    }
+    // Arithmetic macros may reuse their operands. A recall of a previous
+    // draw is safe to repeat, a fresh random() inside the macro is not.
+    if (!setup_expression_contains_any_random(expression)) {
+      if (packed_grid_macro_arity(callee) == expression.args.size()) {
+        if (auto expanded = packed_grid_expression_macro(callee, expression.args))
+          return lower_setup_expression_to_x(setup, *expanded, preloads, reserved);
+      }
+      if (small_set_macro_arity_ok(callee, expression.args.size())) {
+        if (auto expanded = small_set_expression_macro(callee, expression.args))
+          return lower_setup_expression_to_x(setup, *expanded, preloads, reserved);
+      }
+    }
     if (callee == "int" && expression.args.size() == 1U &&
         random_setup_operand(expression.args.front(), preloads)) {
       if (!lower_setup_expression_to_x(setup, expression.args.front(), preloads, reserved))
@@ -2735,6 +2772,37 @@ SetupProgramReport build_setup(const std::map<std::string, const V2Board*>& boar
         is_formatted_coord_report_mask_preload(preloads.at(index))) {
       push_preload_order(index);
     }
+  }
+
+  // The size planner prefers direct arithmetic before calls. A direct
+  // initializer can nevertheless need a value produced by a call. Keep
+  // priority among ready entries, without moving a later draw ahead of an
+  // earlier one or evaluating an initializer more than once.
+  std::map<std::string, std::size_t> producers;
+  for (const auto i : preload_order)
+    if (const auto& target = preloads[i].setup_target_name)
+      producers.emplace(*target, i);
+  std::vector<std::set<std::size_t>> needs(preloads.size());
+  for (const auto i : preload_order) {
+    const auto& p = preloads[i];
+    if (!p.setup_expression)
+      continue;
+    const auto expr = parse_expression(p.setup_expression_text.value_or(p.value),
+                                       p.setup_source_line.value_or(0));
+    std::set<std::string> names;
+    collect_setup_expression_identifiers(expr, names);
+    for (const auto& name : names)
+      if (auto source = producers.find(name); source != producers.end())
+        needs[i].insert(source->second);
+  }
+  for (auto pos = preload_order.begin(); pos != preload_order.end(); ++pos) {
+    const auto next = std::find_if(pos, preload_order.end(),
+                                   [&](auto i) { return needs[i].empty(); });
+    if (next == preload_order.end())
+      throw std::invalid_argument("Cyclic setup initializer dependency");
+    std::rotate(pos, next, next + 1);
+    for (auto& pending : needs)
+      pending.erase(*pos);
   }
 
   std::vector<std::size_t> numeric_segment;

@@ -631,6 +631,13 @@ std::vector<std::string> tokenize_expression(const std::string& source, int line
 
 std::string lower_ascii_text(std::string value);
 
+bool builtin_name(const std::string& name) {
+  return core::emit::calculator_builtin_arity(name) || name == "random" || name == "entered" ||
+         name == "sum" || core::emit::is_grid_norm_name(name) ||
+         core::emit::is_small_set_macro_name(name) || name == "cell_at" ||
+         name == "contains" || name == "has";
+}
+
 int random_bound(const Expression& bound, int line) {
   const bool negative = bound.kind == "unary" && bound.op == "-";
   const auto& literal = negative ? *bound.expr : bound;
@@ -799,12 +806,15 @@ private:
         (void)next();
         Expression expr;
         expr.kind = "call";
-        expr.callee = token;
+        // Explicit calls to shadowing functions have already been bound.
+        // Canonicalize builtins before effect, range and arity analysis.
+        const auto lower = lower_ascii_text(token);
+        expr.callee = lower != token && builtin_name(lower) ? lower : token;
         if (peek_optional() != ")") {
           do {
             expr.args.push_back(parse_value());
             if (peek_optional() == ".." && expr.args.size() == 1 &&
-                lower_ascii_text(token) == "random") {
+                expr.callee == "random") {
               (void)next();
               const auto last = parse_additive();
               expect(")");
@@ -2407,14 +2417,60 @@ public:
                              std::to_string(max) + ", got '" + text + "'",
                          line);
     };
+    // Initializers see earlier startup values, regardless of later writes in
+    // main. Substitute only proved literals. In particular never duplicate
+    // a draw, or read the startup stack a second time.
+    std::set<std::string> scalars, initialized;
+    std::map<std::string, Expression> initial_literals;
+    for (const auto& field : program_.state)
+      if (!field.bank && (field.type == "packed" || field.type == "counter" ||
+                          field.type == "flag" || field.type == "coord"))
+        scalars.insert(field.name);
     std::map<std::string, const V2StateField*> bounded;
-    for (const auto& field : program_.state) {
+    for (auto& field : program_.state) {
       if (field.type == "counter" || field.type == "flag")
         bounded.emplace(core::state_bank_key(field), &field);
+      bool changed = false;
+      std::vector<std::string> items;
       visit_field_initializers(field, [&](const std::string& item) {
+        items.push_back(item);
+        if (item.starts_with("stack."))
+          return;
         check_initializer(item, field.line);
-        check_value(field, item, field.line);
+        auto expr = parse_expression(item, field.line);
+        bool substituted = false;
+        core::visit_expression_nodes(expr, [&](Expression& node) {
+          if (node.kind != "identifier" || !scalars.contains(node.name))
+            return;
+          if (!initialized.contains(node.name))
+            throw ParseError("Initializer for '" + field.name + "' requires an earlier initial "
+                             "value for '" + node.name + "'", field.line);
+          if (auto it = initial_literals.find(node.name); it != initial_literals.end()) {
+            node = it->second;
+            substituted = true;
+          }
+        });
+        if (substituted) {
+          items.back() = core::expression_source(expr);
+          changed = true;
+        }
+        check_value(field, items.back(), field.line);
+        if (!field.bank && scalars.contains(field.name))
+          if (auto value = core::fold_numeric_constant(expr, constants))
+            initial_literals.emplace(field.name, std::move(*value));
       });
+      if (changed) {
+        if (field.initial->starts_with('[')) {
+          std::string list = "[";
+          for (const auto& item : items)
+            list += (list.size() == 1 ? "" : ", ") + item;
+          field.initial = list + "]";
+        } else {
+          field.initial = items.front();
+        }
+      }
+      if (field.initial || field.initial_stack)
+        initialized.insert(field.name);
     }
     const auto check_assignments = [&](Statements& body) {
       visit_statements(body, [&](V2Statement& s) {
@@ -2613,10 +2669,7 @@ private:
         std::smatch match;
         if (std::regex_search(line.text, match, shadow)) {
           const std::string name = match[1].str();
-          if (!core::emit::calculator_builtin_arity(name) && name != "random" &&
-              name != "entered" && name != "sum" && !core::emit::is_grid_norm_name(name) &&
-              !core::emit::is_small_set_macro_name(name) &&
-              name != "cell_at" && name != "contains" && name != "has")
+          if (!builtin_name(lower_ascii_text(name)))
             continue;
           std::string internal = "__mkpro_user_" + name;
           while (source.find(internal) != std::string::npos)
@@ -3470,7 +3523,8 @@ private:
     if (auto halt = parse_named_call(text, "halt"); halt.has_value())
       return parse_halt(halt->second, line);
 
-    static const std::regex read_assignment(R"(^([A-Za-z_][A-Za-z0-9_]*)\s*=\s*read\s*\(\s*\)$)");
+    static const std::regex read_assignment(R"(^([A-Za-z_][A-Za-z0-9_]*)\s*=\s*read\s*\(\s*\)$)",
+                                            std::regex::icase);
     std::smatch read_match;
     if (std::regex_match(text, read_match, read_assignment)) {
       return V2Statement{.kind = "v2_read", .target = read_match[1].str(), .line = line};

@@ -6,7 +6,7 @@
    02 |  1D  | F cos                   | expected_mode("grd") cosine
    03 |  18  | F ln                    | expected_mode("grd") domain guard
    04 |  00  | 0                       |
-   05 |  44  | X→П 4                   | setup R4
+   05 |  42  | X→П 2                   | setup R2
    06 |  47  | X→П 7                   | setup R7
    07 |  50  | С/П                     | setup complete
 
@@ -14,14 +14,13 @@
  Step | Code | Command                 | Comment
 ------+------+-------------------------+----------------
    00 |  50  | С/П                     | read x
-   01 |  45  | X→П 5                   | read x
+   01 |  43  | X→П 3                   | read x
    02 |  50  | С/П                     | read y
-   03 |  46  | X→П 6                   | read y
-   04 |  65  | П→X 5                   | recall x
-   05 |  66  | П→X 6                   | recall y
-   06 |  22  | F x²                    | current-X value sqr
-   07 |  14  | X↔Y                     | stack-resident value pipeline
-   08 |  22  | F x²                    | current-X value sqr
-   09 |  10  | +                       | expr +
-   10 |  50  | С/П                     | halt
-   11 |  87  | К БП 7                  | loop back; preloaded R7=B2 indirect-target=0 indirect flow
+   03 |  41  | X→П 1                   | arg __mkpro_param_sum_of_squares_y for sum_of_squares
+   04 |  63  | П→X 3                   | recall x
+   05 |  22  | F x²                    | sqr()
+   06 |  61  | П→X 1                   | recall __mkpro_param_sum_of_squares_y
+   07 |  22  | F x²                    | sqr()
+   08 |  10  | +                       | expr +
+   09 |  50  | С/П                     | halt
+   10 |  87  | К БП 7                  | loop back; preloaded R7=B2 indirect-target=0 indirect flow

@@ -450,6 +450,7 @@ set(MKPRO_NATIVE_TEST_NAMES
   emulator_fractional_r0_matches_typescript_contract
   emulator_hex_arithmetic_facts_match_typescript_contract
   emulator_function_equivalence_matches_typescript_contract
+  emulator_functions_demo_inlined_calls_preserve_results
   emulator_fl_dead_flag_branch_matches_source_contract
   emulator_fl_counter_facts_match_typescript_contract
   emulator_if_chain_dispatch_matches_typescript_contract
@@ -559,6 +560,10 @@ set(MKPRO_NATIVE_TEST_NAMES
   compiler_display_contract
   emulator_clock_optimized_source_preserves_tick
   compiler_bounded_values
+  emulator_repeated_literals
+  emulator_input_operands_and_stops
+  emulator_scalar_returns_and_numeric_labels
+  emulator_initial_values_and_alignment
   parser_random_ranges
   emulator_random_ranges
   emulator_condition_assignments

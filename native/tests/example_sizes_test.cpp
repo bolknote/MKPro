@@ -435,7 +435,7 @@ void example_sizes_match_typescript_baselines() {
       {"dangerous-loading", 84},
       {"dungeon", 75},
       {"e-94-digits", 64},
-      {"functions-demo", 12},
+      {"functions-demo", 11},
       {"fox-hunt-100", 97},
       {"fox-hunt-mk61", 65},
       {"game-100-pig", 103},
@@ -788,24 +788,20 @@ void example_sizes_match_typescript_baselines() {
       require(sum_of_squares_stack_entry == nullptr,
               "functions-demo should not attribute a fully inlined sum_of_squares body as a "
               "remaining helper");
-      const SizeSelectedOptimizationReport* stack_entry =
-          find_size_selected_optimization(result, "stack-resident-function-entries");
-      require(stack_entry != nullptr && stack_entry->current_steps == 13 &&
-                  stack_entry->baseline_steps == 19 && stack_entry->savings == 6 &&
-                  stack_entry->details.contains("estimateKind") &&
-                  stack_entry->details.at("estimateKind") == "measured-selected-candidate-delta",
-              "functions-demo value-aware attribution should report the selected stack-entry "
-              "function ABI as a measured size win");
+      require(std::ranges::count(result.steps, 0x22, &ResolvedStep::opcode) == 2 &&
+                  std::ranges::any_of(result.optimizations, [](const auto& opt) {
+                    return opt.name == "scalar-return-inline";
+                  }),
+              "both calls to the square helper must inline as a single opcode each");
       const auto* layout =
-          find_size_selected_optimization(result, "aggressive-post-layout-incumbent");
-      require(layout != nullptr && layout->current_steps == 12 &&
-                  layout->baseline_steps == stack_entry->current_steps && layout->savings == 1 &&
+          find_size_selected_optimization(result, "aggressive-post-layout-indirect-flow");
+      require(layout != nullptr && layout->current_steps == 11 &&
+                  layout->baseline_steps == 12 && layout->savings == 1 &&
                   layout->details.at("estimateKind") == "measured-selected-candidate-delta" &&
-                  result.steps.size() == 12U,
-              "final layout must carry its own measured delta from the selected stack entry");
-      require(find_size_selected_optimization(result, "aggressive-post-layout-indirect-flow") ==
-                  nullptr,
-              "an independent layout displaced by the stack entry is not one of its ancestors");
+                  result.steps.size() == 11U,
+              "report the measured layout saving after inlining the squares");
+      require(find_size_selected_optimization(result, "stack-resident-function-entries") == nullptr,
+              "a displaced stack entry must not be attributed to the winning layout");
     }
     if (name == "game-100-pig") {
       const CompileResult result = compile_example(path, /*analysis_budgeted=*/true);

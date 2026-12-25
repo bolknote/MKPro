@@ -87,6 +87,21 @@ function generate(seed, index, expanded = false) {
     if (slot === 10)
       return { form: 'prompt', inputs: [next(10), next(10)], prompt: 10 + next(90),
         nested: !!next(2), scale: 1 + next(9) };
+    if (slot === 16 || slot === 17) {
+      switch (next(7)) {
+        case 0: return { form: 'rollover', high: 1 + next(99), up: !!next(2), amount: 1 + next(9) };
+        case 1: return { form: 'case', inputs: [1 + next(9), next(10)],
+          variant: pick(['subtract', 'digit', 'set', 'near']), k: 10 + next(990) };
+        case 2: return { form: 'alignment', places: next(8), gap: 1 + next(29), reverse: !!next(2) };
+        case 3: return { form: 'preload', digits: 10000001 + next(89999999),
+          zeros: next(5), negative: !!next(2) };
+        case 4: return { form: 'initializer', base: 10 + next(990), offset: 1 + next(9),
+          draw: !!next(2), observe: !!next(2) };
+        case 5: return { form: 'square', formula: pick(['v ^ 2', 'v ** 2', 'v * v', 'pow(v, 2)']),
+          a: 1 + next(99), b: 1 + next(99) };
+        default: return { form: 'offsets', a: next(10), k: 10 + next(89), m: 10 + next(89) };
+      }
+    }
     const family = next(20);
     if (family < 2)
       return { form: family ? 'group' : 'array', slots: [value(), value(), value()],
@@ -652,8 +667,104 @@ function staticProgram({ target, root, divisor, named, marker, macro }) {
   return { source: source(false), expected: [marker], rejection: { source: source(true), message } };
 }
 
+function rolloverProgram({ up, high, amount }) {
+  const limit = up ? high : 0;
+  const comparison = `i ${up ? '>' : '<'} ${limit}`;
+  // Cross a strictly positive lower bound or move more than one step
+  // above the upper bound. Neither К max nor the unit clamp is safe here.
+  const opposite = { expected: [high], source: `program Fuzz {
+  state { i: counter 1..${high} = ${up ? high : 1} }
+  ${up ? 'i += ' + (amount + 1) : 'i--'}
+  halt(${up ? `min(max(i, 1), ${high})` : `max(i, ${high})`})
+}
+` };
+  return { opposite, expected: [limit + (up ? amount : -amount), 1, limit, 1], source: `program Fuzz {
+  state { i: counter 0..${high} = ${limit} }
+  i ${up ? '+=' : '-='} ${amount}
+  pause(i)
+  pause(${comparison})
+  pause(${up ? 'min' : 'max'}(i, ${limit}))
+  if ${comparison} { halt(1) }
+  halt(0)
+}
+` };
+}
+
+function alignmentProgram({ places, gap, reverse }) {
+  // The operands differ in order by exactly one. Count ticks at the
+  // larger operand's precision, rounding a half tick towards +infinity.
+  const small = (100000000 - gap) + (places ? 'E-' + places : '');
+  const large = 10 ** (8 - places);
+  const ticks = Math.floor(((reverse ? -gap : gap) + 5) / 10);
+  const value = Number(ticks + 'e' + (1 - places));
+  const diff = (x, op) => reverse ? `${x} ${op} ${large}` : `${large} ${op} ${x}`;
+  return { expected: [value, value, +(ticks === 0), +(ticks === 0)], source: `program Fuzz {
+  state { x: packed = ${small} }
+  pause(${diff('x', '-')})
+  pause(${diff(small, '-')})
+  pause(${diff('x', '==')})
+  halt(${diff(small, '==')})
+}
+` };
+}
+
+function preloadProgram({ digits, zeros, negative }) {
+  const literal = (negative ? '-' : '') + '0.' + '0'.repeat(zeros) + digits;
+  const load = setup => ({ expected: [Number(literal)], source: `program Fuzz {
+  ${setup ? 'state { expected_mode_only("grd") }\n  ' : ''}halt(${literal})
+}
+` });
+  return { ...load(false), opposite: load(true) };
+}
+
+function initializerProgram({ base, offset, draw, observe }) {
+  // A singleton draw makes the dependency dynamic without relying on a
+  // particular RNG sequence. Some cases read the middle field only in setup.
+  const total = base + offset;
+  return { expected: observe ? [total, total % 10] : [total % 10], source: `program Fuzz {
+  state {
+    x: packed = ${draw ? `random(${base}..${base})` : base}
+    y: packed = sum(x, ${offset})
+    z: packed = digit_at(y, 1)
+  }
+  ${observe ? 'pause(y)\n  ' : ''}halt(z)
+}
+` };
+}
+
+function squareProgram({ formula, a, b }) {
+  return { expected: [a * a, b * b], source: `program Fuzz {
+  state {
+    a: packed = ${a}
+    b: packed = ${b}
+  }
+  fn f(v) { return ${formula} }
+  pause(f(a))
+  halt(f(b))
+}
+` };
+}
+
 function program(test) {
   const { form, n } = test;
+  if (form === 'rollover') return rolloverProgram(test);
+  if (form === 'case') {
+    const sample = operandProgram(test);
+    return { ...sample, source: sample.source.replaceAll('read()', 'ReAd()')
+      .replace(/digit_set|eq_any|near_any/g, name => name.toUpperCase()) };
+  }
+  if (form === 'alignment') return alignmentProgram(test);
+  if (form === 'preload') return preloadProgram(test);
+  if (form === 'initializer') return initializerProgram(test);
+  if (form === 'square') return squareProgram(test);
+  if (form === 'offsets') {
+    const { a, k, m } = test;
+    return { expected: [a + k + m], source: `program Fuzz {
+  state { a: counter 0..9 = ${a} }
+  halt(sum(a, ${k}, ${m}))
+}
+` };
+  }
   if (form === 'return') return returnProgram(test);
   if (form === 'dispatch') return dispatchProgram(test);
   if (form === 'normalize') return normalizeProgram(test);
@@ -863,6 +974,11 @@ function* reductions(expr) {
 // Reduce the shape first, then the data. Keep indices in range, steps
 // nonzero, and each expression within the original exact arithmetic domain.
 function* smallerTests(test) {
+  if (test.form === 'rollover' && test.amount > 1) yield { ...test, amount: 1 };
+  if (test.form === 'alignment' && test.gap > 1) yield { ...test, gap: 1 };
+  if (test.form === 'preload' && test.zeros) yield { ...test, zeros: 0 };
+  if (test.form === 'initializer' && test.observe) yield { ...test, observe: false };
+  if (test.form === 'initializer' && test.draw) yield { ...test, draw: false };
   if (test.form === 'return') {
     if (test.twice) yield { ...test, twice: false };
     if (test.offset) yield { ...test, offset: 0 };
