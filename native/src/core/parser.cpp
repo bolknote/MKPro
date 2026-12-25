@@ -1,4 +1,5 @@
 #include "mkpro/core/parser.hpp"
+#include "compilation_memo.hpp"
 #include "mkpro/core/constant_folder.hpp"
 #include "mkpro/core/emit/lowering/expr.hpp"
 #include "mkpro/core/expression_operators.hpp"
@@ -3862,12 +3863,72 @@ ProgramAst parse_program(const std::string& source, ParseOptions options) {
 }
 
 std::string normalize_v2_expression_text(const std::string& text) {
+  if (text.find(".floor") == std::string::npos)
+    return trim(text);
   static const std::regex floor_regex(R"(\b([A-Za-z_][A-Za-z0-9_]*)\.floor\b)");
   return trim(std::regex_replace(text, floor_regex, "int($1 / 100)"));
 }
 
-Expression parse_expression(const std::string& text, int line) {
+namespace {
+
+Expression parse_uncached_expression(const std::string& text, int line) {
   return ExpressionParser(normalize_v2_expression_text(text), line).parse();
+}
+
+// Copying Expression duplicates its arguments but not its pointer children.
+// Rewriters must never acquire a mutable alias into an interned tree.
+void detach_expression_children(Expression& expression) {
+  for (auto* child : {&expression.index, &expression.expr, &expression.left, &expression.right}) {
+    if (*child) {
+      *child = std::make_shared<Expression>(**child);
+      detach_expression_children(**child);
+    }
+  }
+  for (auto& argument : expression.args)
+    detach_expression_children(argument);
+}
+
+Expression detached_expression(Expression expression) {
+  detach_expression_children(expression);
+  return expression;
+}
+
+} // namespace
+
+core::detail::CompilationMemo::Tree core::detail::try_parse_expression(
+    const std::string& text, int line) {
+  if (text.empty() || text.find_first_not_of(" \t\r\n\f\v") == std::string::npos)
+    return {};
+  auto* memo = CompilationMemo::current();
+  if (memo) {
+    const auto found = memo->expressions.find(text);
+    if (found != memo->expressions.end())
+      return found->second;
+  }
+  CompilationMemo::Tree tree;
+  try {
+    tree = std::make_shared<const Expression>(parse_uncached_expression(text, line));
+  } catch (const ParseError&) {
+    // Display fragments need not be expressions. Only probes reuse a miss.
+  }
+  if (memo)
+    memo->remember(text, tree);
+  return tree;
+}
+
+Expression parse_expression(const std::string& text, int line) {
+  auto* memo = core::detail::CompilationMemo::current();
+  if (!memo)
+    return parse_uncached_expression(text, line);
+
+  // Line numbers belong to diagnostics, not Expression. A failed probe
+  // must be parsed strictly here to report the current caller's line.
+  const auto found = memo->expressions.find(text);
+  if (found != memo->expressions.end() && found->second)
+    return detached_expression(*found->second);
+  auto result = parse_uncached_expression(text, line);
+  memo->remember(text, std::make_shared<const Expression>(detached_expression(result)));
+  return result;
 }
 
 } // namespace mkpro

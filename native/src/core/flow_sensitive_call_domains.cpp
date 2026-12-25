@@ -1,4 +1,5 @@
 #include "mkpro/core/flow_sensitive_call_domains.hpp"
+#include "compilation_memo.hpp"
 
 #include "mkpro/core/emit/lowering/expr.hpp"
 #include "mkpro/core/int128.hpp"
@@ -408,14 +409,11 @@ private:
   }
 
   void scan_expression_text(const std::string& text, int line) {
-    try {
-      if (expression_invokes_rule(parse_expression(text, line)))
-        sound_ = false;
-    } catch (const std::exception&) {
-      // The parser owns syntax validation. A non-expression display fragment
-      // is irrelevant here; any transfer that needs it will still become
-      // Unknown when analyzed.
-    }
+    // Non-expression display fragments do not invoke rules; any transfer
+    // that needs their value will still become Unknown.
+    const auto expression = detail::try_parse_expression(text, line);
+    if (expression && expression_invokes_rule(*expression))
+      sound_ = false;
   }
 
   using ExpressionVisitor = std::function<void(const Expression&)>;
@@ -437,16 +435,20 @@ private:
   void visit_expression_text(const std::string& text, int line,
                              const ExpressionVisitor& visitor) {
     try {
-      visit_expression(parse_expression(text, line), visitor);
+      if (const auto expression = detail::try_parse_expression(text, line)) {
+        visit_expression(*expression, visitor);
+        return;
+      }
     } catch (const std::exception&) {
-      const bool may_hide_target =
-          std::any_of(expression_targets_.begin(), expression_targets_.end(),
-                      [&](const FlowSensitiveExpressionCallTarget& target) {
-                        return text.find(target.callee) != std::string::npos;
-                      });
-      if (may_hide_target)
-        sound_ = false;
+      // A failed analysis, like a failed parse, may hide a target.
     }
+    const bool may_hide_target =
+        std::any_of(expression_targets_.begin(), expression_targets_.end(),
+                    [&](const FlowSensitiveExpressionCallTarget& target) {
+                      return text.find(target.callee) != std::string::npos;
+                    });
+    if (may_hide_target)
+      sound_ = false;
   }
 
   void visit_statement_expressions(const V2Statement& statement,
@@ -614,7 +616,10 @@ private:
   std::optional<AbstractValue> parse_domain(const std::string& text, int line,
                                             const AbstractState& state) const {
     try {
-      return expression_domain(parse_expression(text, line), state);
+      const auto expression = detail::try_parse_expression(text, line);
+      if (!expression)
+        return std::nullopt;
+      return expression_domain(*expression, state);
     } catch (const std::exception&) {
       return std::nullopt;
     }

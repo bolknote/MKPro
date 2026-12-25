@@ -101,6 +101,8 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include "compilation_memo.hpp"
+
 #include <tuple>
 #include <utility>
 #include <vector>
@@ -364,11 +366,9 @@ bool text_mentions_identifier(std::string_view text, const std::string& name) {
 
 bool expression_text_contains_identifier(const std::string& text, const std::string& name,
                                          int line) {
-  try {
-    return expression_contains_identifier(parse_expression(text, line), name);
-  } catch (const std::exception&) {
-    return text_mentions_identifier(text, name);
-  }
+  const auto expression = core::detail::try_parse_expression(text, line);
+  return expression ? expression_contains_identifier(*expression, name)
+                    : text_mentions_identifier(text, name);
 }
 
 std::string trim_ascii(std::string value) {
@@ -1090,11 +1090,9 @@ int count_identifier_reads(const Expression& expression, const std::string& name
 }
 
 int count_identifier_reads_in_text(const std::string& text, const std::string& name, int line) {
-  try {
-    return count_identifier_reads(parse_expression(text, line), name);
-  } catch (const std::exception&) {
-    return text_mentions_identifier(text, name) ? 1 : 0;
-  }
+  if (const auto expression = core::detail::try_parse_expression(text, line))
+    return count_identifier_reads(*expression, name);
+  return text_mentions_identifier(text, name) ? 1 : 0;
 }
 
 int count_identifier_reads_in_predicate(const V2Predicate& predicate, const std::string& name,
@@ -1670,16 +1668,14 @@ bool all_rule_calls_have_single_argument(const V2Program& program, const std::st
 }
 
 int count_expression_calls_in_text(const std::string& text, const std::string& callee, int line) {
-  try {
-    const Expression expression = parse_expression(text, line);
-    std::vector<const Expression*> calls;
-    collect_expression_calls(expression, calls);
-    return static_cast<int>(std::count_if(calls.begin(), calls.end(), [&](const Expression* call) {
-      return lower_ascii(call->callee) == callee;
-    }));
-  } catch (const std::exception&) {
+  const auto expression = core::detail::try_parse_expression(text, line);
+  if (!expression)
     return 0;
-  }
+  std::vector<const Expression*> calls;
+  collect_expression_calls(*expression, calls);
+  return static_cast<int>(std::count_if(calls.begin(), calls.end(), [&](const Expression* call) {
+    return lower_ascii(call->callee) == callee;
+  }));
 }
 
 int count_expression_calls_in_statements(const std::vector<V2Statement>& statements,
@@ -2381,11 +2377,8 @@ x_param_packed_score_accumulator_syntax_analysis(
 }
 
 int packed_score_accumulator_eligible_call_count_in_text(const std::string& text, int line) {
-  try {
-    return packed_score_accumulator_eligible_call_count(parse_expression(text, line));
-  } catch (const std::exception&) {
-    return 0;
-  }
+  const auto expression = core::detail::try_parse_expression(text, line);
+  return expression ? packed_score_accumulator_eligible_call_count(*expression) : 0;
 }
 
 int packed_score_accumulator_eligible_call_count_in_statements(
@@ -4360,11 +4353,8 @@ void visit_dead_state_expression_text(const V2Program& program, const std::strin
                                       const std::set<std::string>& ephemeral_inputs,
                                       std::set<std::string>& reads,
                                       const std::optional<std::string>& ignored = std::nullopt) {
-  try {
-    visit_dead_state_expression(program, parse_expression(text, line), state_names,
-                                ephemeral_inputs, reads, ignored);
-  } catch (const std::exception&) {
-  }
+  if (const auto expression = core::detail::try_parse_expression(text, line))
+    visit_dead_state_expression(program, *expression, state_names, ephemeral_inputs, reads, ignored);
 }
 
 void record_dead_state_assignment(std::map<std::string, std::vector<Expression>>& assignments,
@@ -6160,23 +6150,19 @@ void inline_single_use_constant_guarded_calls(V2Program& program,
   });
 }
 
-bool expression_text_equals(const std::optional<std::string>& left,
-                            const std::optional<std::string>& right, int line) {
-  if (!left.has_value() || !right.has_value())
-    return left == right;
-  try {
-    return expression_equals(parse_expression(*left, line), parse_expression(*right, line));
-  } catch (const std::exception&) {
-    return *left == *right;
-  }
+bool expression_text_equals(const std::string& left, const std::string& right, int line) {
+  if (left == right)
+    return true;
+  const auto lhs = core::detail::try_parse_expression(left, line);
+  const auto rhs = core::detail::try_parse_expression(right, line);
+  return lhs && rhs && expression_equals(*lhs, *rhs);
 }
 
-bool expression_text_equals(const std::string& left, const std::string& right, int line) {
-  try {
-    return expression_equals(parse_expression(left, line), parse_expression(right, line));
-  } catch (const std::exception&) {
+bool expression_text_equals(const std::optional<std::string>& left,
+                            const std::optional<std::string>& right, int line) {
+  if (!left || !right)
     return left == right;
-  }
+  return expression_text_equals(*left, *right, line);
 }
 
 bool common_branch_predicate_equals(const V2Predicate& left, const V2Predicate& right, int line) {
@@ -55078,6 +55064,7 @@ CompileResult compile_source_once(std::string source, const CompileOptions& requ
                                   std::string* final_layout_input_fingerprint = nullptr,
                                   std::vector<core::HardwareAllocationOpportunity>*
                                       hardware_opportunities = nullptr) {
+  core::detail::CompilationMemo lowering_memo;
   if (final_layout_input_fingerprint != nullptr)
     final_layout_input_fingerprint->clear();
   if (hardware_opportunities != nullptr)
@@ -60001,7 +59988,7 @@ std::vector<std::string> split_tab_row(const std::string& row) {
   return cells;
 }
 
-std::optional<int> resolve_reference_span(const std::string& reference_name) {
+std::optional<int> read_reference_span(const std::string& reference_name) {
   static const std::regex reference_pattern(R"(^([A-Za-z0-9]+)_(.+)$)");
   std::smatch match;
   if (!std::regex_match(reference_name, match, reference_pattern))
@@ -60069,6 +60056,18 @@ std::optional<int> resolve_reference_span(const std::string& reference_name) {
   if (!std::filesystem::exists(program_path))
     return std::nullopt;
   return read_reference_listing_span(program_path);
+}
+
+std::optional<int> resolve_reference_span(const std::string& reference_name) {
+  // Only the catalog fact is invariant. Budget fallback, warnings and
+  // comparison with the generated steps still belong to each candidate.
+  auto* memo = core::detail::CompilationMemo::current();
+  if (!memo)
+    return read_reference_span(reference_name);
+  auto& spans = memo->reference_spans;
+  if (const auto it = spans.find(reference_name); it != spans.end())
+    return it->second;
+  return spans.emplace(reference_name, read_reference_span(reference_name)).first->second;
 }
 
 int reference_indirect_flow_rescue_above(const ProgramAst& ast, const CompileOptions& options) {
@@ -78215,6 +78214,7 @@ bool program_may_have_branch_y_payload_forwarding(const V2Program& program,
 CompileResult compile_source_for_optimizer_profile(
     std::string source, const CompileOptions& requested_options,
     CompileOptions* winning_options_out = nullptr) {
+  core::detail::CompilationMemo profile_memo;
   const CompileOptions options = apply_source_feature_profile_hint(source, requested_options);
   if (winning_options_out)
     *winning_options_out = options;
@@ -84640,6 +84640,7 @@ CompileResult explicit_lowering_root_for_testing(
 
 static CompileResult compile_source_for_layout(const std::string& source,
                                                const CompileOptions& requested_options) {
+  core::detail::CompilationMemo layout_memo;
   const CompileOptions options = apply_source_feature_profile_hint(source, requested_options);
   if(auto cached=read_completed_compile_result_cache(source,options))return *cached;
   if (!options.guarded_copy_order && !options.disable_candidate_search) {

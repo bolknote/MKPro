@@ -465,7 +465,7 @@ void example_sizes_match_typescript_baselines() {
     OutputFormat output = OutputFormat::Listing;
   };
   const std::map<std::string, PendingSizeBaseline> PENDING_BASELINE{
-      {"podvodnaya-lodka-lazarev", {.cells = 123}},
+      {"podvodnaya-lodka-lazarev", {.cells = 117}},
   };
 
   const std::filesystem::path root = std::filesystem::current_path();
