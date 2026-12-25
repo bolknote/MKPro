@@ -911,6 +911,15 @@ the same generalized lowering strategy.
   of compound assignments before expression substitution. Require exact
   integer bounds, positive incoming value and limit, and pure operands.
   No intervening read is bypassed. Raw extrema keep their raw semantics.
+- `stack-carried-saved-operand` replaces a store/reload pair with an
+  Enter lift when the intervening expression is stack-balanced and fits
+  above the saved operand. The join must commute or explicitly swap its
+  operands, overwrite the temporary, and prove that any differences in
+  Y/Z/T, last-X and hidden X2 cannot reach an observation.
+- `dead-terminal-jump` removes a final unconditional transfer after a
+  compiler-owned terminal error when no other edge can enter that suffix.
+  The prefix keeps its physical addresses. Resumable errors, manual entry,
+  numeric targets and unknown control flow are excluded.
 - `bounded-unit-step` replaces two clamps and a displacement subtraction
   when a loop-invariant range proof keeps the old value in [L, H] and the
   proposed step is integral and in [-1, 1]. A literal step of `+1` needs

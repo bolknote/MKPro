@@ -103,6 +103,55 @@ std::optional<std::set<int>> reachable_from_entry(
   return reachable_ops;
 }
 
+// Protected code earlier in the program can prevent whole-program DCE.
+// Deleting only the final jump leaves every retained instruction at its
+// original address. Treat the *entire* prefix as live and reject any edge
+// from it into the suffix, including an edge to an intervening label.
+std::optional<std::size_t> dead_terminal_jump(const std::vector<IrOp>& ops) {
+  std::size_t end = ops.size();
+  while (end && ops[end - 1].kind == IrKind::Label && ops[end - 1].hidden)
+    --end;
+  if (end < 2)
+    return std::nullopt;
+  const auto& jump = ops[end - 1];
+  if (jump.kind != IrKind::Jump || has_rewrite_barrier(jump) ||
+      is_display_focus_sensitive(jump) || !jump.meta.roles.empty() ||
+      !jump.target_meta.roles.empty() || jump.procedure_boundary)
+    return std::nullopt;
+  std::size_t suffix = end - 1;
+  while (suffix && ops[suffix - 1].kind == IrKind::Label)
+    --suffix;
+  if (!suffix)
+    return std::nullopt;
+  const auto& trap = ops[suffix - 1];
+  if (trap.opcode != 0x29 || trap.meta.stop_disposition != StopDisposition::Terminal ||
+      trap.meta.raw || (trap.kind != IrKind::Plain && trap.kind != IrKind::Stop))
+    return std::nullopt;
+
+  for (std::size_t i = 0; i < ops.size(); ++i) {
+    const auto& op = ops[i];
+    if (op.meta.manual_interaction || op.target_meta.formal_opcode ||
+        op.kind == IrKind::OrphanAddress || op.kind == IrKind::Call ||
+        op.kind == IrKind::Return || op.kind == IrKind::IndirectCall ||
+        op.kind == IrKind::IndirectCondJump || op.kind == IrKind::IndirectJump ||
+        (op.opcode == 0x29 && op.meta.stop_disposition != StopDisposition::Terminal) ||
+        ((op.kind == IrKind::Jump || op.kind == IrKind::CondJump || op.kind == IrKind::Loop) &&
+         !std::holds_alternative<std::string>(op.target)) ||
+        (i >= suffix && (op.procedure_boundary || has_rewrite_barrier(op))))
+      return std::nullopt;
+  }
+  const auto graph = build_control_flow_graph(ops);
+  if (!graph.targets_are_exact())
+    return std::nullopt;
+  // The conservative graph has a physical fallthrough for the trap.
+  // Only the typed terminal disposition permits ignoring that one edge.
+  for (std::size_t i = 0; i + 1 < suffix; ++i)
+    for (const auto& edge : graph.edges[i])
+      if (edge.target >= static_cast<int>(suffix))
+        return std::nullopt;
+  return end - 1;
+}
+
 } // namespace
 
 PassResult dead_code_after_halt(const std::vector<IrOp>& ops, const PassContext& context) {
@@ -110,8 +159,21 @@ PassResult dead_code_after_halt(const std::vector<IrOp>& ops, const PassContext&
     return PassResult{.ops = {}, .applied = 0, .optimizations = {}};
 
   const auto reachable = reachable_from_entry(ops, context.options);
-  if (!reachable.has_value() || reachable->size() == ops.size())
+  if (!reachable.has_value() || reachable->size() == ops.size()) {
+    if (const auto tail = dead_terminal_jump(ops)) {
+      auto result = ops;
+      result.erase(result.begin() + static_cast<std::ptrdiff_t>(*tail));
+      return PassResult{
+          .ops = std::move(result),
+          .applied = 1,
+          .optimizations = {AppliedOptimization{
+              .name = "dead-terminal-jump",
+              .detail = "Removed a final jump with no incoming edge after a terminal error.",
+          }},
+      };
+    }
     return PassResult{.ops = ops, .applied = 0, .optimizations = {}};
+  }
 
   std::vector<IrOp> result;
   result.reserve(ops.size());

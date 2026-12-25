@@ -2,6 +2,7 @@
 
 #include "mkpro/core/passes/recall_removal.hpp"
 #include "mkpro/core/callee_hole_boundary_normalization.hpp"
+#include "mkpro/core/opcodes.hpp"
 #include "mkpro/core/passes/liveness_analysis.hpp"
 #include "mkpro/core/passes/outline.hpp"
 
@@ -14,6 +15,149 @@
 
 namespace mkpro::core::passes {
 namespace {
+
+bool private_operand(const IrOp& op) {
+  return !has_rewrite_barrier(op) && !is_display_focus_sensitive(op) &&
+         !op.procedure_boundary && !op.meta.manual_interaction &&
+         op.meta.roles.empty() && op.target_meta.roles.empty() &&
+         op.meta.semantic_call_origins.empty() && op.semantic.empty() &&
+         !op.meta.logical_register_analysis;
+}
+
+bool direct_load(const IrOp& op) {
+  return op.kind == IrKind::Recall && op.opcode >= 0x60 && op.opcode <= 0x6e;
+}
+
+bool direct_store(const IrOp& op) {
+  return op.kind == IrKind::Store && op.opcode >= 0x40 && op.opcode <= 0x4e;
+}
+
+bool same_home(const IrOp& a, const IrOp& b) {
+  return (a.opcode & 15) == (b.opcode & 15) && a.register_name == b.register_name &&
+         a.meta.logical_register_name == b.meta.logical_register_name;
+}
+
+// A lift duplicates X. One subsequent recall transports that pair to Y/Z;
+// unary operations after the recall leave the pair alone. Do not look
+// through a label or use an assumption about the incoming stack.
+bool equal_yz_on_entry(const std::vector<IrOp>& ops, std::size_t entry) {
+  while (entry > 0) {
+    const auto& op = ops[--entry];
+    if (direct_load(op)) {
+      if (entry == 0 || !private_operand(op))
+        return false;
+      const auto& previous = ops[entry - 1];
+      // The lift itself may be the last instruction of a protected
+      // display. It stays in place and we need not inspect its input.
+      return previous.kind == IrKind::Plain && previous.opcode == 0x0e;
+    }
+    if (op.kind != IrKind::Plain || !private_operand(op) ||
+        analyze_x2_stack_effect(op).stack_effect != StackEffect::Preserves)
+      return false;
+  }
+  return false;
+}
+
+// Store r; f(X); recall r; combine; store r
+//   -> Enter; f(X); combine; store r
+// The saved X must survive below the entire expression. Count actual
+// lifts, not instructions: adjacent digits build one operand. The first
+// recall closes entry and synchronizes X2 after both Store and Enter.
+bool carry_saved_x(std::vector<IrOp>& ops, std::size_t start) {
+  const auto& save = ops[start];
+  if (!direct_store(save) || !private_operand(save) || !direct_load(ops[start + 1]))
+    return false;
+
+  int depth = 0;
+  int peak = 0;
+  bool digits = false;
+  for (std::size_t i = start + 1; i + 2 < ops.size(); ++i) {
+    const auto& op = ops[i];
+    if (!private_operand(op))
+      return false;
+    if (direct_load(op) && (op.opcode & 15) == (save.opcode & 15)) {
+      if (depth != 0 || i == start + 1 || !same_home(save, op))
+        return false;
+      // A swap after the recall already asks for the carried order.
+      // Otherwise only commutative, Y-dropping arithmetic is eligible.
+      const bool swap = ops[i + 1].kind == IrKind::Plain && ops[i + 1].opcode == 0x14;
+      const std::size_t join = i + (swap ? 2U : 1U);
+      if (join + 1 >= ops.size() || (swap && !private_operand(ops[i + 1])))
+        return false;
+      const auto& combine = ops[join];
+      const auto& kill = ops[join + 1];
+      if (!private_operand(combine) || combine.kind != IrKind::Plain ||
+          combine.opcode < 0x10 || combine.opcode > 0x13 ||
+          (!swap && combine.opcode != 0x10 && combine.opcode != 0x12) ||
+          !direct_store(kill) || !private_operand(kill) || !same_home(save, kill))
+        return false;
+
+      // One extra lift replicates Y instead of Z at the bottom of the
+      // stack. Two can also change Y. The result is identical, but the
+      // last operand (X1) and the missing recall's X2 need separate proof.
+      const bool deep_equal = peak == 1 && equal_yz_on_entry(ops, start);
+      StackValueEqualityState after;
+      after.stack_equal = {true, peak == 1, deep_equal, deep_equal};
+      after.x1_equal = swap;
+      after.x2_equal = false;
+      if (!prove_ir_stack_entry_equality(ops, join + 1, after))
+        return false;
+
+      IrOp lift;
+      lift.opcode = 0x0e;
+      lift.meta.mnemonic = opcode_by_code(lift.opcode).name;
+      lift.meta.source_line = save.meta.source_line;
+      lift.meta.comment = "carry saved operand";
+      lift.procedure_name = save.procedure_name;
+      lift.hidden = save.hidden;
+      ops[start] = std::move(lift);
+      ops.erase(ops.begin() + static_cast<std::ptrdiff_t>(i),
+                ops.begin() + static_cast<std::ptrdiff_t>(join));
+      return true;
+    }
+
+    if (direct_load(op)) {
+      ++depth;
+    } else if (op.kind != IrKind::Plain) {
+      return false;
+    } else if (op.opcode >= 0 && op.opcode <= 9) {
+      if (!digits)
+        ++depth;
+    } else if (op.opcode >= 0x10 && op.opcode <= 0x13) {
+      if (depth == 0)
+        return false;
+      --depth;
+    } else if (op.opcode != 0x31 && op.opcode != 0x32 && op.opcode != 0x34 &&
+               op.opcode != 0x35 && op.opcode != 0x22) {
+      // No entry edits, random draws, X1/X2 restores, rotations or
+      // operators which retain Y. Only single-input math is left.
+      return false;
+    }
+    digits = op.kind == IrKind::Plain && op.opcode >= 0 && op.opcode <= 9;
+    peak = std::max(peak, depth);
+    if (peak > 2)
+      return false; // the saved operand would fall out of T
+  }
+  return false;
+}
+
+int carry_saved_operands(std::vector<IrOp>& ops) {
+  // Labels cannot occur inside a window. Require all control transfers
+  // to be symbolic so there is no other way into its interior.
+  if (has_numeric_outline_flow_target(ops) ||
+      std::any_of(ops.begin(), ops.end(), [](const IrOp& op) {
+        return op.target_meta.formal_opcode || op.kind == IrKind::OrphanAddress ||
+               op.kind == IrKind::IndirectJump || op.kind == IrKind::IndirectCall ||
+               op.kind == IrKind::IndirectCondJump || op.meta.manual_interaction ||
+               (op.opcode == 0x29 && op.meta.stop_disposition != StopDisposition::Terminal);
+      }))
+    return 0;
+  int count = 0;
+  for (std::size_t i = 0; i + 4 < ops.size(); ++i)
+    if (carry_saved_x(ops, i))
+      ++count;
+  return count;
+}
 
 int schedule_stable_selector_before_operand(std::vector<IrOp>& ops) {
   if (has_numeric_outline_flow_target(ops))
@@ -108,6 +252,15 @@ PassResult store_recall_peephole(const std::vector<IrOp>& ops, const PassContext
           }
         }
       });
+  const int carried = carry_saved_operands(result.ops);
+  if (carried > 0) {
+    result.applied += carried;
+    result.optimizations.push_back(AppliedOptimization{
+        .name = "stack-carried-saved-operand",
+        .detail = "Kept " + std::to_string(carried) +
+                  " single-use operand(s) under balanced arithmetic instead of storing and reloading.",
+    });
+  }
   const int scheduled = schedule_stable_selector_before_operand(result.ops);
   if (scheduled > 0) {
     result.applied += scheduled;
