@@ -281,6 +281,7 @@ RunOnIrResult run_passes_on_ir(std::vector<IrOp> initial, const CompileOptions& 
         store_recall_peephole_pass(),
         pre_shift_stack_lift_pass(),
         flow_x_reuse_pass(),
+        guarded_stack_operand_forwarding_pass(),
         stack_lift_recall_forwarding_pass(),
         x2_noop_restore_pass(),
         x2_dead_restore_before_overwrite_pass(),
@@ -362,6 +363,7 @@ const std::vector<IrPass>& pass_pipeline() {
       // Remove it before a restore based on the call's X2 synchronization
       // can replace it. Inlining may later erase that call boundary.
       flow_x_reuse_pass(),
+      guarded_stack_operand_forwarding_pass(),
       stable_indirect_flow_pass(),
       preloaded_indirect_flow_pass(),
       runtime_indirect_call_flow_pass(),

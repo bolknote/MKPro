@@ -2732,7 +2732,7 @@ bool lower_running_frame(DisplayEmitApi& api, LoweringContext& context,
       cell_values.push_back({background->at(j)});
   }
 
-  const auto finish = [&] {
+  const auto finish = [&](bool pure_schedule = false) {
     for (int i = 0; i < 3; ++i)
       api.emitter.emit_op(0x0e, "В↑", "running frame presentation", source_line, true);
     if (may_fail) {
@@ -2745,8 +2745,11 @@ bool lower_running_frame(DisplayEmitApi& api, LoweringContext& context,
     // Keep its internal instruction order until there is a dedicated proof
     // that a replacement preserves the complete live-frame contract.
     for (std::size_t i = begin; i < api.emitter.items.size(); ++i) {
-      if (api.emitter.items.at(i).kind != MachineItemKind::Label)
-        api.emitter.items.at(i).raw = true;
+      auto& item = api.emitter.items.at(i);
+      if (item.kind != MachineItemKind::Label)
+        item.raw = true;
+      if (pure_schedule && item.kind == MachineItemKind::Op)
+        item.compiler_scheduled = true;
     }
     context.optimizations.push_back(OptimizationReport{
         .name = "running-frame-lowering",
@@ -2776,7 +2779,7 @@ bool lower_running_frame(DisplayEmitApi& api, LoweringContext& context,
       }
       if (!emit_stack_layers(api, context, *layers, counter, fixed_order, source_line))
         return false;
-      return finish();
+      return finish(true);
     }
   }
 

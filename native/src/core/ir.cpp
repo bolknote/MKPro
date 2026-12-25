@@ -92,6 +92,7 @@ IrMeta meta_from_op(const MachineItem& item) {
     meta.source_line = item.source_line;
   if (item.raw)
     meta.raw = true;
+  meta.compiler_scheduled = item.compiler_scheduled;
   meta.roles = item.roles;
   meta.stop_disposition = item.stop_disposition;
   meta.manual_interaction = item.manual_interaction;
@@ -157,6 +158,7 @@ MachineItem machine_op_from_meta(int opcode, const IrMeta& meta) {
     item.source_line = meta.source_line;
   if (meta.raw)
     item.raw = true;
+  item.compiler_scheduled = meta.compiler_scheduled;
   item.roles = meta.roles;
   item.stop_disposition = meta.stop_disposition;
   item.manual_interaction = meta.manual_interaction;
@@ -274,6 +276,8 @@ std::string meta_to_json(const IrMeta& meta) {
   }
   if (meta.raw)
     add_field(out, first, "raw", "true");
+  if (meta.compiler_scheduled)
+    add_field(out, first, "compilerScheduled", "true");
   if (!meta.roles.empty())
     add_field(out, first, "roles", string_array_to_json(meta.roles));
   if (meta.stop_disposition != StopDisposition::Unknown) {
@@ -367,6 +371,8 @@ std::string machine_item_to_json(const MachineItem& item) {
     }
     if (item.raw)
       add_field(out, first, "raw", "true");
+    if (item.compiler_scheduled)
+      add_field(out, first, "compilerScheduled", "true");
     if (item.stop_disposition != StopDisposition::Unknown) {
       add_field(out, first, "stopDisposition",
                 json_escape(item.stop_disposition == StopDisposition::Terminal ? "terminal"

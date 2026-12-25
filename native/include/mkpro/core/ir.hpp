@@ -101,6 +101,9 @@ struct MachineItem {
   std::optional<std::string> comment;
   std::optional<int> source_line;
   bool raw = false;
+  // A fixed compiler schedule is still a rewrite barrier. Its individual
+  // instructions have known effects, unlike opaque user-provided raw code.
+  bool compiler_scheduled = false;
   std::vector<CellRole> roles;
   StopDisposition stop_disposition = StopDisposition::Unknown;
   std::optional<ManualInteractionAnchor> manual_interaction;
@@ -168,6 +171,7 @@ struct IrMeta {
   std::optional<std::string> comment;
   std::optional<int> source_line;
   bool raw = false;
+  bool compiler_scheduled = false;
   std::vector<CellRole> roles;
   StopDisposition stop_disposition = StopDisposition::Unknown;
   std::optional<ManualInteractionAnchor> manual_interaction;

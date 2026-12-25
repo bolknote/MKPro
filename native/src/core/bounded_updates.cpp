@@ -257,9 +257,17 @@ bool absorb_offset(const ThresholdOffset& offset, const std::vector<std::string*
   }
   for (std::size_t i = 0; i < stores.size(); ++i)
     *stores[i] = std::move(shifted[i]);
-  test.left = offset.fraction;
-  test.right = offset.above ? "(" + offset.index + " - " + slot + ")"
-                            : "(" + slot + " - " + offset.index + ")";
+  // Put the selected value first. C - i is the exact negation of
+  // i - C (proved in shifted_cut); add the fraction last, never to i.
+  // This order can consume the operand directly from a guard's stack.
+  test.left = "(" + slot + " - " + offset.index + ")";
+  if (offset.above) {
+    test.left += " + (" + offset.fraction + ")";
+    test.right = "0";
+  } else {
+    test.right = offset.fraction;
+    test.op = reversed(test.op);
+  }
   return true;
 }
 

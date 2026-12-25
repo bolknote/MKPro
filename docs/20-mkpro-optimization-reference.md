@@ -911,6 +911,16 @@ the same generalized lowering strategy.
   of compound assignments before expression substitution. Require exact
   integer bounds, positive incoming value and limit, and pure operands.
   No intervening read is bypassed. Raw extrema keep their raw semantics.
+- `guarded-stack-operand-forwarding` traces Y backwards from a recall
+  through the exact symbolic CFG. The incoming paths may store different
+  values and compute guards of different depths. If each path carries its
+  stored value in Y, exchange X/Y instead of reloading. Remove the stores
+  only if the replacement makes every one dead. Prove convergence of
+  Z/T and both last-X values on the continuations. A compiler-owned fixed
+  schedule can be analysed instruction by instruction but never reordered;
+  untyped raw code, manual entry and resumable errors block this pass.
+  For exact staged thresholds, compute the signed integer distance with
+  the private argument first, before combining it with the fractional key.
 - `stack-carried-saved-operand` replaces a store/reload pair with an
   Enter lift when the intervening expression is stack-balanced and fits
   above the saved operand. The join must commute or explicitly swap its

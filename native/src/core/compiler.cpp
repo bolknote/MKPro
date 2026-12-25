@@ -24902,6 +24902,9 @@ bool lower_random_call_to_x(LoweringContext& context, const Expression& expressi
     if (!lower_expression_to_x(context, expression.args.at(2)))
       return false;
     context.emitter.emit_op(0x0e, "В↑", "explicit random seed in Y", std::nullopt, true);
+    // Pin the lift to the RNG, but keep its stack effect visible to analysis.
+    // The seed expression itself retains its original provenance.
+    context.emitter.items.back().compiler_scheduled = true;
     context.emitter.emit_op(0x3b, "К СЧ", "random(min, max, seed)");
     if (*maximum - *minimum != 1.0) {
       emit_number_or_preload(context, format_number_literal(*maximum - *minimum), "random range");
