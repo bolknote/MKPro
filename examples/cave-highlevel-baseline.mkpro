@@ -105,6 +105,7 @@ program CaveHighlevelBaseline {
       if resources[2] < 0 {
         halt("ЕГГ0Г")
       }
+      // Read and update the same floor. The computed index can be reused.
       passages[int(blocked)] = bit_or(passages[int(blocked)], blocked)
       blocked = 0
     }

@@ -112,10 +112,23 @@ bool lower_remainder(ExpressionEmitApi& api, LoweringContext& context,
   if (!api.lower_expression_to_x(left))
     return false;
   if (divisor && std::abs(*divisor) > 1) {
-    const auto range = runtime_integer_bounds(left, context);
+    const auto range = dividend_bounds(left, context);
     if (range && static_cast<double>(std::max(std::abs(range->first), std::abs(range->second))) <
                      std::abs(*divisor))
       return true;
+    if (small_roll_remainder(left, divisor, context)) {
+      const auto loop = api.emitter.fresh_label("roll_remainder");
+      const auto digit = std::to_string(static_cast<int>(*divisor));
+      api.emitter.emit_label(loop, {.hidden = true});
+      api.emitter.emit_number(digit);
+      api.emitter.emit_op(0x11, "-", "reduce roll");
+      api.emitter.emit_jump(0x5c, "F x<0", loop, "repeat while nonnegative");
+      api.emitter.emit_number(digit);
+      api.emitter.emit_op(0x10, "+", "restore remainder");
+      context.current_x_memory_aliases.clear();
+      context.current_y_variable.reset();
+      return true;
+    }
   }
   const bool scale = fractional_remainder_safe(left, divisor, &context);
   if (scale)
@@ -137,6 +150,54 @@ bool lower_remainder(ExpressionEmitApi& api, LoweringContext& context,
   } else if (!emit_remainder(api.emitter, divisor, scale, protect_random, lower_right)) {
     return false;
   }
+  context.current_x_memory_aliases.clear();
+  context.current_y_variable.reset();
+  return true;
+}
+
+std::optional<int> roll_modulus(const Expression& e, const LoweringContext& context) {
+  if (e.kind == "binary" && e.op == "%") {
+    const auto n = numeric_value_of_expression(*e.right, context.constants);
+    if (small_roll_remainder(*e.left, n, context))
+      return static_cast<int>(*n);
+  }
+  return std::nullopt;
+}
+
+// Normalizing through abs/sign here would spoil the next draw just as a
+// second frac would. Parity is already a digit, so invert it with 1 - X.
+bool lower_roll_test(ExpressionEmitApi& api, LoweringContext& context,
+                     const Expression& test, int modulus, bool equal) {
+  if (!api.lower_expression_to_x(test))
+    return false;
+  auto& emitter = api.emitter;
+  if (modulus == 2) {
+    if (equal) {
+      emitter.emit_number("1");
+      emitter.emit_op(0x14, "X↔Y", "invert parity");
+      emitter.emit_op(0x11, "-", "even roll");
+    }
+  } else {
+    const auto done = emitter.fresh_label("roll_test_done");
+    if (equal) {
+      const auto miss = emitter.fresh_label("roll_test_miss");
+      emitter.emit_jump(0x5e, "F x=0", miss, "nonzero remainder");
+      emitter.emit_number("1");
+      emitter.emit_op(0x10, "+", "zero remainder");
+      emitter.emit_jump(0x51, "БП", done, "done");
+      emitter.emit_label(miss, {.hidden = true});
+      emitter.emit_op(0x0d, "Cx", "nonzero remainder");
+    } else {
+      emitter.emit_jump(0x57, "F x!=0", done, "zero remainder");
+      emitter.emit_op(0x0d, "Cx", "nonzero remainder");
+      emitter.emit_number("1");
+    }
+    emitter.emit_label(done, {.hidden = true});
+  }
+  emitter.current_x_variable.reset();
+  emitter.current_x_aliases.clear();
+  emitter.current_x_expression.reset();
+  emitter.current_x_known_zero = false;
   context.current_x_memory_aliases.clear();
   context.current_y_variable.reset();
   return true;
@@ -1558,6 +1619,21 @@ bool lower_binary_expression_to_x(ExpressionEmitApi& api, LoweringContext& conte
     context.current_x_memory_aliases.clear();
     context.current_y_variable.reset();
     return true;
+  }
+
+  // Keep the draw in X. Loading a literal and recalling a stored roll
+  // instead can change the input to the next К СЧ. Only a literal moves.
+  if ((expression.op == "+" || expression.op == "*") && expression.left->kind == "number" &&
+      roll_modulus(*expression.right, context))
+    return api.lower_expression_to_x(binary_expression(*expression.right, expression.op,
+                                                       *expression.left));
+  if (expression.op == "==" || expression.op == "!=") {
+    const bool swapped = is_numeric_value(context, *expression.left, 0.0);
+    const auto& test = swapped ? *expression.right : *expression.left;
+    if (swapped || is_numeric_value(context, *expression.right, 0.0)) {
+      if (const auto modulus = roll_modulus(test, context))
+        return lower_roll_test(api, context, test, *modulus, expression.op == "==");
+    }
   }
 
   if (is_comparison_operator(expression.op))

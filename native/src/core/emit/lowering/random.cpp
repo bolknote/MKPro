@@ -244,6 +244,12 @@ void RandomBlockOrigins::enter(std::size_t index) {
     // Read the RHS with the previous origins. Only a complete assignment
     // overwrites a draw. A compound update also reads the old destination.
     if (next_ == index) {
+      if (index > 0) {
+        const auto& prev = statements_[index - 1];
+        if (prev.kind == "v2_assign" && prev.target && prev.expr &&
+            reaching_.contains(*prev.target))
+          context_.preceding_draw = &prev;
+      }
       reaching_.swap(context_.random_values);
       active_ = true;
       return;
@@ -263,6 +269,7 @@ void RandomBlockOrigins::enter(std::size_t index) {
 
 void RandomBlockOrigins::leave() {
   if (active_) {
+    context_.preceding_draw = nullptr;
     reaching_.swap(context_.random_values);
     active_ = false;
   }

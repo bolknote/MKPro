@@ -33,7 +33,9 @@ public:
       return true;
     if (expression.kind == "binary" && is_comparison_operator(expression.op))
       return clobbers_pending_operands(emit::comparison_value_expression(expression), held);
-    if (expression.op == "&&" || expression.op == "||")
+    // Logical negation pushes a 1 above the normalized value before subtraction.
+    if (expression.op == "&&" || expression.op == "||" ||
+        (expression.op == "!" && held >= 2U))
       return true;
     // Computing an indirect address can leave the selector in Y after the
     // recall. Keep caller operands out of the way until the value is in X.
@@ -56,8 +58,12 @@ public:
           (!context_ && (emit::packed_grid_macro_arity(callee) == expression.args.size() ||
                          emit::small_set_macro_arity_ok(callee, expression.args.size())) &&
            emit::setup_expression_contains_any_random(expression)) ||
+          // Setup expands digit_add through pow10(index - 1), including
+          // literal indices, and may need a fourth slot for the 1. Its int
+          // workaround needs a copy for x - frac(x) even for a scalar read.
+          (!context_ && callee == "int" && held >= 2U) ||
           (callee == "digit_add" && expression.args.size() == 3 &&
-           (held > 0 || !numeric_value_of_expression(expression.args[1], {}))) ||
+           (!context_ || held > 0 || !numeric_value_of_expression(expression.args[1], {}))) ||
           ((callee == "grid_norm" || callee == "grid_wrap") && (held >= 2 || !context_)) ||
           (callee == "eq_any" && held > 0) ||
           callee == "max0" || callee == "min0" || callee == "max" || callee == "min" ||

@@ -2,6 +2,7 @@
 
 #include "mkpro/core/constant_folder.hpp"
 #include "mkpro/core/emit/integer_power.hpp"
+#include "mkpro/core/emit/lowering/expr.hpp"
 #include "mkpro/core/emit/lowering_context.hpp"
 #include "mkpro/core/expression_operators.hpp"
 #include "mkpro/core/parser.hpp"
@@ -152,14 +153,25 @@ std::optional<IntegerBounds> integer_bounds(const Expression& e,
     std::transform(name.begin(), name.end(), name.begin(),
                    [](unsigned char ch) { return std::tolower(ch); });
     const auto& arg = e.args.front();
-    if (name == "digit_set" && e.args.size() == 3) {
+    if (name == "grid_norm" || name == "grid_wrap") {
+      if (const auto width = emit::grid_norm_call_width(e.args))
+        return IntegerBounds{1, *width};
+    }
+    if ((name == "digit_set" || name == "digit_add") && e.args.size() == 3) {
       const auto value = bounds(arg), index = bounds(e.args[1]), digit = bounds(e.args[2]);
       if (value && value->first >= 0 && value->second <= 99999999 &&
           index && index->first == index->second && index->first >= 1 && index->first <= 8 &&
-          digit && digit->first >= 0 && digit->second <= 9) {
+          digit && (name == "digit_add" || (digit->first >= 0 && digit->second <= 9))) {
         long long place = 1;
         for (long long i = 1; i < index->first; ++i)
           place *= 10;
+        if (name == "digit_add") {
+          const auto low = value->first + digit->first * place;
+          const auto high = value->second + digit->second * place;
+          if (low >= -99999999 && high <= 99999999)
+            return IntegerBounds{low, high};
+          return std::nullopt;
+        }
         // Replacing a digit preserves the upper block and the low
         // remainder. The latter can wrap inside the input interval.
         const auto block = place * 10;

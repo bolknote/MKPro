@@ -1,5 +1,6 @@
 #include "mkpro/core/constant_folder.hpp"
 
+#include "mkpro/core/emit/integer_power.hpp"
 #include "mkpro/core/emit/lowering/expr.hpp"
 #include "mkpro/core/expression_operators.hpp"
 #include "mkpro/core/int128.hpp"
@@ -910,7 +911,7 @@ std::optional<LinearForm> linearize_expression(const Expression& expression) {
   }
   if (expression.kind == "identifier" || expression.kind == "indexed" || expression.kind == "call")
     return single_term(expression);
-  if (expression.kind == "unary" && expression.expr != nullptr) {
+  if (expression.kind == "unary" && expression.op == "-" && expression.expr != nullptr) {
     std::optional<LinearForm> inner = linearize_expression(*expression.expr);
     return inner.has_value() ? scale_linear_form(*inner, decimal(-1)) : std::nullopt;
   }
@@ -1407,6 +1408,27 @@ class ConstantFolder {
       const auto range = scalar_bounds(arg);
       return range && range->first >= 0 && range->second <= 9;
     };
+    if (name == "digit_set" && args.size() == 3 && digit(args[2])) {
+      const auto& prior = args[0];
+      // Only a pure digit can be discarded. Keep both input statements
+      // and the original evaluation of the number being modified.
+      if (prior.kind == "call" && prior.callee == name && prior.args.size() == 3 &&
+          args[1].kind == "number" && expression_key(args[1]) == expression_key(prior.args[1]) &&
+          digit(prior.args[2])) {
+        const auto place = numeric_literal_value(args[1]);
+        const auto value = scalar_bounds(prior.args[0]);
+        if (place && std::trunc(*place) == *place && *place >= 1 && *place <= 8 &&
+            value && value->first >= 0 && value->second <= 99999999) {
+          if (is_numeric_value(args[1], 1) && prior.args[0].kind == "number") {
+            const auto upper = value->first / 10 * 10;
+            return upper == 0 ? args[2] : add_expression(number_expression(std::to_string(upper)),
+                                                          args[2]);
+          }
+          return Expression{.kind = "call", .callee = name,
+                            .args = {prior.args[0], args[1], args[2]}};
+        }
+      }
+    }
     if (name == "digit_set" && args.size() == 3 && is_numeric_value(args[1], 2) &&
         args[0].kind == "binary" && args[0].op == "+") {
       // Replacing the leading digit of 10*a+b discards a, provided the
@@ -1475,6 +1497,43 @@ class ConstantFolder {
     if (auto result = fold_fixed_expression(op, left, right))
       return result;
     if (op == "==" || op == "!=") {
+      // A contiguous set touching a known end of an integer interval
+      // needs one comparison. Avoid changing calls, gaps or large products.
+      const auto& set = is_numeric_value(right, 0) ? left : right;
+      if ((is_numeric_value(right, 0) || is_numeric_value(left, 0)) &&
+          set.kind == "call" && set.callee == "eq_any" && !functions_.contains(set.callee) &&
+          set.args.size() >= 3 && scalar_read(set.args.front())) {
+        const auto range = scalar_bounds(set.args.front());
+        if (range) {
+          std::set<long long> labels;
+          long long product = 1;
+          for (std::size_t i = 1; i < set.args.size(); ++i) {
+            const auto n = numeric_literal_value(set.args[i]);
+            if (!n || std::trunc(*n) != *n || *n < static_cast<double>(range->first) ||
+                *n > static_cast<double>(range->second)) {
+              labels.clear();
+              break;
+            }
+            const auto label = static_cast<long long>(*n);
+            const auto span = std::max(label - range->first, range->second - label);
+            if (span > 99999999 / product) {
+              labels.clear();
+              break;
+            }
+            product *= std::max(1LL, span);
+            labels.insert(label);
+          }
+          if (!labels.empty() && *labels.rbegin() - *labels.begin() + 1 ==
+                                     static_cast<long long>(labels.size())) {
+            if (*labels.begin() == range->first)
+              return binary_expression(set.args.front(), op == "==" ? "<=" : ">",
+                                       number_expression(std::to_string(*labels.rbegin())));
+            if (*labels.rbegin() == range->second)
+              return binary_expression(set.args.front(), op == "==" ? ">=" : "<",
+                                       number_expression(std::to_string(*labels.begin())));
+          }
+        }
+      }
       // K == K - i becomes i == 0 only if the subtraction is exact.
       const auto cancel = [&](const Expression& k, const Expression& sum) {
         return sum.kind == "binary" && (sum.op == "+" || sum.op == "-") &&
@@ -1677,14 +1736,13 @@ class ConstantFolder {
            is_numeric_value(expression.args.front(), 10));
       if (mode_ == ConstantFoldMode::DecimalPowersOnly && !decimal_power)
         return expression;
-      // A fixed small exponent can use the exact square/reciprocal
-      // instruction even when the base is a live keyboard operand.
+      // Share the emitter's exact-chain eligibility. F x^y fails on a
+      // negative base even when a read-only register holds an integer.
       if (callee == "pow" && expression.args.size() == 2 &&
           expression.args[1].kind == "identifier") {
         const auto known = fixed_values_.find(expression.args[1].name);
         if (known != fixed_values_.end() &&
-            (is_numeric_value(known->second, 2) || is_numeric_value(known->second, 1) ||
-             is_numeric_value(known->second, -1))) {
+            emit::integer_power_exponent(numeric_literal_value(known->second))) {
           expression.args[1] = known->second;
           ++result_.applied;
         }
@@ -1758,7 +1816,8 @@ class ConstantFolder {
         if (auto value = fold_fixed_expression(expression.op, lhs, rhs))
           return folded(*value);
       }
-      if (mode_ == ConstantFoldMode::Full && (expression.op == "+" || expression.op == "*") &&
+      if (mode_ == ConstantFoldMode::Full &&
+          (expression.op == "+" || expression.op == "*" || expression.op == "-") &&
           lhs.kind == "call" && rhs.kind == "call" && lhs.args.size() == 2 &&
           rhs.args.size() == 2 && !functions_.contains(lhs.callee) &&
           !functions_.contains(rhs.callee) &&
@@ -1771,8 +1830,15 @@ class ConstantFolder {
                  expression_to_source(y) == expression_to_source(rhs.args[1]);
         };
         if (scalar_read(a) && scalar_read(b) && scalar_bounds(a) && scalar_bounds(b) &&
-            (same(a, b) || same(b, a)))
-          return folded(binary_expression(a, expression.op, b));
+            (same(a, b) || same(b, a))) {
+          auto combined = binary_expression(a, expression.op, b);
+          if (expression.op != "-")
+            return folded(combined);
+          if (!functions_.contains("abs") && exact_integer_magnitude(combined, ranges_)) {
+            Expression distance{.kind = "call", .callee = "abs", .args = {combined}};
+            return folded(lhs.callee == "max" ? distance : unary_expression("-", distance));
+          }
+        }
       }
       Expression left = fold_expression(*expression.left);
       if (mode_ == ConstantFoldMode::Full && left.kind == "number") {
@@ -1816,6 +1882,9 @@ class ConstantFolder {
       return fold_bounded_comparison(op, left, right);
     if (auto value = fold_fixed_expression(op, left, right))
       return value;
+    // Leave the |value| < |divisor| shortcut to lower_remainder.
+    // Dropping the operation here can force a short-circuit result into
+    // a register before its consumer and undo branch fusion.
     if (op == "%" && is_numeric_value(right, 1) && scalar_bounds(left))
       return number_expression("0");
 
@@ -1981,7 +2050,16 @@ class ConstantFolder {
             continue;
         }
         if (!kept.empty() && simple_test(kept.back())) {
-          const auto& previous = *kept.back().predicate;
+          auto& previous = *kept.back().predicate;
+          if (!child.negated && !kept.back().negated &&
+              previous.left == p.left && previous.right == p.right &&
+              ((!conjunction && ((previous.op == "<" && p.op == ">") ||
+                                  (previous.op == ">" && p.op == "<"))) ||
+               (conjunction && ((previous.op == "<=" && p.op == ">=") ||
+                                 (previous.op == ">=" && p.op == "<="))))) {
+            previous.op = conjunction ? "==" : "!=";
+            continue;
+          }
           if (kept.back().negated == child.negated && previous.op == p.op &&
               previous.left == p.left && previous.right == p.right)
             continue;
@@ -2143,6 +2221,22 @@ class ConstantFolder {
       fold_logical_group(statement);
     if (statement.kind == "v2_logical_if" && statement.body.size() == 1 &&
         statement.body.front().predicate && statement.body.front().body.empty()) {
+      const auto& test = statement.body.front();
+      const auto& p = *test.predicate;
+      // ValueExpressions has already expanded a logical display value
+      // into two stops. Recover the cheaper arithmetic equality once the
+      // short-circuit group has become one side-effect-free comparison.
+      const auto returns_digit = [](const auto& arm, const std::string& digit) {
+        return arm.size() == 1 && arm.front().kind == "v2_stop" &&
+               !arm.front().items && arm.front().target == digit;
+      };
+      if (!test.negated && (p.op == "!=" || p.op == "==") && simple_test(test) &&
+          returns_digit(statement.then_body, "1") && returns_digit(statement.else_body, "0")) {
+        statement = V2Statement{.kind = "v2_stop", .target = p.left + " " + p.op + " " + p.right,
+                                .line = statement.line};
+        ++result_.applied;
+        return;
+      }
       statement.kind = "v2_if";
       statement.predicate = std::move(statement.body.front().predicate);
       statement.negated = statement.body.front().negated;

@@ -1,6 +1,6 @@
 # MK-Pro examples
 
-All 34 top-level examples fit the 105-cell stock MK-61 window using their
+All 35 top-level examples fit the 105-cell stock MK-61 window using their
 documented input contracts. [Lazarev's submarine](podvodnaya-lodka-lazarev.mkpro)
 uses all 105 cells. Its 85-cell installer runs first and is then replaced
 by the main listing.
@@ -33,6 +33,22 @@ program Roll {
 Try `loop { pause(int(random(1..9))) }` in place of the loop above. The
 integer draw needs no second truncation. The first seven rolls are
 4, 6, 9, 1, 8, 9 and 4.
+
+To check parity, run the following loop from a cold start. The first eight
+screens read 0, 0, 1, 1, 0, 1, 0 and 0. Change the divisor to 10 to see
+the original rolls 4, 6, 9, 1, 8, 9, 4 and 6. To display 1 for an even
+roll, use `pause(n % 2 == 0)`. Its first eight results are 1, 1, 0, 0,
+1, 0, 1 and 1.
+
+```mkpro
+program RollParity {
+  state { n: packed }
+  loop {
+    n = random(1..9)
+    pause(n % 2)
+  }
+}
+```
 
 This single-value range still advances the generator. The whole program
 fits in three cells, `3B 08 50`, and the display reads 8.
@@ -79,6 +95,25 @@ program Slots {
     slots_1: packed = 7
   }
   halt(10 * slots_1 + slots[1])
+}
+```
+
+### Reading a second slot during an update
+
+The installer draws once and puts the result of the comparison in `i`.
+With `i = 1` the update adds 5 to 4. The first two screens show 9 and 5.
+The last screen shows 27, the result of changing the units digit of 23.
+
+```mkpro
+program NeighborSlots {
+  state {
+    a: packed[1..3] = [4, 5, 23]
+    i: packed = random(3..3) > 0
+  }
+  a[i] += a[i + 1]
+  pause(a[1])
+  pause(a[2])
+  halt(digit_set(a[i + 2], 1, 7))
 }
 ```
 
@@ -175,6 +210,16 @@ program TwoDigits {
 }
 ```
 
+Change `j` to `counter 1..9` and try these final expressions. The counts
+include both keyboard stops and the result. Enter 5 followed by 2.
+
+| Expression inside `halt` | Display | Cells |
+|---|---:|---:|
+| `max(i, j) - min(i, j)` | 3 | 8 |
+| `digit_set(digit_set(12, 1, i), 1, j)` | 12 | 5 |
+| `eq_any(i, 1, 2, 3) == 0` | 0 | 12 |
+| `i > j \|\| i < j` | 1 | 9 |
+
 ### Exact arithmetic after assignment
 
 The two screens show the same number. The intermediate values are small
@@ -223,6 +268,20 @@ program Corner {
   marks += 0
   probe = read()
   halt(neighbor_count(marks, probe))
+}
+```
+
+On a board numbered from 1, both of these queries find the single mark
+at 11. The first query draws the coordinate once. The second looks along
+the lines through 12. Run each version separately to fit the stock MK-61.
+
+```mkpro
+program OneMark {
+  board f(1..2, 1..2)
+  state { m: cells(f) = 0 }
+  m += 11
+  halt(neighbor_count(m, random(12..12)))
+  // Replace the previous line with halt(line_count(m, 12)).
 }
 ```
 
@@ -367,6 +426,18 @@ program Index {
   const LAST = sum(0, 1)
   state { slots: packed[0..1] = [3, 7] }
   halt(slots[LAST])
+}
+```
+
+### Reading at the caller's pause
+
+Enter 3 when 42 appears. Press `С/П` once to see 4.
+
+```mkpro
+program Answer {
+  fn next_value() { return read() + 1 }
+  pause(42)
+  halt(next_value())
 }
 ```
 

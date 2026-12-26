@@ -1112,6 +1112,80 @@ auto startup_screens(const CompileOptions& options) {
 
 } // namespace
 
+void emulator_indexed_setup_and_display_interactions() {
+  for (const bool no_search : {false, true}) {
+    CompileOptions options;
+    options.strict = true;
+    options.disable_candidate_search = no_search;
+    const auto screens = startup_screens(options);
+    const std::string bank = "state {\na: packed[1..3] = [4, 5, 6]\ni: packed = 1\n}\n";
+    const std::string observe = "\npause(a[1])\nhalt(a[2])";
+    screens(bank + "a[i] += a[i+1]" + observe, {"9,", "5,"});
+    screens(bank + "a[i+1] = a[i+1] - a[abs(i)]" + observe, {"4,", "1,"});
+    screens(bank + "a[i+1] += a[i+1] * 2" + observe, {"4,", "15,"});
+    screens("state {\na: packed[1..2] = [23,45]\ni: packed = 1\n}\n"
+            "halt(digit_set(a[i], 1, 7))", {"27,"});
+    const auto list = screens("state { a: packed[1..3] = [1, random(3..3) > 0, 2] }\n"
+                              "halt(a[2])", {"1,"});
+    const auto draw = [](const auto& step) { return step.opcode == 0x3b; };
+    require(list.setup_program && std::ranges::count_if(list.setup_program->steps, draw) == 1,
+            "a comparison in a list initializer draws exactly once");
+    const auto setup = [&](const std::string& expr, const std::string& expected) {
+      screens("state {\nx: packed = random(3..3)\ny: packed = " + expr + "\n}\nhalt(y)",
+              {expected});
+    };
+    setup("1 + (!x)", "1,");
+    setup("1 + 2 * (3 + (!x))", "7,");
+    setup("1 + 2 * (3 + int(x))", "13,");
+    screens("state {\nx: packed = random(234..234)\ni: packed = 2\np: packed = 7\n"
+            "y: packed = 9 - digit_add(x, i, p)\n}\nhalt(y)", {"-295,"});
+    screens("state { k: packed = 3 }\nhalt(read() ^ k)", {"-27,"}, {"3-"});
+    const std::string match = "const K = 0.99999999\nstate { x: packed }\nx = read()\n"
+                              "match x {\nK => halt(1)\notherwise => halt(9)\n}";
+    screens(match, {"9,"}, {"1"});
+    screens(match, {"1,"}, {"99999999E-8"});
+
+    const std::string board = "board f(1..2, 1..2)\nstate { m: cells(f) = 0 }\nm += 11\n";
+    const auto adjacent = screens(board + "halt(neighbor_count(m, random(12..12)))", {"1,"});
+    require(std::ranges::count_if(adjacent.steps, draw) == 1, "one coordinate, one draw");
+    for (const std::string cell : {"12", "21", "22"})
+      screens(board + "halt(line_count(m, " + cell + "))", {"1,"});
+    screens("board f(1..2, 1..2)\nstate { m: cells(f) = 0 }\nhalt(line_count(m, 12))", {"0,"});
+    screens("state { x: packed = 2 }\nfn ask() {\nif x { pause(42) } else { pause(43) }\n}\n"
+            "ask()\nhalt(read() > 2)", {"1,"}, {"3"});
+    screens("fn f() { return read() + 1 }\npause(42)\nhalt(f())", {"4,"}, {"3"});
+    screens("state { x: packed }\nfn f() { return read() + 1 }\npause(42)\nx = read()\n"
+            "halt(f())", {"4,"}, {"5", "3"});
+    const std::string roll = "state { n: packed }\nloop {\nn = random(1..9)\npause(n % ";
+    screens(roll + "10)\n}", {"4,", "6,", "9,", "1,", "8,", "9,", "4,", "6,"});
+    screens(roll + "2)\n}", {"0,", "0,", "1,", "1,", "0,", "1,", "0,", "0,"});
+    screens(roll + "2 == 0)\n}", {"1,", "1,", "0,", "0,", "1,", "0,", "1,", "1,"});
+    screens(roll + "3 != 0)\n}", {"1,", "0,", "0,", "1,", "1,", "0,", "1,", "0,"});
+    screens("loop { pause(1 + (random(1..9) % 2)) }",
+            {"1,", "1,", "2,", "2,", "1,", "2,", "1,", "1,"});
+    const auto flag = screens(
+        "state {\na: packed = 0\nb: packed = 2\nn: packed = 4\nresult: packed\n}\n"
+        "fn tick() {\nn++\nreturn n\n}\nfn pair(x, y) { return x * 10 + y }\n"
+        "if abs(((min(pair(tick(), b), n) % 6 && a) % 9)) { result = 1 }\n"
+        "else { result = 0 }\npause(result)\nhalt(n)", {"0,", "5,"});
+    require(flag.steps.size() <= (no_search ? 44U : 39U),
+            "a redundant remainder must not force a temporary for a logical value");
+    const std::string digit = "state { i: counter 0..9 }\ni = read()\n";
+    screens(digit + "halt(1, digit_add(i, 2, 7))", {"175,"}, {"5"});
+    screens(digit + "halt(1, grid_norm(i, 10))", {"110,"}, {"0"});
+
+    const auto compact = [&](const std::string& expr, const std::string& result, std::size_t cells) {
+      const auto listing = screens("state {\ni: counter 1..9\nj: counter 1..9\n}\n"
+                                   "i = read()\nj = read()\nhalt(" + expr + ")", {result}, {"5", "2"});
+      require(listing.steps.size() <= cells, "compact lowering for " + expr);
+    };
+    compact("max(i, j) - min(i, j)", "3,", 8);
+    compact("digit_set(digit_set(12, 1, i), 1, j)", "12,", 5);
+    compact("eq_any(i, 1, 2, 3) == 0", "0,", 12);
+    compact("i > j || i < j", "1,", 9);
+  }
+}
+
 void emulator_decimal_operands_and_neighbors() {
   for (const bool no_search : {false, true}) {
     CompileOptions options;
@@ -1153,7 +1227,9 @@ void emulator_decimal_operands_and_neighbors() {
             "c: packed = 0.12345678E-98\nd: packed = random(1..1)\n}\n"
             "pause(a)\npause(b)\npause(c)\nhalt(d)",
             {"9,9999999-01", "9,       -09", "1,2345678-99", "1,"});
-    for (const std::string literal : {"10E99", "0.1E-99", "1E100"}) {
+    for (const auto& literal : std::vector<std::string>{
+             "10E99", "0.1E-99", "1E100", "0." + std::string(99, '0') + "1",
+             "1" + std::string(100, '0')}) {
       const auto bad = compile_source("program Order {\nhalt(" + literal + ")\n}", options);
       require(!bad.implemented && std::ranges::any_of(bad.diagnostics, [&](const auto& diag) {
         return diag.code == "parse-error" && diag.message.find(literal) != std::string::npos;

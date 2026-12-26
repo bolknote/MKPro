@@ -2,14 +2,48 @@
 
 #include "mkpro/core/emit/lowering_context.hpp"
 #include "mkpro/core/integer_bounds.hpp"
+#include "mkpro/core/parser.hpp"
 #include "mkpro/core/rule_cfg.hpp"
 #include "random.hpp"
 
 #include <cmath>
 #include <functional>
 #include <optional>
+#include <set>
+#include <string>
 
 namespace mkpro::core::emit {
+
+inline std::optional<IntegerBounds> dividend_bounds(const Expression& value,
+                                                    const LoweringContext& context) {
+  const auto range = runtime_integer_bounds(value, context);
+  if (!range && value.kind == "identifier" && context.preceding_draw &&
+      context.preceding_draw->target == value.name) {
+    const auto& previous = *context.preceding_draw;
+    return runtime_integer_bounds(parse_expression(*previous.expr, previous.line), context);
+  }
+  return range;
+}
+
+// A second К {x}, К |x| or К ЗН on the integer roll can disturb the next
+// К СЧ, even when no К [x] is present. Use at most ten subtractions for
+// small rolls. Zero tests must retain this operation through lowering.
+inline bool small_roll_remainder(const Expression& value, std::optional<double> divisor,
+                                 const LoweringContext& context) {
+  if (!divisor || *divisor < 2 || *divisor > 10 || std::trunc(*divisor) != *divisor ||
+      !random_operand(context, value))
+    return false;
+  // A sum of previously saved rolls is ordinary arithmetic. Only a
+  // draw in this operand or the immediately preceding assignment still
+  // has the generator state that the short remainder sequence protects.
+  static const std::set<std::string> draws{"random"};
+  const bool latest = value.kind == "identifier" && context.preceding_draw &&
+                      context.preceding_draw->target == value.name;
+  if (!latest && !expression_calls_any(value, draws))
+    return false;
+  const auto range = dividend_bounds(value, context);
+  return range && range->first >= 0 && range->second < 10 * static_cast<int>(*divisor);
+}
 
 // A terminating decimal is insufficient: 99999999 / 2 loses its last
 // digit on the MK-61. For d = 2^p * 5^q, a / d is a decimal shift of
@@ -18,6 +52,8 @@ inline bool fractional_remainder_safe(const Expression& dividend, std::optional<
                                       const LoweringContext* context, bool zero_test = false) {
   if (!divisor || !std::isfinite(*divisor) || *divisor == 0 ||
       std::trunc(*divisor) != *divisor)
+    return false;
+  if (context && zero_test && small_roll_remainder(dividend, divisor, *context))
     return false;
   double n = std::abs(*divisor);
   while (std::fmod(n, 10) == 0)

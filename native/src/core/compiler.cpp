@@ -6716,7 +6716,7 @@ std::optional<double> match_boundary_shift(double label, bool integral) {
   if (!std::isfinite(label) || label == 0)
     return std::nullopt;
   const double magnitude = std::abs(label);
-  if (integral && magnitude < 99999995)
+  if (integral && std::trunc(label) == label && magnitude < 99999995)
     return std::nullopt;
   const double order = std::round(std::log10(magnitude));
   if (order <= -99 || order > 99)
@@ -6785,6 +6785,38 @@ std::optional<IntegerIntervalCase> integer_interval_case(const V2Statement& stat
 }
 
 void lower_small_case_matches(V2Program& program) {
+  // Single-case dispatch runs before constant folding. Resolve named
+  // labels before replacing the match with an ordinary comparison.
+  std::optional<std::map<std::string, Expression>> labels;
+  const auto label_number = [&](const std::string& value, int line) {
+    const auto expr = parse_expression(value, line);
+    if (!labels && expr.kind != "number") {
+      labels.emplace();
+      std::vector<Diagnostic> diagnostics;
+      core::index_v2_constants(program, *labels, diagnostics);
+      std::set<std::string> writes;
+      const auto record = [&](const V2Statement& s) {
+        if (s.target && (s.kind == "v2_assign" || s.kind == "v2_update" || s.kind == "v2_read"))
+          writes.insert(*s.target);
+        for (const auto& output : s.outputs)
+          writes.insert(output.target);
+        writes.insert(s.clobbers.begin(), s.clobbers.end());
+      };
+      core::visit_statements(program.body, record);
+      for (const auto& rule : program.rules)
+        core::visit_statements(rule.body, record);
+      for (const auto& field : program.state) {
+        if (field.type == "packed" && !field.bank && field.initial && !field.initial_stack &&
+            !writes.contains(field.name)) {
+          const auto initial = parse_expression(*field.initial, field.line);
+          if (initial.kind == "number")
+            labels->emplace(field.name, initial);
+        }
+      }
+    }
+    return labels ? core::numeric_value_of_expression(expr, *labels)
+                  : core::numeric_value_of_expression(expr, {});
+  };
   const auto actions = [](V2StatementPtr action) -> std::vector<V2Statement> {
     if (!action)
       return {};
@@ -6806,7 +6838,7 @@ void lower_small_case_matches(V2Program& program) {
 
     const auto predicate = [&](const std::string& op, const std::string& value) {
       V2Predicate test{.kind = "v2_compare", .left = *s.expr, .op = op, .right = value};
-      if (const auto label = core::numeric_value_of_expression(parse_expression(value, s.line), {})) {
+      if (const auto label = label_number(value, s.line)) {
         const bool integral = op != "==" ||
             std::ranges::any_of(program.state, [&](const V2StateField& field) {
               return field.name == *s.expr && (field.type == "counter" || field.type == "flag");
@@ -17476,8 +17508,8 @@ bool lower_spatial_progression_count_inline_loops(
 
   for (const SpatialProgression& progression : progressions) {
     if (use_max) {
-      context.emitter.emit_number("0");
-      emit_store(context, line, operation + " current line");
+      context.emitter.emit_number("1");
+      emit_store(context, line, operation + " biased line");
     }
     if (!lower_expression_to_x(context, progression.start_offset))
       return false;
@@ -17532,24 +17564,66 @@ bool lower_spatial_progression_count_inline_loops(
     }
 
     if (use_max) {
-      emit_recall(context, total);
-      if (!context.emitter.items.empty())
-        context.emitter.items.back().comment = operation + " total";
       emit_recall(context, line);
-      if (!context.emitter.items.empty())
-        context.emitter.items.back().comment = operation + " current line";
-      context.emitter.emit_op(0x36, "К max", operation + " best line", source_line);
+      if (&progression != &progressions.front()) {
+        emit_recall(context, total);
+        context.emitter.emit_op(0x36, "К max", operation + " best line", source_line);
+      }
       emit_store(context, total, operation + " total");
     }
   }
   emit_recall(context, total);
-  if (!context.emitter.items.empty())
+  if (use_max && !progressions.empty()) {
+    context.emitter.emit_number("1");
+    context.emitter.emit_op(0x11, "-", operation + " result", source_line);
+    clear_current_x_facts(context);
+  } else if (!context.emitter.items.empty()) {
     context.emitter.items.back().comment = operation + " result";
+  }
   std::string report_operation = operation;
   std::replace(report_operation.begin(), report_operation.end(), '_', '-');
   context.optimizations.push_back(OptimizationReport{
       .name = "spatial-" + report_operation + "-loop",
       .detail = "Lowered " + operation + "(...) as shared spatial hit loops.",
+  });
+  return true;
+}
+
+// К max returns zero if either argument is zero. Count each line
+// starting at one, seed the maximum with the first line and remove
+// the bias once. The helper returns each line count in X.
+bool lower_best_spatial_line(LoweringContext& context, const std::string& mask,
+                             const Expression& cell,
+                             const std::vector<SpatialProgression>& progressions, int line) {
+  const auto step = core::emit::spatial_count_step_scratch_name();
+  const auto total = core::emit::spatial_count_total_scratch_name();
+  const auto current = core::emit::spatial_count_line_scratch_name();
+  const auto helper = spatial_line_progression_helper_label(context, mask, cell, "line_count");
+  for (const auto& progression : progressions) {
+    context.emitter.emit_number("1");
+    emit_store(context, current, "line_count biased line");
+    if (!lower_expression_to_x(context, progression.start_offset))
+      return false;
+    emit_store(context, core::emit::spatial_count_offset_scratch_name(), "line_count offset");
+    if (!lower_expression_to_x(context, progression.step))
+      return false;
+    emit_store(context, step, "line_count step");
+    emit_number_or_preload(context, std::to_string(progression.count), std::nullopt, line);
+    emit_store(context, spatial_count_counter_name(context), "line_count counter");
+    context.emitter.emit_jump(0x53, "ПП", helper, "line_count line progression", line);
+    if (&progression != &progressions.front()) {
+      emit_recall(context, total);
+      context.emitter.emit_op(0x36, "К max", "line_count best line");
+    }
+    if (&progression != &progressions.back())
+      emit_store(context, total, "line_count total");
+  }
+  context.emitter.emit_number("1");
+  context.emitter.emit_op(0x11, "-", "line_count result");
+  clear_current_x_facts(context);
+  context.optimizations.push_back(OptimizationReport{
+      .name = "spatial-line-progression-helper-call",
+      .detail = "Reused shared line_count progression helper for " + mask + ".",
   });
   return true;
 }
@@ -17591,42 +17665,9 @@ bool lower_spatial_line_count_loop_to_x(LoweringContext& context, const Expressi
     }
   }
   if (use_max && progressions.size() >= 3) {
-    const std::string step = core::emit::spatial_count_step_scratch_name();
-    if (!ensure_hidden_register(context, step))
+    if (!ensure_hidden_register(context, core::emit::spatial_count_step_scratch_name()))
       return false;
-    if (context.emitter.current_x_known_zero) {
-      context.emitter.current_x_known_zero = false;
-    } else {
-      context.emitter.emit_number("0");
-    }
-    emit_store(context, core::emit::spatial_count_total_scratch_name(), "line_count total");
-    const std::string helper =
-        spatial_line_progression_helper_label(context, mask.name, cell, "line_count");
-    for (const SpatialProgression& progression : progressions) {
-      context.emitter.emit_number("0");
-      emit_store(context, core::emit::spatial_count_line_scratch_name(), "line_count current line");
-      if (!lower_expression_to_x(context, progression.start_offset))
-        return false;
-      emit_store(context, core::emit::spatial_count_offset_scratch_name(), "line_count offset");
-      if (!lower_expression_to_x(context, progression.step))
-        return false;
-      emit_store(context, step, "line_count step");
-      emit_number_or_preload(context, std::to_string(progression.count));
-      emit_store(context, spatial_count_counter_name(context), "line_count counter");
-      context.emitter.emit_jump(0x53, "ПП", helper, "line_count line progression");
-      emit_recall(context, core::emit::spatial_count_total_scratch_name());
-      emit_recall(context, core::emit::spatial_count_line_scratch_name());
-      context.emitter.emit_op(0x36, "К max", "line_count best line");
-      emit_store(context, core::emit::spatial_count_total_scratch_name(), "line_count total");
-    }
-    emit_recall(context, core::emit::spatial_count_total_scratch_name());
-    if (!context.emitter.items.empty())
-      context.emitter.items.back().comment = "line_count result";
-    context.optimizations.push_back(OptimizationReport{
-        .name = "spatial-line-progression-helper-call",
-        .detail = "Reused shared line_count line progression helper for " + mask.name + ".",
-    });
-    return true;
+    return lower_best_spatial_line(context, mask.name, cell, progressions, 0);
   }
 
   if (context.emitter.current_x_known_zero) {
@@ -23869,6 +23910,27 @@ bool lower_delayed_stack_carried_update_run(LoweringContext& context,
   return true;
 }
 
+// Keep the two sorts of resumable stop distinct until calls are inlined.
+// An input that has already consumed a display must not accept another read,
+// even if dead-store elimination later removes the first answer's store.
+constexpr auto kAvailablePrompt = "available-prompt";
+constexpr auto kKeyboardInput = "keyboard-input";
+
+// Keep these temporary roles out of unrelated optimization candidates.
+// A call can expose a stop only when the callee begins with input.
+bool has_input_entry(const LoweringContext& context) {
+  return std::ranges::any_of(context.rules, [](const auto& entry) {
+    const auto& body = entry.second->body;
+    return !body.empty() && body.front().kind == "v2_read";
+  });
+}
+
+void emit_keyboard_input(LoweringContext& context, const std::string& name, int line) {
+  context.emitter.emit_stop(StopDisposition::Resumable, "С/П", "read " + name, line);
+  if (context.current_rule_name && has_input_entry(context))
+    context.emitter.items.back().roles.push_back(kKeyboardInput);
+}
+
 bool lower_stack_carried_read_run(LoweringContext& context,
                                   const std::vector<V2Statement>& statements, std::size_t start,
                                   std::size_t& consumed) {
@@ -23894,7 +23956,7 @@ bool lower_stack_carried_read_run(LoweringContext& context,
   if (statements_read_identifier_before_write(context, tail, *read.target))
     return false;
 
-  context.emitter.emit_stop(StopDisposition::Resumable, "С/П", "read " + *read.target, read.line);
+  emit_keyboard_input(context, *read.target, read.line);
   context.emitter.machine_entry_open = true;
   mark_current_x(context, *read.target);
   if (context.stack_only_state_fields.contains(*read.target))
@@ -36667,6 +36729,10 @@ bool lower_statement(LoweringContext& context, const V2Statement& statement,
     const std::size_t begin = context.emitter.items.size();
     const bool lowered = statement.target.has_value() ? lower_pause_statement(context, statement)
                                                        : lower_display_statement(context, statement);
+    // Fused reads call lower_input_prompt directly and do not pass here.
+    if (lowered && context.emitter.items.size() > begin &&
+        context.emitter.items.back().opcode == 0x50 && has_input_entry(context))
+      context.emitter.items.back().roles.push_back(kAvailablePrompt);
     return lowered && attach_manual_interaction_anchor(context, statement, begin, true);
   }
 
@@ -36678,7 +36744,7 @@ bool lower_statement(LoweringContext& context, const V2Statement& statement,
       return false;
     }
     if (context.scaled_coord_cell_names.contains(*statement.target)) {
-      context.emitter.emit_stop(StopDisposition::Resumable, "С/П", "read " + *statement.target, statement.line);
+      emit_keyboard_input(context, *statement.target, statement.line);
       context.emitter.emit_op(0x0e, "В↑", "separate read entry before scaled coord",
                               statement.line);
       emit_number_or_preload(context, "10", std::nullopt, statement.line);
@@ -36693,7 +36759,7 @@ bool lower_statement(LoweringContext& context, const V2Statement& statement,
       return true;
     }
     if (next_statement != nullptr && next_statement->kind == "v2_match") {
-      context.emitter.emit_stop(StopDisposition::Resumable, "С/П", "read " + *statement.target, statement.line);
+      emit_keyboard_input(context, *statement.target, statement.line);
       context.emitter.machine_entry_open = true;
       mark_current_x(context, *statement.target);
       if (!context.ephemeral_input_targets.contains(*statement.target)) {
@@ -36702,7 +36768,7 @@ bool lower_statement(LoweringContext& context, const V2Statement& statement,
       }
       return true;
     }
-    context.emitter.emit_stop(StopDisposition::Resumable, "С/П", "read " + *statement.target, statement.line);
+    emit_keyboard_input(context, *statement.target, statement.line);
     context.emitter.machine_entry_open = true;
     mark_current_x(context, *statement.target);
     emit_store(context, *statement.target, "read " + *statement.target);
@@ -39559,6 +39625,8 @@ bool ends_in_prompt(const LoweringContext& context, const V2Statement& statement
   const auto ends = [&](const std::vector<V2Statement>& block) {
     return !block.empty() && ends_in_prompt(context, block.back(), visiting);
   };
+  if (statement.kind == "v2_block")
+    return ends(statement.body);
   if (statement.kind == "v2_if" || statement.kind == "v2_logical_if")
     return ends(statement.then_body) && ends(statement.else_body);
   if (statement.kind != "v2_invoke" || !statement.name)
@@ -39816,7 +39884,7 @@ bool lower_ephemeral_input_branch(LoweringContext& context,
     if (!lower_input_prompt(context, *show, *read))
       return false;
   } else {
-    context.emitter.emit_stop(StopDisposition::Resumable, "С/П", "read " + *read->target, read->line);
+    emit_keyboard_input(context, *read->target, read->line);
   }
 
   mark_current_x(context, *read->target);
@@ -39870,7 +39938,7 @@ bool lower_ephemeral_input_dispatch(LoweringContext& context,
     if (!lower_input_prompt(context, *show, *read))
       return false;
   } else {
-    context.emitter.emit_stop(StopDisposition::Resumable, "С/П", "read " + *read->target, read->line);
+    emit_keyboard_input(context, *read->target, read->line);
   }
 
   context.emitter.machine_entry_open = true;
@@ -42576,7 +42644,7 @@ bool lower_dead_source_residual_temp_reuse(LoweringContext& context,
     return false;
   }
 
-  context.emitter.emit_stop(StopDisposition::Resumable, "С/П", "read " + source, read.line);
+  emit_keyboard_input(context, source, read.line);
   mark_current_x(context, source);
   emit_store(context, source, "read " + source);
   emit_number_or_preload(context, std::to_string(*residual_value));
@@ -45896,8 +45964,13 @@ bool lower_statement_block(LoweringContext& context, const std::vector<V2Stateme
       return false;
 
     stack_carried_assignment_consumed = 0;
-    if (lower_stack_carried_assignment_run(context, statements, index,
-                                           stack_carried_assignment_consumed)) {
+    // A materialized display field may consume a draw directly in X.
+    // Apply the same origin information as in ordinary statement lowering.
+    origins.enter(index);
+    const bool carried = lower_stack_carried_assignment_run(
+        context, statements, index, stack_carried_assignment_consumed);
+    origins.leave();
+    if (carried) {
       index += stack_carried_assignment_consumed - 1U;
       continue;
     }
@@ -46716,40 +46789,15 @@ bool lower_spatial_hit_helpers(LoweringContext& context) {
 
 bool lower_line_count_helper_body(LoweringContext& context, const std::string& hit_mask,
                                   const Expression& cell, const V2Board& board, int source_line) {
-  context.emitter.emit_number("0");
-  emit_store(context, core::emit::spatial_count_total_scratch_name(), "line_count total");
   const std::vector<SpatialProgression> progressions = spatial_line_progressions(board, cell);
   const bool use_max = board.width <= 4 && board.height <= 4;
 
   if (use_max && progressions.size() >= 3 &&
-      context.register_index_by_name.contains(core::emit::spatial_count_step_scratch_name())) {
-    const std::string helper =
-        spatial_line_progression_helper_label(context, hit_mask, cell, "line_count");
-    for (const SpatialProgression& progression : progressions) {
-      context.emitter.emit_number("0");
-      emit_store(context, core::emit::spatial_count_line_scratch_name(), "line_count current line");
-      if (!lower_expression_to_x(context, progression.start_offset))
-        return false;
-      emit_store(context, core::emit::spatial_count_offset_scratch_name(), "line_count offset");
-      if (!lower_expression_to_x(context, progression.step))
-        return false;
-      emit_store(context, core::emit::spatial_count_step_scratch_name(), "line_count step");
-      emit_number_or_preload(context, std::to_string(progression.count), std::nullopt, source_line);
-      emit_store(context, spatial_count_counter_name(context), "line_count counter");
-      context.emitter.emit_jump(0x53, "ПП", helper, "line_count line progression", source_line);
-      emit_recall(context, core::emit::spatial_count_total_scratch_name());
-      emit_recall(context, core::emit::spatial_count_line_scratch_name());
-      context.emitter.emit_op(0x36, "К max", "line_count best line");
-      emit_store(context, core::emit::spatial_count_total_scratch_name(), "line_count total");
-    }
-    emit_recall(context, core::emit::spatial_count_total_scratch_name());
-    context.optimizations.push_back(OptimizationReport{
-        .name = "spatial-line-progression-helper-call",
-        .detail = "Reused shared line_count line progression helper for " + hit_mask + ".",
-    });
-    return true;
-  }
+      context.register_index_by_name.contains(core::emit::spatial_count_step_scratch_name()))
+    return lower_best_spatial_line(context, hit_mask, cell, progressions, source_line);
 
+  context.emitter.emit_number("0");
+  emit_store(context, core::emit::spatial_count_total_scratch_name(), "line_count total");
   if (!use_max && progressions.size() >= 3) {
     const std::string helper = spatial_sum_helper_label(context, hit_mask, cell, "line_count");
     for (const SpatialProgression& progression : progressions) {
@@ -47557,47 +47605,6 @@ std::vector<PreloadReport> build_preload_reports(const LoweringContext& context,
     return result;
   };
 
-  auto setup_expression_can_lower = [&](const auto& self, const Expression& expression) -> bool {
-    if (numeric_value_of_expression(context, expression).has_value())
-      return true;
-    if (expression.kind == "number")
-      return true;
-    if (expression.kind == "identifier")
-      return context.state_fields.contains(expression.name);
-    if (expression.kind == "indexed" && expression.index)
-      return core::numeric_index_value(*expression.index).has_value() &&
-             context.state_banks.contains(bank_member_key(expression.base, expression.field));
-    if (expression.kind == "unary")
-      return expression.op == "-" && expression.expr != nullptr && self(self, *expression.expr);
-    if (expression.kind == "binary")
-      return (expression.op == "+" || expression.op == "-" || expression.op == "*" ||
-              expression.op == "/" || expression.op == "%") &&
-             expression.left != nullptr && expression.right != nullptr &&
-             self(self, *expression.left) && self(self, *expression.right);
-    if (expression.kind != "call")
-      return false;
-    const std::string callee = lower_ascii(expression.callee);
-    if (callee == "pi")
-      return expression.args.empty();
-    if (callee == "random")
-      return expression.args.size() <= 2U &&
-             std::all_of(expression.args.begin(), expression.args.end(),
-                         [&](const Expression& arg) { return self(self, arg); });
-    if (callee == "sum" || core::emit::is_grid_norm_name(callee) ||
-        core::emit::packed_grid_macro_arity(callee) == expression.args.size() ||
-        core::emit::small_set_macro_arity_ok(callee, expression.args.size()))
-      return std::all_of(expression.args.begin(), expression.args.end(),
-                         [&](const Expression& arg) { return self(self, arg); });
-    if (callee == "pow" || callee == "max0" || callee == "bit_and" || callee == "bit_or" ||
-        callee == "bit_xor") {
-      return expression.args.size() == 2U &&
-             std::all_of(expression.args.begin(), expression.args.end(),
-                         [&](const Expression& arg) { return self(self, arg); });
-    }
-    return expression.args.size() == 1U && x_transform_unary_opcode(callee).has_value() &&
-           self(self, expression.args.front());
-  };
-
   struct SetupPreloadValue {
     std::string value;
     bool setup_expression = false;
@@ -47647,12 +47654,12 @@ std::vector<PreloadReport> build_preload_reports(const LoweringContext& context,
       const std::optional<double> numeric = numeric_value_of_expression(context, initial);
       if (numeric.has_value())
         return SetupPreloadValue{.value = format_number_literal(*numeric)};
-      if (setup_expression_can_lower(setup_expression_can_lower, initial)) {
-        return SetupPreloadValue{
-            .value = expression_to_source(initial),
-            .setup_expression = true,
-        };
-      }
+      // Use the same installer as for scalar state. A second whitelist
+      // here silently dropped comparisons, min/max and their random draws.
+      return SetupPreloadValue{
+          .value = expression_to_source(initial),
+          .setup_expression = true,
+      };
     } catch (const std::exception&) {
     }
     return std::nullopt;
@@ -54764,6 +54771,17 @@ inline_single_use_procedures(std::vector<MachineItem> items) {
       if (!body_safe)
         continue;
 
+      // A call may have hidden an input immediately following a pause.
+      // Fuse only a straight-line pair with no alternate entry or raw stop.
+      const auto stop = [](const MachineItem& item, std::string_view role) {
+        return item.kind == MachineItemKind::Op && item.opcode == 0x50 && !item.raw &&
+               !item.manual_interaction && item.stop_disposition == StopDisposition::Resumable &&
+               std::ranges::find(item.roles, role) != item.roles.end();
+      };
+      const bool prompt_input = *call_op > 0 && stop(result.items[*call_op - 1], kAvailablePrompt) &&
+                                stop(result.items[start + 1], kKeyboardInput);
+      if (prompt_input)
+        std::erase(result.items[*call_op - 1].roles, kAvailablePrompt);
       std::vector<MachineItem> body;
       body.reserve(end - start);
       // ПП and В/О both end number entry. Removing them must not join a
@@ -54782,7 +54800,7 @@ inline_single_use_procedures(std::vector<MachineItem> items) {
           numeric_entry(*first_body_op) && first_body_op->opcode <= 0x0a)
         body.push_back(separator());
       for (std::size_t index = start + 1U; index < end; ++index) {
-        if (index == *terminal_return)
+        if (index == *terminal_return || (prompt_input && index == start + 1))
           continue;
         MachineItem item = result.items.at(index);
         item.procedure_boundary.reset();
@@ -56072,6 +56090,12 @@ CompileResult compile_source_once(std::string source, const CompileOptions& requ
   SingleUseProcedureInlineResult single_use_inline =
       inline_single_use_procedures(optimized.items);
   std::vector<MachineItem> post_layout_items = std::move(single_use_inline.items);
+  for (auto& item : post_layout_items) {
+    if (item.kind == MachineItemKind::Op && item.opcode == 0x50) {
+      std::erase(item.roles, kAvailablePrompt);
+      std::erase(item.roles, kKeyboardInput);
+    }
+  }
   // Inlining exposes the complete zero/scratch lifetime while labels are still
   // symbolic. The separately finalized incumbent guards against local growth.
   if ((options.zero_underflow_constant_rematerialization ||

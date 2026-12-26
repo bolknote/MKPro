@@ -163,6 +163,19 @@ reused labels and braced mnemonics. Two digit programs replay a zero input and
 check absolute size limits of three and six cells, including the two input
 stops. The singleton draw test also counts `К СЧ` in the listing.
 
+Twenty more scenarios combine operations that can interfere with one another.
+They read back both array slots after an indexed update and count draws in list
+initializers and board coordinates. Nested installer formulas exercise the
+four-level stack. The tests also check negative bases, named decimal labels,
+a single mark on a line, prompt stops across calls, automatic display widths
+and exponent limits without an explicit `E`. The remainder tests compare eight
+successive rolls against the unmodified ROM sequence, both directly and
+through a field, zero comparison or offset. A prompt also precedes a discarded
+answer to ensure the following call still asks for input. Four pairs of digit
+inputs exercise equality and both orderings. The limits for `max - min`,
+overwriting the same digit, consecutive `eq_any` labels and strict inequalities
+are 8, 5, 12 and 9 cells respectively, including both reads and the final stop.
+
 The original mode keeps its seed and index mapping. Expanded runs skip duplicate
 sources and keep drawing until they have the requested count. Each worker runs
 its own ROM so that a lengthy execution cannot stall another compiler process.

@@ -87,8 +87,8 @@ function generate(seed, index, expanded = false) {
     if (slot === 10)
       return { form: 'prompt', inputs: [next(10), next(10)], prompt: 10 + next(90),
         nested: !!next(2), scale: 1 + next(9) };
-    if (slot === 19)
-      return { form: 'boundary', variant: next(20), x: 1 + next(9), y: 1 + next(9),
+    if (slot === 19 || slot === 11)
+      return { form: slot === 19 ? 'boundary' : 'interaction', variant: next(20), x: 1 + next(9), y: 1 + next(9),
         k: 10 + next(89), digit: next(10) };
     if (slot === 18) {
       switch (next(7)) {
@@ -795,11 +795,121 @@ function squareProgram({ formula, a, b }) {
 
 // The inputs, expectations and draw counts are independent of compiler output.
 // Fixed ROM sequences below start with a fresh machine, just like execute().
-function boundaryProgram({variant, x, y, k, digit}) {
-  const sample = (body, expected, opts = {}) => ({
+function sample(body, expected, opts = {}) {
+  return {
     source: 'program Fuzz {\n' + body + '\n}\n',
     expected: Array.isArray(expected) ? expected : [expected], ...opts,
+  };
+}
+
+// Observe the untouched array element, the prompt/response boundary, or the
+// next draw as well as the final result of a compound expression.
+function interactionProgram({variant, x, y, k, digit}) {
+  const arr = `state {\n  a: packed[1..3] = [${x}, ${y}, ${k}]\n  i: packed = 1\n}\n`;
+  const observe = '\npause(a[1])\nhalt(a[2])';
+  const setup = (n, expression, expected) => sample(`state {
+  x: packed = random(${n}..${n})
+  y: packed = ${expression}
+}\nhalt(y)`, expected, {setupDraws: 1});
+  const board = 'board f(1..2, 1..2)\nstate { m: cells(f) = 0 }\nm += 11\n';
+  const pair = (expression, evaluate, maxCells) => sample(`state {
+  i: counter 1..9
+  j: counter 1..9
+}
+i = read()
+j = read()
+halt(${expression})`, evaluate(x, y), {
+    inputs: [x, y], maxCells, replay: [[1, 9], [3, 3], [4, 1]].map(([i, j]) =>
+      ({inputs: [i, j], expected: [evaluate(i, j)]})),
   });
+  switch (variant) {
+    case 0:
+      return sample(arr + 'a[i] += a[i+1]' + observe, [x + y, y]);
+    case 1:
+      return sample(arr + 'a[i+1] = a[i+1] - a[abs(i)]' + observe, [x, y - x]);
+    case 2:
+      return sample(arr + `halt(digit_set(a[i+2], 1, ${digit}))`, k - k % 10 + digit);
+    case 3:
+      return sample(`state { a: packed[1..3] = [1, random(${x}..${x}) > ${digit}, 2] }
+halt(a[2])`, +(x > digit), {setupDraws: 1});
+    case 4:
+      return setup(digit, `${k} + 2 * (${x} + (!x))`, k + 2 * (x + !digit));
+    case 5:
+      return setup(digit, `${k} + 2 * (${x} + int(x))`, k + 2 * (x + digit));
+    case 6:
+      return sample(`state {
+  x: packed = random(${k}..${k})
+  i: packed = 2
+  p: packed = ${digit}
+  y: packed = ${x} - digit_add(x, i, p)
+}\nhalt(y)`, x - (k + 10 * digit), {setupDraws: 1});
+    case 7: {
+      const power = 3 + digit % 2;
+      return sample(`state { k: packed = ${power} }\nhalt(read() ^ k)`,
+        (-x) ** power, {inputs: [x + '-']});
+    }
+    case 8:
+      return sample(`const K = 0.99999999
+state { x: packed }
+x = read()
+match x {
+  K => halt(${x})
+  otherwise => halt(${k})
+}`, k, {inputs: [1], replay: [{inputs: ['99999999E-8'], expected: [x]}]});
+    case 9:
+      return sample(board + 'halt(neighbor_count(m, random(12..12)))', 1, {draws: 1});
+    case 10:
+      return sample(board + 'halt(line_count(m, 12))', 1);
+    case 11:
+      return sample(`state { x: packed = ${digit} }
+fn ask() {
+  if x { pause(${k}) } else { pause(${k + 1}) }
+}
+ask()
+halt(read() > ${y})`, +(x > y), {inputs: [x], stops: 2});
+    case 12: {
+      const prompt = `fn f() { return read() + ${y} }\npause(${k})\n`;
+      const used = sample('state { a: packed }\n' + prompt + 'a = read()\nhalt(f())', x + y,
+        {inputs: [digit, x], stops: 3});
+      return sample(prompt + 'halt(f())', x + y, {inputs: [x], stops: 2, opposite: used});
+    }
+    case 13: {
+      const divisor = x + 1;
+      const type = y % 3;
+      const start = type === 0 ? 'loop {\n' :
+        `state { n: ${type === 1 ? 'packed' : 'counter 1..9'} }\nloop {\n  n = random(1..9)\n`;
+      const rem = `${type === 0 ? 'random(1..9)' : 'n'} % ${divisor}`;
+      const expr = [rem, `(${rem}) == 0`, `(${rem}) != 0`, `1 + (${rem})`][digit % 4];
+      const expected = [4, 6, 9, 1, 8, 9, 4, 6].map(n => {
+        const r = n % divisor;
+        return [r, +(r === 0), +(r !== 0), r + 1][digit % 4];
+      });
+      return sample(start + `  pause(${expr})\n}`, expected, {draws: 1});
+    }
+    case 14: {
+      const expr = digit % 2 ? `digit_add(i, 2, ${x})` : 'grid_norm(i, 10)';
+      return sample(`state { i: counter 0..9 }\ni = read()\nhalt(${y}, ${expr})`,
+        100 * y + (digit % 2 ? x * 10 + digit : digit || 10), {inputs: [digit]});
+    }
+    case 15: {
+      const tiny = places => '0.' + '0'.repeat(places - 1) + x;
+      return sample(`halt(${tiny(k)})`, Number(x + 'e-' + k), {rejection: {
+        source: `program Bad {\n  halt(${tiny(100 + digit)})\n}\n`,
+        message: 'Number exponent is out of range'}});
+    }
+    case 16:
+      return pair('max(i, j) - min(i, j)', (i, j) => Math.abs(i - j), 8);
+    case 17:
+      return pair('digit_set(digit_set(12, 1, i), 1, j)', (_, j) => 10 + j, 5);
+    case 18:
+      return pair('eq_any(i, 1, 2, 3) == 0', i => +(i <= 3), 12);
+    case 19:
+      return pair('i > j || i < j', (i, j) => +(i !== j), 9);
+  }
+  throw new Error('Unknown interaction case ' + variant);
+}
+
+function boundaryProgram({variant, x, y, k, digit}) {
   const raw = (takes, code) => `raw {
   takes ${takes}
   returns X -> result
@@ -887,6 +997,7 @@ ${raw(`T = ${x}, Z = ${y}, Y = ${digit}, X = n - ${x}`, '+\n    +\n    +')}\nhal
 }
 
 function program(test) {
+  if (test.form === 'interaction') return interactionProgram(test);
   if (test.form === 'boundary') return boundaryProgram(test);
   const { form, n } = test;
   if (form === 'residue') {
@@ -1220,7 +1331,7 @@ function* reductions(expr) {
 // Reduce the shape first, then the data. Keep indices in range, steps
 // nonzero, and each expression within the original exact arithmetic domain.
 function* smallerTests(test) {
-  if (test.form === 'boundary') {
+  if (test.form === 'boundary' || test.form === 'interaction') {
     for (const [field, value] of Object.entries({x: 1, y: 1, k: 10, digit: 0}))
       if (test[field] > value) yield {...test, [field]: value};
     return;

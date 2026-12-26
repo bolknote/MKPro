@@ -12,6 +12,7 @@ program FunctionsDemo {
   }
 
   // n * n, n ^ 2 and n ** 2 all use one square instruction in X.
+  // Try n ^ 3 instead. Inputs -3 and 4 then give -27 + 64 = 37.
   // This declaration shadows the builtin sqr. Try returning 7 here.
   // The result for inputs 3 and 4 will change from 25 to 14.
   fn sqr(n) {

@@ -177,6 +177,11 @@ An unknown field in a packed number defaults to one digit. Specify an
 explicit width for a multi-digit `packed` value. A single expression without
 a width uses the calculator's ordinary numeric display.
 
+With `i: counter 0..9`, `digit_add(i, 2, 7)` ranges from 70 to 79 and
+`grid_norm(i, 10)` ranges from 1 to 10. Each field takes two digits.
+At `i = 5`, `halt(1, digit_add(i, 2, 7))` displays `175`. At `i = 0`,
+`halt(1, grid_norm(i, 10))` displays `110`.
+
 For a compact integer display, leave the first field unpadded. At 9:05
 `pause(hour, minute:02)` shows `905` and `pause(hour:02, minute:02)` shows
 `0905`. The latter needs an extra register. Embedded spaces require display
@@ -265,6 +270,10 @@ The same stop works for `if read() > 2` and `halt(!read())`. If `ask()`
 shows `42`, enter `3` and press `С/П` once to see `0` from `halt(!read())`
 immediately after the call. A read on the right of `&&` or `||` still
 runs only when the left operand requires it.
+
+A function can also take its first input at the caller's pause. With
+`fn f() { return read() + 1 }`, put `halt(f())` immediately after `pause(42)`.
+Enter `3` at the `42` prompt and press `С/П` once to see `4`.
 
 ```mkpro
 program Ask {
@@ -471,6 +480,12 @@ left to right. If `a: packed[1..2] = [random(1..9), 0]` precedes
 `b: packed = random(1..9)`, the first draw goes to `a[1]` and the second
 to `b`, regardless of register allocation.
 
+List elements accept the same formulas as scalar initializers. The second
+element of `[1, random(3..3) > 0, 2]` receives `1` after one draw.
+Given `x: packed = random(3..3)`, the installer evaluates `1 + (!x)` to `1`
+and `1 + 2 * (3 + int(x))` to `13`. With `n = 234`, `i = 2` and `p = 7`,
+the expression `9 - digit_add(n, i, p)` gives `-295`.
+
 You can read an initialized element of an earlier array or group at a
 constant index. The index can be a constant expression, as in
 `tickets[1 + 1]`. Put reads with runtime indices in the program body.
@@ -571,6 +586,12 @@ program Slots {
 With `slots[1] = 3`, `slots[2] = 4`, and `i = 2`, both `10 + slots[i]`
 and `slots[i] + 10` give `14`. When a function supplies the index, both
 `slots[index()] = 5` and `slots[index()]++` call it exactly once.
+
+Start with `slots = [4, 5, 6]` and `i = 1`. After `slots[i] += slots[i+1]`
+the array holds `[9, 5, 6]`. Starting again and running
+`slots[i+1] = slots[i+1] - slots[abs(i)]` gives `[4, 1, 6]`.
+`digit_set(slots[i], 1, 7)` returns a new number. Assign it to the slot
+to change the array.
 
 Indexed arrays can use a per-element initializer list when a published setup
 loads different constants into a contiguous register bank:
@@ -1106,6 +1127,11 @@ On `board f(0..1, 0..1)`, marking only cell `0` gives zero occupied
 neighbors for `0` and one for `11`. Adjacent coordinates differ by one
 on both single-column and single-row boards.
 
+A query evaluates its coordinate once. On `board f(1..2, 1..2)` with
+only cell `11` marked, `neighbor_count(m, random(12..12))` returns `1`
+and consumes one draw. `line_count(m, 12)` also returns `1` because
+the two cells share a row.
+
 For a row or column of up to seven cells, the compiler can use one mantissa
 digit per cell. On `board field(0..6, 0..0)`, start with an empty set and
 run `marks += 0`. Now `0 in marks` yields `1` and `6 in marks` yields `0`.
@@ -1220,6 +1246,10 @@ remains a negative fraction. Setup can enter `999999990.0` as `99999999E1`.
 The value `1E-13` is distinct from zero even when selecting between
 `halt(0)` and `halt(1E-13)`.
 
+The same limits apply without `E`. A decimal point followed by 98 zeroes
+and a 1 gives `1E-99`. One more zero puts the literal out of range.
+An integer can have at most 100 digits excluding leading zeroes.
+
 The MK-61 aligns the operands before addition and subtraction. Comparisons
 test the sign of the difference. For example, `9.9999999 - 10` gives 0 and
 `9.9999999 == 10` gives 1. The compiler applies this rule to constants too.
@@ -1273,12 +1303,18 @@ still raise `a` to the power `b`. The compiler uses dedicated
 MK-61 commands for `x ^ 2` and `10 ^ x`. A variable exponent uses the
 precision of `F x^y`. Even an integer result may have a small rounding error.
 
+For small fixed integer powers the compiler uses squares and products.
+This includes an unchanged field initialized to a suitable exponent.
+With `k: packed = 3`, entering `-3` at `halt(read() ^ k)` produces `-27`.
+A runtime exponent uses the general power instruction.
+
 `a % b` computes the remainder `a - int(a / b) * b`, where `int` truncates
 toward zero. The divisor must be nonzero. The remainder keeps the sign of
 the dividend, so `-7 % 3` gives `-1` and `7 % -3` gives `1`.
 `x % 1` is equivalent to `frac(x)`. In general, `frac(7 / 2)` gives `0.5`
-while `7 % 2` gives `1`. Testing `n % 2 == 0` only requires checking the
-fractional part of the quotient. The compiler skips the final multiplication.
+while `7 % 2` gives `1`. When the quotient is exact, the compiler
+can test `n % 2 == 0` using only the fractional part of the quotient.
+This saves the final multiplication.
 Use `%` for parity. The `К ∧` instruction in `bit_and` acts on the seven
 mantissa digits after the leading digit. Both `bit_and(1, 1)` and
 `bit_and(0, 1)` give `8`. For an octal digit, use `int(n / mask) % 2`
@@ -1337,6 +1373,13 @@ returns an integer, and both forms produce the same sequence.
 The same holds for `abs(random(1..9))` and `grid_norm(random(1..9), 10)`.
 Storing the draw in `n` and immediately using `pause(int(n))` also
 preserves the next draw.
+
+For `n = random(1..9)`, `n % 10` is just `n`. Displaying `n % 2` on
+each iteration gives `0, 0, 1, 1, 0, 1, 0, 0` after a reset. The compiler
+can use subtraction for this small range because extracting the fractional
+part a second time on the MK-61 can change the next draw. In the same loop,
+`pause(n % 2 == 0)` displays `1, 1, 0, 0, 1, 0, 1, 1`. The compiler can
+subtract the remainder from one to test for even rolls.
 
 The compiler calculates the width at compile time. `random(0..9)` emits the
 same code as `int(random(10))`. For `random(-2..2)` it evaluates
@@ -1408,7 +1451,7 @@ previous untruncated sample back to Y. See [Rambo III](../examples/rambo-iii.mkp
 An intervening write, a constant seed or an unseeded draw prevents this
 optimization. The calculator also retains hidden generator state.
 
-`pow(base, exponent)` lowers to the MK-61 `F x^y` command.
+The general form of `pow(base, exponent)` uses `F x^y`.
 `bit_mask(index)` addresses 28 bits in the seven fractional mantissa digits.
 Indices `0`, `1`, `2`, `3` and `4` yield `8.1`, `8.2`, `8.4`, `8.8`
 and `8.01` respectively. The leading `8` anchors the digits. The last valid
@@ -1532,6 +1575,17 @@ Small coordinate-set helpers are ordinary expression macros. `near_any(value,
 radius, a, b, ...) >= 0` means at least one candidate is within `radius`;
 `near_any(...) < 0` means none are. `eq_any(value, a, b, ...) == 0` means the
 value equals at least one candidate; `eq_any(...) != 0` means it equals none.
+
+For `i` and `j` declared as `counter 1..9`, the compiler can shorten these
+expressions. It preserves input effects. If the program reads both digits,
+both prompts remain even when the second digit overwrites the first one.
+
+| Expression | Equivalent for these ranges |
+|---|---|
+| `max(i, j) - min(i, j)` | `abs(i - j)` |
+| `digit_set(digit_set(12, 1, i), 1, j)` | `10 + j` |
+| `eq_any(i, 1, 2, 3) == 0` | `i <= 3` |
+| `i > j \|\| i < j` | `i != j` |
 
 ## Raw Blocks
 
@@ -1664,6 +1718,9 @@ A range label tests for an integer even when its endpoints are adjacent.
 For example, `0.99999999` skips `0..1` and matches a subsequent label
 `0.99999999`. The two labels `1` and `0.99999999` select different branches
 in either order. The range `0..99999999` includes `99999999` and excludes `1E8`.
+
+Naming a label preserves its precision. With `const K = 0.99999999`,
+`1` skips the `K => ...` arm and `0.99999999` selects it.
 
 Numeric labels compare against the original value without a tolerance.
 When `x = 0`, consecutive labels `1E-13` and `1` both miss. The same holds

@@ -457,3 +457,40 @@ test('boundary cases replay draws, raw inputs, setup, rejected exponents and cel
   assert.equal(sum.expected[0], sum.inputs[0] + sum.inputs[1]);
   assert.deepEqual(sum.replay, [{ inputs: [1, 0], expected: [1] }]);
 });
+
+test('interaction cases observe both array slots, stop counts, subsequent draws and size', () => {
+  const cases = new Map();
+  for (let i = 11; i < 8000; i += 20) {
+    const probe = generate(62927, i, true);
+    assert.equal(probe.form, 'interaction');
+    cases.set(probe.variant, program(probe));
+    for (const smaller of smallerTests(probe)) {
+      assert.equal(smaller.variant, probe.variant);
+      assert.ok(program(smaller).expected.every(Number.isFinite));
+    }
+  }
+  assert.equal(cases.size, 20);
+  const fixed = (variant, digit = 0) => program({form: 'interaction', variant, x: 1, y: 7, k: 23, digit});
+  assert.deepEqual(fixed(0).expected, [8, 7]);
+  assert.deepEqual(fixed(1).expected, [1, 6]);
+  assert.deepEqual(fixed(2, 5).expected, [25]);
+  for (const i of [3, 4, 5, 6]) assert.equal(cases.get(i).setupDraws, 1);
+  assert.deepEqual(fixed(4).expected, [27]);
+  assert.deepEqual(fixed(5, 2).expected, [29]);
+  assert.deepEqual(fixed(6, 3).expected, [-52]);
+  assert.deepEqual(fixed(7).inputs, ['1-']);
+  assert.deepEqual(fixed(8).replay[0].expected, [1]);
+  assert.equal(cases.get(9).draws, 1);
+  assert.match(cases.get(10).source, /line_count/);
+  for (const i of [11, 12]) assert.equal(cases.get(i).stops, 2);
+  assert.equal(fixed(12).opposite.stops, 3);
+  assert.deepEqual(fixed(12).opposite.inputs, [0, 1]);
+  assert.deepEqual(fixed(13, 1).expected, [1, 1, 0, 0, 1, 0, 1, 1]);
+  assert.deepEqual(fixed(13, 2).expected, [0, 0, 1, 1, 0, 1, 0, 0]);
+  assert.deepEqual(fixed(13, 3).expected, [1, 1, 2, 2, 1, 2, 1, 1]);
+  assert.deepEqual(fixed(13).expected, [0, 0, 1, 1, 0, 1, 0, 0]);
+  assert.deepEqual(fixed(14).expected, [710]);
+  assert.match(fixed(15).rejection.source, /0\.0{99}1\)/);
+  assert.deepEqual([16, 17, 18, 19].map(i => cases.get(i).maxCells), [8, 5, 12, 9]);
+  assert.deepEqual([16, 17, 18, 19].map(i => cases.get(i).replay[1].expected[0]), [0, 13, 1, 0]);
+});

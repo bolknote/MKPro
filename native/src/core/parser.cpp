@@ -595,8 +595,10 @@ std::vector<std::string> tokenize_expression(const std::string& source, int line
           ++index;
         }
       }
+      const std::size_t exponent = index;
+      int order = 0;
       if (index < source.size() && (source.at(index) == 'e' || source.at(index) == 'E')) {
-        const std::size_t exponent = index++;
+        ++index;
         if (index < source.size() && (source.at(index) == '+' || source.at(index) == '-'))
           ++index;
         const std::size_t digits = index;
@@ -607,21 +609,23 @@ std::vector<std::string> tokenize_expression(const std::string& source, int line
         if (digits == index) {
           index = exponent;
         } else {
-          int order = 0;
           const auto parsed = std::from_chars(source.data() + digits, source.data() + index, order);
-          // ВП shifts the order of the mantissa. 10E99 and 0.1E-99
-          // overflow even though the explicit exponent fits two digits.
-          const auto mantissa = std::string_view(source).substr(start, exponent - start);
-          const auto first = mantissa.find_first_not_of("0.");
-          const auto point = std::min(mantissa.find('.'), mantissa.size());
-          const auto shift = first == std::string_view::npos ? 0LL :
-              static_cast<long long>(point) - static_cast<long long>(first) - (first < point);
-          const auto normalized = shift + (source[exponent + 1] == '-' ? -1LL : 1LL) * order;
-          if (parsed.ec != std::errc{} || order > 99 || normalized < -99 || normalized > 99)
+          if (parsed.ec != std::errc{} || order > 99)
             throw ParseError("Number exponent is out of range: " +
                                  source.substr(start, index - start), line);
+          if (source[exponent + 1] == '-')
+            order = -order;
         }
       }
+      // The normalized order must fit the hardware even without a ВП suffix.
+      const auto mantissa = std::string_view(source).substr(start, exponent - start);
+      const auto first = mantissa.find_first_not_of("0.");
+      const auto point = std::min(mantissa.find('.'), mantissa.size());
+      const auto shift = first == std::string_view::npos ? 0LL :
+          static_cast<long long>(point) - static_cast<long long>(first) - (first < point);
+      if (shift + order < -99 || shift + order > 99)
+        throw ParseError("Number exponent is out of range: " +
+                             source.substr(start, index - start), line);
       while (index < source.size() &&
              is_machine_numeric_literal_continue(static_cast<unsigned char>(source.at(index)))) {
         ++index;
@@ -1858,13 +1862,17 @@ class ValueExpressions {
            (e.right && affected_by_call(*e.right));
   }
 
-  void preserve_left(Expression& left, const Expression& right, Statements& before, int line) {
+  bool needs_left_capture(const Expression& left, const Expression& right) const {
     // Both short-circuit tests and user calls can be lifted out of the
     // expression. Save earlier reads before a later call can change them.
-    if (left.kind != "number" && left.kind != "string" &&
-        ((core::expression_calls_any(right, effectful_functions_) && affected_by_call(left)) ||
-         (contains_test(right) &&
-          (!core::expression_is_call_free(left) || !core::expression_is_call_free(right)))))
+    return left.kind != "number" && left.kind != "string" &&
+           ((core::expression_calls_any(right, effectful_functions_) && affected_by_call(left)) ||
+            (contains_test(right) &&
+             (!core::expression_is_call_free(left) || !core::expression_is_call_free(right))));
+  }
+
+  void preserve_left(Expression& left, const Expression& right, Statements& before, int line) {
+    if (needs_left_capture(left, right))
       capture(left, before, line);
   }
 
@@ -1923,7 +1931,15 @@ class ValueExpressions {
                         callee == "bit_clear" || callee == "bit_toggle";
     for (auto it = args.begin(); it != args.end(); ++it) {
       value(*it, before, line);
-      if (expand && core::expression_calls_any(*it, observable_calls_)) {
+      // digit_set reads the original number twice. A computed selector
+      // is not a second copy of the value. Spatial loops likewise need
+      // one stable coordinate, even when it comes from a singleton draw.
+      const bool spatial = (callee == "neighbor_count" || callee == "line_count") &&
+                           it != args.begin();
+      const bool indexed_number = callee == "digit_set" && it == args.begin() &&
+                                  it->index && !core::numeric_index_value(*it->index);
+      if (indexed_number ||
+          ((expand || spatial) && core::expression_calls_any(*it, observable_calls_))) {
         capture(*it, before, line);
         continue;
       }
@@ -2090,21 +2106,47 @@ class ValueExpressions {
     const bool indexed = s.target->find('[') != std::string::npos;
     if (!indexed && s.kind == "v2_assign")
       return;
+    auto target = indexed ? parse_expression(*s.target, s.line) : Expression{};
     std::set<std::string> modified;
-    if (!writes_.empty() && s.expr->find('(') != std::string::npos)
-      collect_writes(parse_expression(*s.expr, s.line), modified);
+    const bool may_write = !writes_.empty() && s.expr->find('(') != std::string::npos;
+    const bool may_index = indexed && s.expr->find('[') != std::string::npos;
+    bool indirect_rhs = false;
+    if (may_write || may_index) {
+      const auto rhs = parse_expression(*s.expr, s.line);
+      if (may_write)
+        collect_writes(rhs, modified);
+      // A second indirect access can displace the old value in Y and reuse
+      // the bank's address register. A plain assignment reading only its
+      // own element can reuse that address, e.g. a[f(i)] = abs(a[f(i)]).
+      if (may_index) {
+        // A left operand saved by value() is already out of the way
+        // before the update. Only accesses still in the RHS compete
+        // with the destination for an address or a pending operand.
+        const auto& remaining = rhs.left && rhs.right && needs_left_capture(*rhs.left, *rhs.right)
+                                    ? *rhs.right : rhs;
+        bool seen = false;
+        core::visit_expression_nodes(remaining, [&](const Expression& node) {
+          if (!node.index || core::numeric_index_value(*node.index))
+            return;
+          if (seen || s.kind == "v2_update" ||
+              core::expression_source(node) != core::expression_source(target))
+            indirect_rhs = true;
+          seen = true;
+        });
+      }
+    }
     const auto name = trim(s.target->substr(0, s.target->find('[')));
     const bool expand = s.op == "%=" || s.op == "^=" || s.op == "**=" ||
-                        (s.kind == "v2_update" && modified.contains(name));
+                        (s.kind == "v2_update" && (modified.contains(name) || indirect_rhs));
     if (indexed) {
-      auto target = parse_expression(*s.target, s.line);
       bool changed = false;
       if (target.index && !modified.empty())
         core::visit_variable_names(*target.index, [&](const auto& variable) {
           changed = changed || modified.contains(variable);
         });
       if (target.index &&
-          ((expand && target.index->kind != "identifier" && target.index->kind != "number") ||
+          (((expand || indirect_rhs) && target.index->kind != "identifier" &&
+            target.index->kind != "number") ||
            changed || core::expression_calls_any(*target.index, observable_calls_))) {
         capture(*target.index, before, s.line);
         s.target = core::expression_source(target);
