@@ -685,11 +685,10 @@ foreach(test_name IN LISTS MKPRO_NATIVE_TEST_NAMES)
   set_tests_properties("mkpro.${test_name}" PROPERTIES WORKING_DIRECTORY "${MKPRO_REPOSITORY_ROOT}")
 endforeach()
 
-file(GLOB MKPRO_BASELINE_EXAMPLE_FILES CONFIGURE_DEPENDS
+file(GLOB MKPRO_EXAMPLE_FILES CONFIGURE_DEPENDS
   "${MKPRO_REPOSITORY_ROOT}/examples/*.mkpro"
-  "${MKPRO_REPOSITORY_ROOT}/examples/pending-optimizer/*.mkpro"
 )
-foreach(example_file IN LISTS MKPRO_BASELINE_EXAMPLE_FILES)
+foreach(example_file IN LISTS MKPRO_EXAMPLE_FILES)
   file(RELATIVE_PATH example_id "${MKPRO_REPOSITORY_ROOT}/examples" "${example_file}")
   string(REGEX REPLACE "\\.mkpro$" "" example_id "${example_id}")
   foreach(test_name IN LISTS MKPRO_SHARDED_EXAMPLE_TEST_NAMES)
@@ -723,32 +722,13 @@ foreach(test_name IN LISTS MKPRO_EMULATOR_REGRESSION_TEST_NAMES)
   )
 endforeach()
 
-file(GLOB MKPRO_EMULATOR_REGRESSION_EXAMPLE_FILES CONFIGURE_DEPENDS
-  "${MKPRO_REPOSITORY_ROOT}/examples/*.mkpro"
-)
-foreach(example_file IN LISTS MKPRO_EMULATOR_REGRESSION_EXAMPLE_FILES)
+foreach(example_file IN LISTS MKPRO_EXAMPLE_FILES)
   get_filename_component(example_name "${example_file}" NAME_WE)
   add_test(
     NAME "mkpro.emulator_regression.example_load.${example_name}"
     COMMAND mkpro_tests --load-example "${example_file}"
   )
   set_tests_properties("mkpro.emulator_regression.example_load.${example_name}" PROPERTIES
-    WORKING_DIRECTORY "${MKPRO_REPOSITORY_ROOT}"
-    LABELS "emulator;integration;slow"
-    COST 20
-  )
-endforeach()
-
-file(GLOB MKPRO_EMULATOR_REGRESSION_PENDING_OPTIMIZER_FILES CONFIGURE_DEPENDS
-  "${MKPRO_REPOSITORY_ROOT}/examples/pending-optimizer/*.mkpro"
-)
-foreach(source_file IN LISTS MKPRO_EMULATOR_REGRESSION_PENDING_OPTIMIZER_FILES)
-  get_filename_component(source_name "${source_file}" NAME_WE)
-  add_test(
-    NAME "mkpro.emulator_regression.pending_optimizer.${source_name}"
-    COMMAND mkpro_tests --pending-optimizer-source "${source_file}"
-  )
-  set_tests_properties("mkpro.emulator_regression.pending_optimizer.${source_name}" PROPERTIES
     WORKING_DIRECTORY "${MKPRO_REPOSITORY_ROOT}"
     LABELS "emulator;integration;slow"
     COST 20

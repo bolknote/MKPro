@@ -501,29 +501,24 @@ void expression_parser_matches_initial_contract() {
 
 void parser_accepts_all_example_sources() {
   const std::filesystem::path root = std::filesystem::current_path();
-  const std::vector<std::filesystem::path> dirs = {
-      root / "examples",
-      root / "examples" / "pending-optimizer",
-  };
-  for (const auto& dir : dirs) {
-    std::size_t parsed = 0;
-    for (const auto& entry : std::filesystem::directory_iterator(dir)) {
-      if (!entry.is_regular_file() || entry.path().extension() != ".mkpro")
-        continue;
-      std::ifstream input(entry.path());
-      require(input.good(), "example should be readable: " + entry.path().string());
-      std::ostringstream buffer;
-      buffer << input.rdbuf();
-      try {
-        const ProgramAst ast = parse_program(buffer.str());
-        require(ast.v2.has_value(), "example should produce V2 AST: " + entry.path().string());
-      } catch (const std::exception& error) {
-        throw std::runtime_error(entry.path().string() + ": " + error.what());
-      }
-      ++parsed;
+  const auto dir = root / "examples";
+  std::size_t parsed = 0;
+  for (const auto& entry : std::filesystem::directory_iterator(dir)) {
+    if (!entry.is_regular_file() || entry.path().extension() != ".mkpro")
+      continue;
+    std::ifstream input(entry.path());
+    require(input.good(), "example should be readable: " + entry.path().string());
+    std::ostringstream buffer;
+    buffer << input.rdbuf();
+    try {
+      const ProgramAst ast = parse_program(buffer.str());
+      require(ast.v2.has_value(), "example should produce V2 AST: " + entry.path().string());
+    } catch (const std::exception& error) {
+      throw std::runtime_error(entry.path().string() + ": " + error.what());
     }
-    require(parsed != 0U, "example directory should contain parsed sources: " + dir.string());
+    ++parsed;
   }
+  require(parsed != 0U, "example directory should contain parsed sources: " + dir.string());
 }
 
 } // namespace mkpro::tests

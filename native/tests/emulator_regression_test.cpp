@@ -330,18 +330,6 @@ void emulator_regression_example_loads(const std::string& example_file) {
   }
 }
 
-void emulator_regression_pending_optimizer_source_stays_before_loading(
-    const std::string& source_file) {
-  // Traceability: tests/emulator/regression.test.ts
-  const std::filesystem::path file =
-      resolve_fixture_argument(source_file, "examples/pending-optimizer");
-  CompileOptions options;
-  options.budget = 999;
-  const CompileResult result = compile_source(read_text(file), options);
-  require(!diagnostics_contain(result, "real rule lowerers before code generation"),
-          "pending optimizer should stay before emulator loading: " + file.string());
-}
-
 void emulator_regression_basic_scenario_matches_typescript_contract() {
   // Traceability: tests/emulator/regression.test.ts
   run_scenario({

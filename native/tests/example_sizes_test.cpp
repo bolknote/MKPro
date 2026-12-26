@@ -462,16 +462,8 @@ void example_sizes_match_typescript_baselines() {
       {"wumpus", 105},
       {"zagaday-tsifru", 104},
   };
-  struct PendingSizeBaseline {
-    std::size_t cells;
-    int analysis_budget = 999999;
-    OutputFormat output = OutputFormat::Listing;
-  };
-  const std::map<std::string, PendingSizeBaseline> PENDING_BASELINE{};
-
   const std::filesystem::path root = std::filesystem::current_path();
   const std::filesystem::path examples_root = root / "examples";
-  const std::filesystem::path pending_root = examples_root / "pending-optimizer";
 
   const std::vector<std::string> expected_examples = [&] {
     std::vector<std::string> names;
@@ -481,18 +473,8 @@ void example_sizes_match_typescript_baselines() {
     return names;
   }();
 
-  const std::vector<std::string> expected_pending = [&] {
-    std::vector<std::string> names;
-    names.reserve(PENDING_BASELINE.size());
-    for (const auto& entry : PENDING_BASELINE)
-      names.push_back(entry.first);
-    return names;
-  }();
-
   require(example_file_names(examples_root) == expected_examples,
           "native examples list should exactly match TS baseline keys");
-  require(example_file_names(pending_root) == expected_pending,
-          "native pending-optimizer examples list should exactly match TS baseline keys");
 
   const bool progress = std::getenv("MKPRO_NATIVE_EXAMPLE_PROGRESS") != nullptr;
   const bool size_only = std::getenv("MKPRO_NATIVE_EXAMPLE_SIZE_ONLY") != nullptr;
@@ -504,15 +486,10 @@ void example_sizes_match_typescript_baselines() {
               !example_matches_selection("clock", "human", "clock") &&
               example_matches_selection("clock", nullptr, nullptr),
           "exact example selection must take priority over substring filtering");
-  const auto included = [&](const std::string& name, bool pending = false) {
-    return example_selected(pending ? "pending-optimizer/" + name : name);
-  };
   std::size_t progress_index = 0;
   const std::size_t progress_total = static_cast<std::size_t>(
       std::count_if(EXAMPLE_BASELINE.begin(), EXAMPLE_BASELINE.end(),
-                    [&](const auto& entry) { return included(entry.first); }) +
-      std::count_if(PENDING_BASELINE.begin(), PENDING_BASELINE.end(),
-                    [&](const auto& entry) { return included(entry.first, true); }));
+                    [](const auto& entry) { return example_selected(entry.first); }));
   require(progress_total != 0U, "no examples matched the requested size-baseline selection");
   std::string size_mismatches;
   const auto record_size_mismatch = [&](const std::string& category, const std::string& name,
@@ -528,7 +505,7 @@ void example_sizes_match_typescript_baselines() {
                        " actual=" + std::to_string(actual);
   };
   for (const auto& [name, expected] : EXAMPLE_BASELINE) {
-    if (!included(name)) continue;
+    if (!example_selected(name)) continue;
     if (progress) {
       ++progress_index;
       std::cerr << "[example-size] " << progress_index << "/" << progress_total << " " << name
@@ -903,21 +880,6 @@ void example_sizes_match_typescript_baselines() {
     }
   }
 
-  for (const auto& [name, expected] : PENDING_BASELINE) {
-    if (!included(name, true)) continue;
-    if (progress) {
-      ++progress_index;
-      std::cerr << "[example-size] " << progress_index << "/" << progress_total << " " << name
-                << std::endl;
-    }
-    const std::filesystem::path path = pending_root / (name + ".mkpro");
-    CompileOptions options;
-    options.analysis = true;
-    options.budget = expected.analysis_budget;
-    options.output = expected.output;
-    const CompileResult result = compile_example(path, options);
-    record_size_mismatch("pending example", name, expected.cells, result.steps.size());
-  }
   require(size_mismatches.empty(), "example size mismatches: " + size_mismatches);
 }
 

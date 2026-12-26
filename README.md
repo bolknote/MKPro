@@ -173,11 +173,6 @@ All top-level `examples/*.mkpro` programs are runnable MK-Pro programs. They cov
 - `examples/tiny-game.mkpro`: tiny menu-style loop.
 - `examples/wumpus.mkpro`: Hunt the Wumpus port that fits the MK-61 window.
 
-`examples/pending-optimizer/` is reserved for ports that lower through ordinary
-IR but are still too large for MK-61 or their reference. There is no separate
-pending-lowerers bucket: source-level queries must either lower or fail as
-ordinary compiler bugs.
-
 ## Documentation
 
 MK-61 reference and programming notes live in [`docs/`](./docs/README.md).

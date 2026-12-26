@@ -21,7 +21,7 @@ ported from) and as the canonical list of native test coverage.
 
 - Ported from 59 former TypeScript `.test.ts` files (30 compiler/root, 29
   emulator); those TypeScript sources have since been removed.
-- Both `examples/*.mkpro` and `examples/pending-optimizer/*.mkpro` are covered by native
+- All `examples/*.mkpro` files are covered by native
   size, byte-oracle, and golden-listing checks. The 4x4 example uses the explicit
   ordinary-decimal keyboard contract for all three and the ROM load check.
 - Native `CompileResult` and `mkpro-native --out json` now expose the first
@@ -66,7 +66,7 @@ CTest registers every native test group independently as `mkpro.<test-name>`.
 This is required for sanitizer triage because the example and golden tests are
 too slow to debug as one monolithic process.
 The emulator regression layer also uses CTest-generated per-source tests for
-`examples/*.mkpro` and `examples/pending-optimizer/*.mkpro`; these are labeled
+`examples/*.mkpro`; these are labeled
 `emulator`, `integration`, and `slow` so local cycles can exclude them with
 `-LE slow` while full gates can still run them in parallel.
 

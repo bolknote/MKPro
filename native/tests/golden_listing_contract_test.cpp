@@ -203,13 +203,6 @@ std::string variant_fingerprint(const std::string& source, const CompileOptions&
   return value;
 }
 
-std::string example_oracle_id(const std::filesystem::path& source_path,
-                              const std::filesystem::path& pending_root) {
-  if (source_path.parent_path() == pending_root)
-    return "pending-optimizer/" + source_path.stem().string();
-  return source_path.stem().string();
-}
-
 std::string first_different_line(const std::string& actual, const std::string& expected) {
   std::istringstream actual_lines(actual);
   std::istringstream expected_lines(expected);
@@ -242,18 +235,9 @@ void golden_listing_contract_matches_typescript_contract() {
   constexpr std::size_t kVariantFingerprintSourceByteLimit = 2560U;
   const std::filesystem::path root = std::filesystem::current_path();
   const std::filesystem::path examples_root = root / "examples";
-  const std::filesystem::path pending_root = root / "examples" / "pending-optimizer";
   const std::filesystem::path oracle_root = root / "native" / "oracles" / "examples";
 
-  std::vector<std::filesystem::path> example_files;
-  {
-    auto examples = collect_examples(examples_root);
-    example_files.insert(example_files.end(), examples.begin(), examples.end());
-  }
-  {
-    auto pending_examples = collect_examples(pending_root);
-    example_files.insert(example_files.end(), pending_examples.begin(), pending_examples.end());
-  }
+  auto example_files = collect_examples(examples_root);
 
   const CompileOptions base_options = [] {
     CompileOptions options;
@@ -267,7 +251,7 @@ void golden_listing_contract_matches_typescript_contract() {
   std::size_t selected_count = 0;
   std::size_t progress_index = 0;
   for (const std::filesystem::path& source_path : example_files) {
-    const std::string name = example_oracle_id(source_path, pending_root);
+    const std::string name = source_path.stem().string();
     if (!example_selected(name))
       continue;
     ++selected_count;

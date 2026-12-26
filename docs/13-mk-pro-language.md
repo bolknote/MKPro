@@ -1155,8 +1155,7 @@ The top-level repository examples are runnable MK-Pro programs:
   `raja-yoga.mkpro`, and `sea-battle.mkpro` are game
   ports that lower through ordinary IR and fit within their references.
 
-`examples/pending-optimizer/*.mkpro` contains ports that lower through ordinary
-IR but are still too large for MK-61 or their reference. Source-level board and
+Source-level board and
 cell queries are part of the language surface, not a separate draft bucket.
 
 ## Board Domains

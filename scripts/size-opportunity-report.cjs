@@ -14,8 +14,7 @@ Options:
   --limit N         Analyze at most N input files
   --help            Show this help
 
-With no file-or-dir arguments, the script analyzes examples/ and
-examples/pending-optimizer/.`);
+With no file-or-dir arguments, the script analyzes examples/*.mkpro.`);
 }
 
 function parseArgs(argv) {
@@ -80,7 +79,7 @@ function collectMkproFiles(inputPath) {
 }
 
 function defaultInputs() {
-  return ['examples', path.join('examples', 'pending-optimizer')];
+  return ['examples'];
 }
 
 function compileJson(compiler, file) {
