@@ -79,6 +79,7 @@ add_library(mkpro_core STATIC
   src/core/packed_bcd_popcount.cpp
   src/core/finite_display_domain.cpp
   src/core/finite_display_layout.cpp
+  src/core/ms_affine.cpp
   src/core/parser.cpp
   src/core/phase_selector_materializer.cpp
   src/core/passes/arithmetic_if.cpp
@@ -472,7 +473,9 @@ set(MKPRO_NATIVE_TEST_NAMES
   emulator_mk61_execution_matches_typescript_contract
   emulator_nekromant_reference_and_source_contract
   finite_display_reduction_contract
+  ms_affine_reduction_contract
   emulator_bochonok_exhaustive
+  emulator_bochonok_ms_exhaustive
   emulator_near_any_helper_matches_typescript_contract
   emulator_number_entry_concat_matches_typescript_contract
   emulator_indexed_packed_pow10_y_stack_semantics

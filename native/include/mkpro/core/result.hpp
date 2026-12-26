@@ -374,6 +374,9 @@ struct CompileOptions {
   // Opt-in runtime contract for normal decimal keyboard input. Does not bound
   // coordinates or alter the source; raw BCD/supernumber input is excluded.
   bool ordinary_decimal_keyboard_input = false;
+  // Permit a timed, manual Ms charge on stock hardware. This is a
+  // delivery capability, not a change to the register count or budget.
+  bool allow_ms = false;
   bool aggressive_terminal_direct = false;
   bool invert_branch_order = false;
   bool canonicalize_if_chains = false;

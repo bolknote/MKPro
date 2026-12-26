@@ -100,7 +100,9 @@ void emulator_log_selector_premise_matches_typescript_contract();
 void emulator_mk61_execution_matches_typescript_contract();
 void emulator_nekromant_reference_and_source_contract();
 void finite_display_reduction_contract();
+void ms_affine_reduction_contract();
 void emulator_bochonok_exhaustive();
+void emulator_bochonok_ms_exhaustive();
 void emulator_near_any_helper_matches_typescript_contract();
 void emulator_number_entry_concat_matches_typescript_contract();
 void emulator_indexed_packed_pow10_y_stack_semantics();
@@ -439,7 +441,9 @@ int main(int argc, char** argv) {
       MKPRO_TEST(emulator_mk61_execution_matches_typescript_contract),
       MKPRO_TEST(emulator_nekromant_reference_and_source_contract),
       MKPRO_TEST(finite_display_reduction_contract),
+      MKPRO_TEST(ms_affine_reduction_contract),
       MKPRO_TEST(emulator_bochonok_exhaustive),
+      MKPRO_TEST(emulator_bochonok_ms_exhaustive),
       MKPRO_TEST(emulator_near_any_helper_matches_typescript_contract),
       MKPRO_TEST(emulator_number_entry_concat_matches_typescript_contract),
       MKPRO_TEST(emulator_indexed_packed_pow10_y_stack_semantics),

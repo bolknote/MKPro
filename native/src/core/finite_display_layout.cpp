@@ -1,4 +1,5 @@
 #include "finite_display.hpp"
+#include "ms_affine.hpp"
 
 #include "mkpro/core/emit/machine_emitter.hpp"
 #include "mkpro/core/format.hpp"
@@ -240,6 +241,7 @@ std::string mask_word(int bits, int plane, int width, int anchor) {
 }
 
 struct Layout {
+  const MsAffine* ms = nullptr;
   MachineEmitter code;
   Registers charges;
   std::map<std::string, int> pool;
@@ -252,7 +254,7 @@ struct Layout {
 
   int reserve(int low, int high) {
     for (int i = low; i <= high; ++i) {
-      if (!charges.contains(i)) {
+      if ((!ms || i != MsAffine::marker) && !charges.contains(i)) {
         charges.emplace(i, "");
         return i;
       }
@@ -278,7 +280,26 @@ struct Layout {
     code.items.back().indirect_memory_targets = std::move(targets);
   }
 
-  bool seed(const Affine& form) {
+  bool seed_ms() {
+    // The F marker is phase-sensitive: this primitive starts at 00 and
+    // R1 cannot be renamed. No subsequent entry may execute it again.
+    if (!code.items.empty()) return false;
+    emit(code, 0x14, "align live addend for Ms");
+    emit(code, 0x60 + MsAffine::marker, "recall timed F marker");
+    emit(code, 0x11, "Ms: subtract input from U, retain addend");
+    if (!constant(std::to_string(ms->multiplier))) return false;
+    emit(code, 0x12, "scale displaced difference");
+    join = code.items.size();
+    if (ms->addend >= 0) emit(code, 0x10, "add retained input");
+    if (ms->scale != 1) {
+      if (!constant(std::to_string(ms->scale))) return false;
+      emit(code, 0x12, "apply common factor");
+      join = code.items.size();
+    }
+    return true;
+  }
+
+  bool seed_ordinary(const Affine& form) {
     Slots order{-1, -1, -1, -1};
     for (std::size_t i = 0; i < form.terms.size(); ++i) order[i] = form.terms[i].second;
     if (!permute(code, {0, 1, 2, 3}, order)) return false;
@@ -296,7 +317,6 @@ struct Layout {
     if (form.offset && !constant(std::to_string(form.offset))) return false;
     join = code.items.size();
     if (form.offset) emit(code, 0x10, "add display origin");
-    code.emit_stop(StopDisposition::Resumable, opcode_by_code(0x50).name, "display and await input");
     return true;
   }
 
@@ -306,7 +326,7 @@ struct Layout {
     if (encoding.zero_exit && !invert) return false;
     stride = invert ? 2 : 1;
     table_begin = table_top + 1 - static_cast<int>(encoding.rows.size()) * stride;
-    if (table_begin <= 0) return false;
+    if (table_begin <= 0 || (ms && table_begin <= MsAffine::marker)) return false;
     for (int r = table_begin; r <= table_top; ++r) charges[r] = "";
     cursor = reserve(0, 3);
     if (cursor < 0) return false;
@@ -316,7 +336,9 @@ struct Layout {
       for (int i = 6; i >= 4 && exit < 0; --i) exit = reserve(i, i);
       if (exit < 0) return false;
     }
-    if (!seed(form)) return false;
+    if (!(ms ? seed_ms() : seed_ordinary(form))) return false;
+    const bool shared_sum = join < code.items.size();
+    code.emit_stop(StopDisposition::Resumable, opcode_by_code(0x50).name, "display and await input");
 
     // On resumption k is in X and the visible state is already in Y.
     emit(code, 0x0b, "negate decimal displacement");
@@ -353,8 +375,8 @@ struct Layout {
     }
     if (encoding.base) {
       if (!constant(std::to_string(encoding.base))) return false;
-      if (!form.offset) emit(code, 0x10, "add display origin");
-    } else if (form.offset) {
+      if (!shared_sum) emit(code, 0x10, "add display origin");
+    } else if (shared_sum) {
       ++join; // return directly to the shared stop
     }
 
@@ -422,8 +444,13 @@ void literal(MachineEmitter& m, const std::string& value) {
 // All slots share a checked digit domain. Check each, including the ones
 // proved dead in Main. As in scalar setup, rewrite hits to canonical digits
 // and trap bad inputs behind a resumable-error padding cell.
-void validate_inputs(MachineEmitter& m, const Observations& trace) {
+void validate_inputs(MachineEmitter& m, const Observations& trace, bool preserve_marker) {
   const int count = static_cast<int>(trace.inputs.size());
+  // Captures occupy [R4, R4+count). R0 and R2 walk the bank.
+  // If the marker lives in R1, use FL3 and move the comparison spill
+  // immediately beyond the captures, before any table data is live.
+  const int loop = preserve_marker ? 3 : 1;
+  const int spill = preserve_marker ? 4 + count : 3;
   for (int i = 0; i < count; ++i) {
     if (i) emit(m, 0x25, "next input slot");
     emit(m, 0x44 + i, "capture input");
@@ -432,15 +459,15 @@ void validate_inputs(MachineEmitter& m, const Observations& trace) {
   emit(m, 0x40, "input cursor");
   emit(m, 0x42, "canonical output cursor");
   emit(m, count, "number of input slots");
-  emit(m, 0x41, "setup loop count");
+  emit(m, 0x40 + loop, "setup loop count");
   m.emit_label("check");
   emit(m, 0xd0, "fetch captured input");
-  emit(m, 0x43, "retain for next comparison");
+  emit(m, 0x40 + spill, "retain for next comparison");
   emit(m, trace.input_digits.front(), "first allowed value");
   emit(m, 0x11, "compare");
   emit(m, 0x54, "comparison error padding");
   m.emit_jump(0x57, opcode_by_code(0x57).name, std::string("first"));
-  emit(m, 0x63, "captured input");
+  emit(m, 0x60 + spill, "captured input");
   emit(m, trace.input_digits.back(), "second allowed value");
   emit(m, 0x11, "compare");
   emit(m, 0x54, "comparison error padding");
@@ -451,26 +478,32 @@ void validate_inputs(MachineEmitter& m, const Observations& trace) {
   emit(m, trace.input_digits.front(), "canonical first value");
   m.emit_label("save");
   emit(m, 0xb2, "commit checked digit");
-  m.emit_jump(0x5b, opcode_by_code(0x5b).name, std::string("check"));
+  const int loop_op = loop == 3 ? 0x5a : 0x5b;
+  m.emit_jump(loop_op, opcode_by_code(loop_op).name, std::string("check"));
 }
 
 std::optional<SetupProgramReport> setup(const Observations& trace, const Affine& form,
                                          const Layout& layout, const CompileOptions& options) {
   MachineEmitter m;
-  validate_inputs(m, trace);
+  validate_inputs(m, trace, layout.ms != nullptr);
   // Capture storage and the constant pool have disjoint lifetimes. If
   // a live input overlaps a constant, reload it just before filling that
   // register. Account for the extra stack lift caused by the constant.
   Slots wanted{-1, -1, -1, -1};
   std::map<int, int> homes;
   std::set<int> occupied;
+  if (layout.ms) {
+    occupied.insert(MsAffine::marker);
+    wanted[0] = layout.ms->addend;
+    wanted[2] = layout.ms->variable;
+  }
   for (const auto& [reg, value] : layout.charges) {
     if (value.empty()) return std::nullopt;
     occupied.insert(reg);
   }
   for (const auto& term : form.terms) {
     const int slot = term.second;
-    wanted.at(static_cast<std::size_t>(slot)) = slot;
+    if (!layout.ms) wanted.at(static_cast<std::size_t>(slot)) = slot;
     homes[slot] = 4 + slot;
     occupied.insert(4 + slot);
   }
@@ -533,14 +566,24 @@ std::optional<CompileResult> synthesize(const Observations& trace, const Compile
     return std::nullopt;
   const auto form = affine_opening(trace);
   if (!form) return std::nullopt;
+  std::optional<MsAffine> displaced;
+  if (options.allow_ms && options.feature_profile == FeatureProfile::Standard) {
+    Slots weights{};
+    for (const auto& [weight, slot] : form->terms)
+      weights.at(static_cast<std::size_t>(slot)) = weight;
+    displaced = plan_ms_affine(form->offset, weights);
+  }
+
   std::optional<CompileResult> best;
-  for (const auto& encoding : encodings(trace)) {
+  const auto alternatives = encodings(trace);
+  const auto consider = [&](const Encoding& encoding, const MsAffine* ms) {
     Layout layout;
-    if (!layout.build(*form, encoding, trace.width)) continue;
+    layout.ms = ms;
+    if (!layout.build(*form, encoding, trace.width)) return;
     auto resolved = resolve_machine_items(layout.code.items, options);
-    if (!resolved.diagnostics.empty() || resolved.steps.size() > 105U) continue;
+    if (!resolved.diagnostics.empty() || resolved.steps.size() > 105U) return;
     auto init = setup(trace, *form, layout, options);
-    if (!init) continue;
+    if (!init) return;
     CompileResult result;
     result.implemented = true;
     result.feature_profile = options.feature_profile;
@@ -556,13 +599,16 @@ std::optional<CompileResult> synthesize(const Observations& trace, const Compile
       if (reg != layout.exit) charge.lowered_data_value = word;
       result.preloads.push_back(std::move(charge));
     }
+    // Require a strict cell saving to introduce a timed startup.
+    if (ms && best && !best->manual_startup_sequence &&
+        best->steps.size() <= result.steps.size()) return;
     result.runtime_cost = estimate_runtime_cost(result.items);
     if (best && !runtime_cost_candidate_is_better(result.steps.size(), result.runtime_cost,
                                                   best->steps.size(), best->runtime_cost)) {
       if (runtime_cost_candidate_is_better(best->steps.size(), best->runtime_cost,
                                            result.steps.size(), result.runtime_cost) ||
           result.setup_program->steps.size() >= best->setup_program->steps.size())
-        continue;
+        return;
     }
 
     std::size_t observations = trace.openings.size();
@@ -582,6 +628,16 @@ std::optional<CompileResult> synthesize(const Observations& trace, const Compile
       result.optimizations.push_back({"joint-data-address-allocation",
           "Bound a mask's unobserved high digit to the shared continuation at " +
               std::to_string(layout.join) + "."});
+    if (ms) {
+      auto& startup = result.manual_startup_sequence.emplace();
+      startup.reason = "Experimental Ms: fresh MK-61, setup loaded, phase 1. Before stack input, "
+                       "press each key for one frame and release for two; @N waits N extra frames.";
+      startup.steps = ms->startup_keys();
+      result.optimizations.push_back({"ms-affine-origin",
+          "Bound U=" + ms->u + " to the entry subtraction at 00..02; multiplier " +
+          std::to_string(ms->multiplier) + ", outer scale " + std::to_string(ms->scale) +
+          ". R1 holds the timed marker through checked setup."});
+    }
     result.optimizer.automatic = true;
     result.optimizer.active = static_cast<int>(result.optimizations.size());
     result.optimizer.considered = result.optimizer.active;
@@ -591,7 +647,10 @@ std::optional<CompileResult> synthesize(const Observations& trace, const Compile
     result.setup_listing = format_setup_listing_steps(result.manual_setup_inputs,
                                                        result.setup_program->steps);
     best = std::move(result);
-  }
+  };
+  for (const auto& encoding : alternatives) consider(encoding, nullptr);
+  if (displaced)
+    for (const auto& encoding : alternatives) consider(encoding, &*displaced);
   return best;
 }
 

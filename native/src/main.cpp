@@ -50,6 +50,8 @@ Output and execution model:
   --analysis                      Include optimizer analysis/report data. With
                                   --out all, also print a human-readable report.
   --ordinary-decimal-input        Declare decimal (not raw BCD) typed keyboard input.
+  --allow-ms                      Permit a timed manual Ms startup on stock MK-61
+                                  only for a strictly smaller main program.
   --strict                        Treat undeclared allocation as an error.
   --behavior-digest               Print a stable behavior digest instead of the
                                   selected output format.
@@ -1270,6 +1272,8 @@ int run_compile_like(const std::string& command, std::vector<std::string> args) 
     const std::string& arg = args[index];
     if (arg == "--analysis") {
       options.analysis = true;
+    } else if (arg == "--allow-ms") {
+      options.allow_ms = true;
     } else if (arg == "--ordinary-decimal-input") {
       options.ordinary_decimal_keyboard_input = true;
     } else if (arg == "--behavior-digest") {
@@ -1522,6 +1526,19 @@ int run_compile_like(const std::string& command, std::vector<std::string> args) 
 
   try {
     const mkpro::CompileResult result = mkpro::compile_source(read_source(source_path), options);
+    if (options.allow_ms && result.implemented && result.manual_startup_sequence) {
+      if (behavior_digest) {
+        std::cerr << "--behavior-digest cannot replay a timed manual startup\n";
+        return 64;
+      }
+      if (options.output != mkpro::OutputFormat::Json) {
+        // Keep hex, key streams and other machine-readable output clean.
+        const auto& startup = *result.manual_startup_sequence;
+        std::cerr << startup.reason << "\nStartup:";
+        for (const auto& token : startup.steps) std::cerr << ' ' << token;
+        std::cerr << '\n';
+      }
+    }
     if (behavior_digest) {
       std::cout << mkpro::program_behavior_digest(result, result.feature_profile);
       return result.implemented ? 0 : 78;

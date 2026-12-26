@@ -84854,7 +84854,9 @@ CompileResult primary_optimizer_root_for_testing(
 }
 
 std::string compiler_options_fingerprint(const CompileOptions& options) {
-  return compile_result_cache_key({}, options);
+  std::string key = compile_result_cache_key({}, options);
+  if (options.allow_ms) key += "|allow-ms";
+  return key;
 }
 
 CompileResult explicit_lowering_root_for_testing(
@@ -85533,6 +85535,9 @@ static void consider_finite_display_layout(const std::string& source, const Comp
   auto owner = options;
   owner.feature_profile = result.feature_profile;
   auto candidate = core::finite_display::synthesize(*trace, owner);
+  if (candidate && candidate->manual_startup_sequence && result.implemented &&
+      !setup_failure && candidate->steps.size() >= result.steps.size())
+    return;
   if (!candidate || (result.implemented && !setup_failure &&
                      !core::runtime_cost_candidate_is_better(candidate->steps.size(),
                          candidate->runtime_cost, result.steps.size(), result.runtime_cost)))

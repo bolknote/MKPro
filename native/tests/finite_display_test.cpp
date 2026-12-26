@@ -5,6 +5,7 @@
 #include "mkpro/emulator/mk61.hpp"
 
 #include "../src/core/finite_display.hpp"
+#include "../src/core/ms_affine.hpp"
 #include "test_support.hpp"
 
 #include <algorithm>
@@ -30,6 +31,13 @@ void setup(MK61& machine, const CompileResult& program, const std::string& digit
   require(program.setup_program.has_value(), "finite inputs need a checked setup");
   require(machine.load_program(bytes(program.setup_program->steps)).diagnostics.empty(),
           "setup must load without truncation");
+  if (program.manual_startup_sequence) {
+    require(machine.memory_phase() == 1, "wrong startup phase");
+    for (const auto& token : program.manual_startup_sequence->steps) {
+      if (token.starts_with('@')) machine.run_frames(std::stoi(token.substr(1)));
+      else machine.press(token).frame(); // press() includes one release frame
+    }
+  }
   machine.press("Сx");
   for (std::size_t i = 0; i < digits.size(); ++i) {
     if (i) machine.press("В↑");
@@ -75,17 +83,23 @@ struct PlayTree {
   std::array<int, 5> wins{};
   int stops = 0;
   std::string resume;
+  std::vector<int> image;
 
   void play(MK61& machine, std::string position, std::size_t stage, const std::string& path) {
     book_move(position, stage);
     expect_stop(machine, position, path);
+    // Inspect a copy: synchronizing memory for register reads must not
+    // change the phase from which the children resume.
+    auto snapshot = machine.fork();
+    require(snapshot.read_register("X") == position + ",", "wrong X at " + path);
+    require(snapshot.read_program_codes() == image, "program memory changed at " + path);
+    require(machine.program_counter() == resume, "wrong resumption at " + path);
     ++stops;
     if (position == "6666" || position == "9999") {
       ++wins.at(stage);
       return;
     }
     require(stage + 1U < wins.size(), "unsolved at " + path);
-    require(machine.program_counter() == resume, "wrong resumption at " + path);
     for (int turns = 1; turns <= 4; ++turns) {
       auto child = machine.fork();
       const auto digit = std::to_string(turns);
@@ -125,6 +139,12 @@ void finite_display_reduction_contract() {
   require(program.implemented && program.steps.size() == 24U &&
               program.manual_setup_inputs.size() == 3U,
           "a different alphabet, width and stage count must use the same search");
+  CompileOptions tied;
+  tied.allow_ms = true;
+  const auto same_size = compile_source(source, tied);
+  require(same_size.implemented && !same_size.manual_startup_sequence &&
+              bytes(same_size.steps) == bytes(program.steps),
+          "no timed preparation without a strict saving");
   CompileOptions proof;
   proof.preloaded_indirect_flow = true;
   require(optimizer_static_proof_gate_accepts_for_testing(proof, program),
@@ -172,14 +192,80 @@ void finite_display_reduction_contract() {
           "never guess the domain of unrestricted keyboard input");
 }
 
-void emulator_bochonok_exhaustive() {
+void ms_affine_reduction_contract() {
+  const auto common = core::plan_ms_affine(1234, {0, 10, 0, 100});
+  require(common && common->u == "-12.34" && common->variable == 3 &&
+              common->addend == 1 && common->scale == 10 && common->multiplier == -10,
+          "derive the exact displaced intercept before applying the common scale");
+  require(!core::plan_ms_affine(707, {100, 1, 0, 0}), "order zero can destroy Y");
+  require(!core::plan_ms_affine(999, {10, 1, 0, 0}), "order carry can signal an error");
+  require(!core::plan_ms_affine(100, {3, 0, 0, 1}), "do not round a repeating bias");
+  require(!core::plan_ms_affine(2000, {10, 100, 0, 1}), "a third live operand is not preserved");
+
+  const std::string source = R"mk(program Signal {
+  state {
+    right: counter 2..5 = stack.Y in {2,5}
+    middle: counter 2..5 = stack.T in {2,5}
+    left: counter 2..5 = stack.Z in {2,5}
+    hops: counter 0..3
+    saved: counter 2..5 = stack.X in {2,5}
+  }
+  left = 2
+  pause(left, middle, right)
+  hops = entered(1, 3)
+  while hops > 0 {
+    saved = right
+    right = middle
+    middle = left
+    left = saved
+    hops--
+  }
+  middle = 7 - middle
+  halt(left, middle, right)
+})mk";
+  const auto ordinary = compile_source(source);
+  CompileOptions options;
+  options.allow_ms = true;
+  require(compiler_options_fingerprint(options) != compiler_options_fingerprint({}),
+          "timed and ordinary delivery must have different identities");
+  const auto packed = compile_source(source, options);
+  require(ordinary.implemented && !ordinary.manual_startup_sequence &&
+              packed.implemented && packed.manual_startup_sequence &&
+              packed.steps.size() == 24U && packed.steps.size() < ordinary.steps.size(),
+          "use a different bias, multiplier, width and incoming stack order");
+  for (int bits = 0; bits < 16; ++bits) {
+    std::string digits(4, '2');
+    for (std::size_t i = 0; i < digits.size(); ++i)
+      if (bits & (1 << i)) digits[i] = '5';
+    MK61 machine;
+    start(machine, packed, digits);
+    const std::string first{'2', digits[0], digits[2]};
+    expect_stop(machine, first, digits);
+    for (int shift = 1; shift <= 3; ++shift) {
+      auto child = machine.fork();
+      child.press_sequence({std::to_string(shift), "С/П"});
+      auto rotated = first;
+      std::rotate(rotated.rbegin(), rotated.rbegin() + shift, rotated.rend());
+      rotated[1] = rotated[1] == '2' ? '5' : '2';
+      expect_stop(child, rotated, digits + "/" + std::to_string(shift));
+    }
+  }
+}
+
+namespace {
+
+void check_bochonok(bool allow_ms) {
   std::ifstream input("examples/bochonok.mkpro");
   require(input.good(), "missing Bochonok source");
   std::string source{std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>()};
-  const auto program = compile_source(source);
+  CompileOptions options;
+  options.allow_ms = allow_ms;
+  const auto program = compile_source(source, options);
   require(program.implemented && program.feature_profile == FeatureProfile::Standard &&
-              program.steps.size() == 29U && program.setup_program &&
-              program.setup_program->steps.size() <= 105U && program.manual_setup_inputs.size() == 4U,
+              program.manual_startup_sequence.has_value() == allow_ms &&
+              program.steps.size() == (allow_ms ? 27U : 29U) && program.setup_program &&
+              program.setup_program->steps.size() == (allow_ms ? 100U : 104U) &&
+              program.manual_setup_inputs.size() == 4U,
           "Bochonok must fit ordinary MK-61 memory with a separate checked setup");
   require(std::none_of(program.items.begin(), program.items.end(),
                        [](const auto& item) { return item.raw; }),
@@ -188,6 +274,8 @@ void emulator_bochonok_exhaustive() {
                                     [](const auto& step) { return step.opcode == 0x50; });
   require(display != program.steps.end(), "missing shared display");
   PlayTree tree;
+  tree.image = bytes(program.steps);
+  tree.image.resize(105, 0);
   tree.resume = format_address(display->address + 1);
   for (int bits = 0; bits < 16; ++bits) {
     std::string digits(4, '6');
@@ -207,15 +295,35 @@ void emulator_bochonok_exhaustive() {
     require(machine.display_text() == "ЕГГ0Г", "unchecked setup input: " + digits);
   }
 
+  if (allow_ms) {
+    // Change only U in the actual key stream, not the marker or any
+    // register charge. The documented control experiment must differ.
+    auto control = program;
+    auto& keys = control.manual_startup_sequence->steps;
+    const auto sign = std::find(keys.begin(), keys.end(), "/-/");
+    require(sign != keys.begin() && sign != keys.end() && *(sign - 1) == "6",
+            "expected the inferred fractional digit of U");
+    *(sign - 1) = "5";
+    MK61 changed;
+    start(changed, control, "9669");
+    expect_stop(changed, "6659", "U perturbation");
+  }
+
   const std::string name = "program Bochonok";
   source.replace(source.find(name), name.size(), "program Rotation");
   const std::string first = "nw = 6\n  se = 6";
   source.replace(source.find(first), first.size(), "se = 6\n  nw = 6");
-  const auto reordered = compile_source(source);
+  const auto reordered = compile_source(source, options);
   require(reordered.implemented && reordered.setup_program &&
               bytes(reordered.steps) == bytes(program.steps) &&
               bytes(reordered.setup_program->steps) == bytes(program.setup_program->steps),
           "renaming and independent scheduling must not affect synthesis");
 }
+
+} // namespace
+
+void emulator_bochonok_exhaustive() { check_bochonok(false); }
+
+void emulator_bochonok_ms_exhaustive() { check_bochonok(true); }
 
 } // namespace mkpro::tests
