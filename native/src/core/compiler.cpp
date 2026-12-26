@@ -382,61 +382,7 @@ std::string trim_ascii(std::string value) {
   return value;
 }
 
-std::vector<std::string> split_top_level_args(std::string_view text) {
-  std::vector<std::string> args;
-  std::size_t start = 0;
-  int paren_depth = 0;
-  int bracket_depth = 0;
-  bool quote = false;
-  bool escaped = false;
-  for (std::size_t index = 0; index < text.size(); ++index) {
-    const char ch = text.at(index);
-    if (quote) {
-      if (escaped) {
-        escaped = false;
-      } else if (ch == '\\') {
-        escaped = true;
-      } else if (ch == '"') {
-        quote = false;
-      }
-      continue;
-    }
-    if (ch == '"') {
-      quote = true;
-      continue;
-    }
-    if (ch == '(') {
-      ++paren_depth;
-    } else if (ch == ')' && paren_depth > 0) {
-      --paren_depth;
-    } else if (ch == '[') {
-      ++bracket_depth;
-    } else if (ch == ']' && bracket_depth > 0) {
-      --bracket_depth;
-    } else if (ch == ',' && paren_depth == 0 && bracket_depth == 0) {
-      const std::string part = trim_ascii(std::string(text.substr(start, index - start)));
-      if (!part.empty())
-        args.push_back(part);
-      start = index + 1;
-    }
-  }
-  const std::string part = trim_ascii(std::string(text.substr(start)));
-  if (!part.empty())
-    args.push_back(part);
-  return args;
-}
-
-std::optional<std::vector<std::string>> indexed_initializer_list_values(std::string_view initial,
-                                                                        int expected) {
-  const std::string trimmed = trim_ascii(std::string(initial));
-  if (trimmed.size() < 2 || trimmed.front() != '[' || trimmed.back() != ']')
-    return std::nullopt;
-  std::vector<std::string> values =
-      split_top_level_args(std::string_view(trimmed).substr(1, trimmed.size() - 2));
-  if (static_cast<int>(values.size()) != expected)
-    return std::nullopt;
-  return values;
-}
+using core::indexed_initializer_list_values;
 
 std::string join_strings(const std::vector<std::string>& values, std::string_view separator) {
   std::string result;
@@ -8623,8 +8569,13 @@ void collect_locals_from_expression_excluding(LoweringContext& context,
                                     ? context.boards.find(*field->domain)
                                     : context.boards.end();
           const V2Board* board = board_it == context.boards.end() ? nullptr : board_it->second;
-          if (board != nullptr && board->width <= 4 && board->height <= 4)
+          if (board && board->width > 1 && board->width <= 4 &&
+              board->height > 1 && board->height <= 4) {
+            // Small rectangles need the best line, even with multiple
+            // mask registers. Reserve its scratch before preloading literals.
+            collection.needs_line_count_scratch = true;
             collection.needs_spatial_line_progression_step = true;
+          }
         }
       }
     } else if (callee == "neighbor_count" && !expression.args.empty()) {
@@ -14727,7 +14678,7 @@ std::optional<int> board_random_span(const V2Board& board) {
     return board.x_max - board.x_min + 1;
   if (board.width == 1)
     return board.y_max - board.y_min + 1;
-  if (board.x_min == 0 && board.y_min == 0 && board.x_max <= 9 && board.y_max <= 9)
+  if (board.x_min == 0 && board.width == 10 && board.y_min >= 0 && board.y_max <= 9)
     return board.width * board.height;
   return std::nullopt;
 }
@@ -14737,8 +14688,8 @@ std::optional<int> board_random_base(const V2Board& board) {
     return board.x_min;
   if (board.width == 1)
     return board.y_min;
-  if (board.x_min == 0 && board.y_min == 0 && board.x_max <= 9 && board.y_max <= 9)
-    return 0;
+  if (board.x_min == 0 && board.width == 10 && board.y_min >= 0 && board.y_max <= 9)
+    return 10 * board.y_min;
   return std::nullopt;
 }
 
@@ -14793,10 +14744,43 @@ bool lower_random_board_call_to_x(LoweringContext& context, const V2Board& board
   const std::optional<int> span = board_random_span(board);
   const std::optional<int> base = board_random_base(board);
   if (!span.has_value() || !base.has_value()) {
-    context.diagnostics.push_back(diagnostic(
-        DiagnosticSeverity::Error, "native-unsupported",
-        "Native random(board) lowering supports one-dimensional or 0-based digit boards"));
-    return false;
+    if (board.x_min < 0 || board.y_min < 0 || board.x_max > 9 || board.y_max > 9) {
+      context.diagnostics.push_back(diagnostic(
+          DiagnosticSeverity::Error, "native-unsupported",
+          "Native random(board) lowering supports one-dimensional or decimal digit boards"));
+      return false;
+    }
+    // Draw once. Each complete row in the dense index skips 10-width
+    // decimal codes. Keep the coordinate in Y and the countdown in X.
+    // Avoid a second truncation, which can lock subsequent К СЧ draws.
+    lower_random_span_call_to_x(context, board.width * board.height, 0, "board", source_line);
+    auto& emitter = context.emitter;
+    const auto row = emitter.fresh_label("random_board_row");
+    const auto done = emitter.fresh_label("random_board_done");
+    emitter.emit_op(0x0e, "В↑", "preserve dense index");
+    emitter.items.back().roles.push_back("preserve-dependent-current-x");
+    emitter.emit_op(0x0e, "В↑", "separate row width");
+    emitter.items.back().roles.push_back("preserve-dependent-current-x");
+    emitter.emit_label(row, {.hidden = true});
+    emitter.emit_number(std::to_string(board.width));
+    emitter.emit_op(0x11, "-", "skip one row");
+    emitter.emit_jump(0x59, "F x>=0", done, "last row");
+    emitter.emit_op(0x14, "X↔Y", "recover coordinate");
+    emitter.emit_number(std::to_string(10 - board.width));
+    emitter.emit_op(0x10, "+", "skip unused columns");
+    emitter.emit_op(0x14, "X↔Y", "recover row countdown");
+    emitter.emit_jump(0x51, "БП", row, "next row");
+    emitter.emit_label(done, {.hidden = true});
+    // Discard the countdown, leaving the coordinate above any pending
+    // operand. An exchange would leave the countdown in Y.
+    emitter.emit_op(0x25, "F reverse", "decimal coordinate");
+    if (const int origin = 10 * board.y_min + board.x_min; origin != 0) {
+      emit_number_or_preload(context, std::to_string(origin), std::nullopt, source_line);
+      emitter.emit_op(0x10, "+", "shift to board origin");
+    }
+    context.current_x_memory_aliases.clear();
+    context.current_y_variable.reset();
+    return true;
   }
   return lower_random_span_call_to_x(context, *span, *base, "board", source_line);
 }
@@ -14975,9 +14959,43 @@ struct SpatialProgression {
 
 std::vector<SpatialProgression> spatial_line_progressions(const V2Board& board,
                                                           const Expression& cell) {
+  const int span = std::max(board.width, board.height);
+  if (board.width == 1 || board.height == 1) {
+    // One-dimensional cells are plain axis coordinates, including
+    // vertical ones. The sole line visits every coordinate exactly once.
+    return {{.start_offset = number_expression("0"), .step = number_expression("1"),
+             .count = span}};
+  }
+  if (span <= 4) {
+    // At a known origin clip each ray before encoding decimal coordinates.
+    // A singleton diagonal is a subset of the row and cannot win.
+    if (const auto origin = numeric_index_value(cell)) {
+      const int x = *origin % 10, y = *origin / 10;
+      const auto inside = [&](int col, int row) {
+        return col >= board.x_min && col <= board.x_max &&
+               row >= board.y_min && row <= board.y_max;
+      };
+      if (inside(x, y)) {
+        std::vector<SpatialProgression> lines;
+        for (auto [dx, dy] : {std::pair{1, 0}, {0, 1}, {1, 1}, {-1, 1}}) {
+          int first = 0, last = 0;
+          while (inside(x + dx * (first - 1), y + dy * (first - 1)))
+            --first;
+          while (inside(x + dx * (last + 1), y + dy * (last + 1)))
+            ++last;
+          if (first < last) {
+            const int step = dx + 10 * dy;
+            lines.push_back({.start_offset = number_expression(std::to_string(first * step)),
+                             .step = number_expression(std::to_string(step)),
+                             .count = last - first + 1});
+          }
+        }
+        return lines;
+      }
+    }
+  }
   const Expression x = decimal_ones_expression(cell);
   const Expression y = decimal_tens_expression(cell);
-  const int span = std::max(board.width, board.height);
   Expression row_start =
       board.x_min == 0 ? unary_expression("-", x)
                        : subtract_expression(number_expression(std::to_string(board.x_min)), x);
@@ -16687,13 +16705,28 @@ bool compact_board_mask(LoweringContext& context, const std::string& collection,
   return true;
 }
 
+void mark_last_emitted_call_role(LoweringContext& context, std::string role) {
+  if (context.emitter.items.size() < 2U)
+    return;
+  context.emitter.items.at(context.emitter.items.size() - 2U).roles.push_back(std::move(role));
+}
+
+// A runtime indirect-call selector is itself loaded through X. The board
+// helpers already receive a coordinate or bit index there, so the selector
+// must not overwrite it at the call site.
+void emit_board_call_with_x(LoweringContext& context, const std::string& label,
+                            const std::string& comment, int line) {
+  context.emitter.emit_jump(0x53, "ПП", label, comment, line);
+  mark_last_emitted_call_role(context, "x-argument-call");
+}
+
 bool lower_board_mask(LoweringContext& context, const std::string& collection, int line) {
   if (expression_call_count(context, "__seg_bit_has") > 0 ||
       expression_call_count(context, "__seg_bit_write") > 1 ||
       expression_call_count(context, "line_count") > 0 ||
       expression_call_count(context, "neighbor_count") > 0) {
     const auto label = segmented_hit_helper_label(context, collection);
-    context.emitter.emit_jump(0x53, "ПП", label, "board cell mask", line);
+    emit_board_call_with_x(context, label, "board cell mask", line);
     clear_current_x_facts(context);
     return true;
   }
@@ -16757,8 +16790,7 @@ bool lower_segmented_bitplane_hit_to_x(LoweringContext& context, const std::stri
   if (share_board_hit(context) ||
       (context.segmented_bitplanes && should_share_segmented_bitplane_hit_helper(context))) {
     const std::string label = segmented_hit_helper_label(context, collection);
-    context.emitter.emit_jump(0x53, "ПП", label, "segmented bitplane hit " + collection,
-                              source_line);
+    emit_board_call_with_x(context, label, "segmented bitplane hit " + collection, source_line);
     context.emitter.current_x_variable.reset();
     context.emitter.current_x_aliases.clear();
     context.optimizations.push_back(OptimizationReport{
@@ -17009,7 +17041,7 @@ bool emit_bit_mask_helper_call_from_current_x_with_scratch(LoweringContext& cont
   if (!ensure_bit_mask_helper_registers_for_scratch(context, scratch))
     return false;
   const std::string label = bit_mask_helper_label_for_scratch(context, scratch);
-  context.emitter.emit_jump(0x53, "ПП", label, "bit_mask helper", source_line);
+  emit_board_call_with_x(context, label, "bit_mask helper", source_line);
   ++context.bit_mask_helper_calls;
   std::string detail = "Shared bit_mask() through " + label;
   if (source_line > 0)
@@ -17028,7 +17060,7 @@ bool emit_bit_mask_helper_call_from_current_x(LoweringContext& context, int sour
   if (!ensure_bit_mask_helper_registers(context))
     return false;
   const std::string label = bit_mask_helper_label(context);
-  context.emitter.emit_jump(0x53, "ПП", label, "bit_mask helper", source_line);
+  emit_board_call_with_x(context, label, "bit_mask helper", source_line);
   ++context.bit_mask_helper_calls;
   std::string detail = "Shared bit_mask() through " + label;
   if (source_line > 0)
@@ -17175,7 +17207,7 @@ bool emit_spatial_hit_helper_call_from_current_x(LoweringContext& context, const
   SpatialHitHelperRequest& helper = ensure_spatial_hit_helper(context, mask);
   if (!ensure_hidden_register(context, helper.scratch))
     return false;
-  context.emitter.emit_jump(0x53, "ПП", helper.label, "spatial hit " + mask, source_line);
+  emit_board_call_with_x(context, helper.label, "spatial hit " + mask, source_line);
   return true;
 }
 
@@ -17224,8 +17256,7 @@ bool emit_combined_board_hit(LoweringContext& context, const Expression& express
   return true;
 }
 
-bool lower_spatial_neighbor_count_loop_to_x(LoweringContext& context,
-                                            const Expression& expression) {
+bool lower_adjacent_hits_to_x(LoweringContext& context, const Expression& expression) {
   if (expression.args.size() != 2)
     return false;
   const auto& source = expression.args.at(0);
@@ -17243,10 +17274,13 @@ bool lower_spatial_neighbor_count_loop_to_x(LoweringContext& context,
 
   const auto origin = numeric_value_of_expression(context, cell);
   const bool segmented = is_segmented_cells_name(context, mask.name);
+  // On a 2x2 board every line through a corner contains at most one
+  // other square. Its best score is own hit + sign(sum of adjacent hits).
+  const bool best_pair = lower_ascii(expression.callee) == "line_count";
   // A single coordinate scan shares both boundary tests across all eight
   // neighbours. Constant origins can discard invalid offsets at compile time.
-  if ((segmented && !context.segmented_bitplanes) ||
-      (!segmented && !origin && board->height > 1 && board->width > 1)) {
+  if (!best_pair && ((segmented && !context.segmented_bitplanes) ||
+                     (!segmented && !origin && board->height > 1 && board->width > 1))) {
     const auto counter = spatial_count_counter_name(context);
     const auto scratch = segmented ? std::string(kSegmentedBitplaneIndex)
                                    : spatial_hit_scratch_name(mask.name);
@@ -17370,16 +17404,18 @@ bool lower_spatial_neighbor_count_loop_to_x(LoweringContext& context,
   if (!origin && !is_segmented_cells_name(context, mask.name))
     ensure_spatial_hit_helper(context, mask.name).check_line_bounds = true;
 
+  const auto hit = [&](int offset) {
+    const Expression hit_index = best_pair
+        ? number_expression(std::to_string(static_cast<int>(*origin) + offset))
+        : spatial_bit_index_expression_for_board(board, offset_expression(cell, offset));
+    if (segmented)
+      return lower_segmented_bitplane_hit_to_x(context, mask.name, hit_index, 0);
+    return lower_expression_to_x(context, hit_index) &&
+           emit_spatial_hit_helper_call_from_current_x(context, mask.name, 0);
+  };
   for (std::size_t index = 0; index < offsets.size(); ++index) {
-    const Expression hit_index =
-        spatial_bit_index_expression_for_board(board, offset_expression(cell, offsets.at(index)));
-    if (is_segmented_cells_name(context, mask.name)) {
-      if (!lower_segmented_bitplane_hit_to_x(context, mask.name, hit_index, 0))
-        return false;
-    } else if (!lower_expression_to_x(context, hit_index) ||
-               !emit_spatial_hit_helper_call_from_current_x(context, mask.name, 0)) {
+    if (!hit(offsets.at(index)))
       return false;
-    }
     if (index == 0) {
       emit_store(context, total, "neighbor_count total");
     } else {
@@ -17390,6 +17426,16 @@ bool lower_spatial_neighbor_count_loop_to_x(LoweringContext& context,
       context.emitter.emit_op(0x10, "+", "neighbor_count add hit");
       emit_store(context, total, "neighbor_count total");
     }
+  }
+  if (best_pair) {
+    context.emitter.emit_op(0x32, "К ЗН", "any marked neighbor");
+    emit_store(context, total, "line_count neighbor contribution");
+    if (!hit(0))
+      return false;
+    emit_recall(context, total);
+    context.emitter.emit_op(0x10, "+", "line_count including the origin");
+    clear_current_x_facts(context);
+    return true;
   }
   const std::size_t result_recall_size = context.emitter.items.size();
   emit_recall(context, total);
@@ -17519,7 +17565,10 @@ bool lower_spatial_progression_count_inline_loops(
 
     const std::string start = context.emitter.fresh_label(operation + "_loop");
     context.emitter.emit_label(start, {.hidden = true});
-    Expression hit_index = add_expression(cell, identifier_expression(offset));
+    // A single row or column uses zero-based bit indices on either axis.
+    Expression hit_index = progressions.size() == 1
+                               ? identifier_expression(offset)
+                               : add_expression(cell, identifier_expression(offset));
     if (!lower_expression_to_x(context, hit_index))
       return false;
     if (!emit_spatial_hit_helper_call_from_current_x(context, hit_mask, source_line))
@@ -17638,10 +17687,18 @@ bool lower_spatial_line_count_loop_to_x(LoweringContext& context, const Expressi
   const V2Board* board = board_for_cells_mask(context, mask);
   if (board == nullptr)
     return false;
+  if (board->width == 2 && board->height == 2) {
+    if (const auto origin = numeric_index_value(cell);
+        origin && *origin % 10 >= board->x_min && *origin % 10 <= board->x_max &&
+        *origin / 10 >= board->y_min && *origin / 10 <= board->y_max)
+      return lower_adjacent_hits_to_x(context, expression);
+  }
   const std::vector<SpatialProgression> progressions = spatial_line_progressions(*board, cell);
-  const bool use_max = !is_segmented_cells_name(context, mask.name) && board->width <= 4 &&
-                       board->height <= 4;
-  if ((!context.segmented_bitplanes || context.segmented_line_count_scan) &&
+  const bool use_max = progressions.size() > 1 && board->width <= 4 && board->height <= 4;
+  if (progressions.size() == 1 && cell.kind != "identifier" && cell.kind != "number" &&
+      !lower_expression_to_x(context, cell))
+    return false;
+  if (!use_max && (!context.segmented_bitplanes || context.segmented_line_count_scan) &&
       is_segmented_cells_name(context, mask.name) &&
       lower_segmented_bitplane_line_count_scan_to_x(context, mask.name, cell, 0)) {
     return true;
@@ -19992,12 +20049,6 @@ std::string function_stack_entry_label(const std::string& name) {
 
 std::string function_stack_input_entry_label(const std::string& name) {
   return "__fn_" + name + "_stack_input_entry";
-}
-
-void mark_last_emitted_call_role(LoweringContext& context, std::string role) {
-  if (context.emitter.items.size() < 2U)
-    return;
-  context.emitter.items.at(context.emitter.items.size() - 2U).roles.push_back(std::move(role));
 }
 
 std::string x_param_y_stack_stored_entry_label(const std::string& name) {
@@ -23916,12 +23967,17 @@ bool lower_delayed_stack_carried_update_run(LoweringContext& context,
 constexpr auto kAvailablePrompt = "available-prompt";
 constexpr auto kKeyboardInput = "keyboard-input";
 
-// Keep these temporary roles out of unrelated optimization candidates.
-// A call can expose a stop only when the callee begins with input.
+// A conditional prelude (e.g. !read()) may start with a keyboard stop
+// even when the first top-level statement is not v2_read. The actual
+// first instruction is checked at the call site after lowering.
 bool has_input_entry(const LoweringContext& context) {
   return std::ranges::any_of(context.rules, [](const auto& entry) {
-    const auto& body = entry.second->body;
-    return !body.empty() && body.front().kind == "v2_read";
+    bool found = false;
+    core::visit_statements(entry.second->body, [&](const V2Statement& s) {
+      if (s.kind == "v2_read")
+        found = true;
+    });
+    return found;
   });
 }
 
@@ -25806,9 +25862,32 @@ bool lower_random_integer_call_to_x(LoweringContext& context, const Expression& 
       !core::emit::random_operand(context, expression.args.front())) {
     return false;
   }
-  if (!lower_expression_to_x(context, expression.args.front()))
-    return false;
   const auto& input = expression.args.front();
+  if (input.kind == "binary" && (input.op == "/" || input.op == "%")) {
+    const auto divisor = numeric_value_of_expression(context, *input.right);
+    if (core::emit::small_roll_remainder(*input.left, divisor, context)) {
+      if (input.op == "%")
+        return lower_expression_to_x(context, input);
+      // A second fractional-part instruction can lock the next draw.
+      // Keep n in Y and compute (n - n % d) / d, evaluating n just once.
+      if (!lower_expression_to_x(context, *input.left))
+        return false;
+      auto& emitter = context.emitter;
+      emitter.emit_op(0x0e, "В↑", "preserve roll");
+      emitter.items.back().roles.push_back("preserve-dependent-current-x");
+      emitter.emit_op(0x0e, "В↑", "separate divisor entry");
+      emitter.items.back().roles.push_back("preserve-dependent-current-x");
+      core::emit::emit_small_roll_remainder(emitter, static_cast<int>(*divisor));
+      emitter.emit_op(0x11, "-", "remove remainder");
+      emitter.emit_number(std::to_string(static_cast<int>(*divisor)));
+      emitter.emit_op(0x13, "/", "integer quotient of roll");
+      context.current_x_memory_aliases.clear();
+      context.current_y_variable.reset();
+      return true;
+    }
+  }
+  if (!lower_expression_to_x(context, input))
+    return false;
   if (input.kind == "call" && input.callee == "random" && input.args.empty())
     context.emitter.emit_op(0x0d, "Cx", "int of a unit draw is zero");
   else
@@ -25966,7 +26045,7 @@ bool lower_builtin_call_to_x(LoweringContext& context, const Expression& express
                                                expression.callee + "() expects two arguments"));
       return false;
     }
-    if (callee == "neighbor_count" && lower_spatial_neighbor_count_loop_to_x(context, expression))
+    if (callee == "neighbor_count" && lower_adjacent_hits_to_x(context, expression))
       return true;
     if (has_errors(context.diagnostics))
       return false;
@@ -34881,11 +34960,14 @@ bool lower_update_statement(LoweringContext& context, const V2Statement& stateme
     const std::optional<Expression> mask =
         cell_mask_expression_for_collection(context, target_expression.name, item);
     auto lower_mask_update = [&]() -> bool {
-      // Draw before recalling the set. Both bit operations commute after
-      // complementing a removal mask, so this saves the lift before К СЧ.
-      const bool draw_first = expression_contains_random_call(item) &&
+      // К СЧ overwrites X and the shared bit-mask routine can consume
+      // the entire stack. Both updates commute after complementing the
+      // removal mask, so recall the set after constructing the mask.
+      const bool shared_mask = context.shared_bit_mask_helper_calls &&
+                               (!mask || (mask->kind == "call" && mask->callee == "bit_mask"));
+      const bool mask_first = (shared_mask || expression_contains_random_call(item)) &&
                               !context.stack_only_state_fields.contains(target_expression.name);
-      if (!draw_first && !lower_expression_to_x(context, target_expression))
+      if (!mask_first && !lower_expression_to_x(context, target_expression))
         return false;
       const auto lower_mask = [&] {
         if (mask)
@@ -34894,12 +34976,12 @@ bool lower_update_statement(LoweringContext& context, const V2Statement& stateme
         return lower_bit_mask_to_x(context, spatial_bit_index_expression_for_board(board, item),
                                    statement.line);
       };
-      if (!(draw_first ? lower_mask()
+      if (!(mask_first ? lower_mask()
                        : core::emit::lower_preserving_x_before_random(context.emitter, lower_mask)))
         return false;
       if (*statement.op == "-=")
         context.emitter.emit_op(0x3a, "К ИНВ", "bit_not()", statement.line);
-      if (draw_first && !lower_expression_to_x(context, target_expression))
+      if (mask_first && !lower_expression_to_x(context, target_expression))
         return false;
       context.emitter.emit_op(*statement.op == "+=" ? 0x38 : 0x37,
                               *statement.op == "+=" ? "К ∨" : "К ∧",
@@ -39629,6 +39711,12 @@ bool ends_in_prompt(const LoweringContext& context, const V2Statement& statement
     return ends(statement.body);
   if (statement.kind == "v2_if" || statement.kind == "v2_logical_if")
     return ends(statement.then_body) && ends(statement.else_body);
+  if (statement.kind == "v2_match") {
+    return statement.otherwise && ends_in_prompt(context, *statement.otherwise, visiting) &&
+           std::ranges::all_of(statement.cases, [&](const V2MatchCase& branch) {
+             return branch.action && ends_in_prompt(context, *branch.action, visiting);
+           });
+  }
   if (statement.kind != "v2_invoke" || !statement.name)
     return false;
   const auto rule = context.rules.find(*statement.name);
@@ -43696,7 +43784,7 @@ bool can_compile_indexed_stack_temp_expression(const LoweringContext& context,
     return false;
   if (expression.kind == "identifier")
     return expression.name == temp;
-  if (expression.kind == "unary" && expression.expr != nullptr)
+  if (expression.kind == "unary" && expression.op == "-" && expression.expr != nullptr)
     return can_compile_indexed_stack_temp_expression(context, *expression.expr, temp);
   if (expression.kind == "call" && lower_ascii(expression.callee) == "sum")
     return can_compile_indexed_stack_temp_expression(context, sum_expressions(expression.args),
@@ -43713,6 +43801,10 @@ bool can_compile_indexed_stack_temp_expression(const LoweringContext& context,
            can_compile_indexed_stack_temp_expression(context, *transform->arg, temp);
   }
   if (expression.kind == "binary" && expression.left != nullptr && expression.right != nullptr) {
+    // Reject comparisons and % before renaming X. Falling back after
+    // consuming a stack-only producer would reload an uninitialized slot.
+    if (!binary_opcode(expression.op))
+      return false;
     const int left_reads = core::emit::count_identifier_reads(*expression.left, temp);
     const int right_reads = core::emit::count_identifier_reads(*expression.right, temp);
     // The accumulator is already in X. A full-stack operand would push it
@@ -45663,8 +45755,11 @@ bool lower_single_use_stack_temp(LoweringContext& context,
                                             consumer.line)) {
     return false;
   }
-  if (!lower_loop_carried_prompt_assignment(context, *consumer.target, consumer_expression,
-                                            consumer.line)) {
+  if (context.stack_only_state_fields.contains(*consumer.target)) {
+    mark_current_x(context, *consumer.target);
+    report_stack_only_state_field(context, *consumer.target, consumer.line);
+  } else if (!lower_loop_carried_prompt_assignment(context, *consumer.target, consumer_expression,
+                                                   consumer.line)) {
     emit_store(context, *consumer.target, "set " + *consumer.target);
   }
   context.optimizations.push_back(OptimizationReport{
@@ -46790,7 +46885,7 @@ bool lower_spatial_hit_helpers(LoweringContext& context) {
 bool lower_line_count_helper_body(LoweringContext& context, const std::string& hit_mask,
                                   const Expression& cell, const V2Board& board, int source_line) {
   const std::vector<SpatialProgression> progressions = spatial_line_progressions(board, cell);
-  const bool use_max = board.width <= 4 && board.height <= 4;
+  const bool use_max = progressions.size() > 1 && board.width <= 4 && board.height <= 4;
 
   if (use_max && progressions.size() >= 3 &&
       context.register_index_by_name.contains(core::emit::spatial_count_step_scratch_name()))
@@ -46864,10 +46959,13 @@ bool lower_spatial_line_progression_helpers(LoweringContext& context) {
 
     Expression hit_index = add_expression(
         helper.cell, identifier_expression(core::emit::spatial_count_offset_scratch_name()));
-    if (!lower_expression_to_x(context, hit_index))
+    if (is_segmented_cells_name(context, helper.mask)) {
+      if (!lower_segmented_bitplane_hit_to_x(context, helper.mask, hit_index, 0))
+        return false;
+    } else if (!lower_expression_to_x(context, hit_index) ||
+               !emit_spatial_hit_helper_call_from_current_x(context, helper.mask, 0)) {
       return false;
-    if (!emit_spatial_hit_helper_call_from_current_x(context, helper.mask, 0))
-      return false;
+    }
     emit_recall(context, core::emit::spatial_count_line_scratch_name());
     context.emitter.emit_op(0x10, "+", helper.operation + " add hit");
     emit_store(context, core::emit::spatial_count_line_scratch_name(),
@@ -54731,6 +54829,38 @@ struct SingleUseProcedureInlineResult {
   int inlined = 0;
 };
 
+bool is_prompt_stop(const MachineItem& item, std::string_view role) {
+  return item.kind == MachineItemKind::Op && item.opcode == 0x50 && !item.raw &&
+         !item.manual_interaction && item.stop_disposition == StopDisposition::Resumable &&
+         std::ranges::find(item.roles, role) != item.roles.end();
+}
+
+// ПП leaves X intact. At a direct call immediately following a prompt,
+// the first keyboard stop can display X itself. Keep that stop in the
+// shared procedure so callers without a prompt still request input.
+void fuse_shared_prompt_calls(std::vector<MachineItem>& items) {
+  std::set<std::string> input_entries;
+  for (std::size_t i = 1; i < items.size(); ++i) {
+    const auto& label = items[i - 1];
+    if (label.kind == MachineItemKind::Label && label.procedure_boundary == "start" &&
+        label.procedure_name && is_prompt_stop(items[i], kKeyboardInput))
+      input_entries.insert(*label.procedure_name);
+  }
+  if (input_entries.empty())
+    return;
+  for (std::size_t i = items.size(); i >= 3; --i) {
+    const auto& call = items[i - 2];
+    const auto& address = items[i - 1];
+    if (call.kind != MachineItemKind::Op || call.opcode != 0x53 || call.raw ||
+        call.manual_interaction || address.kind != MachineItemKind::Address || address.raw ||
+        !is_prompt_stop(items[i - 3], kAvailablePrompt))
+      continue;
+    if (const auto* target = std::get_if<std::string>(&address.target);
+        target && input_entries.contains(*target))
+      items.erase(items.begin() + static_cast<std::ptrdiff_t>(i - 3));
+  }
+}
+
 SingleUseProcedureInlineResult
 inline_single_use_procedures(std::vector<MachineItem> items) {
   SingleUseProcedureInlineResult result{.items = std::move(items)};
@@ -54859,13 +54989,8 @@ inline_single_use_procedures(std::vector<MachineItem> items) {
 
       // A call may have hidden an input immediately following a pause.
       // Fuse only a straight-line pair with no alternate entry or raw stop.
-      const auto stop = [](const MachineItem& item, std::string_view role) {
-        return item.kind == MachineItemKind::Op && item.opcode == 0x50 && !item.raw &&
-               !item.manual_interaction && item.stop_disposition == StopDisposition::Resumable &&
-               std::ranges::find(item.roles, role) != item.roles.end();
-      };
-      const bool prompt_input = *call_op > 0 && stop(result.items[*call_op - 1], kAvailablePrompt) &&
-                                stop(result.items[start + 1], kKeyboardInput);
+      const bool prompt_input = *call_op > 0 && is_prompt_stop(result.items[*call_op - 1], kAvailablePrompt) &&
+                                is_prompt_stop(result.items[start + 1], kKeyboardInput);
       if (prompt_input)
         std::erase(result.items[*call_op - 1].roles, kAvailablePrompt);
       std::vector<MachineItem> body;
@@ -56189,6 +56314,7 @@ CompileResult compile_source_once(std::string source, const CompileOptions& requ
   SingleUseProcedureInlineResult single_use_inline =
       inline_single_use_procedures(optimized.items);
   std::vector<MachineItem> post_layout_items = std::move(single_use_inline.items);
+  fuse_shared_prompt_calls(post_layout_items);
   for (auto& item : post_layout_items) {
     if (item.kind == MachineItemKind::Op && item.opcode == 0x50) {
       std::erase(item.roles, kAvailablePrompt);

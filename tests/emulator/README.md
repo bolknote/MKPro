@@ -68,6 +68,18 @@ determines the original target first and checks the final call count. The
 decimal cases use quarters and small powers that fit the eight-digit mantissa.
 Scientific notation is compared exactly, including values below one.
 
+The expanded corpus also combines 20 cases in the `composition` family.
+These check an indirect write after a function changes a different slot,
+a copied input used by a loop, and a displayed value passed through nested
+calls. Shared input functions and `match` prompts check how many times the
+player has to resume. Board probes shift the origin, transpose lines and
+translate the first draw to a decimal coordinate. For `grid_norm`, parity
+and integer division the oracle transforms twelve consecutive cold-start
+rolls, so a repeating generator cannot pass on the first display alone.
+The last five cases assert cell limits and replay the compiled expression
+with different inputs. Use `--expanded --seed 261259 --start 12 --count 1`
+to replay a single case.
+
 Scalar functions return comparisons or signed remainders. The generator
 calls each function once or twice to cover inlining and shared calls.
 Multi-way `match` cases mix small integers, powers of ten and labels below

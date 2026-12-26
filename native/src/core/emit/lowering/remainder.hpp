@@ -45,6 +45,17 @@ inline bool small_roll_remainder(const Expression& value, std::optional<double> 
   return range && range->first >= 0 && range->second < 10 * static_cast<int>(*divisor);
 }
 
+inline void emit_small_roll_remainder(MachineEmitter& emitter, int divisor) {
+  const auto loop = emitter.fresh_label("roll_remainder");
+  const auto digit = std::to_string(divisor);
+  emitter.emit_label(loop, {.hidden = true});
+  emitter.emit_number(digit);
+  emitter.emit_op(0x11, "-", "reduce roll");
+  emitter.emit_jump(0x5c, "F x<0", loop, "repeat while nonnegative");
+  emitter.emit_number(digit);
+  emitter.emit_op(0x10, "+", "restore remainder");
+}
+
 // A terminating decimal is insufficient: 99999999 / 2 loses its last
 // digit on the MK-61. For d = 2^p * 5^q, a / d is a decimal shift of
 // a * 5^(p-q) or a * 2^(q-p). Prove that product fits the mantissa.

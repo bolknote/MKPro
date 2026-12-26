@@ -122,6 +122,9 @@ function generate(seed, index, expanded = false) {
         default: return { form: 'offsets', a: next(10), k: 10 + next(89), m: 10 + next(89) };
       }
     }
+    if ((slot === 12 || slot === 15) && next(3) !== 0)
+      return { form: 'composition', variant: next(20), x: 1 + next(9), y: 1 + next(9),
+        k: 10 + next(89), digit: next(10) };
     const family = next(20);
     if (family < 2)
       return { form: family ? 'group' : 'array', slots: [value(), value(), value()],
@@ -996,7 +999,144 @@ ${raw(`T = ${x}, Z = ${y}, Y = ${digit}, X = n - ${x}`, '+\n    +\n    +')}\nhal
   throw new Error('Unknown boundary case ' + variant);
 }
 
+// Exercise interactions between the stack, procedure calls and board
+// encodings. Each probe checks the visible result, independent of layout.
+function compositionProgram({variant, x, y, k, digit}) {
+  const pair = (expr, result, maxCells) => sample(`state {
+  i: counter 1..9
+  j: counter 1..9
+}
+i = read()
+j = read()
+halt(${expr})`, result(x, y), {inputs: [x, y], maxCells, stops: 3,
+    replay: [[1, 9], [9, 1]].map(inputs => ({inputs, expected: [result(...inputs)]}))});
+  const single = (expr, evaluate, maxCells) =>
+    sample(`state { i: counter 1..9 }\ni = read()\nhalt(${expr})`, evaluate(x),
+      {inputs: [x], maxCells, replay: [{inputs: [9], expected: [evaluate(9)]}]});
+  switch (variant) {
+    case 0:
+      return sample(`state { b: packed = ${x} }
+fn first(u, v) { return u }
+pause(int(first(b, sum(${k}, (${digit} || b))) / ${y}))
+halt(${y})`, [Math.trunc(x / y), y]);
+    case 1:
+      return sample(`state {
+  a: packed[1..2] = [${x}, ${y}]
+  i: packed = 1
+}
+fn touch() {
+  a[2] = ${k}
+  return ${digit}
+}
+a[i] = touch()
+pause(a[1])
+halt(a[2])`, [digit, k]);
+    case 2:
+      return sample(`state {
+  n: packed
+  a: packed
+}
+loop {
+  n = read()
+  a = n
+  pause(${digit % 2 ? 'a > ' + y : 'a % ' + (y + 1)})
+}`, digit % 2 ? +(x > y) : x % (y + 1), {inputs: [x]});
+    case 3: {
+      const high = digit % 2;
+      const call = high ? `max(${k}, x)` : `min(x, ${k})`;
+      return sample(`state { x: packed }\nx = read()\nhalt(${call} - x)`,
+        high ? k - x : 0, {inputs: [x],
+          replay: [{inputs: [k + y], expected: [high ? 0 : -y]}]});
+    }
+    case 4: {
+      const power = 2 + digit % 3;
+      return sample(`state { a: packed[1..2] = [${power}, ${k}] }\nhalt(read() ^ a[1])`,
+        (-x) ** power, {inputs: [x + '-']});
+    }
+    case 5:
+    case 6: {
+      // The first cold ROM draw is in [1/3, 4/9). Dense indices
+      // 3 (3x3) and 1 (2x2) are translated independently to yx.
+      const size = variant === 5 ? 3 : 2;
+      const a = (x - 1) % (11 - size), b = (y - 1) % (11 - size);
+      const cell = 10 * b + a + (size === 3 ? 10 : 1);
+      const board = `board f(${a}..${a + size - 1}, ${b}..${b + size - 1})\n`;
+      // A pending summand must survive the decimal coordinate conversion.
+      const opposite = size === 3 ? sample(board + 'halt(3 + random(f))', 3 + cell, {draws: 1}) :
+        undefined;
+      return sample(board + 'halt(random(f))', cell, {draws: 1, opposite});
+    }
+    case 7: {
+      const last = 1 + x % 6;
+      const range = `0..${last}`;
+      return sample(`board f(${digit % 2 ? range + ', 0..0' : '0..0, ' + range})
+state { m: cells(f) = 0 }
+m += ${y % (last + 1)}
+halt(line_count(m, ${digit % (last + 1)}))`, 1);
+    }
+    case 8: {
+      const a = x - 1, b = y - 1, first = a + 10 * b;
+      return sample(`board f(${a}..${a + 1}, ${b}..${b + 1})
+state { m: cells(f) = 0 }
+m += ${first}
+m += ${first + 1}
+halt(line_count(m, ${first}))`, 2);
+    }
+    case 9:
+      return sample(`state { a: packed }
+fn f() { return read() + ${digit} }
+pause(${k})
+a = f()
+pause(${k + 1})
+halt(10 * a + f())`, 10 * (x + digit) + y + digit, {inputs: [x, y]});
+    case 10:
+      return sample(`state { n: packed }
+fn ask() {
+  match n {
+    1 => pause(${k})
+    2 => pause(${k + 1})
+    otherwise => pause(${k + 2})
+  }
+}
+n = read()
+ask()
+halt(read() + ${y})`, x + y, {inputs: [digit % 3, x]});
+    case 11:
+      return sample(`fn f() { return !read() }\npause(${k})\nhalt(f())`,
+        +!digit, {inputs: [digit], stops: 2, replay: [{inputs: [0], expected: [1]}]});
+    case 12:
+    case 13:
+    case 14: {
+      const d = x + 1;
+      const [expr, evalRoll] = variant === 12 ? [`grid_norm(n, ${d})`, n => n % d || d] :
+        variant === 14 ? [`int(n / ${d})`, n => Math.trunc(n / d)] :
+          [['n % 2 != 1', n => +(n % 2 !== 1)], ['1 == n % 2', n => n % 2],
+            [`abs(n % ${d})`, n => n % d]][digit % 3];
+      const rolls = [4, 6, 9, 1, 8, 9, 4, 6, 4, 1, 6, 7];
+      return sample(`state { n: ${y % 2 ? 'packed' : 'counter 1..9'} }
+loop {
+  n = random(1..9)
+  pause(${expr})
+}`, rolls.map(evalRoll), {draws: 1});
+    }
+    case 15:
+      return pair(digit % 2 ? 'min(i, max(i, j))' : 'max(i, min(j, i))', i => i, 5);
+    case 16:
+      return pair('digit_set(10*i + j, 1, digit_at(10*i + j, 1))', (i, j) => 10 * i + j, 8);
+    case 17:
+      return single(`grid_norm(i + ${9 * y}, 9)`, i => i, 2);
+    case 18:
+      return single(`near_any(i, 1, ${y - 1}, ${y}, ${y + 1}) >= 0`,
+        i => +(Math.abs(i - y) <= 2), 14);
+    case 19: {
+      const d = [2, 4, 5, 10][digit % 4];
+      return single(`int(i / ${d}) * ${d} + i % ${d}`, i => i, 2);
+    }
+  }
+}
+
 function program(test) {
+  if (test.form === 'composition') return compositionProgram(test);
   if (test.form === 'interaction') return interactionProgram(test);
   if (test.form === 'boundary') return boundaryProgram(test);
   const { form, n } = test;
@@ -1331,7 +1471,7 @@ function* reductions(expr) {
 // Reduce the shape first, then the data. Keep indices in range, steps
 // nonzero, and each expression within the original exact arithmetic domain.
 function* smallerTests(test) {
-  if (test.form === 'boundary' || test.form === 'interaction') {
+  if (test.form === 'boundary' || test.form === 'interaction' || test.form === 'composition') {
     for (const [field, value] of Object.entries({x: 1, y: 1, k: 10, digit: 0}))
       if (test[field] > value) yield {...test, [field]: value};
     return;

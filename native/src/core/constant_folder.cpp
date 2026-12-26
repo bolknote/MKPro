@@ -7,6 +7,7 @@
 #include "mkpro/core/integer_bounds.hpp"
 #include "mkpro/core/parser.hpp"
 #include "mkpro/core/rule_cfg.hpp"
+#include "mkpro/core/state_banks.hpp"
 #include "mkpro/core/statement_expressions.hpp"
 #include "mkpro/core/v2_const.hpp"
 
@@ -1262,6 +1263,10 @@ class ConstantFolder {
       if (mode_ == ConstantFoldMode::Full && rule.params.empty() && rule.body.size() == 1 &&
           rule.body.front().kind == "v2_return" && rule.body.front().expr) {
         auto value = parse_expression(*rule.body.front().expr, rule.line);
+        if (value.kind == "unary" && value.op == "-" && value.expr && value.expr->kind == "number") {
+          if (auto literal = negate_number_expression(*value.expr))
+            value = *literal;
+        }
         if (value.kind == "number")
           literal_returns_.emplace(rule.name, std::move(value));
       }
@@ -1322,6 +1327,7 @@ class ConstantFolder {
           if (auto literal = negate_number_expression(*initial.expr))
             fixed_values_.emplace(name, *literal);
       }
+      collect_bank_exponents(program);
     }
     fold_statements(program.body);
     for (const auto& name : written_)
@@ -1358,6 +1364,7 @@ class ConstantFolder {
   std::set<std::string> call_writes_;
   std::set<std::string> invariant_;
   std::map<std::string, Expression> fixed_values_;
+  std::map<std::string, Expression> bank_exponents_;
   BoundedFields fields_;
   BoundedFields ranges_;
   ConstantFoldResult result_;
@@ -1380,6 +1387,41 @@ class ConstantFolder {
       visit(output.target);
     for (const auto& name : s.clobbers)
       visit(name);
+  }
+
+  // Constant subscripts already have storage names. A dynamic store
+  // anywhere (including in a callee) can change any member of its bank.
+  void collect_bank_exponents(const V2Program& program) {
+    std::set<std::string> indirect;
+    for (const auto& name : written_) {
+      if (name.find('[') == std::string::npos)
+        continue;
+      const auto target = parse_expression(name, 0);
+      if (target.kind == "indexed")
+        indirect.insert(bank_member_key(target.base, target.field));
+    }
+    for (const auto& field : program.state) {
+      if (!field.bank || !field.initial || field.initial_stack ||
+          indirect.contains(state_bank_key(field)))
+        continue;
+      const auto& bank = *field.bank;
+      const auto values = indexed_initializer_list_values(*field.initial, bank.max - bank.min + 1);
+      if (!values && field.initial->starts_with('['))
+        continue;
+      for (int i = bank.min; i <= bank.max; ++i) {
+        const auto name = state_bank_element_name(field, i);
+        if (written_.contains(name))
+          continue;
+        const auto& text = values ? values->at(static_cast<std::size_t>(i - bank.min)) : *field.initial;
+        // Each list item may name an initial stack slot. This is setup
+        // syntax, not an expression or a known exponent.
+        if (text.starts_with("stack."))
+          continue;
+        const auto init = parse_expression(text, field.line);
+        if (const auto n = numeric_index_value(init); n && emit::integer_power_exponent(*n))
+          bank_exponents_.emplace(name, number_expression(std::to_string(*n)));
+      }
+    }
   }
 
   bool scalar_read(const Expression& e) const {
@@ -1408,6 +1450,34 @@ class ConstantFolder {
       const auto range = scalar_bounds(arg);
       return range && range->first >= 0 && range->second <= 9;
     };
+    // Restoring an existing digit is a no-op only for a stable, exact
+    // integer and a valid position. In particular do not merge two draws.
+    if (name == "digit_set" && args.size() == 3 && args[2].kind == "call" &&
+        lower_ascii(args[2].callee) == "digit_at" && !functions_.contains(args[2].callee) &&
+        args[2].args.size() == 2 && exact_integer_magnitude(args[0], ranges_) &&
+        expression_key(args[0]) == expression_key(args[2].args[0])) {
+      const auto place = numeric_index_value(args[1]);
+      const auto range = integer_bounds(args[0], constants_, ranges_);
+      if (place && *place >= 1 && *place <= 8 && numeric_index_value(args[2].args[1]) == place &&
+          range && range->first >= 0)
+        return args[0];
+    }
+    if ((name == "grid_norm" || name == "grid_wrap") && !args.empty() &&
+        args[0].kind == "binary" && (args[0].op == "+" || args[0].op == "-")) {
+      const auto width = emit::grid_norm_call_width(args);
+      const auto& sum = args[0];
+      if (width && exact_integer_magnitude(sum, ranges_)) {
+        const auto shift = [&](const Expression& offset, const Expression& base) {
+          const auto n = numeric_index_value(offset);
+          const auto range = scalar_bounds(base);
+          return n && *n % *width == 0 && range && range->first >= 1 && range->second <= *width;
+        };
+        if (shift(*sum.right, *sum.left))
+          return *sum.left;
+        if (sum.op == "+" && shift(*sum.left, *sum.right))
+          return *sum.right;
+      }
+    }
     if (name == "digit_set" && args.size() == 3 && digit(args[2])) {
       const auto& prior = args[0];
       // Only a pure digit can be discarded. Keep both input statements
@@ -1463,6 +1533,18 @@ class ConstantFolder {
     }
     if (args.size() != 2 || (name != "min" && name != "max"))
       return std::nullopt;
+    // The opposite extremum contains the outer operand. Only discard
+    // repeatable, finite reads, never a call or a rounded intermediate.
+    for (unsigned i : {0U, 1U}) {
+      const auto& inner = args[i];
+      const auto& x = args[1 - i];
+      if (inner.kind == "call" && inner.args.size() == 2 && !functions_.contains(inner.callee) &&
+          lower_ascii(inner.callee) == (name == "min" ? "max" : "min") && scalar_bounds(x) &&
+          scalar_bounds(inner.args[0]) && scalar_bounds(inner.args[1]) &&
+          (expression_key(x) == expression_key(inner.args[0]) ||
+           expression_key(x) == expression_key(inner.args[1])))
+        return x;
+    }
     if (args[0].kind == "identifier" && args[1].kind == "identifier" &&
         args[0].name == args[1].name && scalar_read(args[0]))
       return args[0];
@@ -1496,6 +1578,35 @@ class ConstantFolder {
                                            const Expression& right) const {
     if (auto result = fold_fixed_expression(op, left, right))
       return result;
+    // Only the zero threshold denotes membership. Overlapping intervals
+    // with an integral midpoint need one distance test, not one per label.
+    if ((op == ">=" || op == "<") && is_numeric_value(right, 0) && left.kind == "call" &&
+        lower_ascii(left.callee) == "near_any" && !functions_.contains(left.callee) &&
+        !functions_.contains("abs") && left.args.size() >= 4) {
+      const auto& x = left.args[0];
+      const auto values = scalar_bounds(x);
+      const auto radius = numeric_index_value(left.args[1]);
+      if (values && radius && *radius >= 0 && *radius <= 99999999) {
+        std::set<long long> labels;
+        for (std::size_t i = 2; i < left.args.size(); ++i) {
+          const auto label = numeric_index_value(left.args[i]);
+          if (!label || *label < -99999999 || *label > 99999999 ||
+              values->second - *label > 99999999 || *label - values->first > 99999999)
+            return std::nullopt;
+          labels.insert(*label);
+        }
+        const auto low = *labels.begin(), high = *labels.rbegin();
+        if ((high - low) % 2 == 0 && (high - low) / 2 + *radius <= 99999999 &&
+            std::adjacent_find(labels.begin(), labels.end(), [&](auto a, auto b) {
+              return b - a > 2LL * *radius + 1;
+            }) == labels.end()) {
+          const auto center = number_expression(std::to_string((low + high) / 2));
+          const auto span = number_expression(std::to_string((high - low) / 2 + *radius));
+          Expression distance{.kind = "call", .callee = "abs", .args = {subtract_expression(x, center)}};
+          return binary_expression(distance, op == ">=" ? "<=" : ">", span);
+        }
+      }
+    }
     if (op == "==" || op == "!=") {
       // A contiguous set touching a known end of an integer interval
       // needs one comparison. Avoid changing calls, gaps or large products.
@@ -1745,6 +1856,10 @@ class ConstantFolder {
             emit::integer_power_exponent(numeric_literal_value(known->second))) {
           expression.args[1] = known->second;
           ++result_.applied;
+        } else if (const auto elem = bank_exponents_.find(expression.args[1].name);
+                   elem != bank_exponents_.end()) {
+          expression.args[1] = elem->second;
+          ++result_.applied;
         }
       }
       // A ranged draw is already integral. Even a redundant К |x| or
@@ -1893,6 +2008,33 @@ class ConstantFolder {
         return right;
       if (is_numeric_value(right, 0))
         return left;
+      // int(x / d)*d + x%d reconstructs x. A rounded quotient
+      // (notably for eight-digit x / 2) is not sufficient proof.
+      const auto reconstruct = [&](const Expression& product, const Expression& remainder)
+          -> std::optional<Expression> {
+        if (product.kind != "binary" || product.op != "*" || remainder.kind != "binary" ||
+            remainder.op != "%")
+          return std::nullopt;
+        const auto& x = *remainder.left;
+        const auto d = numeric_index_value(*remainder.right);
+        const auto magnitude = exact_integer_magnitude(x, ranges_);
+        if (!d || !magnitude || !exact_decimal_division(*magnitude, *d))
+          return std::nullopt;
+        const auto& integer = product.left->kind == "call" ? *product.left : *product.right;
+        const auto& factor = product.left->kind == "call" ? *product.right : *product.left;
+        if (integer.kind != "call" || lower_ascii(integer.callee) != "int" ||
+            integer.args.size() != 1 || numeric_index_value(factor) != d)
+          return std::nullopt;
+        const auto& quotient = integer.args[0];
+        if (quotient.kind == "binary" && quotient.op == "/" &&
+            numeric_index_value(*quotient.right) == d && expression_key(*quotient.left) == expression_key(x))
+          return x;
+        return std::nullopt;
+      };
+      if (auto result = reconstruct(left, right))
+        return result;
+      if (auto result = reconstruct(right, left))
+        return result;
       Expression expression = add_expression(left, right);
       if (std::optional<Expression> signed_expr = fold_signed_add_sub_expression(expression);
           signed_expr.has_value() &&

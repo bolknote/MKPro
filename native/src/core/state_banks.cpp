@@ -16,7 +16,70 @@ std::string lower_ascii(std::string value) {
   return value;
 }
 
+std::string trim_ascii(std::string value) {
+  const auto space = [](unsigned char ch) { return std::isspace(ch) != 0; };
+  value.erase(value.begin(), std::find_if_not(value.begin(), value.end(), space));
+  value.erase(std::find_if_not(value.rbegin(), value.rend(), space).base(), value.end());
+  return value;
+}
+
 }  // namespace
+
+static std::vector<std::string> split_top_level_args(std::string_view text) {
+  std::vector<std::string> args;
+  std::size_t start = 0;
+  int paren_depth = 0;
+  int bracket_depth = 0;
+  bool quote = false;
+  bool escaped = false;
+  for (std::size_t index = 0; index < text.size(); ++index) {
+    const char ch = text.at(index);
+    if (quote) {
+      if (escaped) {
+        escaped = false;
+      } else if (ch == '\\') {
+        escaped = true;
+      } else if (ch == '"') {
+        quote = false;
+      }
+      continue;
+    }
+    if (ch == '"') {
+      quote = true;
+      continue;
+    }
+    if (ch == '(') {
+      ++paren_depth;
+    } else if (ch == ')' && paren_depth > 0) {
+      --paren_depth;
+    } else if (ch == '[') {
+      ++bracket_depth;
+    } else if (ch == ']' && bracket_depth > 0) {
+      --bracket_depth;
+    } else if (ch == ',' && paren_depth == 0 && bracket_depth == 0) {
+      const std::string part = trim_ascii(std::string(text.substr(start, index - start)));
+      if (!part.empty())
+        args.push_back(part);
+      start = index + 1;
+    }
+  }
+  const std::string part = trim_ascii(std::string(text.substr(start)));
+  if (!part.empty())
+    args.push_back(part);
+  return args;
+}
+
+std::optional<std::vector<std::string>> indexed_initializer_list_values(std::string_view initial,
+                                                                        int expected) {
+  const std::string trimmed = trim_ascii(std::string(initial));
+  if (trimmed.size() < 2 || trimmed.front() != '[' || trimmed.back() != ']')
+    return std::nullopt;
+  std::vector<std::string> values =
+      split_top_level_args(std::string_view(trimmed).substr(1, trimmed.size() - 2));
+  if (static_cast<int>(values.size()) != expected)
+    return std::nullopt;
+  return values;
+}
 
 std::string bank_member_key(const std::string& base, const std::optional<std::string>& field) {
   return field.has_value() ? base + "." + *field : base;

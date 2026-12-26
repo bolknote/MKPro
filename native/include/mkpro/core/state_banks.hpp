@@ -4,8 +4,13 @@
 
 #include <optional>
 #include <string>
+#include <string_view>
+#include <vector>
 
 namespace mkpro::core {
+
+std::optional<std::vector<std::string>> indexed_initializer_list_values(std::string_view initial,
+                                                                        int expected);
 
 struct AffineIndexIdentifierOffset {
   std::string name;

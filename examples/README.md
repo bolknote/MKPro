@@ -8,8 +8,9 @@ by the main listing.
 ## Random integers
 
 [Jack Pot](jack-pot.mkpro) draws a digit with `random(0..9)` and
-[Sea Battle](sea-battle.mkpro) selects a square with `random(0..99)`.
-Both endpoints count. Sea Battle defines both axes with `board ocean(0..9, 0..9)`.
+[Sea Battle](sea-battle.mkpro) chooses the next shot with `random(ocean)`.
+Both endpoints count. On `board ocean(0..9, 0..9)` every number from 0 to
+99 is a valid coordinate. On a smaller board the draw skips unused columns.
 [Labyrinth777](labyrinth777.mkpro) uses two independent
 calls to `random(1..SIDE)` in its setup program, one for each coordinate.
 The same `SIDE = 7` sets the bounds for all three coordinates and limits
@@ -49,6 +50,14 @@ program RollParity {
   }
 }
 ```
+
+Restart the program for each replacement of the `pause` line.
+
+| Expression | First eight displays |
+|---|---|
+| `n % 2 != 1` | 1, 1, 0, 0, 1, 0, 1, 1 |
+| `grid_norm(n, 2)` | 2, 2, 1, 1, 2, 1, 2, 2 |
+| `int(n / 2)` | 2, 3, 4, 0, 4, 4, 2, 3 |
 
 This single-value range still advances the generator. The whole program
 fits in three cells, `3B 08 50`, and the display reads 8.
@@ -114,6 +123,27 @@ program NeighborSlots {
   pause(a[1])
   pause(a[2])
   halt(digit_set(a[i + 2], 1, 7))
+}
+```
+
+A function on the right can change a different slot. The next program
+displays 2 and then 7. Try replacing `a[i] = touch()` with
+`halt(read() ^ a[1])` and removing both output lines. With the original
+exponent 3, entering −2 gives −8.
+
+```mkpro
+program TwoWrites {
+  state {
+    a: packed[1..2] = [3, 4]
+    i: packed = 1
+  }
+  fn touch() {
+    a[2] = 7
+    return 2
+  }
+  a[i] = touch()
+  pause(a[1])
+  halt(a[2])
 }
 ```
 
@@ -219,6 +249,13 @@ include both keyboard stops and the result. Enter 5 followed by 2.
 | `digit_set(digit_set(12, 1, i), 1, j)` | 12 | 5 |
 | `eq_any(i, 1, 2, 3) == 0` | 0 | 12 |
 | `i > j \|\| i < j` | 1 | 9 |
+| `min(i, max(i, j))` | 5 | 5 |
+| `digit_set(10*i + j, 1, digit_at(10*i + j, 1))` | 52 | 8 |
+
+For a single `i: counter 1..9`, keep only `i = read()` and enter 5.
+Both `halt(grid_norm(i + 9, 9))` and `halt(int(i / 2) * 2 + i % 2)`
+produce 5 in two cells including the input. The test
+`halt(near_any(i, 1, 4, 5, 6) >= 0)` accepts 3 through 7 in 13 cells.
 
 ### Exact arithmetic after assignment
 
@@ -282,6 +319,34 @@ program OneMark {
   m += 11
   halt(neighbor_count(m, random(12..12)))
   // Replace the previous line with halt(line_count(m, 12)).
+}
+```
+
+### Moving the board origin
+
+The first run below returns 2. Move the board to `1..2, 1..2` and replace
+54 and 55 with 11 and 12 throughout. The result stays the same.
+
+```mkpro
+program Row {
+  board f(4..5, 5..6)
+  state { m: cells(f) = 0 }
+  m += 54
+  m += 55
+  halt(line_count(m, 54))
+}
+```
+
+For a single column, try `board f(0..0, 0..6)` with only `m += 6` and
+`halt(line_count(m, 0))`. The result is 1.
+
+On the following board the nine possible squares are 0, 1, 2, 10, 11,
+12, 20, 21 and 22. Press `С/П` for the next square.
+
+```mkpro
+program RandomSquare {
+  board field(0..2, 0..2)
+  loop { pause(random(field)) }
 }
 ```
 
@@ -438,6 +503,20 @@ program Answer {
   fn next_value() { return read() + 1 }
   pause(42)
   halt(next_value())
+}
+```
+
+The same function can take input at two different prompts. Enter 3 at 42
+and 5 at 43. The function adds one to each answer and the display shows 46.
+
+```mkpro
+program TwoAnswers {
+  state { a: packed }
+  fn answer() { return read() + 1 }
+  pause(42)
+  a = answer()
+  pause(43)
+  halt(10 * a + answer())
 }
 ```
 
@@ -879,16 +958,18 @@ compiled size minus reference size. A dash means no measured reference.
 | [99-bottles.mkpro](99-bottles.mkpro) | 9 | 53 | -44 |
 | [alaram.mkpro](alaram.mkpro) | 66 | - | - |
 | [basic.mkpro](basic.mkpro) | 7 | - | - |
+| [bochonok.mkpro](bochonok.mkpro) | 29 | 67 | -38 |
 | [cave-highlevel-baseline.mkpro](cave-highlevel-baseline.mkpro) | 103 | 105 | -2 |
 | [cave-sketch.mkpro](cave-sketch.mkpro) | 38 | 105 | -67 |
 | [cave-treasure.mkpro](cave-treasure.mkpro) | 105 | 105 | 0 |
+| [chet-nechet-3.mkpro](chet-nechet-3.mkpro) | 102 | 105 | -3 |
 | [clock.mkpro](clock.mkpro) | 33 | 63 | -30 |
 | [dangerous-loading.mkpro](dangerous-loading.mkpro) | 84 | 103 | -19 |
 | [dungeon.mkpro](dungeon.mkpro) | 75 | - | - |
 | [e-94-digits.mkpro](e-94-digits.mkpro) | 64 | 64 | 0 |
 | [fox-hunt-100.mkpro](fox-hunt-100.mkpro) | 97 | 105 | -8 |
 | [fox-hunt-mk61.mkpro](fox-hunt-mk61.mkpro) | 65 | 92 | -27 |
-| [functions-demo.mkpro](functions-demo.mkpro) | 12 | - | - |
+| [functions-demo.mkpro](functions-demo.mkpro) | 11 | - | - |
 | [game-100-pig.mkpro](game-100-pig.mkpro) | 103 | 103 | 0 |
 | [giants-country.mkpro](giants-country.mkpro) | 103 | - | - |
 | [human.mkpro](human.mkpro) | 27 | - | - |

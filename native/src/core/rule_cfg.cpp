@@ -331,8 +331,12 @@ private:
       defs = {target->name};
     } else if (target->kind == "indexed") {
       defs = indexed_state_storage_names(program_, *target);
+      // The store kills only the selected cell. Any other possible
+      // destination, including one just set by an RHS call, survives.
+      if (defs.size() > 1)
+        uses.insert(defs.begin(), defs.end());
       if (target->index != nullptr)
-        collect_expression_vars(*target->index, uses);
+        add_all(uses, expression_uses(program_, *target->index));
     } else {
       const int node = add(RuleCfgNode{.barrier = true});
       return Fragment{.entry = node, .exits = {node}};

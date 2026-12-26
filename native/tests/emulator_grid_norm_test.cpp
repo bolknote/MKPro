@@ -65,11 +65,17 @@ void input_signed_number(emulator::MK61& calc, std::string value) {
     calc.press("/-/");
 }
 
-CompileResult compile_grid_norm_probe(int width, bool shared) {
+enum class GridProbe { Single, Repeated, Next };
+
+CompileResult compile_grid_norm_probe(int width, GridProbe probe = GridProbe::Single) {
+  // A second normalization of the same coordinate folds away. Increment
+  // the coordinate when testing shared code so both calls are necessary.
+  const std::string argument = probe == GridProbe::Next ? "first + 1" : "first";
   const std::string calculation =
-      shared ? "first = grid_norm(raw, " + std::to_string(width) + ")\n"
-                   "    result = grid_wrap(first, " + std::to_string(width) + ")"
-             : "result = grid_norm(raw, " + std::to_string(width) + ")";
+      probe == GridProbe::Single
+          ? "result = grid_norm(raw, " + std::to_string(width) + ")"
+          : "first = grid_norm(raw, " + std::to_string(width) + ")\n"
+            "    result = grid_wrap(" + argument + ", " + std::to_string(width) + ")";
   const std::string source =
       "program GridNormProbe {\n"
       "  state {\n"
@@ -148,7 +154,7 @@ void require_probe(const CompileResult& result, const std::string& input, int ex
 } // namespace
 
 void emulator_grid_norm_signed_modulo_matches_language_contract() {
-  const CompileResult inline_width4 = compile_grid_norm_probe(4, false);
+  const CompileResult inline_width4 = compile_grid_norm_probe(4);
   require(inline_width4.implemented && !has_error(inline_width4),
           "single-use grid_norm probe should compile");
   require(has_optimization(inline_width4, "signed-grid-normalization-inline"),
@@ -195,7 +201,12 @@ program GridNormPhasedInput {
           "an X-mutating grid_norm between entered() stores must not be certified as a two-phase "
           "X PP Y C/P protocol; the second keyboard X would already be pending");
 
-  const CompileResult shared_width4 = compile_grid_norm_probe(4, true);
+  const CompileResult repeated = compile_grid_norm_probe(4, GridProbe::Repeated);
+  require(repeated.implemented && !has_error(repeated) &&
+              step_opcodes(repeated.steps) == step_opcodes(inline_width4.steps),
+          "normalizing the same coordinate twice should use the single-call listing");
+
+  const CompileResult shared_width4 = compile_grid_norm_probe(4, GridProbe::Next);
   require(shared_width4.implemented && !has_error(shared_width4),
           "repeated width-4 grid_norm probe should compile");
   require(!inline_width4.registers.contains("__grid_norm_dividend") &&
@@ -220,8 +231,10 @@ program GridNormPhasedInput {
       {"1", 1},  {"3", 3},  {"4", 4},  {"5", 1},  {"9", 1},  {"1.9", 1},
       {"-5.9", 3},
   };
-  for (const auto& [input, expected] : width4_cases)
-    require_probe(shared_width4, input, expected, "grid_norm width 4 input " + input);
+  for (const auto& [input, expected] : width4_cases) {
+    require_probe(repeated, input, expected, "repeated normalization for " + input);
+    require_probe(shared_width4, input, expected % 4 + 1, "next cell of width 4 for " + input);
+  }
 
   const CompileResult finite_domain = compile_source(R"mkpro(
 program FiniteGridNorm {
@@ -305,10 +318,10 @@ program OutsideFiniteGridNorm {
   for (const int n : {9999997, 9999999, 10000001, 99999999, -9999997, -9999999, -99999999}) {
     const int expected = n % 4 > 0 ? n % 4 : n % 4 + 4;
     require_probe(inline_width4, std::to_string(n), expected, "large inline grid_norm");
-    require_probe(shared_width4, std::to_string(n), expected, "large shared grid_wrap");
+    require_probe(shared_width4, std::to_string(n), expected % 4 + 1, "large shared grid_wrap");
   }
   for (const int width : {1, 2, 5, 10, 20, 25, 50, 100}) {
-    const auto probe = compile_grid_norm_probe(width, false);
+    const auto probe = compile_grid_norm_probe(width);
     require(probe.implemented && !has_error(probe), "decimal normalization should compile");
     for (const int n : {99999999, -99999999, -100, 0, 100}) {
       const int expected = n % width > 0 ? n % width : n % width + width;
@@ -370,26 +383,26 @@ program Mixed {
             "expected " + std::to_string(expected) + " from mixed probe, got " + display);
   }
 
-  const CompileResult shared_width3 = compile_grid_norm_probe(3, true);
+  const CompileResult shared_width3 = compile_grid_norm_probe(3, GridProbe::Next);
   require(shared_width3.implemented && !has_error(shared_width3),
           "repeated width-3 grid_norm probe should compile");
-  const CompileResult inline_width3 = compile_grid_norm_probe(3, false);
+  const CompileResult inline_width3 = compile_grid_norm_probe(3);
   require(inline_width3.implemented && !has_error(inline_width3),
           "single width-3 grid_norm probe should compile");
   require_probe(inline_width3, "-4", 2, "inline grid_norm width 3 input -4");
   for (const auto& [input, expected] :
        std::vector<std::pair<std::string, int>>{{"-4", 2}, {"-3", 3}, {"-1", 2},
                                                 {"0", 3},  {"4", 1},  {"7.9", 1}}) {
-    require_probe(shared_width3, input, expected, "grid_norm width 3 input " + input);
+    require_probe(shared_width3, input, expected % 3 + 1, "next cell of width 3 for " + input);
   }
 
-  const CompileResult shared_width5 = compile_grid_norm_probe(5, true);
+  const CompileResult shared_width5 = compile_grid_norm_probe(5, GridProbe::Next);
   require(shared_width5.implemented && !has_error(shared_width5),
           "repeated width-5 grid_norm probe should compile");
   for (const auto& [input, expected] :
        std::vector<std::pair<std::string, int>>{{"-11", 4}, {"-5", 5}, {"-1", 4},
                                                 {"0", 5},   {"6", 1},  {"11.9", 1}}) {
-    require_probe(shared_width5, input, expected, "grid_norm width 5 input " + input);
+    require_probe(shared_width5, input, expected % 5 + 1, "next cell of width 5 for " + input);
   }
 
   const std::string fallback = expression_to_json(core::emit::grid_norm_expression(

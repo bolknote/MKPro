@@ -1112,6 +1112,96 @@ auto startup_screens(const CompileOptions& options) {
 
 } // namespace
 
+void emulator_expression_and_board_composition() {
+  for (const bool no_search : {false, true}) {
+    CompileOptions options;
+    options.strict = true;
+    options.disable_candidate_search = no_search;
+    const auto screens = startup_screens(options);
+    screens("state {\na: packed = 0\nb: packed = 2\nn: packed = 2\n}\n"
+            "fn first(x, y) { return x }\npause(int(first(b, sum(a, (3 || b))) / 7) + a)\n"
+            "halt(n)", {"0,", "2,"});
+    const std::string bank = "state {\na: packed[1..2] = [3, 4]\ni: packed = 1\n}\n";
+    screens(bank + "fn touch() {\na[2] = 7\nreturn 2\n}\na[i] = touch()\n"
+            "pause(a[1])\nhalt(a[2])", {"2,", "7,"});
+    const std::string copy = "state {\nn: packed\na: packed\n}\nloop {\nn = read()\na = n\n";
+    screens(copy + "pause(a > 1)\n}", {"1,"}, {"4"});
+    screens(copy + "pause(a % 10)\n}", {"4,"}, {"4"});
+    const std::string read = "state { x: packed }\nx = read()\n";
+    screens(read + "halt(min(x, 10) - x)", {"0,"}, {"2"});
+    screens(read + "halt(max(10, x) - x)", {"8,"}, {"2"});
+    screens(bank + "halt(read() ^ a[1])", {"-8,"}, {"2-"});
+    screens("state { a: packed[1..2] = [stack.Y, 3] }\nhalt(read() ^ a[2])",
+            {"-8,"}, {"2-"});
+    // A runtime exponent uses F x^y, which can round 3^2 just below 9.
+    // The test distinguishes the updated square from the initial cube.
+    screens(bank + "a[i] = 2\nhalt(read() ^ a[1] < 10)", {"1,"}, {"3"});
+    screens("fn f() { return -3 }\nhalt(read() ^ f())", {"-1,25     -01"}, {"2-"});
+
+    const auto grid = screens("board f(0..2, 0..2)\nhalt(random(f))", {"10,"});
+    require(std::ranges::count_if(grid.steps, [](const auto& step) {
+      return step.opcode == 0x3b;
+    }) == 1, "one draw per board coordinate");
+    screens("board f(1..2, 1..2)\nhalt(random(f))", {"12,"});
+    screens("board f(0..2, 0..2)\nhalt(3 + random(f))", {"13,"});
+    screens("board f(0..2, 0..2)\nhalt(read() + random(f))", {"13,"}, {"3"});
+    const std::string cells = "\nstate { m: cells(f) = 0 }\n";
+    for (const std::string axes : {"0..0, 0..6", "0..6, 0..0"}) {
+      const auto line = "board f(" + axes + ")" + cells;
+      screens(line + "m += 6\nhalt(line_count(m, 0))", {"1,"});
+      screens(line + "m += 0\nhalt(line_count(m, 0))", {"1,"});
+    }
+    screens("board f(0..0, 2..8)" + cells + "m += 8\nm += 3\nhalt(line_count(m, 7))", {"2,"});
+    screens("board f(4..5, 5..6)" + cells + "m += 54\nm += 55\nhalt(line_count(m, 54))", {"2,"});
+    screens("board f(2..3, 0..1)" + cells + "m += 2\nm += 3\nhalt(line_count(m, 2))", {"2,"});
+    screens("board f(0..1, 1..2)" + cells + "m += 10\nm += 11\nhalt(line_count(m, 10))", {"2,"});
+    screens("board f(0..1, 0..1)" + cells + "m += 1\nm += 10\nhalt(line_count(m, 0))", {"1,"});
+    screens("board f(1..2, 1..2)" + cells + "m += 11\nm += 12\nhalt(line_count(m, 11))", {"2,"});
+
+    screens("state { a: packed }\nfn f() { return read() + 1 }\npause(42)\na = f()\n"
+            "pause(43)\nhalt(10 * a + f())", {"46,"}, {"3", "5"});
+    screens("state { a: packed }\nfn f() { return read() + 1 }\npause(42)\na = f()\n"
+            "halt(10 * a + f())", {"46,"}, {"3", "5"});
+    const std::string ask = "state { n: packed }\nfn ask() {\nmatch n {\n1 => pause(41)\n"
+                            "2 => pause(42)\notherwise => pause(43)\n}\n}\nn = read()\n"
+                            "ask()\nhalt(read() + 1)";
+    for (const std::string branch : {"1", "2", "7"})
+      screens(ask, {"4,"}, {branch, "3"});
+    const std::string negation = "fn f() { return !read() }\npause(42)\nhalt(f())";
+    screens(negation, {"0,"}, {"3"});
+    screens(negation, {"1,"}, {"0"});
+
+    const std::string roll = "state { n: packed }\nloop {\nn = random(1..9)\npause(";
+    screens(roll + "grid_norm(n, 2))\n}", {"2,", "2,", "1,", "1,", "2,", "1,", "2,", "2,"});
+    screens(roll + "n % 2 != 1)\n}", {"1,", "1,", "0,", "0,", "1,", "0,", "1,", "1,"});
+    screens(roll + "1 == n % 2)\n}", {"0,", "0,", "1,", "1,", "0,", "1,", "0,", "0,"});
+    screens(roll + "abs(n % 2))\n}", {"0,", "0,", "1,", "1,", "0,", "1,", "0,", "0,"});
+    screens(roll + "int(n / 2))\n}", {"2,", "3,", "4,", "0,", "4,", "4,", "2,", "3,"});
+
+    const std::string pair = "state {\ni: counter 1..9\nj: counter 1..9\n}\n"
+                             "i = read()\nj = read()\n";
+    const std::string single = "state { i: counter 1..9 }\ni = read()\n";
+    const auto compact = [&](const std::string& expr, const std::string& expected,
+                             std::size_t limit, bool two = false) {
+      const auto body = (two ? pair : single) + "halt(" + expr + ")";
+      const auto code = two ? screens(body, {expected}, {"5", "2"})
+                            : screens(body, {expected}, {"5"});
+      require(code.steps.size() <= limit, "compact lowering for " + expr);
+    };
+    compact("min(i, max(i, j))", "5,", 5, true);
+    compact("max(min(j, i), i)", "5,", 5, true);
+    compact("digit_set(10*i + j, 1, digit_at(10*i + j, 1))", "52,", 8, true);
+    compact("digit_set(10*i + j, 2, digit_at(10*i + j, 2))", "52,", 8, true);
+    compact("grid_norm(i + 9, 9)", "5,", 2);
+    compact("near_any(i, 1, 4, 5, 6) >= 0", "1,", 13);
+    compact("int(i / 2) * 2 + i % 2", "5,", 2);
+    screens(single + "halt(near_any(i, 1, 2, 8) >= 0)", {"0,"}, {"5"});
+    screens(single + "halt(grid_norm(i + 8, 9))", {"9,"}, {"1"});
+    screens(single + "halt(int(i / 2) * 2 + i % 3)", {"6,"}, {"5"});
+    screens(single + "halt(min(i, max(i, read())))", {"5,"}, {"5", "7"});
+  }
+}
+
 void emulator_indexed_setup_and_display_interactions() {
   for (const bool no_search : {false, true}) {
     CompileOptions options;

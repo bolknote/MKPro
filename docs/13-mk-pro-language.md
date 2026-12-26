@@ -275,6 +275,12 @@ A function can also take its first input at the caller's pause. With
 `fn f() { return read() + 1 }`, put `halt(f())` immediately after `pause(42)`.
 Enter `3` at the `42` prompt and press `С/П` once to see `4`.
 
+The same rule applies to repeated calls. If `f()` returns `!read()`,
+entering `3` at the caller's `pause(42)` gives `0` in one step.
+A call without a preceding pause still requests input. When a function
+ends in `match`, a following read can use the last prompt if every arm,
+including `otherwise`, ends in a pause.
+
 ```mkpro
 program Ask {
   state {
@@ -599,6 +605,10 @@ the array holds `[9, 5, 6]`. Starting again and running
 `slots[i+1] = slots[i+1] - slots[abs(i)]` gives `[4, 1, 6]`.
 `digit_set(slots[i], 1, 7)` returns a new number. Assign it to the slot
 to change the array.
+
+The assignment `a[i] = touch()` replaces only the selected element.
+If `i = 1` and `touch()` writes `7` to `a[2]` and returns `2`, the first two
+elements after the assignment are `2` and `7`.
 
 Indexed arrays can use a per-element initializer list when a published setup
 loads different constants into a contiguous register bank:
@@ -1129,6 +1139,12 @@ fn reveal_safe_cell() {
 lower into ordinary mask/digit expressions, after which the optimizer can choose
 shared arithmetic, masks, decimal digits, or a query tail.
 
+A single row or column has just one line. On `board f(0..0, 0..6)` with
+only `6` marked, both `line_count(m, 0)` and `line_count(m, 6)` return `1`.
+For rectangles from 2×2 to 4×4, the result is the largest number of marks
+on any one line through the cell. On `board f(4..5, 5..6)` with marks at
+`54` and `55`, the answer for `54` is `2`. Each line counts the cell itself once.
+
 `neighbor_count` excludes the cell itself and all positions off the board.
 On `board f(0..1, 0..1)`, marking only cell `0` gives zero occupied
 neighbors for `0` and one for `11`. Adjacent coordinates differ by one
@@ -1236,6 +1252,12 @@ fn move_monster() {
 `cell_at(board, pos)` reads the generated tile/event code for a board position.
 `random(board)` draws a coordinate from that board domain.
 
+On a two-dimensional board the tens digit is `y` and the units digit is `x`.
+The possible coordinates on `board f(0..2, 0..2)` are `0, 1, 2, 10, 11, 12,
+20, 21, 22`. On `board g(1..2, 1..2)` they are `11, 12, 21, 22`. In the
+main program `random(f)` consumes one draw. A single row or column
+uses the coordinate along the varying axis.
+
 ## Formulas
 
 Use `E` for a decimal exponent. `1.2E-10`, `1.2 / 1E10` and a constant
@@ -1279,6 +1301,21 @@ For `i: counter 0..9`, it can simplify `10 - (10 - i)` to `i`,
 If `i` is known to stay at `1`, the results are `1`, `25` and `0`.
 In that case `digit_set(1234, i, 7)` also has a known result of `1237`.
 
+For `i` and `j` declared as `counter 1..9`, the compiler can also use
+these identities while the bounds hold and intermediate results are exact.
+
+| Expression | Equivalent expression |
+|---|---|
+| `min(i, max(i, j))` | `i` |
+| `digit_set(10*i + j, 1, digit_at(10*i + j, 1))` | `10*i + j` |
+| `grid_norm(i + 9, 9)` | `i` |
+| `near_any(i, 1, 4, 5, 6) >= 0` | `abs(i - 5) <= 2` |
+| `int(i / 2) * 2 + i % 2` | `i` |
+
+If two calls to `read()` supplied the values, both inputs are still requested.
+The `near_any` test needs a contiguous set of matching integers. For example,
+`near_any(i, 1, 2, 8) >= 0` gives `0` when `i = 5`.
+
 For arbitrary `packed` values both operations matter. At `i = 1E-10`
 the inner subtraction gives `10` and the outer subtraction gives `0`.
 At `i = 99999991` the calculator gives `100000010` for `12 + (12 + i)`
@@ -1313,6 +1350,12 @@ For small fixed integer powers the compiler uses squares and products.
 This includes an unchanged field initialized to a suitable exponent.
 With `k: packed = 3`, entering `-3` at `halt(read() ^ k)` produces `-27`.
 A runtime exponent uses the general power instruction.
+
+A fixed exponent can come from an array element or a function. With
+`a: packed[1..2] = [3, 2]`, entering `-2` at `halt(read() ^ a[1])` produces
+`-8`. With `fn f() { return -3 }`, the same input at `halt(read() ^ f())`
+produces `-0.125`. A write through a variable index can change the exponent,
+so the compiler takes these writes into account too.
 
 `a % b` computes the remainder `a - int(a / b) * b`, where `int` truncates
 toward zero. The divisor must be nonzero. The remainder keeps the sign of
@@ -1386,6 +1429,12 @@ can use subtraction for this small range because extracting the fractional
 part a second time on the MK-61 can change the next draw. In the same loop,
 `pause(n % 2 == 0)` displays `1, 1, 0, 0, 1, 0, 1, 1`. The compiler can
 subtract the remainder from one to test for even rolls.
+
+Here the only remainders are `0` and `1`, so `n % 2 != 1` gives the same
+sequence. In that loop `grid_norm(n, 2)` displays `2, 2, 1, 1, 2, 1, 2, 2`
+and `int(n / 2)` displays `2, 3, 4, 0, 4, 4, 2, 3`. For small nonnegative
+rolls, the compiler can use `(n - n % 2) / 2`, retaining the original
+roll without drawing a second time.
 
 The compiler calculates the width at compile time. `random(0..9)` emits the
 same code as `int(random(10))`. For `random(-2..2)` it evaluates

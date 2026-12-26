@@ -117,14 +117,7 @@ bool lower_remainder(ExpressionEmitApi& api, LoweringContext& context,
                      std::abs(*divisor))
       return true;
     if (small_roll_remainder(left, divisor, context)) {
-      const auto loop = api.emitter.fresh_label("roll_remainder");
-      const auto digit = std::to_string(static_cast<int>(*divisor));
-      api.emitter.emit_label(loop, {.hidden = true});
-      api.emitter.emit_number(digit);
-      api.emitter.emit_op(0x11, "-", "reduce roll");
-      api.emitter.emit_jump(0x5c, "F x<0", loop, "repeat while nonnegative");
-      api.emitter.emit_number(digit);
-      api.emitter.emit_op(0x10, "+", "restore remainder");
+      emit_small_roll_remainder(api.emitter, static_cast<int>(*divisor));
       context.current_x_memory_aliases.clear();
       context.current_y_variable.reset();
       return true;
@@ -1628,11 +1621,15 @@ bool lower_binary_expression_to_x(ExpressionEmitApi& api, LoweringContext& conte
     return api.lower_expression_to_x(binary_expression(*expression.right, expression.op,
                                                        *expression.left));
   if (expression.op == "==" || expression.op == "!=") {
-    const bool swapped = is_numeric_value(context, *expression.left, 0.0);
-    const auto& test = swapped ? *expression.right : *expression.left;
-    if (swapped || is_numeric_value(context, *expression.right, 0.0)) {
-      if (const auto modulus = roll_modulus(test, context))
-        return lower_roll_test(api, context, test, *modulus, expression.op == "==");
+    for (bool swapped : {false, true}) {
+      const auto& test = swapped ? *expression.right : *expression.left;
+      const auto& value = swapped ? *expression.left : *expression.right;
+      if (const auto modulus = roll_modulus(test, context)) {
+        if (is_numeric_value(context, value, 0.0))
+          return lower_roll_test(api, context, test, *modulus, expression.op == "==");
+        if (*modulus == 2 && is_numeric_value(context, value, 1.0))
+          return lower_roll_test(api, context, test, *modulus, expression.op == "!=");
+      }
     }
   }
 
@@ -1765,8 +1762,13 @@ bool lower_binary_expression_to_x(ExpressionEmitApi& api, LoweringContext& conte
     if (right_is_current_x &&
         (expression_contains_current_x_name(api, *expression.left) ||
          api.expression_contains_identifier(*expression.left, expression.right->name))) {
-      if ((expression.op == "+" || expression.op == "*") &&
-          expression_is_reorder_safe(*expression.left)) {
+      // К max leaves its own first operand in Y, which may be
+      // negated or unrelated to the original X. Reload the saved operand
+      // after evaluating the left side instead of exchanging with Y.
+      if (((expression.op == "+" || expression.op == "*") &&
+           expression_is_reorder_safe(*expression.left)) ||
+          (context.current_x_memory_aliases.contains(expression.right->name) &&
+           BuiltinStackEffects(&context).clobbers_pending_operands(*expression.left))) {
         if (!api.lower_expression_to_x(*expression.left))
           return false;
         api.emitter.current_x_variable.reset();
@@ -1932,6 +1934,9 @@ std::optional<bool> lower_calculator_builtin_call_to_x(ExpressionEmitApi& api,
     return std::nullopt;
 
   const std::string callee = lower_ascii(expression.callee);
+  if (callee == "abs" && expression.args.size() == 1 &&
+      roll_modulus(expression.args.front(), context))
+    return api.lower_expression_to_x(expression.args.front());
   if (callee == "read") {
     if (!expression.args.empty()) {
       context.diagnostics.push_back(Diagnostic{
@@ -2015,6 +2020,19 @@ std::optional<bool> lower_calculator_builtin_call_to_x(ExpressionEmitApi& api,
       return false;
     }
     const GridNormKey key{*width, callee == kFractionalResidue};
+    if (!key.fractional && small_roll_remainder(expression.args.front(), *width, context)) {
+      if (!lower_remainder(api, context, expression.args.front(),
+                           number_expression(std::to_string(*width))))
+        return false;
+      const auto done = api.emitter.fresh_label("roll_grid_done");
+      api.emitter.emit_jump(0x5e, "F x=0", done, "positive remainder");
+      api.emitter.emit_number(std::to_string(*width));
+      api.emitter.emit_op(0x10, "+", "one-based multiple");
+      api.emitter.emit_label(done, {.hidden = true});
+      context.current_x_memory_aliases.clear();
+      context.current_y_variable.reset();
+      return true;
+    }
     const bool finite_domain_branchless =
         !key.fractional && context.finite_grid_norm_domains.contains(*width);
     if (!finite_domain_branchless && !key.fractional && !grid_norm_decimal_scale(key) &&

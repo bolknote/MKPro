@@ -46,6 +46,22 @@ public:
       std::string callee = expression.callee;
       std::transform(callee.begin(), callee.end(), callee.begin(),
                      [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
+      // Converting a dense draw into a decimal coordinate, or dividing a
+      // small roll by subtraction, uses X, Y and Z. Only T remains free.
+      if (held && context_ && expression.args.size() == 1) {
+        const auto& arg = expression.args.front();
+        if (callee == "random" && arg.kind == "identifier") {
+          const auto it = context_->boards.find(arg.name);
+          if (it != context_->boards.end() && it->second && it->second->height > 1 &&
+              it->second->width > 1 && it->second->width < 10)
+            return true;
+        }
+        if (callee == "int" && arg.kind == "binary" && arg.op == "/" && arg.left &&
+            ((context_->preceding_draw && arg.left->kind == "identifier" &&
+              context_->preceding_draw->target == arg.left->name) ||
+             emit::setup_expression_contains_any_random(*arg.left)))
+          return true;
+      }
       // К max leaves its first operand in Y. Mathematical min/max can
       // select that instruction too, depending on the operand ranges.
       // A scaled integer draw needs X and Y, including the В↑ in x - frac(x).

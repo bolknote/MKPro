@@ -46,7 +46,7 @@ test('expanded corpus includes distinct deep, indexed, fractional and loop progr
     'shadow', 'precision', 'popcount', 'grouping', 'constant', 'bound', 'threshold', 'preview',
     'return', 'dispatch', 'normalize', 'static', 'operands', 'case', 'alignment',
     'initializer', 'square', 'preload', 'offsets', 'rollover', 'residue', 'relation',
-    'readBranch', 'macroDraw', 'bankInit', 'stops', 'assigned'])
+    'readBranch', 'macroDraw', 'bankInit', 'stops', 'assigned', 'composition'])
     assert.ok(forms.has(target));
   assert.ok(deep && power && variableDivisor && fractional);
 });
@@ -493,4 +493,35 @@ test('interaction cases observe both array slots, stop counts, subsequent draws 
   assert.match(fixed(15).rejection.source, /0\.0{99}1\)/);
   assert.deepEqual([16, 17, 18, 19].map(i => cases.get(i).maxCells), [8, 5, 12, 9]);
   assert.deepEqual([16, 17, 18, 19].map(i => cases.get(i).replay[1].expected[0]), [0, 13, 1, 0]);
+});
+
+test('composition probes replay input, board origins, draw sequences and cell budgets', () => {
+  const variants = new Set();
+  for (let i = 12; i < 10000; i += 20) {
+    const probe = generate(261259, i, true);
+    if (probe.form !== 'composition') continue;
+    variants.add(probe.variant);
+    const generated = program(probe);
+    assert.deepEqual(generated, program(generate(261259, i, true)));
+    assert.ok(generated.expected.every(Number.isFinite));
+    for (const reduced of smallerTests(probe))
+      assert.ok(program(reduced).expected.every(Number.isFinite));
+  }
+  assert.equal(variants.size, 20);
+  const fixed = (variant, digit = 0, x = 1, y = 1) =>
+    program({form: 'composition', variant, x, y, k: 42, digit});
+  assert.deepEqual(fixed(1, 2).expected, [2, 42]);
+  assert.deepEqual(fixed(3, 1).replay, [{inputs: [43], expected: [0]}]);
+  assert.deepEqual(fixed(4, 1, 2).inputs, ['2-']);
+  assert.deepEqual(fixed(5).expected, [10]);
+  assert.deepEqual(fixed(5).opposite.expected, [13]);
+  assert.deepEqual(fixed(6, 0, 2, 2).expected, [12]);
+  assert.match(fixed(8, 0, 5, 6).source, /m \+= 54\nm \+= 55/);
+  assert.deepEqual(fixed(9, 1, 3, 5).expected, [46]);
+  assert.deepEqual(fixed(11).expected, [1]);
+  assert.deepEqual(fixed(12).expected.slice(0, 6), [2, 2, 1, 1, 2, 1]);
+  assert.deepEqual(fixed(13).expected.slice(0, 6), [1, 1, 0, 0, 1, 0]);
+  assert.deepEqual(fixed(14).expected.slice(0, 6), [2, 3, 4, 0, 4, 4]);
+  for (const variant of [5, 6, 12, 13, 14]) assert.equal(fixed(variant).draws, 1);
+  assert.deepEqual([15, 16, 17, 18, 19].map(i => fixed(i).maxCells), [5, 8, 2, 14, 2]);
 });
