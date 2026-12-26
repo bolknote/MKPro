@@ -6,6 +6,7 @@ reference anvarov_treasure_hunter_2
 program TreasureHunter2 {
   state {
     floor: counter 1..9 = 9
+    tile: counter 0..5
     pos: packed = 0.1
 
     // The original stores every generated floor row in R1..R9 and uses the
@@ -76,10 +77,11 @@ program TreasureHunter2 {
   }
 
   fn climb_or_descend() {
-    match frac(bit_and(rows[floor].row, 5 * (pos + 1))) / pos {
-      1 => climb_up()
-      0 => descend()
-      otherwise => draw()
+    tile = frac(bit_and(rows[floor].row, 5 * (pos + 1))) / pos
+    unless tile { descend() }
+    else {
+      if tile == 1 { climb_up() }
+      else { draw() }
     }
   }
 

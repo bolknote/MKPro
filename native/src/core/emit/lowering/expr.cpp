@@ -1049,7 +1049,7 @@ std::string expression_to_intent_text(const Expression& expression) {
   return "";
 }
 
-bool lower_commutative_call_with_current_x(
+bool lower_binary_call_with_current_x(
     ExpressionEmitApi& api, LoweringContext& context, const Expression& expression,
     const std::pair<int, std::string>& opcode,
     const std::map<std::string, std::pair<int, std::string>>& unary_opcodes) {
@@ -1061,6 +1061,10 @@ bool lower_commutative_call_with_current_x(
           api, context, left, unary_opcodes)) {
     if (!lower_current_x_preserving_operand_to_x(api, context, right))
       return false;
+    // F x^y takes its base in X and its exponent in Y. When the base
+    // came from the keyboard we evaluated it first to preserve the input.
+    if (opcode.first == 0x24)
+      api.emitter.emit_op(0x14, "<->", "place power base in X");
     api.emitter.emit_op(opcode.first, opcode.second, lower_ascii(expression.callee) + "()");
     api.emitter.current_x_variable.reset();
     api.emitter.current_x_aliases.clear();
@@ -1163,7 +1167,7 @@ Expression digit_place_expression(Expression index) {
   return pow10_expression(subtract_expression(std::move(index), number_expression("1")));
 }
 
-Expression packed_digit_expression(Expression value, Expression index) {
+Expression decimal_digit_expression(Expression value, Expression index) {
   return int_expression(multiply_expression(
       frac_expression(divide_expression(std::move(value), pow10_expression(std::move(index)))),
       number_expression("10")));
@@ -1172,7 +1176,7 @@ Expression packed_digit_expression(Expression value, Expression index) {
 Expression digit_set_expression(Expression value, Expression index, Expression digit) {
   Expression place = digit_place_expression(index);
   return add_expression(
-      subtract_expression(value, multiply_expression(packed_digit_expression(value, index), place)),
+      subtract_expression(value, multiply_expression(decimal_digit_expression(value, index), place)),
       multiply_expression(std::move(digit), std::move(place)));
 }
 
@@ -1222,7 +1226,7 @@ std::optional<Expression> packed_grid_expression_macro_impl(const std::string& n
   if (name == "cell_toggle")
     return call_expression("bit_xor", {args.at(0), cell_mask_expression(args.at(1), args.at(2))});
   if (name == "digit_at")
-    return packed_digit_expression(args.at(0), args.at(1));
+    return decimal_digit_expression(args.at(0), args.at(1));
   if (name == "digit_add") {
     return add_expression(args.at(0),
                           multiply_expression(args.at(2), digit_place_expression(args.at(1))));
@@ -1233,7 +1237,7 @@ std::optional<Expression> packed_grid_expression_macro_impl(const std::string& n
   if (name == "digit_set")
     return digit_set_expression(args.at(0), args.at(1), args.at(2));
   if (name == "packed_digit")
-    return packed_digit_expression(args.at(0), args.at(1));
+    return frac_expression(divide_expression(args.at(0), pow10_expression(args.at(1))));
   if (name == "packed_score") {
     // The pair is an internal operation produced by centered_packed_score.
     // In particular a context-free estimator cannot invent its literal.
@@ -1262,6 +1266,32 @@ std::optional<std::pair<int, std::string>> x_transform_unary_opcode(const std::s
   if (it == opcodes.end())
     return std::nullopt;
   return it->second;
+}
+
+bool setup_expression_contains_any_random(const Expression& expression) {
+  if (expression.kind == "number" || expression.kind == "string" || expression.kind == "identifier")
+    return false;
+  if (expression.kind == "indexed")
+    return expression.index != nullptr && setup_expression_contains_any_random(*expression.index);
+  if (expression.kind == "unary")
+    return expression.expr != nullptr && setup_expression_contains_any_random(*expression.expr);
+  if (expression.kind == "binary") {
+    return (expression.left != nullptr &&
+            setup_expression_contains_any_random(*expression.left)) ||
+           (expression.right != nullptr &&
+            setup_expression_contains_any_random(*expression.right));
+  }
+  if (expression.kind == "call") {
+    const std::string callee = lower_ascii(expression.callee);
+    return callee == "random" ||
+           std::any_of(expression.args.begin(), expression.args.end(),
+                       setup_expression_contains_any_random);
+  }
+  return true;
+}
+
+bool can_stack_above_current_x(const Expression& expression) {
+  return expression_preserves_previous_x_as_y_for_current_x_operand(expression);
 }
 
 bool expression_leads_with_read(const Expression& expression) {
@@ -1981,7 +2011,7 @@ std::optional<bool> lower_calculator_builtin_call_to_x(ExpressionEmitApi& api,
         .detail =
             "Lowered " + expression.callee + "() to reusable packed-grid arithmetic.",
     });
-    if (callee == "digit_at" || callee == "packed_digit") {
+    if (callee == "digit_at") {
       context.optimizations.push_back(OptimizationReport{
           .name = "exact-decimal-digit-extraction",
           .detail = "Lowered " + expression.callee +
@@ -2259,7 +2289,7 @@ std::optional<bool> lower_calculator_builtin_call_to_x(ExpressionEmitApi& api,
     if (lower_commutative_call_with_destructive_selector_last(api, context, expression,
                                                               binary_it->second))
       return true;
-    if (lower_commutative_call_with_current_x(api, context, expression, binary_it->second,
+    if (lower_binary_call_with_current_x(api, context, expression, binary_it->second,
                                              unary_opcodes))
       return true;
     if (!api.lower_expression_to_x(first))

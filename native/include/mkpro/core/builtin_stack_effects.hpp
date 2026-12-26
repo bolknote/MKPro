@@ -2,6 +2,7 @@
 
 #include "mkpro/core/ast.hpp"
 #include "mkpro/core/emit/integer_power.hpp"
+#include "mkpro/core/emit/lowering/expr.hpp"
 #include "mkpro/core/emit/lowering_context.hpp"
 #include "mkpro/core/emit/lowering_helpers.hpp"
 #include "mkpro/core/expression_operators.hpp"
@@ -48,7 +49,16 @@ public:
       // A scaled integer draw needs X and Y, including the В↑ in x - frac(x).
       // With two more values held inside this operand the four-level stack
       // cannot also retain the caller's pending value.
+      // Setup stages random macro arguments in a register, leaving the
+      // captured value in X. The digit_add formula also needs the value,
+      // delta, index and 1 concurrently for a variable decimal place.
       if (callee == "digit_set" || callee == "near_any" ||
+          (!context_ && (emit::packed_grid_macro_arity(callee) == expression.args.size() ||
+                         emit::small_set_macro_arity_ok(callee, expression.args.size())) &&
+           emit::setup_expression_contains_any_random(expression)) ||
+          (callee == "digit_add" && expression.args.size() == 3 &&
+           (held > 0 || !numeric_value_of_expression(expression.args[1], {}))) ||
+          ((callee == "grid_norm" || callee == "grid_wrap") && (held >= 2 || !context_)) ||
           (callee == "eq_any" && held > 0) ||
           callee == "max0" || callee == "min0" || callee == "max" || callee == "min" ||
           (callee == "random" && (expression.args.size() == 3U || held >= 2U)) ||

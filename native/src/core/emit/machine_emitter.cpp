@@ -37,19 +37,46 @@ bool starts_with(std::string_view value, std::string_view prefix) {
 }
 
 std::pair<std::string, std::optional<std::string>> split_exponent(std::string value) {
-  const std::size_t pos = value.find('e');
-  if (pos == std::string::npos) {
-    // Decimal normalization can turn 1.2e10 into 12000000000. Only eight
-    // digits fit in the entry register. ВП shifts relative to the entered
-    // digits, so 12 ВП 9 represents the full value.
-    if (value.size() > 8 && value.size() <= 100 && value.front() != '0' &&
-        value.find_first_not_of("0123456789") == std::string::npos) {
-      const auto digits = std::min<std::size_t>(8, value.find_last_not_of('0') + 1);
-      return {value.substr(0, digits), std::to_string(value.size() - digits)};
-    }
-    return {std::move(value), std::nullopt};
+  const auto pos = value.find('e');
+  std::optional<std::string> exponent;
+  if (pos != std::string::npos) {
+    exponent = value.substr(pos + 1);
+    value.resize(pos);
   }
-  return {value.substr(0, pos), value.substr(pos + 1U)};
+  // ВП on zero substitutes a unit mantissa. Leading zeros, including
+  // the one before a decimal point, consume positions in the entry buffer.
+  if (value.find_first_not_of("0.") == std::string::npos)
+    return {"0", std::nullopt};
+  const auto first = value.find_first_not_of('0');
+  if (first > 0)
+    value.erase(0, first - (value[first] == '.'));
+
+  const auto point = value.find('.');
+  if (value.size() <= (point == std::string::npos ? 8U : 9U) ||
+      value.find_first_not_of("0123456789.") != std::string::npos)
+    return {std::move(value), std::move(exponent)};
+
+  // ВП shifts relative to the entered digits. Repack an overlong entry
+  // using its significant digits and combine the shift with any source
+  // exponent. For example, 0.12345678E-2 becomes 12345678 ВП 10 /-/.
+  const auto decimal_position = std::min(point, value.size());
+  if (point != std::string::npos)
+    value.erase(point, 1);
+  const auto digit = value.find_first_not_of('0');
+  const long order = (exponent ? std::strtol(exponent->c_str(), nullptr, 10) : 0L) +
+                     static_cast<long>(decimal_position) - static_cast<long>(digit) - 1;
+  value = value.substr(digit, 8);
+  value.resize(value.find_last_not_of('0') + 1);
+  long shift = order - static_cast<long>(value.size()) + 1;
+  if (shift < -99 && value.size() > 1) {
+    // At the smallest orders, enter a normalized mantissa so the shift
+    // itself still fits the two exponent keys.
+    value.insert(1, ".");
+    shift = order;
+  }
+  if (shift == 0)
+    return {std::move(value), std::nullopt};
+  return {std::move(value), std::to_string(shift)};
 }
 
 bool represents_zero(const std::string& raw) {

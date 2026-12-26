@@ -43,6 +43,8 @@ std::optional<bool> lower_current_xy_leading_packed_digit_rmw_to_x(
     const std::string& current_y_name);
 std::optional<std::pair<int, std::string>> x_transform_unary_opcode(const std::string& name);
 bool expression_leads_with_read(const Expression& expression);
+bool setup_expression_contains_any_random(const Expression& expression);
+bool can_stack_above_current_x(const Expression& expression);
 inline bool is_small_set_macro_name(std::string_view name) {
   return name == "near_any" || name == "eq_any";
 }

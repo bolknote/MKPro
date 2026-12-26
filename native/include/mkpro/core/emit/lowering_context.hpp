@@ -51,6 +51,7 @@ struct SpatialHitHelperRequest {
   std::string mask;
   std::string scratch;
   std::string label;
+  bool check_line_bounds = false;
 };
 
 struct TerminalTailHelperRequest {

@@ -159,7 +159,9 @@ program DrawAndCompare {
 
 Enter 3 and 2. The result is 5. Try replacing the final expression with
 `digit_set(i, 1, j)` to see 2. This changes the size from six cells to
-three. Both versions stop twice for input.
+three. Try `digit_set(i * 10 + j, 2, j)` to see 22 in five cells or
+`max(i, j) * min(i, j)` to see 6 in six cells. All four versions stop
+twice for input.
 
 ```mkpro
 program TwoDigits {
@@ -204,6 +206,25 @@ program Precision {
 To see how selecting a value differs from testing a rounded difference,
 use `pause(max(x, y))` and `halt(min(x, y))` with `y: packed = 10` in
 the same state block. The two screens show 10 and 9.9999995.
+
+### A corner and its neighbors
+
+Enter 0 to count neighbors of the only marked cell. The result is 0.
+Enter 11 on a fresh run to count the marked cell across the diagonal.
+The result is 1.
+
+```mkpro
+program Corner {
+  board field(0..1, 0..1)
+  state {
+    marks: cells(field) = 0
+    probe: coord(field)
+  }
+  marks += 0
+  probe = read()
+  halt(neighbor_count(marks, probe))
+}
+```
 
 ### Negation in arithmetic
 

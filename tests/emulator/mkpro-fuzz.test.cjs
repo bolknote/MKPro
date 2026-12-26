@@ -78,6 +78,19 @@ test('scalar calls and numeric dispatch have independent results at rounding bou
   }
 });
 
+test('live dispatch keeps adjacent labels distinct after folding the fixed selector', () => {
+  for (const marker of [3, 4]) {
+    const { opposite } = program({ form: 'dispatch', labels: ['-1E8', '1'], selector: '1', marker });
+    assert.match(opposite.source, /x = read\(\)/);
+    assert.deepEqual(opposite.inputs, ['99999998E-8']);
+    assert.deepEqual(opposite.expected, [marker]);
+    const values = marker % 2 ? ['1', '99999999E-8'] : ['99999999E-8', '1'];
+    assert.deepEqual(opposite.replay.map(probe => probe.inputs[0]), ['1-E8', ...values]);
+    assert.deepEqual(opposite.replay.map(probe => probe.expected[0]), [marker + 1, marker + 2, marker + 3]);
+    assert.equal(opposite.source.match(/\n    1 =>/g).length, 1);
+  }
+});
+
 test('normalization uses integer residue and invalid companions isolate static checks', () => {
   const wrap = { form: 'normalize', width: 4, shared: true };
   for (const [value, expected] of [[9999997, 1], [-9999999, 1], [99999999, 3], [0, 4]]) {

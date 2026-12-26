@@ -1070,6 +1070,7 @@ bool expression_can_consume_identifier_from_x(const Expression& expression,
     // operand. Keep the keyboard value in memory in that case.
     return (expression.op == "+" || expression.op == "*") &&
            expression.right->kind != "binary" &&
+           core::emit::can_stack_above_current_x(*expression.left) &&
            expression_can_consume_identifier_from_x(*expression.right, name) &&
            expression_pure_for_substitution(*expression.left);
   }
@@ -6705,6 +6706,33 @@ std::optional<int> match_integer_label(const std::string& text) {
   return value;
 }
 
+// Across a decimal boundary the MK-61 rounds the smaller mantissa
+// *before* subtraction. For example 0.99999999 - 1 becomes zero. Move
+// both numbers into the same decade first. Subtracting half the boundary
+// is exact in this neighbourhood, including the last eight-digit integer.
+// This is specific to match. Ordinary comparisons use ROM subtraction.
+std::optional<double> match_boundary_shift(double label, bool integral) {
+  if (!std::isfinite(label) || label == 0)
+    return std::nullopt;
+  const double magnitude = std::abs(label);
+  if (integral && magnitude < 99999995)
+    return std::nullopt;
+  const double order = std::round(std::log10(magnitude));
+  if (order <= -99 || order > 99)
+    return std::nullopt;
+  const double boundary = std::pow(10.0, order);
+  if (magnitude > boundary || magnitude < boundary * 0.99999995)
+    return std::nullopt;
+  return std::copysign(boundary / 2, label);
+}
+
+void shift_match_predicate(V2Predicate& test, double label, bool integral) {
+  if (const auto shift = match_boundary_shift(label, integral)) {
+    test.left = "(" + test.left + ") - (" + format_number_literal(*shift) + ")";
+    test.right = format_number_literal(label - *shift);
+  }
+}
+
 // A range denotes integers, so for a packed selector the bounds alone
 // are insufficient. Computed selectors have already been captured once.
 std::optional<IntegerIntervalCase> integer_interval_case(const V2Statement& statement,
@@ -6776,7 +6804,15 @@ void lower_small_case_matches(V2Program& program) {
       self(*s.otherwise, self);
 
     const auto predicate = [&](const std::string& op, const std::string& value) {
-      return V2Predicate{.kind = "v2_compare", .left = *s.expr, .op = op, .right = value};
+      V2Predicate test{.kind = "v2_compare", .left = *s.expr, .op = op, .right = value};
+      if (const auto label = core::numeric_value_of_expression(parse_expression(value, s.line), {})) {
+        const bool integral = op != "==" ||
+            std::ranges::any_of(program.state, [&](const V2StateField& field) {
+              return field.name == *s.expr && (field.type == "counter" || field.type == "flag");
+            });
+        shift_match_predicate(test, *label, integral);
+      }
+      return test;
     };
     V2Statement guard{.kind = "v2_if", .line = s.line};
     if (s.cases.size() == 1 && s.cases.front().ranges.empty() &&
@@ -6805,8 +6841,18 @@ void lower_small_case_matches(V2Program& program) {
           if (low == high) {
             test.body.push_back(compare("==", low));
           } else {
-            range.body.push_back(compare(">=", low));
-            range.body.push_back(compare("<=", high));
+            // At the last eight-digit integer a direct subtraction can
+            // also accept 1E8. For a one-sided range the opposite bound
+            // already fixes the sign, so test for a ninth digit instead.
+            const auto fits_mantissa = [&] {
+              auto limit = compare("==", 0);
+              limit.predicate->left = "int((" + *s.expr + ") / 1E8)";
+              return limit;
+            };
+            range.body.push_back(low == -99999999 && high <= 0 ? fits_mantissa()
+                                                                : compare(">=", low));
+            range.body.push_back(high == 99999999 && low >= 0 ? fits_mantissa()
+                                                               : compare("<=", high));
             test.body.push_back(std::move(range));
           }
         }
@@ -8552,8 +8598,13 @@ void collect_locals_from_expression_excluding(LoweringContext& context,
       const auto& mask = expression.args.front();
       if (mask.kind == "identifier" || combined_board_mask(context, mask)) {
         collection.needs_neighbor_total_scratch = true;
-        if (mask.kind == "identifier" && !is_segmented_cells_name(context, mask.name))
+        if (mask.kind == "identifier" && !is_segmented_cells_name(context, mask.name)) {
           add_register_variable(collection, spatial_hit_scratch_name(mask.name));
+          const auto* board = board_for_cells_mask(context, mask);
+          if (board && board->height > 1 && board->width > 1 && expression.args.size() == 2 &&
+              !numeric_value_of_expression(context, expression.args[1]))
+            collection.needs_board_scan = true;
+        }
       }
     }
   }
@@ -15055,15 +15106,34 @@ void collect_preload_number_literals_from_predicate(const std::optional<V2Predic
 }
 
 // Share the displacement set between preload planning and both lowerings.
-const std::vector<int>& spatial_neighbor_offsets(const V2Board* board) {
-  static const std::vector<int> horizontal{-1, 1};
-  static const std::vector<int> vertical{-10, 10};
-  static const std::vector<int> adjacent{-11, -10, -9, -1, 1, 9, 10, 11};
-  if (board != nullptr && board->height == 1)
-    return horizontal;
-  if (board != nullptr && board->width == 1)
-    return vertical;
-  return adjacent;
+std::vector<int> spatial_neighbor_offsets(const V2Board* board,
+                                          std::optional<double> origin = std::nullopt) {
+  // A line always uses the single varying coordinate, including a column.
+  // Eliminate off-board probes before forming an index. A negative bit
+  // index can otherwise alias bit zero on the MK-61.
+  std::vector<int> offsets;
+  if (board && (board->height == 1 || board->width == 1)) {
+    const int low = board->height == 1 ? board->x_min : board->y_min;
+    const int high = board->height == 1 ? board->x_max : board->y_max;
+    for (int d : {-1, 1})
+      if (!origin || (*origin + d >= low && *origin + d <= high))
+        offsets.push_back(d);
+    return offsets;
+  }
+  for (int dy = -1; dy <= 1; ++dy) {
+    for (int dx = -1; dx <= 1; ++dx) {
+      if (!dx && !dy)
+        continue;
+      if (board && origin) {
+        const double x = std::fmod(*origin, 10) + dx;
+        const double y = std::trunc(*origin / 10) + dy;
+        if (x < board->x_min || x > board->x_max || y < board->y_min || y > board->y_max)
+          continue;
+      }
+      offsets.push_back(dy * 10 + dx);
+    }
+  }
+  return offsets;
 }
 
 template <typename ValueSet>
@@ -15257,9 +15327,21 @@ void collect_preload_number_literals_from_statements(const std::vector<V2Stateme
       collect_preload_number_literals_from_text(arg, statement.line, values, occurrences,
                                                 packed_score_center);
     for (const V2MatchCase& match_case : statement.cases) {
-      for (const std::string& value : match_case.values)
+      for (const std::string& value : match_case.values) {
+        // A fractional label at a decade boundary uses two different
+        // literals. Let them compete for preloads instead of the original.
+        const auto label = numeric_literal_value(parse_expression(value, match_case.line));
+        if (label && std::trunc(*label) != *label) {
+          if (const auto shift = match_boundary_shift(*label, false)) {
+            for (double part : {*shift, *label - *shift})
+              collect_preload_number_literals(number_expression(format_number_literal(part)),
+                                              values, occurrences);
+            continue;
+          }
+        }
         collect_preload_number_literals_from_text(value, match_case.line, values, occurrences,
                                                   packed_score_center);
+      }
       if (match_case.action != nullptr)
         collect_preload_number_literals_from_statements({*match_case.action}, values, occurrences,
                                                         packed_score_center);
@@ -17126,11 +17208,17 @@ bool lower_spatial_neighbor_count_loop_to_x(LoweringContext& context,
   if (!ensure_hidden_register(context, total))
     return false;
 
-  if (is_segmented_cells_name(context, mask.name) && !context.segmented_bitplanes) {
+  const auto origin = numeric_value_of_expression(context, cell);
+  const bool segmented = is_segmented_cells_name(context, mask.name);
+  // A single coordinate scan shares both boundary tests across all eight
+  // neighbours. Constant origins can discard invalid offsets at compile time.
+  if ((segmented && !context.segmented_bitplanes) ||
+      (!segmented && !origin && board->height > 1 && board->width > 1)) {
     const auto counter = spatial_count_counter_name(context);
-    const auto scratch = std::string(kSegmentedBitplaneIndex);
+    const auto scratch = segmented ? std::string(kSegmentedBitplaneIndex)
+                                   : spatial_hit_scratch_name(mask.name);
     const auto loop = fl_loop_opcode_for_register(register_index_for(context, counter));
-    if (!loop || !ensure_segmented_bitplane_registers(context, mask.name))
+    if (!loop || (segmented && !ensure_segmented_bitplane_registers(context, mask.name)))
       return false;
     const auto start = context.emitter.fresh_label("neighbor_probe");
     const auto next = context.emitter.fresh_label("neighbor_next");
@@ -17182,7 +17270,7 @@ bool lower_spatial_neighbor_count_loop_to_x(LoweringContext& context,
     // Only candidates outside the four banks or wrapping a complete row
     // need a runtime check. A mutable set may contain arbitrary user input.
     const auto* field = state_field_named(context, mask.name);
-    const bool padded = share_board_hit(context) && field && field->initial &&
+    const bool padded = segmented && share_board_hit(context) && field && field->initial &&
                         (!combined || state_field_named(context, source.args[1].name)->initial);
     if (!padded) {
       bounds(low, high);
@@ -17219,7 +17307,11 @@ bool lower_spatial_neighbor_count_loop_to_x(LoweringContext& context,
       }
     }
     clear_current_x_facts(context);
-    if (combined) {
+    if (!segmented) {
+      emit_recall(context, scratch);
+      if (!emit_spatial_hit_helper_call_from_current_x(context, mask.name, 0))
+        return false;
+    } else if (combined) {
       emit_recall(context, scratch);
       if (!emit_combined_board_hit(context, source))
         return false;
@@ -17237,7 +17329,13 @@ bool lower_spatial_neighbor_count_loop_to_x(LoweringContext& context,
     return true;
   }
 
-  const auto& offsets = spatial_neighbor_offsets(board);
+  const auto offsets = spatial_neighbor_offsets(board, origin);
+  if (offsets.empty()) {
+    context.emitter.emit_number("0");
+    return true;
+  }
+  if (!origin && !is_segmented_cells_name(context, mask.name))
+    ensure_spatial_hit_helper(context, mask.name).check_line_bounds = true;
 
   for (std::size_t index = 0; index < offsets.size(); ++index) {
     const Expression hit_index =
@@ -19626,7 +19724,17 @@ bool lower_raw_statement(LoweringContext& context, const V2Statement& statement)
     if (i != 0 && inputs[i].kind == "identifier" &&
         (context.emitter.current_x_variable == inputs[i].name ||
          context.emitter.current_x_aliases.contains(inputs[i].name))) {
+      // A digit after В↑ replaces X. A recall costs the same as В↑
+      // and enables stack lift, so prefer it before a numeric argument.
+      if (i + 1 < inputs.size() && inputs[i + 1].kind == "number" &&
+          context.registers.contains(inputs[i].name) &&
+          !context.stack_only_state_fields.contains(inputs[i].name)) {
+        clear_current_x_facts(context);
+        emit_recall(context, inputs[i].name);
+        continue;
+      }
       context.emitter.emit_op(0x0e, "В↑", "duplicate raw input", statement.line, true);
+      context.emitter.machine_entry_open = true;
       continue;
     }
     if (i != 0)
@@ -33386,6 +33494,8 @@ bool lower_numeric_residual_match_statement(LoweringContext& context,
   if (cases.empty())
     return false;
   const Expression match_expr = parse_expression(*statement.expr, statement.line);
+  const bool integral = minmax_integer_bounds(context, match_expr).has_value() ||
+                        core::integral_steps_only(context, match_expr);
   const auto safe_order = [&](const std::vector<NumericMatchCase>& order) {
     for (std::size_t i = 1; i < order.size(); ++i)
       if (!safe_residual_step(context, match_expr, order[i - 1].value, order[i].value))
@@ -33414,8 +33524,15 @@ bool lower_numeric_residual_match_statement(LoweringContext& context,
   bool has_compared_value = false;
   for (const NumericMatchCase& match_case : cases) {
     const std::string next_label = context.emitter.fresh_label("match_next");
-    if (!has_compared_value) {
-      emit_residual_compare_delta(context, match_case.value, "dispatch compare", match_case.line);
+    if (!has_compared_value || compared_value == 0) {
+      auto delta = match_case.value;
+      if (const auto shift = match_boundary_shift(delta, integral)) {
+        emit_residual_compare_delta(context, *shift, "align dispatch mantissas", match_case.line);
+        delta -= *shift;
+      }
+      emit_residual_compare_delta(context, delta, has_compared_value ? "dispatch residual compare"
+                                                                    : "dispatch compare",
+                                  match_case.line);
       has_compared_value = true;
     } else {
       const double delta = match_case.value - compared_value;
@@ -33670,6 +33787,10 @@ bool lower_match_statement(LoweringContext& context, const V2Statement& statemen
       predicate.left = selector_name;
       predicate.op = "==";
       predicate.right = value;
+      if (const auto label = numeric_match_value(context, value, match_case.line))
+        shift_match_predicate(predicate, *label,
+                              minmax_integer_bounds(context, match_expr).has_value() ||
+                              core::integral_steps_only(context, match_expr));
       if (!lower_condition_false_branch(context, predicate, false, next_label, match_case.line,
                                         "case mismatch"))
         return false;
@@ -39488,7 +39609,8 @@ bool lower_stack_only_show_read_consumer_run(LoweringContext& context,
 
   const V2Statement& show = statements.at(start);
   const V2Statement& read = statements.at(start + 1U);
-  if (show.kind != "v2_show" || read.kind != "v2_read" || !read.target.has_value() ||
+  if ((show.kind != "v2_show" && show.kind != "v2_invoke") ||
+      read.kind != "v2_read" || !read.target.has_value() ||
       !context.stack_only_state_fields.contains(*read.target) ||
       context.constants.contains(*read.target) ||
       context.scaled_coord_cell_names.contains(*read.target)) {
@@ -39506,12 +39628,8 @@ bool lower_stack_only_show_read_consumer_run(LoweringContext& context,
   if (statements_read_identifier_before_write(context, tail, *read.target))
     return false;
 
-  if (show.target.has_value()) {
-    if (!lower_pause_statement(context, show))
-      return false;
-  } else if (!lower_display_statement(context, show)) {
+  if (!lower_input_prompt(context, show, read))
     return false;
-  }
 
   context.emitter.machine_entry_open = true;
   mark_current_x(context, *read.target);
@@ -39673,7 +39791,8 @@ bool lower_ephemeral_input_branch(LoweringContext& context,
     consumed = 2;
     if (index + 2U < statements.size())
       guard = &statements.at(index + 2U);
-  } else if (index + 2U < statements.size() && statements.at(index).kind == "v2_show" &&
+  } else if (index + 2U < statements.size() &&
+             (statements.at(index).kind == "v2_show" || statements.at(index).kind == "v2_invoke") &&
              statements.at(index + 1U).kind == "v2_read") {
     show = &statements.at(index);
     read = &statements.at(index + 1U);
@@ -39693,12 +39812,8 @@ bool lower_ephemeral_input_branch(LoweringContext& context,
   }
 
   if (show != nullptr) {
-    if (show->target.has_value()) {
-      if (!lower_pause_statement(context, *show))
-        return false;
-    } else if (!lower_display_statement(context, *show)) {
+    if (!lower_input_prompt(context, *show, *read))
       return false;
-    }
   } else {
     context.emitter.emit_stop(StopDisposition::Resumable, "С/П", "read " + *read->target, read->line);
   }
@@ -39732,7 +39847,8 @@ bool lower_ephemeral_input_dispatch(LoweringContext& context,
     read = &statements.at(index);
     match = &statements.at(index + 1U);
     consumed = 2;
-  } else if (index + 2U < statements.size() && statements.at(index).kind == "v2_show" &&
+  } else if (index + 2U < statements.size() &&
+             (statements.at(index).kind == "v2_show" || statements.at(index).kind == "v2_invoke") &&
              statements.at(index + 1U).kind == "v2_read") {
     show = &statements.at(index);
     read = &statements.at(index + 1U);
@@ -39750,12 +39866,8 @@ bool lower_ephemeral_input_dispatch(LoweringContext& context,
   }
 
   if (show != nullptr) {
-    if (show->target.has_value()) {
-      if (!lower_pause_statement(context, *show))
-        return false;
-    } else if (!lower_display_statement(context, *show)) {
+    if (!lower_input_prompt(context, *show, *read))
       return false;
-    }
   } else {
     context.emitter.emit_stop(StopDisposition::Resumable, "С/П", "read " + *read->target, read->line);
   }
@@ -46545,7 +46657,32 @@ bool lower_spatial_hit_helpers(LoweringContext& context) {
     context.emitter.emit_label(
         helper.label,
         {.procedure_boundary = "start", .procedure_name = helper.label, .hidden = true});
-    if (context.shared_bit_mask_helper_calls) {
+    const auto* board = board_for_cells_mask(context, identifier_expression(mask));
+    const bool decimal = board && fits_decimal_cell_mask(*board);
+    std::string miss;
+    if (board && helper.check_line_bounds) {
+      // Line coordinates arrive as zero-based bit indices. Share one
+      // bounds check between the two adjacent probes.
+      miss = context.emitter.fresh_label("outside_line");
+      emit_store(context, helper.scratch, "neighbor coordinate");
+      const int last = std::max(board->height, board->width) - 1;
+      const auto distance = call_expression("abs", {subtract_expression(
+          identifier_expression(helper.scratch), number_expression(format_number_literal(last / 2.0)))});
+      const auto limit = number_expression(std::to_string(last / 2 + 1));
+      if (!lower_expression_to_x(context, subtract_expression(distance, limit)))
+        return false;
+      context.emitter.emit_jump(0x5c, "F x<0", miss, "outside line");
+      clear_current_x_facts(context);
+      emit_recall(context, helper.scratch);
+    }
+    if (decimal) {
+      // Use the same column and row encoding as +=, -= and in.
+      emit_store(context, helper.scratch, "decimal cell");
+      const auto input = identifier_expression(helper.scratch);
+      if (!lower_expression_to_x(context, cell_mask_expression(
+              decimal_ones_expression(input), ts_decimal_tens_expression(input))))
+        return false;
+    } else if (context.shared_bit_mask_helper_calls) {
       const std::string label = bit_mask_helper_label(context);
       if (!emit_bit_mask_helper_call_from_current_x(context, 0))
         return false;
@@ -46567,6 +46704,11 @@ bool lower_spatial_hit_helpers(LoweringContext& context) {
     context.emitter.emit_op(0x35, "К {x}", "spatial hit membership fraction");
     context.emitter.emit_op(0x32, "К ЗН", "spatial hit to count");
     context.emitter.emit_op(0x52, "В/О", "spatial hit return");
+    if (!miss.empty()) {
+      context.emitter.emit_label(miss, {.hidden = true});
+      context.emitter.emit_op(0x0d, "Cx", "empty outside the board");
+      context.emitter.emit_op(0x52, "В/О", "off-board return");
+    }
   }
   return true;
 }
@@ -54653,9 +54795,15 @@ inline_single_use_procedures(std::vector<MachineItem> items) {
       const auto next = std::find_if(result.items.begin() + static_cast<std::ptrdiff_t>(*call_op + 2U),
                                      result.items.end(), is_command);
       if (next != result.items.end() && numeric_entry(*next) && next->opcode <= 0x0a) {
-        if (last != body.rend() && numeric_entry(*last))
+        // A keyboard answer also leaves number entry open. В/О used to
+        // close it before the caller's first digit.
+        const auto open_entry = [&](const MachineItem& item) {
+          return numeric_entry(item) || (item.kind == MachineItemKind::Op && item.opcode == 0x50 &&
+                                          item.stop_disposition == StopDisposition::Resumable);
+        };
+        if (last != body.rend() && open_entry(*last))
           body.insert(last.base(), separator());
-        else if (last == body.rend() && predecessor && numeric_entry(*predecessor))
+        else if (last == body.rend() && predecessor && open_entry(*predecessor))
           // A procedure returning its argument can become an empty body.
           // Inlining it still removes the separator between two caller literals.
           body.push_back(separator());

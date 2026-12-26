@@ -609,7 +609,15 @@ std::vector<std::string> tokenize_expression(const std::string& source, int line
         } else {
           int order = 0;
           const auto parsed = std::from_chars(source.data() + digits, source.data() + index, order);
-          if (parsed.ec != std::errc{} || order > 99)
+          // ВП shifts the order of the mantissa. 10E99 and 0.1E-99
+          // overflow even though the explicit exponent fits two digits.
+          const auto mantissa = std::string_view(source).substr(start, exponent - start);
+          const auto first = mantissa.find_first_not_of("0.");
+          const auto point = std::min(mantissa.find('.'), mantissa.size());
+          const auto shift = first == std::string_view::npos ? 0LL :
+              static_cast<long long>(point) - static_cast<long long>(first) - (first < point);
+          const auto normalized = shift + (source[exponent + 1] == '-' ? -1LL : 1LL) * order;
+          if (parsed.ec != std::errc{} || order > 99 || normalized < -99 || normalized > 99)
             throw ParseError("Number exponent is out of range: " +
                                  source.substr(start, index - start), line);
         }
@@ -2389,6 +2397,24 @@ class ValueExpressions {
     next.reserve(body.size());
     for (auto& statement : body)
       lower(std::move(statement), next);
+    // A logical value such as !read() owns its input in the first
+    // predicate's prelude. Only that leftmost test always executes.
+    // Expose the stop to pause/read fusion without moving guarded inputs
+    // or pulling reads out of loops.
+    for (std::size_t i = 1; i < next.size(); ++i) {
+      if ((next[i - 1].kind != "v2_show" && next[i - 1].kind != "v2_invoke") ||
+          next[i].kind != "v2_logical_if" || next[i].body.empty())
+        continue;
+      auto* test = &next[i].body.front();
+      while (!test->predicate && !test->body.empty())
+        test = &test->body.front();
+      if (!test->predicate || test->body.empty() || test->body.front().kind != "v2_read")
+        continue;
+      auto input = std::move(test->body.front());
+      test->body.erase(test->body.begin());
+      next.insert(next.begin() + static_cast<std::ptrdiff_t>(i), std::move(input));
+      ++i;
+    }
     body = std::move(next);
   }
 

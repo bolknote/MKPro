@@ -1276,6 +1276,7 @@ class ConstantFolder {
     };
     for (const auto& rule : program.rules)
       visit_statements(rule.body, record_writes);
+    call_writes_ = written_;
     // A call can occur inside an operand. For loops and branches invalidate
     // writes across the whole region, including the loop back edge. For a
     // straight-line assignment its RHS still sees the previous value.
@@ -1298,10 +1299,15 @@ class ConstantFolder {
       if (!invariant_.contains(name))
         ranges_.erase(name);
     visit_statements(program.body, record_writes);
+    // The two-argument score is a main-program helper with its center
+    // stored in lowering context. Setup needs the complete expression.
+    const bool recognize_scores = recognize_centered_packed_scores_;
+    recognize_centered_packed_scores_ = false;
     for (V2StateField& field : program.state) {
       if (field.initial.has_value())
         fold_expression_text(*field.initial, field.line);
     }
+    recognize_centered_packed_scores_ = recognize_scores;
     if (mode_ == ConstantFoldMode::Full) {
       for (const auto& [name, field] : fields_) {
         if (field->type != "packed" || written_.contains(name) || !field->initial ||
@@ -1348,6 +1354,7 @@ class ConstantFolder {
   std::map<std::string, Expression> literal_returns_;
   std::set<std::string> written_;
   std::set<std::string> indirect_writes_;
+  std::set<std::string> call_writes_;
   std::set<std::string> invariant_;
   std::map<std::string, Expression> fixed_values_;
   BoundedFields fields_;
@@ -1396,12 +1403,30 @@ class ConstantFolder {
 
   std::optional<Expression> fold_bounded_call(const std::string& name,
                                               const std::vector<Expression>& args) const {
+    const auto digit = [&](const Expression& arg) {
+      const auto range = scalar_bounds(arg);
+      return range && range->first >= 0 && range->second <= 9;
+    };
+    if (name == "digit_set" && args.size() == 3 && is_numeric_value(args[1], 2) &&
+        args[0].kind == "binary" && args[0].op == "+") {
+      // Replacing the leading digit of 10*a+b discards a, provided the
+      // operands are stable single digits and b cannot carry.
+      const auto tens = [&](const Expression& e) {
+        return e.kind == "binary" && e.op == "*" &&
+               ((is_numeric_value(*e.left, 10) && digit(*e.right)) ||
+                (is_numeric_value(*e.right, 10) && digit(*e.left)));
+      };
+      const auto& left = *args[0].left;
+      const auto& right = *args[0].right;
+      const auto& units = tens(left) ? right : left;
+      if ((tens(left) || tens(right)) && digit(units) && digit(args[2])) {
+        if (expression_key(units) == expression_key(args[2]))
+          return binary_expression(units, "*", number_expression("11"));
+        return add_expression(binary_expression(args[2], "*", number_expression("10")), units);
+      }
+    }
     if ((name == "digit_set" || name == "digit_at") &&
         args.size() == (name == "digit_set" ? 3U : 2U) && is_numeric_value(args[1], 1)) {
-      const auto digit = [&](const Expression& arg) {
-        const auto range = scalar_bounds(arg);
-        return range && range->first >= 0 && range->second <= 9;
-      };
       if (digit(args[0]) && (args.size() == 2 || digit(args[2])))
         return args.size() == 2 ? args[0] : args[2];
     }
@@ -1652,16 +1677,35 @@ class ConstantFolder {
            is_numeric_value(expression.args.front(), 10));
       if (mode_ == ConstantFoldMode::DecimalPowersOnly && !decimal_power)
         return expression;
-      // A ranged draw is already integral. Keep the draw itself, but
-      // never emit a second К [x] for int(random(lo..hi)).
+      // A fixed small exponent can use the exact square/reciprocal
+      // instruction even when the base is a live keyboard operand.
+      if (callee == "pow" && expression.args.size() == 2 &&
+          expression.args[1].kind == "identifier") {
+        const auto known = fixed_values_.find(expression.args[1].name);
+        if (known != fixed_values_.end() &&
+            (is_numeric_value(known->second, 2) || is_numeric_value(known->second, 1) ||
+             is_numeric_value(known->second, -1))) {
+          expression.args[1] = known->second;
+          ++result_.applied;
+        }
+      }
+      // A ranged draw is already integral. Even a redundant К |x| or
+      // the long int() sequence can change Y before the next К СЧ.
       if (!validating_ && !evaluating_constant_ &&
-          ((callee == "int" && expression.args.size() == 1) ||
+          (((callee == "int" || callee == "abs") && expression.args.size() == 1) ||
+           ((callee == "grid_norm" || callee == "grid_wrap") && !expression.args.empty()) ||
            (callee == "digit_at" && expression.args.size() == 2 &&
             is_numeric_value(expression.args[1], 1)))) {
         const auto& input = expression.args[0];
-        if (!expression_is_call_free(input) && !expression_calls_any(input, functions_)) {
+        if (!expression_calls_any(input, functions_)) {
           const auto bounds = integer_bounds(input, constants_, ranges_);
-          if (bounds && (callee == "int" || (bounds->first >= 0 && bounds->second <= 9)))
+          const auto width = (callee == "grid_norm" || callee == "grid_wrap")
+                                 ? emit::grid_norm_call_width(expression.args) : std::nullopt;
+          if (bounds && width && bounds->first >= 1 && bounds->second <= *width)
+            return folded(input);
+          if (bounds && !expression_is_call_free(input) &&
+              (callee == "int" || (callee == "abs" && bounds->first >= 0) ||
+               (callee == "digit_at" && bounds->first >= 0 && bounds->second <= 9)))
             return folded(input);
         }
       }
@@ -1714,7 +1758,7 @@ class ConstantFolder {
         if (auto value = fold_fixed_expression(expression.op, lhs, rhs))
           return folded(*value);
       }
-      if (mode_ == ConstantFoldMode::Full && expression.op == "+" &&
+      if (mode_ == ConstantFoldMode::Full && (expression.op == "+" || expression.op == "*") &&
           lhs.kind == "call" && rhs.kind == "call" && lhs.args.size() == 2 &&
           rhs.args.size() == 2 && !functions_.contains(lhs.callee) &&
           !functions_.contains(rhs.callee) &&
@@ -1728,7 +1772,7 @@ class ConstantFolder {
         };
         if (scalar_read(a) && scalar_read(b) && scalar_bounds(a) && scalar_bounds(b) &&
             (same(a, b) || same(b, a)))
-          return folded(add_expression(a, b));
+          return folded(binary_expression(a, expression.op, b));
       }
       Expression left = fold_expression(*expression.left);
       if (mode_ == ConstantFoldMode::Full && left.kind == "number") {
@@ -1978,10 +2022,73 @@ class ConstantFolder {
     return target && stored && stored->first >= target->first && stored->second <= target->second;
   }
 
+  // A match compares exact decimal labels, unlike an ordinary comparison
+  // based on ROM subtraction. Only use literals that fit the mantissa.
+  // Leave calculated labels in place so their effects run in source order.
+  void fold_fixed_match(V2Statement& statement) {
+    if (!statement.expr)
+      return;
+    const auto fixed = fixed_values_.find(*statement.expr);
+    if (fixed == fixed_values_.end())
+      return;
+    const auto literal = [](const Expression& e) -> std::optional<double> {
+      const auto& text = e.raw.empty() ? e.text : e.raw;
+      if (significant_digit_count(text) > kMaxFoldedSignificantDigits)
+        return std::nullopt;
+      return numeric_literal_value(e);
+    };
+    const auto selector = literal(fixed->second);
+    if (!selector)
+      return;
+    V2StatementPtr selected;
+    for (const auto& branch : statement.cases) {
+      if (!branch.ranges.empty() || !branch.action)
+        return;
+      for (const auto& label : branch.values) {
+        const auto value = literal(number_expression(label));
+        if (!value)
+          return;
+        if (!selected && *selector == *value)
+          selected = branch.action;
+      }
+    }
+    if (!selected)
+      selected = statement.otherwise;
+    V2Statement block{.kind = "v2_block", .line = statement.line};
+    if (selected)
+      block.body.push_back(*selected);
+    statement = std::move(block);
+    ++result_.applied;
+  }
+
   void fold_statements(std::vector<V2Statement>& statements) {
     for (auto it = statements.begin(); it != statements.end(); ++it) {
       const bool conditional = it->kind == "v2_if" || it->kind == "v2_logical_if";
+      // Propagate an integral assignment to the immediately following
+      // straight-line consumer. In particular int(n) must not perturb
+      // the next draw when n already holds an integer random result.
+      V2StateField inferred;
+      if (it != statements.begin() && (it->kind == "v2_show" || it->kind == "v2_stop" ||
+                                       it->kind == "v2_assign" || it->kind == "v2_preview")) {
+        const auto& prev = *std::prev(it);
+        if (prev.kind == "v2_assign" && prev.target && prev.expr &&
+            fields_.contains(*prev.target) && fields_.at(*prev.target)->type == "packed" &&
+            !call_writes_.contains(*prev.target)) {
+          const auto rhs = parse_expression(*prev.expr, prev.line);
+          if (!expression_calls_any(rhs, functions_)) {
+            if (const auto range = integer_bounds(rhs, constants_, ranges_);
+                range && range->first >= -99999999 && range->second <= 99999999) {
+              inferred = V2StateField{.name = *prev.target, .type = "counter",
+                                      .min = static_cast<int>(range->first),
+                                      .max = static_cast<int>(range->second)};
+              ranges_[inferred.name] = &inferred;
+            }
+          }
+        }
+      }
       fold_statement(*it);
+      if (!inferred.name.empty())
+        ranges_.erase(inferred.name);
       visit_writes(*it, [&](const auto& name) {
         if (invariant_.contains(name))
           return;
@@ -2028,6 +2135,10 @@ class ConstantFolder {
       fold_statement(*statement.otherwise);
     if (mode_ != ConstantFoldMode::Full)
       return;
+    if (statement.kind == "v2_match") {
+      fold_fixed_match(statement);
+      return;
+    }
     if (statement.kind == "v2_condition" && !statement.predicate)
       fold_logical_group(statement);
     if (statement.kind == "v2_logical_if" && statement.body.size() == 1 &&

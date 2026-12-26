@@ -152,6 +152,24 @@ std::optional<IntegerBounds> integer_bounds(const Expression& e,
     std::transform(name.begin(), name.end(), name.begin(),
                    [](unsigned char ch) { return std::tolower(ch); });
     const auto& arg = e.args.front();
+    if (name == "digit_set" && e.args.size() == 3) {
+      const auto value = bounds(arg), index = bounds(e.args[1]), digit = bounds(e.args[2]);
+      if (value && value->first >= 0 && value->second <= 99999999 &&
+          index && index->first == index->second && index->first >= 1 && index->first <= 8 &&
+          digit && digit->first >= 0 && digit->second <= 9) {
+        long long place = 1;
+        for (long long i = 1; i < index->first; ++i)
+          place *= 10;
+        // Replacing a digit preserves the upper block and the low
+        // remainder. The latter can wrap inside the input interval.
+        const auto block = place * 10;
+        const bool same = value->first / place == value->second / place;
+        return IntegerBounds{value->first / block * block + digit->first * place +
+                                 (same ? value->first % place : 0),
+                             value->second / block * block + digit->second * place +
+                                 (same ? value->second % place : place - 1)};
+      }
+    }
     if (name == "sum") {
       IntegerBounds result{0, 0};
       for (const auto& term : e.args) {
@@ -481,7 +499,7 @@ bool integral_steps_only(const LoweringContext& context, const Expression& e) {
   if (!context.program || e.kind != "identifier" || !context.state_fields.contains(e.name))
     return false;
   const auto& field = *context.state_fields.at(e.name);
-  if (field.type != "counter" || !field.initial || field.initial_stack || field.bank)
+  if (field.type != "counter" || field.initial_stack || field.bank)
     return false;
   const auto literal = [&](const std::string& text, int line) {
     const auto expr = parse_expression(text, line);
@@ -490,14 +508,14 @@ bool integral_steps_only(const LoweringContext& context, const Expression& e) {
     const auto value = numeric_value_of_expression(expr, context.constants);
     return value && std::isfinite(*value) && std::trunc(*value) == *value;
   };
-  bool integral = literal(*field.initial, field.line);
+  // A counter input promises an integer, even after a later unit step
+  // has invalidated the declared bounds. A raw write has no such contract.
+  bool integral = !field.initial || literal(*field.initial, field.line);
   const auto check = [&](const V2Statement& s) {
     if (s.kind == "v2_raw")
       integral = false;
     if (s.target != e.name)
       return;
-    if (s.kind == "v2_read")
-      integral = false;
     if ((s.kind == "v2_assign" || s.kind == "v2_update") &&
         (!s.expr || (s.op && s.op != "+=" && s.op != "-=") || !literal(*s.expr, s.line)))
       integral = false;

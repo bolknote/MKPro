@@ -71,8 +71,12 @@ Scientific notation is compared exactly, including values below one.
 Scalar functions return comparisons or signed remainders. The generator
 calls each function once or twice to cover inlining and shared calls.
 Multi-way `match` cases mix small integers, powers of ten and labels below
-`1E-12`. The oracle compares each label with the original selector. The
-normalization cases use integer remainder on large positive and negative
+`1E-12`. The oracle compares each label with the original selector.
+A companion uses `read()` so the compiler must dispatch at runtime. It
+adds `1` and `0.99999999` in either order, replays every label and checks
+that `0.99999998` falls through to `otherwise`.
+
+The normalization cases use integer remainder on large positive and negative
 inputs and check both `grid_norm` and `grid_wrap`. Some programs also call
 a local `fn` that uses `frac` on a rounded quotient. The oracle computes
 the surviving decimal digits independently and checks both results on

@@ -600,16 +600,34 @@ function returnProgram({ op, operand, rhs, offset, twice }) {
 }
 
 function dispatchProgram({ labels, selector, marker }) {
-  const index = labels.findIndex(value => Number(value) === Number(selector));
-  const branches = labels.map((value, i) => `    ${value} => halt(${marker + 1 + i})`);
-  return { expected: [marker + 1 + index], source: `program Fuzz {
-  state { x: packed = ${selector} }
+  const branch = (value, i) => `    ${value} => halt(${marker + 1 + i})`;
+  const source = (state, values) => `program Fuzz {
+  ${state}
   match x {
-${branches.join('\n')}
+${values.map(branch).join('\n')}
     otherwise => halt(${marker})
   }
 }
-` };
+`;
+  const result = (values, x) => [marker + 1 + values.findIndex(value => Number(value) === Number(x))];
+  // The compiler may fold the immutable selector. Exercise the runtime
+  // dispatch too, including both orders of the adjacent decimal labels.
+  const adjacent = ['0.99999999', '1'];
+  if (marker % 2) adjacent.reverse();
+  const live = [...labels.filter(value => !adjacent.includes(value)), ...adjacent];
+  const keyboard = value => {
+    // The leading zero would use one of the eight entry positions.
+    if (value === '0.99999999') return '99999999E-8';
+    return value.replace(/^-(\d+)/, '$1-');
+  };
+  return {
+    source: source(`state { x: packed = ${selector} }`, labels), expected: result(labels, selector),
+    opposite: {
+      source: source('state { x: packed }\n  x = read()', live),
+      inputs: ['99999998E-8'], expected: [marker],
+      replay: live.map(value => ({ inputs: [keyboard(value)], expected: result(live, value) })),
+    },
+  };
 }
 
 function normalizeProgram({ value, width, shared, mixed }) {

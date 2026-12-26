@@ -1476,28 +1476,6 @@ void emit_setup_number_or_preload_or_pow10(MachineEmitter& setup,
   emit_setup_number_or_pow10(setup, raw, std::move(comment));
 }
 
-bool setup_expression_contains_any_random(const Expression& expression) {
-  if (expression.kind == "number" || expression.kind == "string" || expression.kind == "identifier")
-    return false;
-  if (expression.kind == "indexed")
-    return expression.index != nullptr && setup_expression_contains_any_random(*expression.index);
-  if (expression.kind == "unary")
-    return expression.expr != nullptr && setup_expression_contains_any_random(*expression.expr);
-  if (expression.kind == "binary") {
-    return (expression.left != nullptr &&
-            setup_expression_contains_any_random(*expression.left)) ||
-           (expression.right != nullptr &&
-            setup_expression_contains_any_random(*expression.right));
-  }
-  if (expression.kind == "call") {
-    const std::string callee = lower_ascii(expression.callee);
-    return callee == "random" ||
-           std::any_of(expression.args.begin(), expression.args.end(),
-                       setup_expression_contains_any_random);
-  }
-  return true;
-}
-
 void collect_setup_expression_identifiers(const Expression& expression,
                                           std::set<std::string>& identifiers) {
   if (expression.kind == "identifier") {

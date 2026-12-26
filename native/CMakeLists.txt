@@ -565,6 +565,7 @@ set(MKPRO_NATIVE_TEST_NAMES
   emulator_input_operands_and_stops
   emulator_scalar_returns_and_numeric_labels
   emulator_initial_values_and_alignment
+  emulator_decimal_operands_and_neighbors
   parser_random_ranges
   emulator_random_ranges
   emulator_condition_assignments

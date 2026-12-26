@@ -203,6 +203,7 @@ void emulator_repeated_literals();
 void emulator_input_operands_and_stops();
 void emulator_scalar_returns_and_numeric_labels();
 void emulator_initial_values_and_alignment();
+void emulator_decimal_operands_and_neighbors();
 void parser_random_ranges();
 void emulator_random_ranges();
 void emulator_condition_assignments();
@@ -535,6 +536,7 @@ int main(int argc, char** argv) {
       MKPRO_TEST(emulator_input_operands_and_stops),
       MKPRO_TEST(emulator_scalar_returns_and_numeric_labels),
       MKPRO_TEST(emulator_initial_values_and_alignment),
+      MKPRO_TEST(emulator_decimal_operands_and_neighbors),
       MKPRO_TEST(parser_random_ranges),
       MKPRO_TEST(emulator_random_ranges),
       MKPRO_TEST(emulator_condition_assignments),

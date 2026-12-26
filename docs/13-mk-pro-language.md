@@ -261,6 +261,11 @@ Enter `3` and `7` in this example. The calculator shows `42` twice, then `37`.
 Press `С/П` once for each reply. A function ending in an `if` must pause on
 both paths. A `preview` keeps running and cannot supply an input stop.
 
+The same stop works for `if read() > 2` and `halt(!read())`. If `ask()`
+shows `42`, enter `3` and press `С/П` once to see `0` from `halt(!read())`
+immediately after the call. A read on the right of `&&` or `||` still
+runs only when the left operand requires it.
+
 ```mkpro
 program Ask {
   state {
@@ -1096,6 +1101,11 @@ fn reveal_safe_cell() {
 lower into ordinary mask/digit expressions, after which the optimizer can choose
 shared arithmetic, masks, decimal digits, or a query tail.
 
+`neighbor_count` excludes the cell itself and all positions off the board.
+On `board f(0..1, 0..1)`, marking only cell `0` gives zero occupied
+neighbors for `0` and one for `11`. Adjacent coordinates differ by one
+on both single-column and single-row boards.
+
 For a row or column of up to seven cells, the compiler can use one mantissa
 digit per cell. On `board field(0..6, 0..0)`, start with an empty set and
 run `marks += 0`. Now `0 in marks` yields `1` and `6 in marks` yields `0`.
@@ -1202,8 +1212,10 @@ defined as `const SMALL = 1.2 / 1E10` give the same value.
 Leading zeros locate the decimal point. Loading a register with
 `0.12345678` or `1.2345678E-1` gives the same value, and `0.00000001`
 equals `1E-8`.
-The exponent after `E` must be between −99 and 99. The compiler rejects
-`1E-100`. The mantissa and exponent have independent signs, so `(-1E-8) ^ 1`
+Both the exponent after `E` and the normalized exponent must be between
+−99 and 99. The compiler rejects `1E-100`, `10E99` and `0.1E-99`.
+The literal `0E2` is zero and `000000009E0` is nine.
+The mantissa and exponent have independent signs, so `(-1E-8) ^ 1`
 remains a negative fraction. Setup can enter `999999990.0` as `99999999E1`.
 The value `1E-13` is distinct from zero even when selecting between
 `halt(0)` and `halt(1E-13)`.
@@ -1322,6 +1334,9 @@ The compiler knows the result of `halt(9 - (3 == random(3..3)))` in advance.
 It emits three instructions `К СЧ`, `8`, `С/П`. Writing `halt(8)` would skip
 a draw. In `int(random(1..9))` the outer `int` is redundant. The range already
 returns an integer, and both forms produce the same sequence.
+The same holds for `abs(random(1..9))` and `grid_norm(random(1..9), 10)`.
+Storing the draw in `n` and immediately using `pause(int(n))` also
+preserves the next draw.
 
 The compiler calculates the width at compile time. `random(0..9)` emits the
 same code as `int(random(10))`. For `random(-2..2)` it evaluates
@@ -1462,8 +1477,14 @@ compiler can evaluate the entire expression `b * max(3, a)` at compile time.
 Then `halt(b * max(3, a))` takes two cells to load `-3` and stop.
 
 With `i: counter 1..9` and `j: counter 0..9`, `digit_set(i, 1, j)` reduces
-to `j` and `max(i, j) + min(i, j)` reduces to `i + j`. Both calls to `read()`
-for `i` and `j` still run.
+to `j`. The two digits of `digit_set(i * 10 + j, 2, j)` are identical, so
+the compiler emits `11 * j`. The sum `max(i, j) + min(i, j)` reduces to
+`i + j` and the product `max(i, j) * min(i, j)` to `i * j`.
+Both calls to `read()` for `i` and `j` still run.
+
+For `b: counter 0..99`, `digit_set(b, 1, 0)` takes two places in a
+composite display. With input `42`, `halt(1, digit_set(b, 1, 0))` shows
+`140` without an explicit `:02` format.
 
 A write to an array element can put it outside the declared range. If `a[1]` holds 9, then after `a[1]++` the expression
 `a[1] % 10` gives 0.
@@ -1502,6 +1523,10 @@ digits begin at `10^1`, `packed_digit(value, index)` reads through
 older two-argument calls by supplying the intended center explicitly. The
 compiler may share a helper only for a common exact literal center. Different
 centers and computed operands retain their own arithmetic and rounding order.
+
+`digit_at(234, 2)` returns the digit `3`, while `packed_digit(234, 2)` returns
+the fraction `0.34`. Thus `packed_score(234, 2, 0.3)` is `0.0016` in both
+a state initializer and the main program.
 
 Small coordinate-set helpers are ordinary expression macros. `near_any(value,
 radius, a, b, ...) >= 0` means at least one candidate is within `radius`;
@@ -1637,7 +1662,8 @@ and their calls are skipped. If no label matches, `otherwise` runs when present.
 
 A range label tests for an integer even when its endpoints are adjacent.
 For example, `0.99999999` skips `0..1` and matches a subsequent label
-`0.99999999`.
+`0.99999999`. The two labels `1` and `0.99999999` select different branches
+in either order. The range `0..99999999` includes `99999999` and excludes `1E8`.
 
 Numeric labels compare against the original value without a tolerance.
 When `x = 0`, consecutive labels `1E-13` and `1` both miss. The same holds
