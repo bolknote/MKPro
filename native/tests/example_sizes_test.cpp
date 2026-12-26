@@ -447,6 +447,7 @@ void example_sizes_match_typescript_baselines() {
       {"minesweeper-9x7", 66},
       {"minesweeper-9x9", 70},
       {"nekromant", 104},
+      {"podvodnaya-lodka-lazarev", 105},
       {"raja-yoga", 97},
       {"rambo-iii", 103},
       {"river-battle", 90},
@@ -464,9 +465,7 @@ void example_sizes_match_typescript_baselines() {
     int analysis_budget = 999999;
     OutputFormat output = OutputFormat::Listing;
   };
-  const std::map<std::string, PendingSizeBaseline> PENDING_BASELINE{
-      {"podvodnaya-lodka-lazarev", {.cells = 105}},
-  };
+  const std::map<std::string, PendingSizeBaseline> PENDING_BASELINE{};
 
   const std::filesystem::path root = std::filesystem::current_path();
   const std::filesystem::path examples_root = root / "examples";

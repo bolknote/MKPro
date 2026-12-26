@@ -1,9 +1,9 @@
 # MK-Pro examples
 
-All 33 top-level examples fit the 105-cell stock MK-61 window using their
-documented input contracts. Only [Lazarev's submarine](pending-optimizer/README.md)
-still exceeds that limit. The main listing and the installer are loaded
-separately; they do not occupy memory at the same time.
+All 34 top-level examples fit the 105-cell stock MK-61 window using their
+documented input contracts. [Lazarev's submarine](podvodnaya-lodka-lazarev.mkpro)
+uses all 105 cells. Its 85-cell installer runs first and is then replaced
+by the main listing.
 
 ## Random integers
 
@@ -583,7 +583,7 @@ Its range includes zero even though the first roll displays one.
 - [Raja Yoga](raja-yoga.mkpro) uses `abs(effort) >= 4 || frac(effort)` to
   reject invalid moves. The `continue` keeps the board unchanged.
 - [Game 100 Pig](game-100-pig.mkpro) uses `!choice` for a zero input.
-- The [submarine example](pending-optimizer/podvodnaya-lodka-lazarev.mkpro)
+- The [submarine example](podvodnaya-lodka-lazarev.mkpro)
   groups the detection checks with parentheses.
 
 ## Loops
@@ -710,6 +710,7 @@ compiled size minus reference size. A dash means no measured reference.
 | [minesweeper-9x7.mkpro](minesweeper-9x7.mkpro) | 66 | - | - |
 | [minesweeper-9x9.mkpro](minesweeper-9x9.mkpro) | 70 | 97 | -27 |
 | [nekromant.mkpro](nekromant.mkpro) | 104 | 105 | -1 |
+| [podvodnaya-lodka-lazarev.mkpro](podvodnaya-lodka-lazarev.mkpro) | 105 | 105 | 0 |
 | [raja-yoga.mkpro](raja-yoga.mkpro) | 97 | 98 | -1 |
 | [rambo-iii.mkpro](rambo-iii.mkpro) | 103 | - | - |
 | [river-battle.mkpro](river-battle.mkpro) | 90 | - | - |

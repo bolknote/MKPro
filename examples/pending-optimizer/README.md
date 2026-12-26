@@ -13,12 +13,8 @@ with a raw listing: the goal is to make the high-level source fit.
 
 ## Current Target
 
-| File | Current | Target | Gap | Status |
-| --- | ---: | ---: | ---: | --- |
-| `podvodnaya-lodka-lazarev.mkpro` | 105 | 105 | 0 | fits MK-61, continuous symbolic display |
-
-The `Current` number is the local `--analysis` size. Strict `mk-pro compile`
-mode may reject over-window programs earlier than the analysis path.
+No examples are currently waiting for optimization. [Lazarev's submarine](../podvodnaya-lodka-lazarev.mkpro)
+now fits the stock MK-61 in 105 cells, with a separate 85-cell installer.
 
 The historical measurements include examples that have since graduated to
 [the runnable examples](../README.md). Only the table above is current.

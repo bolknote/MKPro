@@ -158,6 +158,8 @@ All top-level `examples/*.mkpro` programs are runnable MK-Pro programs. They cov
   board-hit helpers and fitting the original.
 - [Nekromant](examples/nekromant.mkpro): Anvarov's game fits in 104 cells on a
   stock MK-61, with a separate 51-cell setup program.
+- [Lazarev's submarine](examples/podvodnaya-lodka-lazarev.mkpro) uses 105 cells
+  and a separate 85-cell installer. The angle switch controls diving and surfacing.
 - [Raja Yoga](examples/raja-yoga.mkpro) fits Anvarov's eight stages in 97 cells.
   See [how to read the display and play](examples/README.md#raja-yoga).
 - `examples/rambo-iii.mkpro`: Lord_BSS Rambo-III three-front defense port that
@@ -171,7 +173,7 @@ All top-level `examples/*.mkpro` programs are runnable MK-Pro programs. They cov
 - `examples/tiny-game.mkpro`: tiny menu-style loop.
 - `examples/wumpus.mkpro`: Hunt the Wumpus port that fits the MK-61 window.
 
-`examples/pending-optimizer/*.mkpro` contains ports that lower through ordinary
+`examples/pending-optimizer/` is reserved for ports that lower through ordinary
 IR but are still too large for MK-61 or their reference. There is no separate
 pending-lowerers bucket: source-level queries must either lower or fail as
 ordinary compiler bugs.
