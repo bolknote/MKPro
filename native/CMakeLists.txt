@@ -97,6 +97,7 @@ add_library(mkpro_core STATIC
   src/core/passes/duplicate_failure_tail.cpp
   src/core/passes/entry_stack_input_reuse.cpp
   src/core/passes/flow_x_reuse.cpp
+  src/core/passes/entry_counter_seed.cpp
   src/core/passes/helpers.cpp
   src/core/passes/indirect_addressing.cpp
   src/core/passes/indirect_selector_integer_part.cpp

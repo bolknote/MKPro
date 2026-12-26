@@ -1018,11 +1018,15 @@ std::optional<FramePrefix> frame_prefix(const LoweringContext& context, const Ex
 }
 
 bool emit_frame_leader(DisplayEmitApi& api, LoweringContext& context,
-                       const std::vector<int>& cells, const std::string& preload, int line) {
+                       const std::vector<int>& cells, const std::string& preload, int line,
+                       bool body_in_x = false) {
   // The fractional part of an anchored word starts with its second
   // nibble. A nonzero nibble cannot be lost to normalization.
   if (cells.front() >= 10 && cells.front() == cells[1]) {
-    api.emit_recall(preload);
+    if (body_in_x)
+      api.emitter.emit_op(0x0e, "В↑", "preserve frame body", line);
+    else
+      api.emit_recall(preload);
     api.emitter.emit_op(0x35, "К {x}", "frame leader from body", line);
     return true;
   }
@@ -1031,34 +1035,61 @@ bool emit_frame_leader(DisplayEmitApi& api, LoweringContext& context,
 
 bool emit_frame_prefix(DisplayEmitApi& api, LoweringContext& context, const FramePrefix& plan,
                        const std::string& leader, int line) {
-  const auto alternative = api.emitter.fresh_label("frame_alternative");
   const auto join = api.emitter.fresh_label("frame_selected");
-  api.emit_recall(plan.selector);
-  if (plan.pivot != 0) {
-    api.emitter.emit_number(std::to_string(plan.pivot));
-    api.emitter.emit_op(0x11, "-", "frame selector comparison", line);
-  }
-  api.emitter.emit_jump(plan.equality ? 0x5e : 0x59, plan.equality ? "F x=0" : "F x>=0",
-                        alternative, "select frame plane", line);
-  const auto emit_arm = [&](const FramePlane& arm) {
-    if (arm.forward_leader) {
-      if (plan.pivot != 0)
-        api.emit_recall(plan.selector);
-    } else if (!emit_frame_leader(api, context, arm.cells, arm.preload, line)) {
+  if (leader.empty() && plan.pivot == 0 &&
+      plan.taken.forward_leader != plan.other.forward_leader) {
+    // The test preserves X, so the forwarded arm is already complete in
+    // (Y, X) = (body, selector). Only the other arm overwrites the pair.
+    // The common exchange costs one cell instead of a two-cell join jump.
+    const bool invert = plan.taken.forward_leader;
+    const auto& forwarded = invert ? plan.taken : plan.other;
+    const auto& replacement = invert ? plan.other : plan.taken;
+    api.emit_recall(forwarded.preload);
+    api.emit_recall(plan.selector);
+    if (plan.equality)
+      api.emitter.emit_jump(invert ? 0x57 : 0x5e, invert ? "F x!=0" : "F x=0",
+                            join, "keep forwarded frame pair", line);
+    else
+      api.emitter.emit_jump(invert ? 0x5c : 0x59, invert ? "F x<0" : "F x>=0",
+                            join, "keep forwarded frame pair", line);
+    api.emit_recall(replacement.preload);
+    if (!emit_frame_leader(api, context, replacement.cells, replacement.preload, line, true))
       return false;
+    api.emitter.emit_label(join, {.hidden = true});
+    api.emitter.emit_op(0x14, "<->", "exchange selected frame pair", line);
+    context.optimizations.push_back(OptimizationReport{
+        .name = "running-frame-forwarded-pair",
+        .detail = "Kept the selector above its display word and replaced only the other pair.",
+    });
+  } else {
+    const auto alternative = api.emitter.fresh_label("frame_alternative");
+    api.emit_recall(plan.selector);
+    if (plan.pivot != 0) {
+      api.emitter.emit_number(std::to_string(plan.pivot));
+      api.emitter.emit_op(0x11, "-", "frame selector comparison", line);
     }
-    if (!leader.empty())
-      api.emit_store(leader, "frame plane leader");
-    api.emit_recall(arm.preload);
-    return true;
-  };
-  if (!emit_arm(plan.taken))
-    return false;
-  api.emitter.emit_jump(0x51, "БП", join, "frame plane ready", line);
-  api.emitter.emit_label(alternative, {.hidden = true});
-  if (!emit_arm(plan.other))
-    return false;
-  api.emitter.emit_label(join, {.hidden = true});
+    api.emitter.emit_jump(plan.equality ? 0x5e : 0x59, plan.equality ? "F x=0" : "F x>=0",
+                          alternative, "select frame plane", line);
+    const auto emit_arm = [&](const FramePlane& arm) {
+      if (arm.forward_leader) {
+        if (plan.pivot != 0)
+          api.emit_recall(plan.selector);
+      } else if (!emit_frame_leader(api, context, arm.cells, arm.preload, line)) {
+        return false;
+      }
+      if (!leader.empty())
+        api.emit_store(leader, "frame plane leader");
+      api.emit_recall(arm.preload);
+      return true;
+    };
+    if (!emit_arm(plan.taken))
+      return false;
+    api.emitter.emit_jump(0x51, "БП", join, "frame plane ready", line);
+    api.emitter.emit_label(alternative, {.hidden = true});
+    if (!emit_arm(plan.other))
+      return false;
+    api.emitter.emit_label(join, {.hidden = true});
+  }
   context.optimizations.push_back(OptimizationReport{
       .name = "running-frame-plane-selection",
       .detail = "Folded " + std::to_string(plan.end - 2) +
@@ -2457,12 +2488,39 @@ std::optional<int> neutral_frame_anchor(const FrameCells& cells, const std::set<
   return std::nullopt;
 }
 
+enum class FrameShift { Fractional, Integral, TruncatedIntegral };
+
+// For 2 <= p <= 8 and a single nonzero decimal mask m, 10^(p-1) + m
+// has exactly p digits. Its seven trailing mantissa positions match
+// anchor + m * 10^(1-p), without the multiply. At p=1, 1+m has a zero
+// tail even when it carries to 10. At p=0, m+0.1 would spill a one into
+// cell 2: truncate the power first unless that bit is already neutral.
+FrameShift frame_shift(const FrameCells& cells, const std::set<int>& positions,
+                       FrameMask mask, std::optional<int> anchor) {
+  const auto [opcode, bits] = mask;
+  if (bits <= 0 || bits > 9)
+    return FrameShift::Fractional;
+  const bool truncate = positions.contains(0) &&
+      std::any_of(cells[1].begin(), cells[1].end(), [&](int old) {
+        return opcode == 0x37 ? (old & 1) != 0 : (old | 1) != old;
+      });
+  // Both forms use a power, a digit, addition and the same logical op.
+  // A fixed negative exponent also needs a sign change.
+  const int fractional_extra = (bits == 1 ? 0 : 2) +
+      (!anchor && (positions.contains(0) || positions.contains(1)) ? 1 : 0) +
+      (positions.size() == 1 ? 1 : 0);
+  if (fractional_extra <= static_cast<int>(truncate))
+    return FrameShift::Fractional;
+  return truncate ? FrameShift::TruncatedIntegral : FrameShift::Integral;
+}
+
 struct StackLayer {
   const Expression* selector;
   std::set<int> positions;
   int glyph;
   FrameMask mask;
   std::optional<int> neutral_anchor;
+  FrameShift shift;
 };
 
 bool frame_register(const LoweringContext& context, const Expression& e) {
@@ -2499,9 +2557,12 @@ std::optional<std::vector<StackLayer>> stack_layers(const LoweringContext& conte
     if (*positions->rbegin() >= 2 && (!mask || mask->second > 9))
       return std::nullopt;
     const auto anchor = mask ? neutral_frame_anchor(cells, *positions, *mask) : std::nullopt;
+    const auto shift = mask ? frame_shift(cells, *positions, *mask, anchor)
+                            : FrameShift::Fractional;
     paint_frame_cells(cells, *positions, positions->size() == 1, {glyph});
     if (positions->contains(1) || (mask && mask->second != 0))
-      layers.push_back({&selector, std::move(*positions), glyph, mask.value_or(FrameMask{}), anchor});
+      layers.push_back({&selector, std::move(*positions), glyph, mask.value_or(FrameMask{}),
+                        anchor, shift});
   }
   return layers;
 }
@@ -2542,9 +2603,13 @@ bool emit_stack_layers(DisplayEmitApi& api, LoweringContext& context,
     const auto& positions = layer.positions;
     const bool dynamic = positions.size() > 1;
     const bool leader = positions.contains(1);
+    const bool integral = layer.shift != FrameShift::Fractional;
     if (dynamic) {
-      out.emit_number("1");
+      if (!integral)
+        out.emit_number("1");
       api.emit_recall(layer.selector->name);
+      if (integral)
+        out.emit_number("1");
       out.emit_op(0x11, "-", "frame position exponent", line);
       context.optimizations.push_back(OptimizationReport{
           .name = "running-frame-position-forwarding",
@@ -2570,18 +2635,33 @@ bool emit_stack_layers(DisplayEmitApi& api, LoweringContext& context,
         rotate();
       continue;
     }
-    if (!dynamic)
-      out.emit_number(std::to_string(1 - *positions.begin()));
+    if (!dynamic) {
+      const int power = *positions.begin() - 1;
+      out.emit_number(std::to_string(integral ? power : -power));
+    }
     out.emit_op(0x15, "F 10^x", "frame position scale", line);
     if (layer.neutral_anchor) {
       context.optimizations.push_back(OptimizationReport{
           .name = "neutral-frame-mask-anchor",
           .detail = "Proved a neutral mask spill for every clipped or leading position.",
       });
-    } else if (leader || positions.contains(0)) {
-      out.emit_op(0x35, "К {x}", "exclude non-body positions", line);
     }
-    emit_frame_mask(out, layer.mask, line, layer.neutral_anchor);
+    if (integral) {
+      if (layer.shift == FrameShift::TruncatedIntegral)
+        out.emit_op(0x34, "К [x]", "exclude clipped frame position", line);
+      out.emit_number(std::to_string(layer.mask.second));
+      out.emit_op(0x10, "+", "place frame mask by decimal order", line);
+      if (layer.mask.first == 0x37)
+        out.emit_op(0x3a, "К ИНВ", "frame clear mask", line);
+      context.optimizations.push_back(OptimizationReport{
+          .name = "running-frame-integral-mask",
+          .detail = "Aligned a one-digit mask by the order of an exact decimal sum.",
+      });
+    } else {
+      if (!layer.neutral_anchor && (leader || positions.contains(0)))
+        out.emit_op(0x35, "К {x}", "exclude non-body positions", line);
+      emit_frame_mask(out, layer.mask, line, layer.neutral_anchor);
+    }
     out.emit_op(layer.mask.first, layer.mask.first == 0x37 ? "К ∧" : "К ∨",
                 "replace frame cell using known bits", line);
     retained_body = &layer == &layers.back();

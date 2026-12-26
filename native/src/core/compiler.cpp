@@ -6,6 +6,7 @@
 #include "mkpro/core/detail/payload_index_maps.hpp"
 #include "mkpro/core/detail/signed_update_selection.hpp"
 #include "mkpro/core/passes/selector_charge_literal_sinking.hpp"
+#include "mkpro/core/passes/entry_counter_seed.hpp"
 #include "mkpro/core/compiler.hpp"
 #include "mkpro/core/finalization_direct_flow.hpp"
 
@@ -55797,7 +55798,20 @@ CompileResult compile_source_once(std::string source, const CompileOptions& requ
   trace_stage("ir-passes");
   core::passes::RunPassesResult optimized =
       exact_decimal_series ? core::passes::RunPassesResult{.items = ir_pass_input}
-                           : core::passes::run_ir_passes(ir_pass_input, pass_options);
+                           : [&] {
+                               auto input = ir_pass_input;
+                               const auto seed = core::passes::seed_entry_counter(
+                                   input, context, pass_options);
+                               auto passes = core::passes::run_ir_passes(input, pass_options);
+                               if (seed) {
+                                 passes.preloads.push_back(*seed);
+                                 context.optimizations.push_back({
+                                     .name = "loop-carried-counter-seed",
+                                     .detail = "Seeded a private counter in setup and refreshed it "
+                                               "at the source store on all loop-back paths."});
+                               }
+                               return passes;
+                             }();
   if (options.late_literal_preloads && ast.v2.has_value() && !exact_decimal_series) {
     std::set<std::string> reserved;
     for (const PreloadReport& preload : build_preload_reports(context, *ast.v2, optimized.items))

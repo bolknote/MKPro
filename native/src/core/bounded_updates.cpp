@@ -3,10 +3,13 @@
 #include "mkpro/core/constant_folder.hpp"
 #include "mkpro/core/flow_sensitive_call_domains.hpp"
 #include "mkpro/core/integer_bounds.hpp"
+#include "mkpro/core/mk61_trig.hpp"
 #include "mkpro/core/parser.hpp"
 
 #include <algorithm>
+#include <array>
 #include <charconv>
+#include <cmath>
 #include <cstdint>
 #include <exception>
 #include <optional>
@@ -95,11 +98,140 @@ bool unit_step(const Expression& e, const ScalarSiteBounds& bounds) {
   return n && *n >= -1 && *n <= 1;
 }
 
+// A mode-dependent step is a function on three inputs. Keep the hardware
+// switch live: choose a different trigonometric sample, not a startup mode.
+// Model the target's BCD trig, never the host's sin/cos or a table of keys.
+using ModeValues = std::array<std::int64_t, 3>;
+constexpr std::int64_t mode_scale = 100000000;
+
+ModeValues sample_modes(mk61_trig::Function fn, int angle) {
+  using mk61_trig::AngleMode;
+  constexpr std::array modes{AngleMode::Rad, AngleMode::Deg, AngleMode::Grad};
+  ModeValues result{};
+  for (std::size_t i = 0; i < modes.size(); ++i)
+    result[i] = std::llround(mk61_trig::calculate(modes[i], fn, angle) * mode_scale);
+  return result;
+}
+
+struct ModeSample {
+  mk61_trig::Function fn;
+  int angle;
+  ModeValues values;
+};
+
+const std::vector<ModeSample>& short_mode_samples() {
+  static const auto samples = [] {
+    std::vector<ModeSample> out;
+    for (int angle = 1; angle < 1000; ++angle)
+      for (const auto fn : {mk61_trig::Function::Sin, mk61_trig::Function::Cos})
+        out.push_back({fn, angle, sample_modes(fn, angle)});
+    return out;
+  }();
+  return samples;
+}
+
+// For each possible divisor q, intersect the intervals on the scaled
+// sample t for which trunc((t - x) / q) produces the required displacement.
+// Use open intervals even at an inclusive end. The error guard below also
+// excludes signed-zero ambiguity at a nonzero truncation boundary.
+struct StepWindow {
+  ModeValues lower;
+  ModeValues upper;
+};
+
+std::optional<StepWindow> step_window(const ModeValues& directions, int low, int high, int q) {
+  StepWindow w{};
+  for (std::size_t i = 0; i < directions.size(); ++i) {
+    int lo = low - 2 * q, hi = high + 2 * q;
+    for (int x = low; x <= high; ++x) {
+      const int y = std::clamp(x + static_cast<int>(directions[i]), low, high) - x;
+      lo = std::max(lo, x + (y == 0 ? -1 : y > 0 ? 1 : -2) * q);
+      hi = std::min(hi, x + (y == 0 ? 1 : y > 0 ? 2 : -1) * q);
+      if (lo >= hi)
+        return std::nullopt;
+    }
+    w.lower[i] = lo * mode_scale;
+    w.upper[i] = hi * mode_scale;
+  }
+  return w;
+}
+
+std::optional<std::string> quantized_mode_step(const Expression& step, bool reverse,
+                                                const std::string& base, int low, int high) {
+  using mk61_trig::Function;
+  // With digit multipliers and divisors |t| <= 9 and |t - x| < 2q.
+  if (low <= -27 || high >= 27 || step.kind != "call" || step.callee != "sign" ||
+      step.args.size() != 1)
+    return std::nullopt;
+  const auto& trig = step.args.front();
+  if (trig.kind != "call" || (trig.callee != "sin" && trig.callee != "cos") ||
+      trig.args.size() != 1 || trig.args.front().kind != "number")
+    return std::nullopt;
+  const auto arg = small_integer(expression_source(trig.args.front()));
+  if (!arg || *arg < 1 || *arg > 999)
+    return std::nullopt;
+  const bool sine = trig.callee == "sin";
+  auto directions = sample_modes(sine ? Function::Sin : Function::Cos, *arg);
+  constexpr auto guard = mode_scale / 10000;
+  for (std::size_t i = 0; i < directions.size(); ++i) {
+    auto& value = directions[i];
+    if (std::abs(value) < guard) {
+      // Only a true quarter-turn zero can stand for a stationary control.
+      if (value != 0 || i == 0)
+        return std::nullopt;
+      const int half_turn = i == 1 ? 180 : 200;
+      if (*arg % half_turn != (sine ? 0 : half_turn / 2))
+        return std::nullopt;
+    }
+    value = ((value > 0) - (value < 0)) * (reverse ? -1 : 1);
+  }
+
+  // A BCD multiply, subtraction and division here have magnitudes below
+  // 36. Even allowing one last-place unit per operation and quantization
+  // of the trig sample, 1e-4 in the quotient dominates the total error.
+  int cost = 10 + static_cast<int>(std::to_string(*arg).size()) + (low == 1 ? 0 : 2);
+  std::int64_t slack = 0;
+  std::optional<std::string> best;
+  for (int q = 1; q <= 9; ++q) {
+    const auto window = step_window(directions, low, high, q);
+    if (!window)
+      continue;
+    for (const auto& sample : short_mode_samples()) {
+      const int digits = sample.angle < 10 ? 1 : sample.angle < 100 ? 2 : 3;
+      for (int k = 1; k <= 9; ++k) {
+        const int cells = digits + 4 + (k == 1 ? 0 : 2) + (q == 1 ? 0 : 2);
+        if (cells > cost || (cells == cost && !best))
+          continue;
+        auto margin = mode_scale;
+        for (std::size_t i = 0; i < directions.size(); ++i) {
+          const auto t = sample.values[i] * k;
+          margin = std::min({margin, t - window->lower[i], window->upper[i] - t});
+        }
+        margin /= q;
+        if (margin < guard || (cells == cost && margin <= slack))
+          continue;
+        std::string x = sample.fn == Function::Sin ? "sin(" : "cos(";
+        x += std::to_string(sample.angle) + ")";
+        if (k != 1)
+          x += " * " + std::to_string(k);
+        x = "(" + x + " - " + base + ")";
+        if (q != 1)
+          x += " / " + std::to_string(q);
+        best = "int(" + x + ")";
+        cost = cells;
+        slack = margin;
+      }
+    }
+  }
+  return best;
+}
+
 // A value clamped after a unit step, and its actual displacement. For b in
 // [L,H] and s in {-1,0,1}, t = b + s - L + 1 lies in [0,H-L+2]. Only
 // the two overshoots have an integral quotient. Keep the step in its own
 // destination, evaluating it once even when it depends on the angle mode.
-bool fold_step(Block& block, std::size_t i, const ScalarSiteBounds& bounds) {
+bool fold_step(Block& block, std::size_t i, const ScalarSiteBounds& bounds, bool mode_builtins,
+               std::vector<OptimizationReport>& reports) {
   auto& update = block[i];
   auto& delta = block[i + 3];
   if (update.kind != "v2_assign" || !update.target || !update.expr ||
@@ -150,19 +282,14 @@ bool fold_step(Block& block, std::size_t i, const ScalarSiteBounds& bounds) {
     block.erase(tail - 2, tail);
     return true;
   }
+  const auto projection = mode_builtins
+      ? quantized_mode_step(*step, sum->op == "-", base, lo->value, hi->value)
+      : std::nullopt;
   const int span = hi->value - lo->value + 2;
-  if (!exact_decimal_division(span, static_cast<double>(span)))
+  if (!projection && !exact_decimal_division(span, static_cast<double>(span)))
     return false;
-  const int offset = 1 - lo->value;
-  const std::string shift = offset == 0 ? "" : (offset > 0 ? " + " : " - ") +
-                                                  std::to_string(offset > 0 ? offset : -offset);
   V2Statement initial = delta;
   initial.line = update.line;
-  initial.expr = sum->op == "+" ? expression_source(*step) : "-(" + expression_source(*step) + ")";
-  V2Statement mask = delta;
-  mask.kind = "v2_update";
-  mask.op = "*=";
-  mask.expr = "sign(frac((" + diff + " + " + base + shift + ") / " + std::to_string(span) + "))";
   update.expr = base + " + " + diff;
   // When the proposal is copied straight back to the original scalar,
   // write the result there first. Keep the reverse copy for any other
@@ -175,10 +302,26 @@ bool fold_step(Block& block, std::size_t i, const ScalarSiteBounds& bounds) {
       update.target = base;
     }
   }
-  block[i + 2] = std::move(update);
-  block[i + 1] = std::move(mask);
+  if (projection) {
+    initial.expr = *projection;
+    reports.push_back({"quantized-mode-step",
+                       "Proved the bounded displacement on every integer and angle mode: " +
+                           *projection + "."});
+    block[i + 1] = std::move(update);
+  } else {
+    const int offset = 1 - lo->value;
+    const std::string shift = offset == 0 ? "" : (offset > 0 ? " + " : " - ") +
+                                                    std::to_string(offset > 0 ? offset : -offset);
+    initial.expr = sum->op == "+" ? expression_source(*step) : "-(" + expression_source(*step) + ")";
+    V2Statement mask = delta;
+    mask.kind = "v2_update";
+    mask.op = "*=";
+    mask.expr = "sign(frac((" + diff + " + " + base + shift + ") / " + std::to_string(span) + "))";
+    block[i + 2] = std::move(update);
+    block[i + 1] = std::move(mask);
+  }
   block[i] = std::move(initial);
-  block.erase(tail - 1);
+  block.erase(tail - (projection ? 2 : 1), tail);
   return true;
 }
 
@@ -277,6 +420,7 @@ struct UpdatePlan {
   std::map<std::string, ThresholdOffset> offsets;
   const V2Statement* entry = nullptr;
   bool reflect_caps = false;
+  bool mode_builtins = false;
 };
 
 // P ? f(a) : (Q ? f(b) : skip) can share the entire continuation. The
@@ -541,6 +685,10 @@ bool pure_distance(const Expression& e, const ScalarSiteBounds& bounds) {
   if (e.kind == "binary" && e.left && e.right &&
       (e.op == "+" || e.op == "-" || e.op == "*" || e.op == "/"))
     return pure_distance(*e.left, bounds) && pure_distance(*e.right, bounds);
+  // The reflected update moves the entire extremum, not its operands:
+  // the absorbing zero of K max must stay inside the expression.
+  if (e.kind == "call" && e.callee == "max0" && e.args.size() == 2U)
+    return pure_distance(e.args[0], bounds) && pure_distance(e.args[1], bounds);
   return e.kind == "call" && e.args.size() == 1 && distance_builtin(e.callee) &&
          pure_distance(e.args.front(), bounds);
 }
@@ -616,9 +764,9 @@ void rewrite(Block& block, const ScalarSiteDomains& sites, std::vector<Optimizat
                          "Absorbed the upper-bound negation into an exact accumulated difference."});
       continue;
     }
-    if (i + 3 < block.size() && fold_step(block, i, facts->second)) {
+    if (i + 3 < block.size() && fold_step(block, i, facts->second, plan.mode_builtins, reports)) {
       reports.push_back({"bounded-unit-step",
-                         "Computed the actual displacement with one exact endpoint test."});
+                         "Computed the actual displacement including both clamped endpoints."});
     } else if (share_guarded_call(s, facts->second, plan, caller)) {
       reports.push_back({"guarded-call-selection",
                          "Shared mutually exclusive calls with an exact argument selection."});
@@ -658,6 +806,9 @@ void fold_bounded_updates(V2Program& program, std::vector<OptimizationReport>& r
   if (facts.empty())
     return;
   UpdatePlan plan{options, {}, {}};
+  plan.mode_builtins = std::none_of(program.rules.begin(), program.rules.end(), [](const auto& r) {
+    return r.name == "sign" || r.name == "sin" || r.name == "cos" || r.name == "int";
+  });
   plan.reflect_caps = options.sink_accumulators &&
       std::none_of(program.rules.begin(), program.rules.end(), [](const auto& rule) {
         const auto& name = rule.name;

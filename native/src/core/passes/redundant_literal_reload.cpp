@@ -4,6 +4,7 @@
 #include "mkpro/core/emit/lowering/proc_raw_setup.hpp"
 #include "mkpro/core/feature_profile.hpp"
 #include "mkpro/core/formal_address.hpp"
+#include "mkpro/core/indirect_addressing.hpp"
 #include "mkpro/core/passes/cfg.hpp"
 #include "mkpro/core/post_layout_control_flow.hpp"
 #include "mkpro/core/register_allocator.hpp"
@@ -825,12 +826,14 @@ bool pool_stack_converges(const std::vector<IrOp>& ops, const ControlFlowGraph& 
         else if (op.kind == IrKind::Store)
           kind = StackValueEqualityStepKind::Store;
         else if (op.kind == IrKind::Plain &&
-                 ((op.opcode >= 0x10 && op.opcode <= 0x26) ||
+                 (op.opcode == 0x0e || (op.opcode >= 0x10 && op.opcode <= 0x26) ||
                   (op.opcode >= 0x31 && op.opcode <= 0x35) || op.opcode == 0x3a))
           kind = StackValueEqualityStepKind::Plain;
         else
           return false;
         step = transfer_stack_value_equality(state, op.opcode, kind);
+        // Enter duplicates X and synchronizes X2, but inhibits digit lift.
+        // Do not feed a following digit to the fresh-literal transfer.
         fresh = op.kind == IrKind::Recall || op.kind == IrKind::Store || op.opcode == 0x14;
       }
       if (step == StackValueEqualityTransfer::Rejected)
@@ -912,6 +915,27 @@ PassResult pool_constant_expression(const std::vector<IrOp>& ops, const PassCont
   const auto homes = spare_literal_registers(ops, context, {}, true);
   if (homes.empty())
     return unchanged();
+  // A computed word needs only direct recall. Do not spend a stable
+  // selector on it while distinct branch targets compete for those homes.
+  // Keep the normal descending preference within a class (FL slots last).
+  auto home = homes.begin();
+  if (is_stable_indirect_selector(*home)) {
+    const auto direct_only = std::find_if(homes.begin(), homes.end(), [](const auto& reg) {
+      return !is_stable_indirect_selector(reg);
+    });
+    if (direct_only != homes.end()) {
+      const auto capacity_left = static_cast<std::size_t>(direct_only - homes.begin());
+      std::set<IrTarget> targets;
+      for (const auto& op : ops) {
+        if ((op.kind == IrKind::Jump || op.kind == IrKind::CondJump || op.kind == IrKind::Call) &&
+            !has_rewrite_barrier(op) && targets.insert(op.target).second &&
+            targets.size() >= capacity_left) {
+          home = direct_only;
+          break;
+        }
+      }
+    }
+  }
   const auto graph = build_control_flow_graph(ops);
   if (!graph.targets_are_exact() || !pool_stack_converges(ops, graph, 0, true))
     return unchanged();
@@ -960,7 +984,7 @@ PassResult pool_constant_expression(const std::vector<IrOp>& ops, const PassCont
         !pool_stack_converges(ops, graph, j, false))
       continue;
     PreloadReport word;
-    word.register_name = homes.front();
+    word.register_name = *home;
     word.value = expr;
     word.setup_expression = true;
     if (!same_pool_recipe(word, options, ops, i, j))

@@ -114,6 +114,45 @@ std::optional<int> lookup(const std::vector<Decision>& nodes, int x) {
   return std::nullopt;
 }
 
+// Small integer projections, costed including their register read. Keep
+// their semantics beside the printer: max0 is NOT an ordinary lower bound.
+struct Projection {
+  enum Kind { Identity, Square, Scale, RawMax } kind;
+  int digit = 0;
+
+  int cells() const { return kind == Identity ? 1 : kind == Square ? 2 : 3; }
+
+  std::int64_t evaluate(std::int64_t x) const {
+    switch (kind) {
+    case Square: return x * x;
+    case Scale: return x * digit;
+    case RawMax: return x == 0 ? 0 : std::max(x, static_cast<std::int64_t>(digit));
+    case Identity: return x;
+    }
+    return x;
+  }
+
+  std::string read(const std::string& x) const {
+    switch (kind) {
+    case Square: return "sqr(" + x + ")";
+    case Scale: return "(" + x + " * " + std::to_string(digit) + ")";
+    case RawMax: return "max0(" + x + ", " + std::to_string(digit) + ")";
+    case Identity: return x;
+    }
+    return x;
+  }
+};
+
+struct ProjectionPair {
+  Projection left;
+  Projection right;
+  bool subtract;
+
+  std::string read(const std::string& x) const {
+    return "(" + left.read(x) + (subtract ? " - " : " + ") + right.read(x) + ")";
+  }
+};
+
 // A small, completely enumerated integer function can be cheaper than
 // digit extraction. Search the instruction vocabulary, not source shapes:
 // one-digit translations, a linear or squared argument, a positive decimal
@@ -127,6 +166,7 @@ struct ArithmeticMap {
   bool reflected;
   int cells;
   int loaded_cells;
+  std::optional<ProjectionPair> pair = std::nullopt;
 
   std::string read(const std::string& argument) const {
     auto add = [](std::string x, int n) {
@@ -134,7 +174,7 @@ struct ArithmeticMap {
         return x;
       return "(" + x + (n > 0 ? " + " : " - ") + std::to_string(n > 0 ? n : -n) + ")";
     };
-    auto x = add(argument, shift);
+    auto x = pair ? pair->read(argument) : add(argument, shift);
     if (square)
       x = "sqr(" + x + ")";
     if (factor != "1")
@@ -159,7 +199,66 @@ std::string decimal_multiplier(std::int64_t n, std::size_t places) {
   return digits;
 }
 
-std::optional<ArithmeticMap> fit_arithmetic(int first, const std::vector<int>& values) {
+// Solve y = bias +/- (f(x) +/- g(x)). The first row fixes the bias;
+// every other row, including any holes in the reachable set, must agree.
+// No host rounding, implicit truncation, or translated-zero convention.
+void fit_projection_pairs(int first, const std::vector<int>& values, bool raw_max,
+                          std::optional<ArithmeticMap>& best) {
+  constexpr std::int64_t limit = 99999999;
+  if (values.empty() || std::find(values.begin(), values.end(), 0) != values.end())
+    return; // A literal zero also requires a proof of its physical sign.
+  const auto last = first + static_cast<std::int64_t>(values.size()) - 1;
+  std::vector<Projection> terms;
+  // Prefer the expensive operand first on a commutative tie: the other
+  // operand is then less likely to displace it from the calculator stack.
+  for (int digit = 1; digit <= 9; ++digit) {
+    if (raw_max && first >= 0)
+      terms.push_back({Projection::RawMax, digit});
+    if (digit > 1)
+      terms.push_back({Projection::Scale, digit});
+  }
+  if (first >= -9999 && last <= 9999)
+    terms.push_back({Projection::Square});
+  terms.push_back({Projection::Identity});
+  for (const auto& left : terms) {
+    for (const auto& right : terms) {
+      const int body = left.cells() + right.cells() + 1;
+      if (best && body >= best->loaded_cells)
+        continue;
+      for (const bool subtract : {false, true}) {
+        if (!subtract && left.cells() < right.cells())
+          continue;
+        for (const bool reflected : {false, true}) {
+          std::int64_t bias = 0;
+          bool valid = true;
+          for (std::size_t i = 0; i < values.size(); ++i) {
+            const auto x = first + static_cast<std::int64_t>(i);
+            const auto a = left.evaluate(x);
+            const auto b = right.evaluate(x);
+            const auto value = subtract ? a - b : a + b;
+            const auto offset = reflected ? values[i] + value : values[i] - value;
+            if (i == 0)
+              bias = offset;
+            if (a < -limit || a > limit || b < -limit || b > limit ||
+                value < -limit || value > limit || offset != bias || bias < -9 || bias > 9) {
+              valid = false;
+              break;
+            }
+          }
+          if (!valid)
+            continue;
+          const int cells = body + (bias == 0 ? 0 : 2) + (reflected && bias <= 0 ? 1 : 0);
+          if (!best || cells < best->loaded_cells ||
+              (cells == best->loaded_cells && cells < best->cells))
+            best = ArithmeticMap{0, false, "1", false, static_cast<int>(bias), reflected,
+                                 cells, cells, ProjectionPair{left, right, subtract}};
+        }
+      }
+    }
+  }
+}
+
+std::optional<ArithmeticMap> fit_arithmetic(int first, const std::vector<int>& values, bool raw_max) {
   constexpr std::int64_t limit = 99999999;
   std::optional<ArithmeticMap> best;
   const bool zero = std::find(values.begin(), values.end(), 0) != values.end();
@@ -220,6 +319,7 @@ std::optional<ArithmeticMap> fit_arithmetic(int first, const std::vector<int>& v
       }
     }
   }
+  fit_projection_pairs(first, values, raw_max, best);
   return best;
 }
 
@@ -295,8 +395,8 @@ std::optional<DecimalTable> pack(const DecisionTree& tree, int first,
   return DecimalTable{first, static_cast<int>(width), bias, "0." + digits, cost};
 }
 
-// Substitute only direct scalar arguments. Each occurrence reads the same
-// argument once. An unmatched site leaves the entire function unmodified.
+// Only direct scalar arguments can be reread by a second projection.
+// An unmatched site leaves the entire function unmodified.
 template <typename Encoding>
 void find_sites(std::vector<V2Statement>& block, const std::string& name, const Encoding& table,
                 std::vector<std::pair<std::string*, std::string>>& rewrites) {
@@ -352,6 +452,8 @@ int fold_finite_return_tables(V2Program& program, bool frames, FrameFieldDomains
       std::none_of(program.rules.begin(), program.rules.end(), [](const auto& rule) {
         return rule.name == "sqr" || rule.name == "int";
       });
+  const bool raw_max = search && std::none_of(program.rules.begin(), program.rules.end(),
+      [](const auto& rule) { return rule.name == "max0"; });
   if (search)
     alternatives->input_sites = prove_scalar_site_domains(program, pure_results);
   int applied = 0;
@@ -374,7 +476,7 @@ int fold_finite_return_tables(V2Program& program, bool frames, FrameFieldDomains
       continue;
     const auto first = static_cast<int>(proof.domain.minimum);
     const auto table = pack(tree, first, *values);
-    const auto arithmetic = search ? fit_arithmetic(first, *values) : std::nullopt;
+    const auto arithmetic = search ? fit_arithmetic(first, *values, raw_max) : std::nullopt;
     // Compare both literal-entry cost and a fully preloaded estimate.
     // The ordinary candidate remains available for final layout selection.
     const bool use_arithmetic = arithmetic && (!table ||
