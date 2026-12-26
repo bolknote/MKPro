@@ -553,10 +553,19 @@ std::optional<LayoutSearchArtifact> schedule_reduction_payload(
   std::string seed_label;Id seed_owner=missing;
   const std::string sid="selector-sunk-literal-id:"+domain.family, src="selector-sunk-literal-source:"+domain.family;
   const std::string oldval="selector-sunk-literal-value:"+std::to_string(domain.original);
-  for(Id i=0;i<a.size();++i){
-    if(role(a[i],sid)&&role(a[i],oldval)){if(seed_owner!=missing)return {};seed_owner=i;}
-    if(role(a[i],src))for(const auto& r:a[i].roles)if(r.starts_with("late-decimal-selector-high:")){
-      if(!seed_label.empty())return {};seed_label=r.substr(std::string("late-decimal-selector-high:").size());}
+  constexpr char high_prefix[] = "late-decimal-selector-high:";
+  constexpr auto high_prefix_length = sizeof(high_prefix) - 1;
+  for (Id i = 0; i < a.size(); ++i) {
+    if (role(a[i], sid) && role(a[i], oldval)) {
+      if (seed_owner != missing) return {};
+      seed_owner = i;
+    }
+    if (!role(a[i], src)) continue;
+    for (const auto& r : a[i].roles) {
+      if (!r.starts_with(high_prefix)) continue;
+      if (!seed_label.empty()) return {};
+      seed_label = r.substr(high_prefix_length);
+    }
   }
   if(seed_label.empty()||seed_owner==missing||!old.label.contains(seed_label)||
      old.pc[old.label.at(seed_label)]!=domain.original)return {};
@@ -568,8 +577,9 @@ std::optional<LayoutSearchArtifact> schedule_reduction_payload(
   family.literal_value=domain.original;
   family.removed_cells=static_cast<int>(std::to_string(domain.original).size());
   for(const auto& it:v)if(role(it,"late-decimal-selector-register:"+family.selector_register))
-    for(const auto& r:it.roles)if(r.starts_with("late-decimal-selector-high:"))
-      family.charge_targets.push_back(r.substr(std::string("late-decimal-selector-high:").size()));
+    for (const auto& r : it.roles)
+      if (r.starts_with(high_prefix))
+        family.charge_targets.push_back(r.substr(high_prefix_length));
   std::sort(family.charge_targets.begin(),family.charge_targets.end());
   const auto source_cfg=shared_post_layout_control_flow(v,ctrl);
   if(!source_cfg||!passes::prove_deferred_selector_data_literal_layout(family,v,*source_cfg))return {};

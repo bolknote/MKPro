@@ -6810,9 +6810,9 @@ void lower_small_case_matches(V2Program& program) {
         }
         if (interval->check_fraction) {
           if (test.op != "&&") {
-            V2Statement bounds{.kind = "v2_condition", .op = "&&", .line = branch.line};
-            bounds.body.push_back(std::move(test));
-            test = std::move(bounds);
+            V2Statement conjunction{.kind = "v2_condition", .op = "&&", .line = branch.line};
+            conjunction.body.push_back(std::move(test));
+            test = std::move(conjunction);
           }
           auto integral = predicate("==", "0");
           integral.left += " % 1";

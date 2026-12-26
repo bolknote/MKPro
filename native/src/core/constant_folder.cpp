@@ -320,7 +320,7 @@ std::optional<DecimalValue> subtract_decimal(DecimalValue left, DecimalValue rig
 // Each shift rounds a tie towards +infinity. Thus 10 - 9.9999995 is 1E-6
 // but 9.9999995 - 10 is zero. Comparisons test that same subtraction.
 std::optional<DecimalValue> calculator_sum(DecimalValue left, DecimalValue right) {
-  if (!left.num || !right.num)
+  if (left.num == 0 || right.num == 0)
     return add_decimal(left, right);
   const auto order = [](DecimalValue v) {
     return static_cast<int>(int128_to_string(abs_int128(v.num)).size()) - v.scale;
@@ -328,12 +328,12 @@ std::optional<DecimalValue> calculator_sum(DecimalValue left, DecimalValue right
   if (order(left) < order(right))
     std::swap(left, right);
   const int scale = kMaxFoldedSignificantDigits - order(left);
-  while (right.scale > scale && right.num) {
+  while (right.scale > scale && right.num != 0) {
     const auto remainder = right.num % 10;
     right.num = right.num / 10 + (remainder >= 5 ? 1 : remainder < -5 ? -1 : 0);
     --right.scale;
   }
-  if (!right.num)
+  if (right.num == 0)
     return left;
   if (right.scale < 0) {
     const auto factor = pow10_int(-right.scale);
@@ -1140,9 +1140,10 @@ std::optional<DecimalValue> square_root_decimal(DecimalValue value, bool validat
   std::int64_t low = 0, high = last;
   while (low <= high) {
     const auto mid = (low + high) / 2;
-    if (mid * mid == value.num)
+    const Int128 square = mid * mid;
+    if (square == value.num)
       return normalize_decimal({.num = mid, .scale = value.scale / 2});
-    if (mid * mid < value.num)
+    if (square < value.num)
       low = mid + 1;
     else
       high = mid - 1;
