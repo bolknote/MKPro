@@ -428,6 +428,7 @@ void example_sizes_match_typescript_baselines() {
       {"99-bottles", 9},
       {"alaram", 66},
       {"basic", 7},
+      {"bochonok", 29},
       {"cave-highlevel-baseline", 103},
       {"cave-sketch", 38},
       {"cave-treasure", 105},

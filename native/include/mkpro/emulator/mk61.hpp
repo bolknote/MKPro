@@ -41,6 +41,9 @@ class MK61 {
   MK61& reset();
   MK61& power_on();
   MK61& power_off();
+  // Independent continuation at the current ROM cycle, including all
+  // hidden stack words, keyboard state and serial memory phases.
+  [[nodiscard]] MK61 fork() const;
   MK61& frame();
   MK61& frame(int key_x, int key_y);
   MK61& press(const std::string& key);

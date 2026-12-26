@@ -77,6 +77,8 @@ add_library(mkpro_core STATIC
   src/core/mk61_trig.cpp
   src/core/opcodes.cpp
   src/core/packed_bcd_popcount.cpp
+  src/core/finite_display_domain.cpp
+  src/core/finite_display_layout.cpp
   src/core/parser.cpp
   src/core/phase_selector_materializer.cpp
   src/core/passes/arithmetic_if.cpp
@@ -254,6 +256,7 @@ add_executable(mkpro_tests
   tests/emulator_log_selector_premise_test.cpp
   tests/emulator_mk61_test.cpp
   tests/emulator_nekromant_test.cpp
+  tests/finite_display_test.cpp
   tests/emulator_near_any_helper_test.cpp
   tests/emulator_number_entry_concat_test.cpp
   tests/emulator_indexed_packed_pow10_test.cpp
@@ -468,6 +471,8 @@ set(MKPRO_NATIVE_TEST_NAMES
   emulator_tic_tac_toe_preserves_gameplay_contract
   emulator_mk61_execution_matches_typescript_contract
   emulator_nekromant_reference_and_source_contract
+  finite_display_reduction_contract
+  emulator_bochonok_exhaustive
   emulator_near_any_helper_matches_typescript_contract
   emulator_number_entry_concat_matches_typescript_contract
   emulator_indexed_packed_pow10_y_stack_semantics

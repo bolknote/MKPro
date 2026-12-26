@@ -854,6 +854,12 @@ MK61::~MK61() = default;
 MK61::MK61(MK61&&) noexcept = default;
 MK61& MK61::operator=(MK61&&) noexcept = default;
 
+MK61 MK61::fork() const {
+  MK61 copy;
+  copy.impl_ = std::make_unique<Impl>(*impl_);
+  return copy;
+}
+
 MK61& MK61::reset() {
   impl_->reset();
   return *this;

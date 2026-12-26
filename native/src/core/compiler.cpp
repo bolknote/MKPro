@@ -1,4 +1,5 @@
 #include "mkpro/core/unit_selector_layout.hpp"
+#include "finite_display.hpp"
 #include "mkpro/core/callee_hole_boundary_normalization.hpp"
 #include "mkpro/core/guarded_tuple_witness.hpp"
 #include "mkpro/core/detail/guarded_copy_order.hpp"
@@ -85509,10 +85510,56 @@ static CompileResult compile_source_for_layout(const std::string& source,
   return completed(std::move(result));
 }
 
+// Compete on complete, deliverable programs, not just on the size of the
+// scalar body. Input validation is part of the alternate setup as well.
+static void consider_finite_display_layout(const std::string& source, const CompileOptions& options,
+                                           CompileResult& result) {
+  if (options.disable_candidate_search || result.manual_setup_inputs.empty() ||
+      result.manual_setup_inputs.front().allowed_values.size() != 2U ||
+      candidate_needs_static_proof_gate(options))
+    return;
+  bool setup_failure = false;
+  for (const auto& diagnostic : result.diagnostics) {
+    if (diagnostic.severity != DiagnosticSeverity::Error) continue;
+    if (diagnostic.code != "setup-initializer") return;
+    setup_failure = true;
+  }
+  if (!result.implemented && !setup_failure) return;
+
+  const auto ast = parse_program(source);
+  if (!ast.v2) return;
+  const auto trace = core::finite_display::observe(*ast.v2);
+  if (!trace) return;
+  auto owner = options;
+  owner.feature_profile = result.feature_profile;
+  auto candidate = core::finite_display::synthesize(*trace, owner);
+  if (!candidate || (result.implemented && !setup_failure &&
+                     !core::runtime_cost_candidate_is_better(candidate->steps.size(),
+                         candidate->runtime_cost, result.steps.size(), result.runtime_cost)))
+    return;
+
+  const auto flow = core::build_post_layout_control_flow(
+      candidate->items, {.address_space_model = address_space_model_for_options(owner),
+                         .empty_return_target = 1});
+  if (!flow.proved) return;
+  owner.preloaded_indirect_flow = std::any_of(candidate->items.begin(), candidate->items.end(),
+      [](const MachineItem& item) { return item.indirect_flow_targets.has_value(); });
+  if (candidate_needs_static_proof_gate(owner) &&
+      optimizer_static_gate_rejection_reason(owner, *candidate))
+    return;
+
+  for (const auto& diagnostic : result.diagnostics)
+    if (diagnostic.severity != DiagnosticSeverity::Error)
+      candidate->diagnostics.push_back(diagnostic);
+  populate_public_report(*candidate, ast, owner);
+  result = std::move(*candidate);
+}
+
 CompileResult compile_source(std::string source, const CompileOptions& options) {
   // An intermediate layout may still shrink. Enforce the caller's budget
   // once, after all profile searches, including a cached winning layout.
   auto result = compile_source_for_layout(source, options);
+  consider_finite_display_layout(source, options, result);
   if (!options.analysis && result.implemented) {
     const auto limit = options.budget && *options.budget > 0
         ? static_cast<std::size_t>(*options.budget)

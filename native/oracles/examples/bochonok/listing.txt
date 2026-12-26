@@ -1,0 +1,31 @@
+ Step | Code | Command                 | Comment
+------+------+-------------------------+----------------
+   00 |  14  | ↔                       | align live stack operands
+   01 |  25  | F reverse               | align live stack operands
+   02 |  14  | ↔                       | align live stack operands
+   03 |  61  | П→X 1                   | constant 100
+   04 |  12  | ×                       | scale input column
+   05 |  10  | +                       | append input column
+   06 |  62  | П→X 2                   | constant 6060
+   07 |  10  | +                       | add display origin
+   08 |  50  | С/П                     | display and await input
+   09 |  0B  | /-/                     | negate decimal displacement
+   10 |  15  | F 10ˣ                   | decimal displacement factor
+   11 |  12  | ×                       | displace visible word
+   12 |  63  | П→X 3                   | constant 1.0001
+   13 |  12  | ×                       | duplicate decimal word
+   14 |  35  | К {x}                   | take cyclic window
+   15 |  08  | 8                       | mantissa anchor
+   16 |  10  | +                       | align projected columns
+   17 |  D0  | К П→X 0                 | fetch projection plane
+   18 |  37  | К ∧                     | project retained columns
+   19 |  35  | К {x}                   | empty projection
+   20 |  76  | К x≠0 6                 | zero projection bypasses inversion
+   21 |  0F  | F Вx                    | recover aligned projection
+   22 |  D0  | К П→X 0                 | fetch inversion plane
+   23 |  39  | К ⊕                     | invert selected columns
+   24 |  35  | К {x}                   | discard unobserved high nibble
+   25 |  64  | П→X 4                   | constant 30000
+   26 |  12  | ×                       | decode digit difference
+   27 |  65  | П→X 5                   | constant 6666
+   28 |  8E  | К БП e                  | preloaded Re=7.0011 indirect-target=7

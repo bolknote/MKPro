@@ -1,0 +1,221 @@
+#include "mkpro/core/compiler.hpp"
+#include "mkpro/core/compiler_static_proof_gate.hpp"
+#include "mkpro/core/opcodes.hpp"
+#include "mkpro/core/parser.hpp"
+#include "mkpro/emulator/mk61.hpp"
+
+#include "../src/core/finite_display.hpp"
+#include "test_support.hpp"
+
+#include <algorithm>
+#include <array>
+#include <cstddef>
+#include <fstream>
+#include <iterator>
+#include <string>
+#include <vector>
+
+namespace mkpro::tests {
+namespace {
+
+using emulator::MK61;
+
+std::vector<int> bytes(const std::vector<ResolvedStep>& steps) {
+  std::vector<int> image;
+  for (const auto& step : steps) image.push_back(step.opcode);
+  return image;
+}
+
+void setup(MK61& machine, const CompileResult& program, const std::string& digits) {
+  require(program.setup_program.has_value(), "finite inputs need a checked setup");
+  require(machine.load_program(bytes(program.setup_program->steps)).diagnostics.empty(),
+          "setup must load without truncation");
+  machine.press("Сx");
+  for (std::size_t i = 0; i < digits.size(); ++i) {
+    if (i) machine.press("В↑");
+    machine.press(std::string(1, digits[i]));
+  }
+  machine.press_sequence({"В/О", "С/П"});
+  require(machine.run_until_stable(500, 10).stopped, "setup must stop");
+}
+
+void start(MK61& machine, const CompileResult& program, const std::string& digits) {
+  setup(machine, program, digits);
+  require(machine.display_text() != "ЕГГ0Г", "valid setup rejected: " + digits);
+  const auto main = bytes(program.steps);
+  require(machine.load_program(main).diagnostics.empty(), "main image must load");
+  require(machine.read_program_codes(static_cast<int>(main.size())) == main,
+          "delivered main program differs from the compiler image");
+  machine.press_sequence({"В/О", "С/П"});
+}
+
+void expect_stop(MK61& machine, const std::string& word, const std::string& path) {
+  require(machine.run_until_stable(500, 10).stopped, "ROM did not stop at " + path);
+  const auto actual = machine.display_text();
+  require(actual == word + ",", path + ": wanted " + word + ", got " + actual);
+}
+
+// Independent book rules, not the compiler's trace interpreter or its masks.
+void book_move(std::string& position, std::size_t stage) {
+  const auto turn_over = [&](std::size_t i) { position[i] = position[i] == '6' ? '9' : '6'; };
+  switch (stage) {
+    case 0: position[0] = position[2] = '6'; break;
+    case 1: position[0] = position[1] = '6'; break;
+    case 2:
+      if (position[0] == position[2]) position[0] = '9';
+      else position[0] = position[2] = '6';
+      break;
+    case 3: turn_over(0); turn_over(1); break;
+    case 4: turn_over(0); turn_over(2); break;
+    default: require(false, "book strategy exceeded five moves");
+  }
+}
+
+struct PlayTree {
+  std::array<int, 5> wins{};
+  int stops = 0;
+  std::string resume;
+
+  void play(MK61& machine, std::string position, std::size_t stage, const std::string& path) {
+    book_move(position, stage);
+    expect_stop(machine, position, path);
+    ++stops;
+    if (position == "6666" || position == "9999") {
+      ++wins.at(stage);
+      return;
+    }
+    require(stage + 1U < wins.size(), "unsolved at " + path);
+    require(machine.program_counter() == resume, "wrong resumption at " + path);
+    for (int turns = 1; turns <= 4; ++turns) {
+      auto child = machine.fork();
+      const auto digit = std::to_string(turns);
+      child.press_sequence({digit, "С/П"});
+      auto rotated = position;
+      std::rotate(rotated.rbegin(), rotated.rbegin() + turns, rotated.rend());
+      play(child, rotated, stage + 1U, path + "/" + digit);
+    }
+  }
+};
+
+} // namespace
+
+void finite_display_reduction_contract() {
+  const std::string source = R"mk(program Signal {
+  state {
+    right: counter 2..5 = stack.X in {2,5}
+    middle: counter 2..5 = stack.Y in {2,5}
+    left: counter 2..5 = stack.Z in {2,5}
+    hops: counter 0..3
+    saved: counter 2..5
+  }
+  left = 2
+  pause(left, middle, right)
+  hops = entered(1, 3)
+  while hops > 0 {
+    saved = right
+    right = middle
+    middle = left
+    left = saved
+    hops--
+  }
+  middle = 7 - middle
+  halt(left, middle, right)
+})mk";
+  const auto program = compile_source(source);
+  require(program.implemented && program.steps.size() == 24U &&
+              program.manual_setup_inputs.size() == 3U,
+          "a different alphabet, width and stage count must use the same search");
+  CompileOptions proof;
+  proof.preloaded_indirect_flow = true;
+  require(optimizer_static_proof_gate_accepts_for_testing(proof, program),
+          "the final preloaded continuation must be proved");
+  auto corrupted = program;
+  const auto jump = std::find_if(program.steps.begin(), program.steps.end(),
+      [](const auto& step) { return (step.opcode & 0xf0) == 0x80; });
+  require(jump != program.steps.end(), "missing preloaded jump");
+  const std::string reg(1, "0123456789abcde"[jump->opcode & 0x0f]);
+  const auto selector = std::find_if(corrupted.preloads.begin(), corrupted.preloads.end(),
+      [&](const auto& p) { return p.register_name == reg; });
+  require(selector != corrupted.preloads.end(), "missing shared address/mask");
+  selector->value = "0";
+  require(!optimizer_static_proof_gate_accepts_for_testing(proof, corrupted),
+          "a changed delivered address must invalidate the proof");
+
+  for (int bits = 0; bits < 8; ++bits) {
+    std::string digits(3, '2');
+    for (std::size_t i = 0; i < digits.size(); ++i)
+      if ((bits & (1 << i)) != 0) digits[i] = '5';
+    MK61 machine;
+    start(machine, program, digits);
+    digits[0] = '2';
+    expect_stop(machine, digits, "opening " + digits);
+    for (int shift = 1; shift <= 3; ++shift) {
+      auto child = machine.fork();
+      child.press_sequence({std::to_string(shift), "С/П"});
+      auto rotated = digits;
+      std::rotate(rotated.rbegin(), rotated.rbegin() + shift, rotated.rend());
+      rotated[1] = rotated[1] == '2' ? '5' : '2';
+      expect_stop(child, rotated, digits + "/" + std::to_string(shift));
+    }
+  }
+
+  auto coupled = source;
+  const std::string update = "middle = 7 - middle";
+  coupled.replace(coupled.find(update), update.size(), "if right == 2 { " + update + " }");
+  const auto relation = core::finite_display::observe(parse_program(coupled).v2.value());
+  require(relation && !core::finite_display::synthesize(*relation, {}),
+          "a position-dependent flip cannot be an independent column mask");
+  auto unbounded = source;
+  const std::string input = "entered(1, 3)";
+  unbounded.replace(unbounded.find(input), input.size(), "entered()");
+  require(!core::finite_display::observe(parse_program(unbounded).v2.value()),
+          "never guess the domain of unrestricted keyboard input");
+}
+
+void emulator_bochonok_exhaustive() {
+  std::ifstream input("examples/bochonok.mkpro");
+  require(input.good(), "missing Bochonok source");
+  std::string source{std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>()};
+  const auto program = compile_source(source);
+  require(program.implemented && program.feature_profile == FeatureProfile::Standard &&
+              program.steps.size() == 29U && program.setup_program &&
+              program.setup_program->steps.size() <= 105U && program.manual_setup_inputs.size() == 4U,
+          "Bochonok must fit ordinary MK-61 memory with a separate checked setup");
+  require(std::none_of(program.items.begin(), program.items.end(),
+                       [](const auto& item) { return item.raw; }),
+          "the optimized image must remain compiler-owned");
+  const auto display = std::find_if(program.steps.begin(), program.steps.end(),
+                                    [](const auto& step) { return step.opcode == 0x50; });
+  require(display != program.steps.end(), "missing shared display");
+  PlayTree tree;
+  tree.resume = format_address(display->address + 1);
+  for (int bits = 0; bits < 16; ++bits) {
+    std::string digits(4, '6');
+    for (std::size_t i = 0; i < digits.size(); ++i)
+      if ((bits & (1 << i)) != 0) digits[i] = '9';
+    MK61 machine;
+    start(machine, program, digits);
+    tree.play(machine, digits, 0, digits);
+  }
+  require(tree.stops == 960 && tree.wins == std::array<int, 5>{4, 16, 64, 128, 512},
+          "expected every legal history through the first win");
+  for (std::size_t i = 0; i < 4U; ++i) {
+    std::string digits = "9669";
+    digits[i] = '5';
+    MK61 machine;
+    setup(machine, program, digits);
+    require(machine.display_text() == "ЕГГ0Г", "unchecked setup input: " + digits);
+  }
+
+  const std::string name = "program Bochonok";
+  source.replace(source.find(name), name.size(), "program Rotation");
+  const std::string first = "nw = 6\n  se = 6";
+  source.replace(source.find(first), first.size(), "se = 6\n  nw = 6");
+  const auto reordered = compile_source(source);
+  require(reordered.implemented && reordered.setup_program &&
+              bytes(reordered.steps) == bytes(program.steps) &&
+              bytes(reordered.setup_program->steps) == bytes(program.setup_program->steps),
+          "renaming and independent scheduling must not affect synthesis");
+}
+
+} // namespace mkpro::tests
