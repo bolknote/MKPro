@@ -2960,6 +2960,8 @@ TransactionSearchResult<LayoutSearchArtifact> search_joint_representation_constr
   // Append allocation roots only after every established root, so an enabling
   // polarity choice cannot steal the old search's budget or equal-size winner.
   const auto unrotated_allocation_roots = allocation_roots;
+  constexpr std::size_t direct_seed_budget = 4;
+  constexpr std::size_t indirect_seed_budget = 2;
   std::vector<Edge> topology_seeds;
   const auto topology_edges = [&](const ConstrainedRepresentation& parent) {
     std::vector<Edge> edges;
@@ -2982,11 +2984,11 @@ TransactionSearchResult<LayoutSearchArtifact> search_joint_representation_constr
       limits.maximum_depth > 0) {
     for (const auto& source : unrotated_allocation_roots) {
       for (auto& edge : topology_edges(source)) {
-        if (topology_seeds.size() == 4U) break;
+        if (topology_seeds.size() >= direct_seed_budget) break;
         allocation_roots.push_back(edge.node);
         topology_seeds.push_back(std::move(edge));
       }
-      if (topology_seeds.size() == 4U) break;
+      if (topology_seeds.size() >= direct_seed_budget) break;
     }
   }
 
@@ -3007,9 +3009,9 @@ TransactionSearchResult<LayoutSearchArtifact> search_joint_representation_constr
         if (!refresh_constraint_targets(next)) continue;
         allocation_roots.push_back(next);
         topology_seeds.push_back({std::move(next), "indirect-conditional-region-exchange", true});
-        if (++indirect_seeds == 2U) break;
+        if (++indirect_seeds >= indirect_seed_budget) break;
       }
-      if (indirect_seeds == 2U) break;
+      if (indirect_seeds >= indirect_seed_budget) break;
     }
   }
 
@@ -3385,7 +3387,9 @@ TransactionSearchResult<LayoutSearchArtifact> search_joint_representation_constr
   // fairly across parents. In particular, a neutral producer choice and a
   // neutral polarity choice must be allowed to meet the same allocation/tail
   // closure, even when neither improves an independent greedy incumbent.
-  if (preload_environment_complete && topology_seeds.size() == 4U &&
+  // Admissibility depends on the presence of a proved exchange and the
+  // remaining allocation budget, not the incidental size of either seed lane.
+  if (preload_environment_complete && !topology_seeds.empty() &&
       allocation_roots.size() < limits.maximum_expansions) {
     auto product_limits = limits;
     product_limits.maximum_candidates = std::min(

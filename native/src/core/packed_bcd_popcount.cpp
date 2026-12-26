@@ -6,9 +6,13 @@
 #include "mkpro/core/statement_expressions.hpp"
 
 #include <algorithm>
-#include <cstddef>
+#include <array>
+#include <bit>
 #include <cmath>
+#include <cstddef>
+#include <cstdint>
 #include <exception>
+#include <map>
 #include <optional>
 #include <set>
 #include <string>
@@ -70,7 +74,7 @@ std::optional<int> integer_assignment(const V2Statement& statement) {
   if (!expression.has_value())
     return std::nullopt;
   const std::optional<double> value = number_value(*expression);
-  if (!value.has_value() || std::floor(*value) != *value)
+  if (!value.has_value() || std::floor(*value) != *value || std::abs(*value) > 99999999)
     return std::nullopt;
   return static_cast<int>(*value);
 }
@@ -79,20 +83,6 @@ bool call_has_identifier_arg(const Expression& expression, const std::string& ca
                              const std::string& name) {
   return expression.kind == "call" && expression.callee == callee &&
          expression.args.size() == 1U && expression_is_identifier(expression.args.front(), name);
-}
-
-bool expression_is_identifier_divided_by(const Expression& expression, const std::string& name,
-                                         double divisor) {
-  return expression.kind == "binary" && expression.op == "/" && expression.left != nullptr &&
-         expression.right != nullptr && expression_is_identifier(*expression.left, name) &&
-         expression_is_number(*expression.right, divisor);
-}
-
-bool call_is_int_of_identifier_divided_by(const Expression& expression, const std::string& name,
-                                          double divisor) {
-  return expression.kind == "call" && expression.callee == "int" &&
-         expression.args.size() == 1U &&
-         expression_is_identifier_divided_by(expression.args.front(), name, divisor);
 }
 
 std::optional<Expression> resolved_const_expression(const V2Program& program,
@@ -160,45 +150,61 @@ bool matches_source_scale(const V2Statement& statement, const std::string& sourc
           expression_is_identifier(*expression->right, source));
 }
 
-bool matches_digit_extract(const V2Statement& statement, const std::string& digit,
-                           const std::string& source) {
-  if (statement.kind != "v2_assign" || identifier_target(statement) != digit ||
-      !statement.expr.has_value()) {
-    return false;
-  }
-  const std::optional<Expression> expression =
-      parse_expression_safe(*statement.expr, statement.line);
-  return expression.has_value() && call_has_identifier_arg(*expression, "int", source);
-}
+// Interpret the scalar digit calculation on its entire domain. A binding
+// maps each possible masked digit to the exact value at this program point.
+// Unknown calls, loop-carried reads and inexact intermediates fail closed.
+using DigitValues = std::array<int, 1U << kPackedBcdLaneBits>;
+using DigitBindings = std::map<std::string, DigitValues>;
 
-bool matches_half_extract(const V2Statement& statement, const std::string& half,
-                          const std::string& digit) {
-  if (statement.kind != "v2_assign" || identifier_target(statement) != half ||
-      !statement.expr.has_value()) {
-    return false;
+std::optional<DigitValues> digit_values(const Expression& expr, const DigitBindings& bindings,
+                                        const std::string& source, bool scaled) {
+  DigitValues result{};
+  if (expr.kind == "identifier") {
+    const auto it = bindings.find(expr.name);
+    if (it == bindings.end()) return std::nullopt;
+    return it->second;
   }
-  const std::optional<Expression> expression =
-      parse_expression_safe(*statement.expr, statement.line);
-  return expression.has_value() && call_is_int_of_identifier_divided_by(*expression, digit, 2.0);
-}
-
-bool matches_digit_popcount_update(const V2Statement& statement, const std::string& accumulator,
-                                   const std::string& digit, const std::string& half) {
-  if (statement.kind != "v2_update" || identifier_target(statement) != accumulator ||
-      statement.op != "+=" || !statement.expr.has_value()) {
-    return false;
+  if (const auto literal = number_value(expr)) {
+    if (*literal != std::trunc(*literal) || std::abs(*literal) > 99999999) return std::nullopt;
+    result.fill(static_cast<int>(*literal));
+    return result;
   }
-  const std::optional<Expression> expression =
-      parse_expression_safe(*statement.expr, statement.line);
-  if (!expression.has_value() || expression->kind != "binary" || expression->op != "-" ||
-      expression->left == nullptr || expression->right == nullptr ||
-      expression->left->kind != "binary" || expression->left->op != "-" ||
-      expression->left->left == nullptr || expression->left->right == nullptr) {
-    return false;
+  if (scaled && call_has_identifier_arg(expr, "int", source)) {
+    for (std::size_t d = 0; d < result.size(); ++d)
+      result[d] = static_cast<int>(d);
+    return result;
   }
-  return expression_is_identifier(*expression->left->left, digit) &&
-         expression_is_identifier(*expression->left->right, half) &&
-         call_is_int_of_identifier_divided_by(*expression->right, half, 2.0);
+  if (expr.kind == "call" && expr.callee == "int" && expr.args.size() == 1U) {
+    const auto& ratio = expr.args.front();
+    if (ratio.kind != "binary" || ratio.op != "/" || !ratio.left || !ratio.right)
+      return std::nullopt;
+    const auto divisor = number_value(*ratio.right);
+    if (!divisor || (*divisor != 2 && *divisor != 4 && *divisor != 8))
+      return std::nullopt;
+    auto values = digit_values(*ratio.left, bindings, source, scaled);
+    if (!values) return std::nullopt;
+    for (int& v : *values) {
+      // Division by 2^k adds at most k decimal places.
+      if (v < 0 || v > 99999) return std::nullopt;
+      v /= static_cast<int>(*divisor);
+    }
+    return values;
+  }
+  if (expr.kind != "binary" || !expr.left || !expr.right) return std::nullopt;
+  const auto left = digit_values(*expr.left, bindings, source, scaled);
+  const auto right = digit_values(*expr.right, bindings, source, scaled);
+  if (!left || !right) return std::nullopt;
+  for (std::size_t d = 0; d < result.size(); ++d) {
+    const std::int64_t a = (*left)[d], b = (*right)[d];
+    std::int64_t value;
+    if (expr.op == "+") value = a + b;
+    else if (expr.op == "-") value = a - b;
+    else if (expr.op == "*") value = a * b;
+    else return std::nullopt;
+    if (value < -99999999 || value > 99999999) return std::nullopt;
+    result[d] = static_cast<int>(value);
+  }
+  return result;
 }
 
 bool matches_source_fraction(const V2Statement& statement, const std::string& source) {
@@ -324,6 +330,7 @@ bool program_reads_name_outside(const V2Program& program, const std::string& nam
 }
 
 struct PackedBcdPopcountMatch {
+  std::size_t source_index = 0;
   std::string source;
   std::string accumulator;
   std::string counter;
@@ -414,6 +421,7 @@ bool compare_loop_bound(const V2Statement& loop, const std::string& counter,
 }
 
 struct PackedHammingKernel {
+  std::size_t source_index = 0;
   std::string rule;
   std::string parameter;
   std::string sample;
@@ -434,7 +442,8 @@ std::optional<PackedHammingKernel> match_hamming_kernel(const V2Program& program
     return std::nullopt;
   const std::optional<PackedBcdPopcountMatch> fold = match_packed_bcd_popcount(
       program, rule.body.at(0), rule.body.at(1), rule.body.at(2), rule.body.at(3));
-  if (!fold.has_value() || fold->source != rule.params.front() ||
+  if (!fold || fold->digit.empty() || fold->half.empty() ||
+      fold->source != rule.params.front() ||
       program_reads_name_outside(program, fold->accumulator,
                                  {&rule.body.at(3), &rule.body.back()}))
     return std::nullopt;
@@ -466,7 +475,7 @@ std::optional<PackedHammingKernel> match_hamming_kernel(const V2Program& program
     bias_value = *matched_bias;
   }
   const std::optional<double> divisor_value = number_value(*quotient.right);
-  const double bit_count = 3.0 * fold->digits;
+  const double bit_count = kPackedBcdLaneBits * fold->digits;
   const double effective_divisor = divisor_value.value_or(0.0) - bias_value;
   // The final K[x] lowering is a single bit only when the quotient cannot
   // reach two.  Requiring the effective threshold (divisor - bias) to be a
@@ -478,8 +487,8 @@ std::optional<PackedHammingKernel> match_hamming_kernel(const V2Program& program
     return std::nullopt;
   }
 
-  const std::optional<Expression> source_expression =
-      parse_expression_safe(*rule.body.front().expr, rule.body.front().line);
+  const auto& source_init = rule.body.at(fold->source_index);
+  const auto source_expression = parse_expression_safe(*source_init.expr, source_init.line);
   if (!source_expression.has_value() || !call_named(*source_expression, "frac", 1U))
     return std::nullopt;
   const Expression& masked = source_expression->args.front();
@@ -512,6 +521,7 @@ std::optional<PackedHammingKernel> match_hamming_kernel(const V2Program& program
   }
 
   return PackedHammingKernel{
+      .source_index = fold->source_index,
       .rule = rule.name,
       .parameter = rule.params.front(),
       .sample = *sample_text,
@@ -611,12 +621,13 @@ bool rewrite_horner_block(V2Program& program, std::vector<V2Statement>& statemen
           if (!field || !field->bank)
             continue;
           const int iterations = field->bank->max;
-          if (iterations < 1 || iterations > 3 || !state_bank_is(program, bank, 1, iterations) ||
+          if (iterations < 1 || iterations > kPackedBcdLaneBits || !state_bank_is(program, bank, 1, iterations) ||
               *start != (ascending ? 1 : iterations) ||
               !compare_loop_bound(loop, *counter, ascending ? "<=" : ">=",
                                   ascending ? iterations : 1) ||
               !private_loop_counter(program, statements, *counter))
             continue;
+          const int loop_line = loop.line;
           V2Statement packed{
               .kind = kPackedBcdHornerThresholdStatement,
               .target = *target,
@@ -628,7 +639,7 @@ bool rewrite_horner_block(V2Program& program, std::vector<V2Statement>& statemen
                        kernel.sample,
                        std::to_string(kernel.digits),
                        std::to_string(kernel.divisor),
-                       "1111111.1",
+                       packed_bcd_plane_mask(),
                        kernel.counter,
                        std::to_string(iterations),
                        kernel.accumulator,
@@ -643,7 +654,7 @@ bool rewrite_horner_block(V2Program& program, std::vector<V2Statement>& statemen
               .name = "packed-bcd-horner-threshold-loop",
               .detail = "Lowered a " + std::to_string(iterations) +
                         "-term indexed Horner recurrence through a proved packed-BCD "
-                        "popcount threshold at line " + std::to_string(loop.line) + ".",
+                        "popcount threshold at line " + std::to_string(loop_line) + ".",
           });
           rewritten = true;
           continue;
@@ -718,17 +729,45 @@ std::optional<OneHotUpdateMatch> match_one_hot_update(const V2Program& program,
   const std::optional<std::string> selector = identifier_target(selector_init);
   const std::optional<std::string> index = identifier_target(index_init);
   const std::optional<int> iterations = integer_assignment(index_init);
-  // The two scalar bits may be named once per iteration or used inline.
-  const bool named_bits = loop.body.size() == 5U || loop.body.size() == 6U;
-  const std::size_t first = named_bits ? 2U : 0U;
-  const bool sine = loop.body.size() == first + 4U;
-  if (!selector || !index || !iterations || *iterations < 1 || *iterations > 3 ||
-      integer_assignment(selector_init) != 1 ||
-      !compare_loop_bound(loop, *index, ">=", 1) || (!sine && loop.body.size() != first + 3U) ||
-      !matches_unit_step(loop.body.back(), *index)) {
+  if (!selector || !index || selector == index || !iterations || *iterations < 1 ||
+      *iterations > kPackedBcdLaneBits || integer_assignment(selector_init) != 1 ||
+      !compare_loop_bound(loop, *index, ">=", 1))
     return std::nullopt;
+
+  // Resolve named flags by their uses. The indexed store must precede both
+  // induction steps, but neither the flags nor those steps need a fixed order.
+  std::map<std::string, const V2Statement*> bindings;
+  const V2Statement* materialized = nullptr;
+  const V2Statement* indexed_store = nullptr;
+  const V2Statement* advance = nullptr;
+  bool decremented = false;
+  for (const auto& step : loop.body) {
+    const auto name = identifier_target(step);
+    if (indexed_store) {
+      if (!decremented && matches_unit_step(step, *index))
+        decremented = true;
+      else if (!advance && name == selector)
+        advance = &step;
+      else
+        return std::nullopt;
+    } else if (step.kind != "v2_assign" || !step.expr || !step.target) {
+      return std::nullopt;
+    } else if (!name) {
+      indexed_store = &step;
+    } else if (materialized || name == selector || name == index) {
+      return std::nullopt;
+    } else if (state_is_packed(program, *name)) {
+      materialized = &step;
+    } else {
+      const auto* field = state_field(program, *name);
+      if (!field || field->type != "flag" || !bindings.emplace(*name, &step).second ||
+          packed_program_mentions_identifier_outside(program, *name, {&loop}))
+        return std::nullopt;
+    }
   }
-  const V2Statement& selector_update = loop.body.at(loop.body.size() - 2U);
+  if (!indexed_store || !advance || !decremented) return std::nullopt;
+  const bool sine = materialized != nullptr;
+  const auto& selector_update = *advance;
   if (selector_update.kind != "v2_update" || identifier_target(selector_update) != selector ||
       selector_update.op != "*=" || !selector_update.expr)
     return std::nullopt;
@@ -737,7 +776,7 @@ std::optional<OneHotUpdateMatch> match_one_hot_update(const V2Program& program,
       packed_program_mentions_identifier_outside(program, *selector, {&selector_init, &loop}))
     return std::nullopt;
 
-  const V2Statement& update = loop.body.at(loop.body.size() - 3U);
+  const V2Statement& update = *indexed_store;
   if (update.kind != "v2_assign" || !update.target || !update.expr)
     return std::nullopt;
   const std::optional<Expression> target = parse_expression_safe(*update.target, update.line);
@@ -758,7 +797,7 @@ std::optional<OneHotUpdateMatch> match_one_hot_update(const V2Program& program,
   std::optional<std::string> literal_mask;
   const Expression* gated = nullptr;
   if (sine) {
-    const V2Statement& assign = loop.body.at(first);
+    const V2Statement& assign = *materialized;
     const auto temp = identifier_target(assign);
     if (assign.kind != "v2_assign" || !temp || !assign.expr || !state_is_packed(program, *temp) ||
         packed_program_mentions_identifier_outside(program, *temp, {&loop}))
@@ -810,35 +849,32 @@ std::optional<OneHotUpdateMatch> match_one_hot_update(const V2Program& program,
     return std::nullopt;
   const auto full = resolved_const_expression(program, *desired.left);
   const auto full_text = simple_expression_text(*desired.left);
-  const auto bit_expression = [&](const Expression& bit, std::size_t position)
-      -> std::optional<Expression> {
-    if (!named_bits)
-      return bit;
-    const auto& binding = loop.body.at(position);
-    const auto* field = state_field(program, bit.name);
-    if (bit.kind != "identifier" || !field || field->type != "flag" ||
-        binding.kind != "v2_assign" || identifier_target(binding) != bit.name || !binding.expr ||
-        packed_program_mentions_identifier_outside(program, bit.name, {&loop}))
-      return std::nullopt;
+  std::set<std::string> used;
+  const auto bit_expression = [&](const Expression& bit) -> std::optional<Expression> {
+    if (bit.kind != "identifier") return bit;
+    const auto it = bindings.find(bit.name);
+    if (it == bindings.end()) return std::nullopt;
+    used.insert(bit.name);
+    const auto& binding = *it->second;
     return parse_expression_safe(*binding.expr, binding.line);
   };
-  const auto wanted_bit = bit_expression(*desired.right, 0);
-  const auto observed_bit = bit_expression(*mismatch.right->right, 1);
-  if (!wanted_bit || !observed_bit)
+  const auto wanted_bit = bit_expression(*desired.right);
+  const auto observed_bit = bit_expression(*mismatch.right->right);
+  if (!wanted_bit || !observed_bit || used.size() != bindings.size())
     return std::nullopt;
   const Expression* wanted = scalar_bit_value(*wanted_bit, *selector);
   const Expression* observed = scalar_bit_value(*observed_bit, *selector);
   const int max_value = (1 << *iterations) - 1;
-  if (!full || !full_text || !expression_is_number(*full, 7.7777777) || !wanted || !observed ||
+  if (!full || !full_text || !wanted || !observed ||
+      !expression_is_number(*full, repeated_seven_mask_value(kPackedBcdPayloadDigits, true)) ||
       !state_range_is(program, wanted->name, 0, max_value) ||
       !state_range_is(program, observed->name, 0, max_value))
     return std::nullopt;
   std::set<std::string> operands{wanted->name, observed->name, *index, *selector, kernel.counter,
                                  kernel.digit, kernel.half, kernel.sample};
-  if (operands.size() != 8U ||
-      (named_bits && (!operands.insert(desired.right->name).second ||
-                      !operands.insert(mismatch.right->right->name).second)))
-    return std::nullopt;
+  if (operands.size() != 8U) return std::nullopt;
+  for (const auto& name : used)
+    if (!operands.insert(name).second) return std::nullopt;
 
   return OneHotUpdateMatch{
       .bank = bank,
@@ -853,28 +889,32 @@ std::optional<OneHotUpdateMatch> match_one_hot_update(const V2Program& program,
   };
 }
 
+struct BinaryScoreTerms {
+  std::string reward;
+  std::string offset;
+};
+
 std::optional<std::string> match_binary_score(const V2Statement& statement,
-                                              const OneHotUpdateMatch& update) {
-  if (statement.kind != "v2_update" || statement.op != "+=" ||
-      !statement.expr.has_value())
+                                              const OneHotUpdateMatch& update,
+                                              BinaryScoreTerms& terms) {
+  if (statement.kind != "v2_update" || statement.op != "+=" || !statement.expr)
     return std::nullopt;
-  const std::optional<std::string> target = identifier_target(statement);
-  const std::optional<Expression> expression =
-      parse_expression_safe(*statement.expr, statement.line);
+  const auto target = identifier_target(statement);
+  const auto expression = parse_expression_safe(*statement.expr, statement.line);
   if (!target || target == update.desired || target == update.observed || target == update.sample ||
-      !expression || !binary_named(*expression, "-") ||
-      !expression_is_number(*expression->right, (1 << update.iterations) - 1) ||
-      !binary_named(*expression->left, "*")) {
+      !expression || !binary_named(*expression, "-") || !binary_named(*expression->left, "*"))
     return std::nullopt;
-  }
-  const Expression& product = *expression->left;
-  const Expression* magnitude = nullptr;
-  if (expression_is_number(*product.left, 1 << update.iterations))
-    magnitude = product.right.get();
-  else if (expression_is_number(*product.right, 1 << update.iterations))
-    magnitude = product.left.get();
-  if (magnitude == nullptr)
+  const auto& product = *expression->left;
+  const bool literal_first = product.left->kind == "number";
+  const auto factor = number_value(literal_first ? *product.left : *product.right);
+  const auto offset = number_value(*expression->right);
+  // K max preserves zero; every nonzero fraction is strictly below any
+  // positive integral reward. Neither term depends on the bank width.
+  if (!factor || !offset || *factor < 1 || *factor > 99999999 || *offset < 0 ||
+      *offset > 99999999 || *factor != std::trunc(*factor) || *offset != std::trunc(*offset))
     return std::nullopt;
+  terms = {std::to_string(static_cast<int>(*factor)), std::to_string(static_cast<int>(*offset))};
+  const auto* magnitude = literal_first ? product.right.get() : product.left.get();
   const Expression* difference = magnitude;
   if (call_named(*magnitude, "abs", 1U) && call_named(magnitude->args.front(), "sign", 1U) &&
       binary_named(magnitude->args.front().args.front(), "-")) {
@@ -1024,23 +1064,34 @@ bool packed_program_mentions_identifier_outside(
   });
 }
 
-bool can_retain_encoded_input(const V2Program& program, const std::vector<V2Statement>& statements,
-                              std::size_t index, const OneHotUpdateMatch& update) {
-  if (index < 3U || statements.at(index - 2U).kind != "v2_show")
-    return false;
-  const auto& entered = statements.at(index - 3U);
+std::optional<std::size_t> encoded_input_site(const V2Program& program,
+                                              const std::vector<V2Statement>& statements,
+                                              std::size_t index, const OneHotUpdateMatch& update) {
+  if (index < 2U) return std::nullopt;
+  std::size_t pos = index - 1U;
+  while (pos && statements.at(pos - 1U).kind == "v2_show") --pos;
+  if (pos == 0) return std::nullopt;
+  const auto& entered = statements.at(--pos);
   if (entered.kind != "v2_assign" || identifier_target(entered) != update.desired || !entered.expr)
-    return false;
+    return std::nullopt;
   const auto input = parse_expression_safe(*entered.expr, entered.line);
   if (!input || !call_named(*input, "entered", 2U) ||
       !expression_is_number(input->args.front(), 0) ||
       !expression_is_number(input->args.back(), (1 << update.iterations) - 1))
-    return false;
+    return std::nullopt;
+  if (packed_program_mentions_identifier_outside(
+          program, update.desired, {&entered, &statements.at(index - 1U), &statements.at(index + 2U),
+                                    &statements.at(index + 3U)}))
+    return std::nullopt;
+  return pos;
+}
 
-  // Only the score, weight update and history prepend may consume the digit.
-  return !packed_program_mentions_identifier_outside(
-      program, update.desired, {&entered, &statements.at(index - 1U), &statements.at(index + 2U),
-                                &statements.at(index + 3U)});
+bool initialized_to(const V2Program& program, const std::optional<std::string>& initial, int value) {
+  if (!initial) return false;
+  const auto expression = parse_expression_safe(*initial, 0);
+  if (!expression) return false;
+  const auto resolved = resolved_const_expression(program, *expression);
+  return resolved && number_value(*resolved) == value;
 }
 
 bool match_history_prepend(const V2Statement& statement, const OneHotUpdateMatch& update) {
@@ -1073,11 +1124,14 @@ bool rewrite_one_hot_block(V2Program& program, std::vector<V2Statement>& stateme
           program, statements.at(index), statements.at(index + 1U), statements.at(index + 2U),
           kernel);
       if (update && private_loop_counter(program, statements, update->index)) {
-        const std::optional<std::string> score =
-            index > 0 ? match_binary_score(statements.at(index - 1U), *update) : std::nullopt;
-        const bool keep_encoded = score && index + 3U < statements.size() &&
-                                  match_history_prepend(statements.at(index + 3U), *update) &&
-                                  can_retain_encoded_input(program, statements, index, *update);
+        BinaryScoreTerms terms;
+        const auto score = index > 0 ? match_binary_score(statements.at(index - 1U), *update, terms)
+                                     : std::nullopt;
+        const auto input_site = score && index + 3U < statements.size() &&
+                                        match_history_prepend(statements.at(index + 3U), *update)
+                                    ? encoded_input_site(program, statements, index, *update)
+                                    : std::nullopt;
+        const bool keep_encoded = input_site.has_value();
         const auto* desired = state_field(program, update->desired);
         const auto* observed = state_field(program, update->observed);
         V2Statement& first = statements.front();
@@ -1087,14 +1141,15 @@ bool rewrite_one_hot_block(V2Program& program, std::vector<V2Statement>& stateme
         // iteration separately from the reset performed on every backedge.
         // A continue before input could skip that reset.
         const bool rotate =
-            keep_encoded && index >= 4U && index + 4U == statements.size() &&
+            keep_encoded && *input_site > 0 && index + 4U == statements.size() &&
             program.body.size() == 1U && program.body.front().kind == "v2_loop" &&
             &statements == &program.body.front().body &&
             first.kind == kPackedBcdHornerThresholdStatement && first.op == "ascending" &&
             first.args.at(0) == update->observed && first.args.at(1) == update->index &&
-            desired && desired->initial == "0" && observed && observed->initial == "0" &&
+            desired && initialized_to(program, desired->initial, 0) && observed &&
+            initialized_to(program, observed->initial, 0) &&
             std::all_of(statements.begin() + 1,
-                        statements.begin() + static_cast<std::ptrdiff_t>(index - 3U),
+                        statements.begin() + static_cast<std::ptrdiff_t>(*input_site),
                         [](const auto& item) { return item.kind == "v2_show"; });
         if (rotate) {
           first.args.at(9) = update->desired;
@@ -1104,8 +1159,10 @@ bool rewrite_one_hot_block(V2Program& program, std::vector<V2Statement>& stateme
           // bank changes exclusively by XOR with octal corrections.
           const auto* sample = state_field(program, update->sample);
           const auto* bank = state_field(program, update->bank);
-          if (sample && sample->initial == "8" && bank && bank->initial == "0" &&
-              kernel.digits == 7 && first.args.at(2) == indexed_text(update->bank, update->index) &&
+          if (sample && initialized_to(program, sample->initial, 1 << kPackedBcdLaneBits) &&
+              bank && initialized_to(program, bank->initial, 0) &&
+              kernel.digits == kPackedBcdPayloadDigits &&
+              first.args.at(2) == indexed_text(update->bank, update->index) &&
               first.args.at(3) == update->sample && kernel.mask == update->full)
             first.expr.reset();
         }
@@ -1124,7 +1181,7 @@ bool rewrite_one_hot_block(V2Program& program, std::vector<V2Statement>& stateme
             .op = update->sine ? "sin" : "random",
             .args = {indexed_text(update->bank, update->index), update->index,
                      update->sample, kernel.digit, kernel.half, update->full,
-                     kernel.counter, "1111111.1", std::to_string(update->iterations)},
+                     kernel.counter, packed_bcd_plane_mask(), std::to_string(update->iterations)},
             .line = statements.at(index + 2U).line,
         };
         const int line = packed_update.line;
@@ -1132,8 +1189,7 @@ bool rewrite_one_hot_block(V2Program& program, std::vector<V2Statement>& stateme
           statements.at(index) = V2Statement{
               .kind = kPackedBcdNonzeroScoreStatement,
               .target = *score,
-              .args = {*score, kernel.half, std::to_string(1 << update->iterations),
-                       std::to_string((1 << update->iterations) - 1)},
+              .args = {*score, kernel.half, terms.reward, terms.offset},
               .line = statements.at(begin).line,
           };
           optimizations.push_back(OptimizationReport{
@@ -1192,14 +1248,15 @@ bool rewrite_one_hot_block(V2Program& program, std::vector<V2Statement>& stateme
 
 // Keep the full masked word. Extracting its fraction here would lose the
 // leading 8 required by the MK-61's seven-digit logical operations.
-void replace_count(std::vector<V2Statement>& block, std::size_t index) {
-  const auto& init = block.at(index);
+void replace_count(std::vector<V2Statement>& block, std::size_t index,
+                   std::size_t source_index, const std::string& accumulator) {
+  const auto& init = block.at(index + source_index);
   const auto source = parse_expression_safe(*init.expr, init.line);
   block.at(index) = V2Statement{
       .kind = kPackedBcdPopcountStatement,
-      .target = block.at(index + 1U).target,
+      .target = accumulator,
       .expr = expression_source(source->args.front()),
-      .args = {"1111111.1", "10"},
+      .args = {packed_bcd_plane_mask(), "10"},
       .line = init.line,
   };
   const auto start = block.begin() + static_cast<std::ptrdiff_t>(index + 1U);
@@ -1240,7 +1297,7 @@ int rewrite_proved_packed_kernels(V2Program& program,
     if (still_called(program, kernel->rule)) {
       // Horner only consumed the indexed calls. Preserve the callable body
       // for displays, other expressions and procedures using the same rule.
-      replace_count(program.rules.at(index).body, 0);
+      replace_count(program.rules.at(index).body, 0, kernel->source_index, kernel->accumulator);
       ++index;
     } else {
       program.rules.erase(program.rules.begin() + static_cast<std::ptrdiff_t>(index));
@@ -1257,59 +1314,106 @@ int rewrite_proved_packed_kernels(V2Program& program,
 }
 
 std::optional<PackedBcdPopcountMatch>
-match_packed_bcd_popcount(const V2Program& program, const V2Statement& source_init,
-                          const V2Statement& accumulator_init, const V2Statement& counter_init,
-                          const V2Statement& loop) {
-  const std::optional<std::string> source = identifier_target(source_init);
-  const std::optional<std::string> accumulator = identifier_target(accumulator_init);
-  const std::optional<std::string> counter = identifier_target(counter_init);
-  const std::optional<int> digits = integer_assignment(counter_init);
-  if (!source.has_value() || !accumulator.has_value() || !counter.has_value() ||
-      !digits.has_value() || *digits < 1 || *digits > 7 ||
-      integer_assignment(accumulator_init) != 0 ||
-      !assignment_masks_fractional_bcd_digits(program, source_init, *digits) ||
-      loop.kind != "v2_while" || loop.negated || !loop.predicate.has_value() ||
-      loop.body.size() != 6U) {
-    return std::nullopt;
-  }
-
-  if (!compare_loop_bound(loop, *counter, ">=", 1) &&
-      !compare_loop_bound(loop, *counter, ">", 0)) {
-    return std::nullopt;
-  }
-
-  const std::optional<std::string> digit = identifier_target(loop.body.at(1));
-  const std::optional<std::string> half = identifier_target(loop.body.at(2));
-  if (!digit.has_value() || !half.has_value())
-    return std::nullopt;
-  const std::set<std::string> names{*source, *accumulator, *counter, *digit, *half};
-  if (names.size() != 5U || !matches_source_scale(loop.body.at(0), *source) ||
-      !matches_digit_extract(loop.body.at(1), *digit, *source) ||
-      !matches_half_extract(loop.body.at(2), *half, *digit) ||
-      !matches_digit_popcount_update(loop.body.at(3), *accumulator, *digit, *half) ||
-      !matches_source_fraction(loop.body.at(4), *source) ||
-      !matches_unit_step(loop.body.at(5), *counter)) {
-    return std::nullopt;
-  }
-
-  const std::set<const V2Statement*> excluded{
-      &source_init,
-      &accumulator_init,
-      &counter_init,
-      &loop,
-  };
-  for (const std::string* scratch : {&*source, &*counter, &*digit, &*half}) {
-    if (program_reads_name_outside(program, *scratch, excluded))
+match_packed_bcd_popcount(const V2Program& program, const V2Statement& a,
+                          const V2Statement& b, const V2Statement& c, const V2Statement& loop) {
+  if (loop.kind != "v2_while" || loop.negated || !loop.predicate) return std::nullopt;
+  for (const auto& rule : program.rules)
+    if (rule.name == "int" || rule.name == "frac" || rule.name == "bit_and")
       return std::nullopt;
+
+  const std::array<const V2Statement*, 3> init{&a, &b, &c};
+  std::size_t source_index = init.size();
+  std::string source, accumulator, counter;
+  int digits = 0;
+  for (std::size_t i = 0; i < init.size(); ++i) {
+    const auto target = identifier_target(*init[i]);
+    if (!target) return std::nullopt;
+    const auto value = integer_assignment(*init[i]);
+    if (!value) {
+      source_index = i;
+      source = *target;
+    } else if (*value == 0) {
+      accumulator = *target;
+    } else {
+      counter = *target;
+      digits = *value;
+    }
   }
+  if (source.empty() || accumulator.empty() || counter.empty() || source == counter ||
+      source == accumulator || counter == accumulator || digits < 1 ||
+      digits > kPackedBcdPayloadDigits ||
+      !assignment_masks_fractional_bcd_digits(program, *init[source_index], digits) ||
+      (!compare_loop_bound(loop, counter, ">=", 1) && !compare_loop_bound(loop, counter, ">", 0)))
+    return std::nullopt;
+  const auto& masked = *init[source_index];
+  if (expression_text_reads_name(*masked.expr, masked.line, counter) ||
+      expression_text_reads_name(*masked.expr, masked.line, accumulator))
+    return std::nullopt;
+
+  enum class Phase { Fraction, Scaled, Advanced };
+  Phase phase = Phase::Fraction;
+  DigitBindings bindings;
+  std::vector<std::string> scratch;
+  bool counted = false, decremented = false;
+  for (const auto& step : loop.body) {
+    const auto target = identifier_target(step);
+    if (!target || !step.expr) return std::nullopt;
+    if (*target == counter) {
+      if (decremented || !matches_unit_step(step, counter)) return std::nullopt;
+      decremented = true;
+    } else if (*target == source) {
+      if (phase == Phase::Fraction && matches_source_scale(step, source))
+        phase = Phase::Scaled;
+      else if (phase == Phase::Scaled && matches_source_fraction(step, source))
+        phase = Phase::Advanced;
+      else
+        return std::nullopt;
+    } else {
+      const auto expr = parse_expression_safe(*step.expr, step.line);
+      if (!expr) return std::nullopt;
+      const auto* rhs = &*expr;
+      if (*target == accumulator) {
+        if (counted) return std::nullopt;
+        if (step.kind == "v2_assign" && binary_named(*expr, "+")) {
+          if (expression_is_identifier(*expr->left, accumulator)) rhs = expr->right.get();
+          else if (expression_is_identifier(*expr->right, accumulator)) rhs = expr->left.get();
+          else return std::nullopt;
+        } else if (step.kind != "v2_update" || step.op != "+=") {
+          return std::nullopt;
+        }
+      } else if (step.kind != "v2_assign" || bindings.contains(*target)) {
+        return std::nullopt;
+      }
+      const auto values = digit_values(*rhs, bindings, source, phase == Phase::Scaled);
+      if (!values) return std::nullopt;
+      if (*target == accumulator) {
+        for (std::size_t d = 0; d < values->size(); ++d)
+          if (values->at(d) != std::popcount(d)) return std::nullopt;
+        counted = true;
+      } else {
+        bindings.emplace(*target, *values);
+        scratch.push_back(*target);
+      }
+    }
+  }
+  if (!counted || !decremented || phase != Phase::Advanced) return std::nullopt;
+  const std::set<const V2Statement*> excluded{&a, &b, &c, &loop};
+  if (program_reads_name_outside(program, source, excluded) ||
+      program_reads_name_outside(program, counter, excluded))
+    return std::nullopt;
+  for (const auto& name : scratch)
+    if (program_reads_name_outside(program, name, excluded) ||
+        expression_text_reads_name(*masked.expr, masked.line, name))
+      return std::nullopt;
 
   return PackedBcdPopcountMatch{
-      .source = *source,
-      .accumulator = *accumulator,
-      .counter = *counter,
-      .digit = *digit,
-      .half = *half,
-      .digits = *digits,
+      .source_index = source_index,
+      .source = source,
+      .accumulator = accumulator,
+      .counter = counter,
+      .digit = scratch.empty() ? "" : scratch.front(),
+      .half = scratch.size() < 2U ? "" : scratch[1],
+      .digits = digits,
       .line = loop.line,
   };
 }
@@ -1340,7 +1444,7 @@ int rewrite_block(V2Program& program, std::vector<V2Statement>& statements,
           program, statements.at(index), statements.at(index + 1U), statements.at(index + 2U),
           statements.at(index + 3U));
       if (match.has_value()) {
-        replace_count(statements, index);
+        replace_count(statements, index, match->source_index, match->accumulator);
         optimizations.push_back(OptimizationReport{
             .name = "packed-bcd-popcount-fold",
             .detail = "Folded " + std::to_string(match->digits) +

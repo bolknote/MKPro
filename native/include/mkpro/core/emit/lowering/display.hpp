@@ -5,6 +5,7 @@
 #include "mkpro/core/emit/lowering_helpers.hpp"
 #include "mkpro/core/emit/machine_emitter.hpp"
 
+#include <map>
 #include <functional>
 #include <optional>
 #include <string>
@@ -29,6 +30,7 @@ struct DisplayEmitApi {
 
 std::vector<std::string> display_scratch_register_names_for_program(
     const V2Program& program, bool defer_temporaries = false);
+std::map<std::string, std::string> display_template_masks_for_program(const V2Program& program);
 std::vector<std::string> display_template_mask_scratch_names_for_program(
     const V2Program& program);
 std::vector<std::string> display_constant_preload_values_for_program(
@@ -83,6 +85,13 @@ bool lower_text_display_statement(DisplayEmitApi& api, LoweringContext& context,
 bool lower_fixed_display_mask_statement(DisplayEmitApi& api, LoweringContext& context,
                                         const std::vector<DisplayItem>& items,
                                         const std::string& display_name, int source_line);
+struct CoordReportLayout {
+  int cell_scale_exp;
+  std::string mask;
+};
+
+std::optional<CoordReportLayout> formatted_coord_report_layout(const std::vector<DisplayItem>& items);
+std::optional<std::string> formatted_coord_report_mask(const V2Program& program);
 bool items_match_formatted_coord_report_shape(const std::vector<DisplayItem>& items);
 bool program_uses_formatted_coord_report(const V2Program& program);
 bool lower_formatted_coord_report_display_statement(DisplayEmitApi& api, LoweringContext& context,

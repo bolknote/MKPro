@@ -216,6 +216,8 @@ struct V2Program {
   std::vector<V2Statement> body;
   std::vector<V2Rule> rules;
   int line = 0;
+  // Requested significant digits, not a binding or an executable assignment.
+  std::optional<int> decimal_precision = std::nullopt;
 };
 
 struct StateFieldAst {

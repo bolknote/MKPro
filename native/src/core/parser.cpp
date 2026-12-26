@@ -2837,6 +2837,7 @@ private:
     V2Program program;
     program.name = match[1].str();
     program.line = header.line;
+    static const std::regex precision_regex(R"(^precision\s+([0-9]+)$)");
     std::set<std::string> boards, functions;
     const auto declare = [](auto& names, const auto& declaration) {
       if (!names.insert(declaration.name).second)
@@ -2845,6 +2846,19 @@ private:
 
     while (!done()) {
       const SourceLine line = peek();
+      if (starts_with(line.text, "precision") &&
+          std::regex_match(line.text, match, precision_regex)) {
+        if (program.decimal_precision)
+          throw ParseError("Duplicate precision declaration", line.line);
+        if (!program.body.empty())
+          throw ParseError("Declare precision before executable statements", line.line);
+        const int precision = integer_bound(match[1].str(), line.line);
+        if (precision <= 8)
+          throw ParseError("Extended precision requires more than eight digits", line.line);
+        program.decimal_precision = precision;
+        ++index_;
+        continue;
+      }
       if (line.text == "}") {
         ++index_;
         for (const auto& board : program.boards)

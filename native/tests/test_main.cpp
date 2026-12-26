@@ -104,6 +104,9 @@ void finite_display_reduction_contract();
 void ms_affine_reduction_contract();
 void emulator_bochonok_exhaustive();
 void emulator_bochonok_ms_exhaustive();
+void optimizer_decimal_recurrence_precision_rom();
+void optimizer_masked_digit_dependency_proof();
+void optimizer_display_layout_derives_columns();
 void emulator_near_any_helper_matches_typescript_contract();
 void emulator_number_entry_concat_matches_typescript_contract();
 void emulator_indexed_packed_pow10_y_stack_semantics();
@@ -445,6 +448,9 @@ int main(int argc, char** argv) {
       MKPRO_TEST(ms_affine_reduction_contract),
       MKPRO_TEST(emulator_bochonok_exhaustive),
       MKPRO_TEST(emulator_bochonok_ms_exhaustive),
+      MKPRO_TEST(optimizer_decimal_recurrence_precision_rom),
+      MKPRO_TEST(optimizer_masked_digit_dependency_proof),
+      MKPRO_TEST(optimizer_display_layout_derives_columns),
       MKPRO_TEST(emulator_near_any_helper_matches_typescript_contract),
       MKPRO_TEST(emulator_number_entry_concat_matches_typescript_contract),
       MKPRO_TEST(emulator_indexed_packed_pow10_y_stack_semantics),

@@ -11,7 +11,7 @@
  Step | Code     | Command                 | Comment
 ------+----------+-------------------------+----------------
    00 | 52       | В/О                     | decimal recurrence setup
-   01 | 06 05    | 65                      | decimal recurrence setup
+   01 | 06 06    | 66                      | decimal recurrence setup
    03 | 23       | F 1/x                   | decimal recurrence setup
    04 | 40       | хП0                     | decimal recurrence setup
    05 | 0D       | Cx                      | decimal recurrence loop entry
@@ -36,13 +36,13 @@
    24 | 6E       | Пхe                     | decimal recurrence carry
    25 | 0C 0B 02 | -0E2                    | decimal recurrence carry
    28 | 34       | К [x]                   | decimal recurrence carry
-   29 | 00       | 0                       | decimal recurrence reference gap
+   29 | 14       | ↔                       | decimal recurrence carry
    30 | 25       | F ↻                     | decimal recurrence carry
    31 | 10       | +                       | decimal recurrence carry
-   32 | 00       | 0                       | decimal recurrence reference gap
+   32 | 14       | ↔                       | decimal recurrence carry
    33 | 0E       | В↑                      | decimal recurrence carry
    34 | 0F       | F Вx                    | decimal recurrence carry
-   35 | 00       | 0                       | decimal recurrence reference gap
+   35 | 14       | ↔                       | decimal recurrence carry
    36 | 13       | ÷                       | decimal recurrence division
    37 | 0F       | F Вx                    | decimal recurrence division
    38 | 25       | F ↻                     | decimal recurrence division

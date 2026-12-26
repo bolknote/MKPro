@@ -342,139 +342,259 @@ bool emit_first_splice_display_literal_program_to_x(
   return emit_setup_display_exponent(setup, program.exponent, comment + " exponent");
 }
 
-std::optional<std::vector<DecimalSeriesOp>> verified_decimal_series_listing(int digits,
-                                                                            int counter_start) {
-  if (digits != 94 || counter_start != 65)
+// The first word contributes a full mantissa. Each following limb keeps
+// room for the divisor and the carry; the final limb can reuse those places
+// once division has finished.
+constexpr int mantissa_digits = 8;
+constexpr int divisor_digits = 2;
+constexpr int limb_digits = mantissa_digits - divisor_digits;
+constexpr int limb_count = 14; // R1..RE
+constexpr int working_digits = mantissa_digits + limb_count * limb_digits;
+constexpr int result_digits = working_digits + divisor_digits;
+
+// Decimal long division, including the integer part in the first position.
+// Rounding the last place outwards gives bounds even across a run of 9s.
+void divide_add_unit(std::string& value, int divisor, bool round_up) {
+  int carry = 0;
+  for (char& digit : value) {
+    const int n = carry * 10 + (digit - '0');
+    digit = static_cast<char>('0' + n / divisor);
+    carry = n % divisor;
+  }
+  if (round_up && carry != 0) {
+    for (auto it = value.rbegin(); it != value.rend(); ++it) {
+      if (*it != '9') {
+        ++*it;
+        break;
+      }
+      *it = '0';
+    }
+  }
+  ++value.front();
+}
+
+// The loop computes a finite value, not its limit. Every step divides by
+// a positive integer and adds a unit, so flooring to any fixed precision
+// after each division gives the same prefix as flooring once at the end.
+// Run the very same number of steps with the two spare RE places included.
+std::optional<int> certified_tail(int digits, int counter) {
+  if (digits <= mantissa_digits || digits > result_digits || counter < 10 || counter >= 100)
     return std::nullopt;
 
-  return std::vector<DecimalSeriesOp>{
-      decimal_op(0x52, "В/О", "decimal recurrence setup"),
-      decimal_op(0x06, "6", "decimal recurrence setup"),
-      decimal_op(0x05, "5", "decimal recurrence setup"),
-      decimal_op(0x23, "F 1/x", "decimal recurrence setup"),
-      decimal_op(0x40, "хП0", "decimal recurrence setup"),
-      decimal_op(0x0d, "Cx", "decimal recurrence loop entry"),
-      decimal_op(0xb0, "К хП0", "decimal recurrence loop entry"),
-      decimal_op(0x60, "Пх0", "decimal recurrence loop entry"),
-      decimal_jump(0x5e, "F x=0", 5, "decimal recurrence loop guard"),
-      decimal_op(0x0f, "F Вx", "decimal recurrence scale"),
-      decimal_op(0x07, "7", "decimal recurrence scale"),
-      decimal_op(0x15, "F 10^x", "decimal recurrence scale"),
-      decimal_op(0x20, "F π", "decimal recurrence scale"),
-      decimal_op(0xde, "К Пхe", "decimal recurrence helper selector"),
-      decimal_op(0x53, "ПП", "decimal recurrence helper call"),
-      decimal_formal(0xe1, "decimal recurrence helper call"),
-      decimal_op(0x01, "1", "decimal recurrence term"),
-      decimal_op(0x10, "+", "decimal recurrence term"),
-      decimal_op(0x4e, "хПe", "decimal recurrence accumulator"),
-      decimal_op(0xde, "К Пхe", "decimal recurrence accumulator"),
-      decimal_op(0x11, "-", "decimal recurrence accumulator"),
-      decimal_jump(0x5e, "F x=0", 14, "decimal recurrence carry guard"),
-      decimal_op(0x6e, "Пхe", "decimal recurrence carry"),
-      decimal_op(0x0c, "ВП", "decimal recurrence carry"),
-      decimal_op(0x0b, "/-/", "decimal recurrence carry"),
-      decimal_op(0x02, "2", "decimal recurrence carry"),
-      decimal_op(0x34, "К [x]", "decimal recurrence carry"),
-      decimal_op(0x00, "0", "decimal recurrence reference gap"),
-      decimal_op(0x25, "F ↻", "decimal recurrence carry"),
-      decimal_op(0x10, "+", "decimal recurrence carry"),
-      decimal_op(0x00, "0", "decimal recurrence reference gap"),
-      decimal_op(0x0e, "В↑", "decimal recurrence carry"),
-      decimal_op(0x0f, "F Вx", "decimal recurrence carry"),
-      decimal_op(0x00, "0", "decimal recurrence reference gap"),
-      decimal_op(0x13, "/", "decimal recurrence division"),
-      decimal_op(0x0f, "F Вx", "decimal recurrence division"),
-      decimal_op(0x25, "F ↻", "decimal recurrence division"),
-      decimal_op(0x34, "К [x]", "decimal recurrence division"),
-      decimal_op(0xbe, "К хПe", "decimal recurrence division"),
-      decimal_op(0x12, "×", "decimal recurrence division"),
-      decimal_op(0x11, "-", "decimal recurrence division"),
-      decimal_op(0x06, "6", "decimal recurrence normalization"),
-      decimal_op(0x15, "F 10^x", "decimal recurrence normalization"),
-      decimal_op(0x12, "×", "decimal recurrence normalization"),
-      decimal_op(0x6e, "Пхe", "decimal recurrence accumulator update"),
-      decimal_op(0x0c, "ВП", "decimal recurrence accumulator update"),
-      decimal_op(0x02, "2", "decimal recurrence accumulator update"),
-      decimal_op(0x4e, "хПe", "decimal recurrence accumulator update"),
-      decimal_op(0x10, "+", "decimal recurrence accumulator update"),
-      decimal_op(0x32, "К ЗН", "decimal recurrence accumulator update"),
-      decimal_op(0x11, "-", "decimal recurrence accumulator update"),
-      decimal_jump(0x5e, "F x=0", 11, "decimal recurrence next term"),
-      decimal_op(0x6e, "Пхe", "decimal recurrence final mantissa"),
-      decimal_op(0x02, "2", "decimal recurrence final mantissa"),
-      decimal_op(0x05, "5", "decimal recurrence final mantissa"),
-      decimal_op(0x10, "+", "decimal recurrence final mantissa"),
-      decimal_op(0x4e, "хПe", "decimal recurrence final mantissa"),
-      decimal_op(0x01, "1", "decimal recurrence exponent"),
-      decimal_op(0x16, "F e^x", "decimal recurrence exponent"),
-      decimal_op(0x40, "хП0", "decimal recurrence result"),
-      decimal_op(0x50, "С/П", "decimal recurrence stop"),
+  std::string finite(result_digits, '0');
+  finite.front() = '1';
+  // The omitted positive tail before the first division is bounded by
+  // 1/counter (a geometric majorant). Use that bound only to prove the
+  // working prefix is stable, including the short F e^x encoding of R0.
+  // Never take a result digit from the bound or from a deeper series.
+  std::string upper = finite;
+  divide_add_unit(upper, counter, true);
+  for (int n = counter; n > 0; --n) {
+    divide_add_unit(finite, n, false);
+    divide_add_unit(upper, n, true);
+  }
+  const auto prefix = static_cast<std::size_t>(std::min(digits, working_digits));
+  if (finite.compare(0, prefix, upper, 0, prefix) != 0)
+    return std::nullopt;
+
+  int tail = 0;
+  for (int i = working_digits; i < result_digits; ++i)
+    tail = tail * 10 + (i < digits ? finite[static_cast<std::size_t>(i)] - '0' : 0);
+  return tail;
+}
+
+std::optional<std::vector<DecimalSeriesOp>> decimal_series_code(int digits, int counter) {
+  const auto tail = certified_tail(digits, counter);
+  if (!tail)
+    return std::nullopt;
+
+  std::vector<DecimalSeriesOp> code;
+  int pc = 0;
+  const char* section = "decimal recurrence setup";
+  const auto op = [&](int byte, const char* name) {
+    code.push_back(decimal_op(byte, name, section));
+    ++pc;
   };
+  const auto number = [&](int value) {
+    static constexpr const char* keys[] = {"0", "1", "2", "3", "4", "5", "6", "7", "8", "9"};
+    for (char digit : std::to_string(value))
+      op(digit - '0', keys[digit - '0']);
+  };
+  const auto repeat = [&](int label, const char* description) {
+    code.push_back(decimal_jump(0x5e, "F x=0", label, description));
+    pc += 2;
+  };
+  const auto shift_order = [&](bool negative) {
+    op(0x0c, "ВП");
+    if (negative)
+      op(0x0b, "/-/");
+    number(divisor_digits);
+  };
+  const auto exchange = [&] { op(0x14, "↔"); };
+
+  // Clear the limb bank. The reciprocal doubles as the indirect cursor.
+  op(0x52, "В/О");
+  number(counter);
+  op(0x23, "F 1/x");
+  op(0x40, "хП0");
+  const int clear = pc;
+  section = "decimal recurrence loop entry";
+  op(0x0d, "Cx");
+  op(0xb0, "К хП0");
+  op(0x60, "Пх0");
+  repeat(clear, "decimal recurrence loop guard");
+
+  section = "decimal recurrence scale";
+  op(0x0f, "F Вx");
+  const int next_term = pc;
+  number(mantissa_digits - 1);
+  op(0x15, "F 10^x");
+  op(0x20, "F π");
+  const int next_limb = pc;
+  section = "decimal recurrence helper selector";
+  op(0xde, "К Пхe");
+  section = "decimal recurrence helper call";
+  op(0x53, "ПП");
+  const auto call = code.size();
+  code.push_back(decimal_formal(0, section));
+  ++pc;
+  section = "decimal recurrence term";
+  number(1);
+  op(0x10, "+");
+  section = "decimal recurrence accumulator";
+  op(0x4e, "хПe");
+  op(0xde, "К Пхe");
+  op(0x11, "-");
+  repeat(next_limb, "decimal recurrence carry guard");
+
+  section = "decimal recurrence carry";
+  op(0x6e, "Пхe");
+  shift_order(true);
+  op(0x34, "К [x]");
+  // The carry shuffler has a second entry through the dark instruction
+  // stream. Resolve its actual cell after emitting the entire prefix.
+  int alias = 0;
+  for (int byte = 0; byte <= 0xff; ++byte) {
+    if ((byte & 15) > 9)
+      continue;
+    const auto address = formal_address_info(byte);
+    if (address.kind == FormalAddressKind::Dark && address.actual == pc) {
+      alias = byte;
+      break;
+    }
+  }
+  if (!alias)
+    return std::nullopt;
+  code[call] = decimal_formal(alias, "decimal recurrence helper call");
+  exchange();
+  op(0x25, "F ↻");
+  op(0x10, "+");
+  exchange();
+  op(0x0e, "В↑");
+  op(0x0f, "F Вx");
+  exchange();
+
+  // Store the quotient and carry (dividend - quotient * divisor) to
+  // the next limb. The two paths above share this arithmetic.
+  section = "decimal recurrence division";
+  op(0x13, "/");
+  op(0x0f, "F Вx");
+  op(0x25, "F ↻");
+  op(0x34, "К [x]");
+  op(0xbe, "К хПe");
+  op(0x12, "×");
+  op(0x11, "-");
+  section = "decimal recurrence normalization";
+  number(limb_digits);
+  op(0x15, "F 10^x");
+  op(0x12, "×");
+  section = "decimal recurrence accumulator update";
+  op(0x6e, "Пхe");
+  shift_order(false);
+  op(0x4e, "хПe");
+  op(0x10, "+");
+  op(0x32, "К ЗН");
+  op(0x11, "-");
+  repeat(next_term, "decimal recurrence next term");
+
+  if (*tail != 0) {
+    section = "decimal recurrence final mantissa";
+    op(0x6e, "Пхe");
+    number(*tail);
+    op(0x10, "+");
+    op(0x4e, "хПe");
+  }
+  section = "decimal recurrence exponent";
+  number(1);
+  op(0x16, "F e^x");
+  section = "decimal recurrence result";
+  op(0x40, "хП0");
+  section = "decimal recurrence stop";
+  op(0x50, "С/П");
+  return code;
 }
 
 } // namespace
 
 std::optional<DecimalSeriesProgram> match_decimal_series_program(const V2Program& program) {
-  if (program.body.size() != 5 || !program.consts.empty() || !program.state.empty() ||
-      !program.boards.empty() || !program.worlds.empty() || !program.rules.empty()) {
+  if (!program.decimal_precision || !program.setup_input_domains.empty() ||
+      !program.consts.empty() || !program.state.empty() || !program.boards.empty() ||
+      !program.worlds.empty() || !program.rules.empty() || program.body.empty())
     return std::nullopt;
+  // Precision is a source directive. Identify the other roles from the
+  // live-out value and induction variable, not from their spelling or order.
+  const auto& stop = program.body.back();
+  if (stop.kind != "v2_stop" || !stop.target || stop.items)
+    return std::nullopt;
+  const auto result = normalized_v2_text(*stop.target);
+  const V2Statement* loop = nullptr;
+  std::map<std::string, int> initial;
+  for (const auto& stmt : program.body) {
+    if (&stmt == &stop)
+      break;
+    if (loop)
+      return std::nullopt;
+    if (stmt.kind == "v2_while") {
+      loop = &stmt;
+      continue;
+    }
+    if (stmt.kind != "v2_assign" || !stmt.target || !stmt.expr)
+      return std::nullopt;
+    const auto n = parse_integer_text(*stmt.expr);
+    if (!n || !initial.emplace(*stmt.target, *n).second)
+      return std::nullopt;
   }
+  if (!loop || !loop->predicate || loop->negated || loop->body.size() != 2U)
+    return std::nullopt;
+  const auto& guard = *loop->predicate;
+  const auto counter = normalized_v2_text(guard.left);
+  const auto bound = parse_integer_text(guard.right);
+  if (guard.kind != "v2_compare" ||
+      !((guard.op == ">=" && bound == 1) || (guard.op == ">" && bound == 0)) ||
+      counter == result || initial.size() != 2U || !initial.contains(counter) ||
+      !initial.contains(result) || initial.at(result) != 1)
+    return std::nullopt;
+  const auto& step = loop->body.front();
+  const auto& decrement = loop->body.back();
+  if (step.kind != "v2_assign" || step.target != result || !step.expr ||
+      decrement.kind != "v2_update" || decrement.target != counter || decrement.op != "-=" ||
+      !decrement.expr || parse_integer_text(*decrement.expr) != 1)
+    return std::nullopt;
 
-  const V2Statement& precision = program.body.at(0);
-  const V2Statement& loop = program.body.at(3);
-  const V2Statement& stop = program.body.at(4);
-  if (loop.kind != "v2_while" || !loop.predicate || loop.body.size() != 2)
+  const auto sum = parse_expression(*step.expr, step.line);
+  if (sum.kind != "binary" || sum.op != "+" || !sum.left || !sum.right)
     return std::nullopt;
-  // Both initializers are independent literals. A range loop places the
-  // counter assignment immediately before the test, after the initial value.
-  const bool counter_first = program.body.at(1).target == normalized_v2_text(loop.predicate->left);
-  const V2Statement& counter_init = program.body.at(counter_first ? 1 : 2);
-  const V2Statement& value_init = program.body.at(counter_first ? 2 : 1);
-  if (precision.kind != "v2_assign" || precision.target != "digits" ||
-      !precision.expr.has_value()) {
+  const auto quotient_plus_unit = [&](const Expression& quotient, const Expression& unit) {
+    return unit.kind == "number" && numeric_value_of_expression(unit, {}) == 1 &&
+           quotient.kind == "binary" && quotient.op == "/" && quotient.left && quotient.right &&
+           quotient.left->kind == "identifier" && quotient.left->name == result &&
+           quotient.right->kind == "identifier" && quotient.right->name == counter;
+  };
+  if (!quotient_plus_unit(*sum.left, *sum.right) && !quotient_plus_unit(*sum.right, *sum.left))
     return std::nullopt;
-  }
-  const std::optional<int> digits = parse_integer_text(*precision.expr);
-  if (!digits.has_value())
-    return std::nullopt;
-
-  if (counter_init.kind != "v2_assign" || !counter_init.target.has_value() ||
-      !counter_init.expr.has_value()) {
-    return std::nullopt;
-  }
-  const std::optional<int> counter_start = parse_integer_text(*counter_init.expr);
-  if (!counter_start.has_value())
-    return std::nullopt;
-
-  if (value_init.kind != "v2_assign" || !value_init.target.has_value() ||
-      !value_init.expr.has_value() || normalized_v2_text(*value_init.expr) != "1") {
-    return std::nullopt;
-  }
-
-  const std::string& counter_name = *counter_init.target;
-  const std::string& value_name = *value_init.target;
-  if (counter_name == value_name || stop.kind != "v2_stop" || !stop.target.has_value() ||
-      normalized_v2_text(*stop.target) != value_name) {
-    return std::nullopt;
-  }
-  const V2Predicate& predicate = *loop.predicate;
-  if (predicate.kind != "v2_compare" || normalized_v2_text(predicate.left) != counter_name ||
-      predicate.op != ">=" || normalized_v2_text(predicate.right) != "1") {
-    return std::nullopt;
-  }
-
-  const V2Statement& step = loop.body.at(0);
-  const V2Statement& decrement = loop.body.at(1);
-  if (step.kind != "v2_assign" || step.target != value_name || !step.expr.has_value() ||
-      normalized_v2_text(*step.expr) != "1+" + value_name + "/" + counter_name ||
-      decrement.kind != "v2_update" || decrement.target != counter_name || decrement.op != "-=" ||
-      !decrement.expr.has_value() || normalized_v2_text(*decrement.expr) != "1") {
-    return std::nullopt;
-  }
-
   return DecimalSeriesProgram{
-      .digits = *digits,
-      .counter_start = *counter_start,
+      .digits = *program.decimal_precision,
+      .counter_start = initial.at(counter),
       .line = program.line,
   };
 }
@@ -482,14 +602,14 @@ std::optional<DecimalSeriesProgram> match_decimal_series_program(const V2Program
 bool lower_decimal_series_program(MachineEmitter& emitter, std::vector<Diagnostic>& diagnostics,
                                   const DecimalSeriesProgram& program) {
   const std::optional<std::vector<DecimalSeriesOp>> listing =
-      verified_decimal_series_listing(program.digits, program.counter_start);
+      decimal_series_code(program.digits, program.counter_start);
   if (!listing.has_value()) {
     diagnostics.push_back(diagnostic(
         DiagnosticSeverity::Error, "native-unsupported",
         "No verified decimal recurrence listing for " + std::to_string(program.digits) +
             "-digit precision with counter " + std::to_string(program.counter_start) +
-            ". Verified pairs: (94, 65). The hand-tuned recurrence byte sequence must be "
-            "validated on hardware before a new pair can be added."));
+            ". The requested precision exceeds the register capacity or the proved "
+            "prefix of the truncated recurrence."));
     return false;
   }
 
@@ -575,7 +695,9 @@ std::string setup_store_comment(const PreloadReport& preload) {
 }
 
 bool is_formatted_coord_report_mask_preload(const PreloadReport& preload) {
-  return !preload.setup_expression && preload.value == "8,-00--_";
+  const auto& word = preload.value;
+  return !preload.setup_expression && word.starts_with("8,") && word.ends_with('_') &&
+         word.find_first_not_of("-0", 2) == word.size() - 1U;
 }
 
 std::string setup_display_literal_comment(const PreloadReport& preload) {

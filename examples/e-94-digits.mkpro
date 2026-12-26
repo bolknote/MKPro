@@ -1,14 +1,14 @@
 reference anvarov_e_94_digits
 
 program E94Digits {
+  precision 94
   state {
     expected_mode_only("grd")
   }
 
-  digits = 94
   e = 1
 
-  for n in 65..1 step -1 {
+  for n in 66..1 step -1 {
     e = 1 + e / n
   }
 

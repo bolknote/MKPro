@@ -3937,7 +3937,9 @@ std::string selector_fraction(const std::string& prefix, int target) {
 // displaced selector is used by floor(10^(index * coefficient)). Bound
 // every truncation over the full suffix interval, including tenths.
 bool constant_floor_cells(const std::string& prefix, int width) {
-  if (prefix.size() != 8 || !prefix.starts_with("0.") || width < 1 || width > 4 ||
+  // The exponent is one decimal instruction. The floor proof below must
+  // succeed at every position; its input is not limited to a particular grid.
+  if (prefix.size() != 8 || !prefix.starts_with("0.") || width < 1 || width > 9 ||
       prefix.find_first_not_of("0123456789", 2) != std::string::npos)
     return false;
   const int base = std::stoi(prefix.substr(2));

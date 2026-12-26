@@ -259,6 +259,7 @@ add_executable(mkpro_tests
   tests/emulator_chet_nechet_test.cpp
   tests/emulator_nekromant_test.cpp
   tests/finite_display_test.cpp
+  tests/optimizer_generality_test.cpp
   tests/emulator_near_any_helper_test.cpp
   tests/emulator_number_entry_concat_test.cpp
   tests/emulator_indexed_packed_pow10_test.cpp
@@ -478,6 +479,9 @@ set(MKPRO_NATIVE_TEST_NAMES
   ms_affine_reduction_contract
   emulator_bochonok_exhaustive
   emulator_bochonok_ms_exhaustive
+  optimizer_decimal_recurrence_precision_rom
+  optimizer_masked_digit_dependency_proof
+  optimizer_display_layout_derives_columns
   emulator_near_any_helper_matches_typescript_contract
   emulator_number_entry_concat_matches_typescript_contract
   emulator_indexed_packed_pow10_y_stack_semantics

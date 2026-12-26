@@ -253,10 +253,14 @@ struct VariableLeadingDisplayMaskTemplate {
 };
 
 struct MantissaExponentTemplate {
+  struct Field {
+    const DisplayItem* item;
+    int places;
+  };
   const DisplayItem* leader = nullptr;
-  const DisplayItem* score = nullptr;
-  const DisplayItem* total = nullptr;
   const DisplayItem* exponent = nullptr;
+  std::vector<Field> fields;
+  std::string mask = "8,";
 };
 
 bool is_one_digit_display_source(const LoweringContext& context, const DisplayItem& source) {
@@ -281,29 +285,58 @@ bool source_field_fits_width(const LoweringContext& context, const DisplayItem& 
   return measured.has_value() && measured->width == expected_width;
 }
 
+// The indicator has one leading digit, seven fractional cells and a signed
+// two-digit order. Derive both setup and code generation from those columns.
+std::optional<MantissaExponentTemplate>
+mantissa_layout(const std::vector<DisplayItem>& items) {
+  if (items.size() < 5U || items.at(1).kind != "literal" ||
+      (!source_has_width(items.front(), std::nullopt) && !source_has_width(items.front(), 1)) ||
+      // The order is a hardware field: it always has two digits.
+      !source_has_width(items.back(), 2) || items.back().pad == "space" ||
+      items.at(items.size() - 2U).kind != "literal" ||
+      normalize_display_template_literal(items.at(items.size() - 2U).text) != "-")
+    return std::nullopt;
+  MantissaExponentTemplate plan;
+  plan.leader = &items.front();
+  plan.exponent = &items.back();
+  int places = 0;
+  for (std::size_t i = 1; i + 2U < items.size(); ++i) {
+    const auto& item = items.at(i);
+    if (item.kind == "literal") {
+      auto marks = normalize_display_template_literal(item.text);
+      if (i == 1U) {
+        if (!marks.starts_with('.')) return std::nullopt;
+        marks.erase(0, 1);
+      }
+      if (marks.find_first_not_of('-') != std::string::npos ||
+          marks.size() > static_cast<std::size_t>(7 - places))
+        return std::nullopt;
+      places += static_cast<int>(marks.size());
+      plan.mask += marks;
+    } else {
+      const int width = item.width.value_or(0);
+      if (item.kind != "source" || item.expr || width < 1 || width > 7 - places)
+        return std::nullopt;
+      places += width;
+      plan.fields.push_back({&item, places});
+      plan.mask.append(static_cast<std::size_t>(width), '0');
+    }
+  }
+  if (places != 7 || plan.fields.empty()) return std::nullopt;
+  return plan;
+}
+
 std::optional<MantissaExponentTemplate>
 plan_mantissa_exponent_template(const LoweringContext& context,
                                 const std::vector<DisplayItem>& items) {
-  if (items.size() != 7U)
+  auto plan = mantissa_layout(items);
+  if (!plan || !source_field_fits_width(context, *plan->leader, 1) ||
+      !source_field_fits_width(context, *plan->exponent, 2))
     return std::nullopt;
-  if (!source_field_fits_width(context, items.at(0), 1) ||
-      !source_field_fits_width(context, items.at(2), 2) ||
-      !source_field_fits_width(context, items.at(4), 3) ||
-      !source_field_fits_width(context, items.at(6), 2)) {
-    return std::nullopt;
-  }
-  if (items.at(1).kind != "literal" || normalize_display_template_literal(items.at(1).text) != ".-")
-    return std::nullopt;
-  if (items.at(3).kind != "literal" || normalize_display_template_literal(items.at(3).text) != "-")
-    return std::nullopt;
-  if (items.at(5).kind != "literal" || normalize_display_template_literal(items.at(5).text) != "-")
-    return std::nullopt;
-  return MantissaExponentTemplate{
-      .leader = &items.at(0),
-      .score = &items.at(2),
-      .total = &items.at(4),
-      .exponent = &items.at(6),
-  };
+  for (const auto& field : plan->fields)
+    if (!source_field_fits_width(context, *field.item, *field.item->width))
+      return std::nullopt;
+  return plan;
 }
 
 // A counter may start at zero and reset to zero between turns, yet always
@@ -640,19 +673,7 @@ void emit_variable_leading_high_leader(DisplayEmitApi& api, const DisplayItem& s
 }
 
 bool looks_like_mantissa_exponent_display_template(const std::vector<DisplayItem>& items) {
-  if (items.size() != 7U)
-    return false;
-  if (!source_has_width(items.at(0), std::nullopt) && !source_has_width(items.at(0), 1))
-    return false;
-  if (!source_has_width(items.at(2), 2) || !source_has_width(items.at(4), 3) ||
-      !source_has_width(items.at(6), 2))
-    return false;
-  return items.at(1).kind == "literal" &&
-         normalize_display_template_literal(items.at(1).text) == ".-" &&
-         items.at(3).kind == "literal" &&
-         normalize_display_template_literal(items.at(3).text) == "-" &&
-         items.at(5).kind == "literal" &&
-         normalize_display_template_literal(items.at(5).text) == "-";
+  return mantissa_layout(items).has_value();
 }
 
 std::string display_template_name(const V2Statement& statement) {
@@ -740,7 +761,7 @@ bool looks_like_fixed_display_mask_template(const std::vector<DisplayItem>& item
 struct FormattedCoordReportTemplate {
   const DisplayItem* cell = nullptr;
   const DisplayItem* bearing = nullptr;
-  int cell_scale_exp = 4;
+  int cell_scale_exp = 0;
   int video_anchor_exp = 7;
 };
 
@@ -756,17 +777,19 @@ bool formatted_coord_report_body_matches(const std::optional<FormattedCoordRepor
 std::optional<FormattedCoordReportTemplate>
 plan_formatted_coord_report_template(const LoweringContext& context,
                                      const std::vector<DisplayItem>& items) {
-  if (!items_match_formatted_coord_report_shape(items))
+  const auto layout = formatted_coord_report_layout(items);
+  if (!layout || !context.uses_formatted_coord_report)
     return std::nullopt;
   const DisplayItem& cell = items.at(1);
   const DisplayItem& bearing = items.at(3);
-  if (!display_field_fits_unsigned_width(context, cell, 2) ||
+  if (!display_field_fits_unsigned_width(context, cell, cell.width.value_or(2)) ||
       !display_field_fits_unsigned_width(context, bearing, 1)) {
     return std::nullopt;
   }
   return FormattedCoordReportTemplate{
       .cell = &cell,
       .bearing = &bearing,
+      .cell_scale_exp = layout->cell_scale_exp,
   };
 }
 
@@ -842,23 +865,24 @@ void collect_display_scratch_register_names(const LoweringContext& shape,
     collect_display_scratch_register_names(shape, *statement.otherwise, names);
 }
 
-void collect_display_template_mask_scratch_register_names(const V2Statement& statement,
-                                                          std::vector<std::string>& names) {
-  if (statement.items && looks_like_mantissa_exponent_display_template(*statement.items)) {
-    names.push_back(display_template_mask_scratch_name(display_template_name(statement)));
+void collect_display_template_masks(const V2Statement& statement,
+                                    std::map<std::string, std::string>& masks) {
+  if (statement.items) {
+    if (const auto layout = mantissa_layout(*statement.items))
+      masks[display_template_mask_scratch_name(display_template_name(statement))] = layout->mask;
   }
   for (const V2Statement& child : statement.body)
-    collect_display_template_mask_scratch_register_names(child, names);
+    collect_display_template_masks(child, masks);
   for (const V2Statement& child : statement.then_body)
-    collect_display_template_mask_scratch_register_names(child, names);
+    collect_display_template_masks(child, masks);
   for (const V2Statement& child : statement.else_body)
-    collect_display_template_mask_scratch_register_names(child, names);
+    collect_display_template_masks(child, masks);
   for (const V2MatchCase& match_case : statement.cases) {
     if (match_case.action != nullptr)
-      collect_display_template_mask_scratch_register_names(*match_case.action, names);
+      collect_display_template_masks(*match_case.action, masks);
   }
   if (statement.otherwise != nullptr)
-    collect_display_template_mask_scratch_register_names(*statement.otherwise, names);
+    collect_display_template_masks(*statement.otherwise, masks);
 }
 
 std::optional<std::string> frame_body_word(const std::vector<int>& cells) {
@@ -1120,9 +1144,9 @@ void collect_display_constant_preload_values(const LoweringContext& context,
     }
   }
   if (statement.items) {
-    if (plan_mantissa_exponent_template(context, *statement.items).has_value()) {
-      values.push_back("1000");
-      values.push_back("10000000");
+    if (const auto plan = plan_mantissa_exponent_template(context, *statement.items)) {
+      for (const auto& field : plan->fields)
+        values.push_back(std::to_string(decimal_power10(field.places)));
     }
     if (const std::optional<FixedDisplayMaskTemplate> fixed =
             plan_fixed_display_mask_template(context, *statement.items)) {
@@ -1157,60 +1181,63 @@ std::string first_splice_display_scratch_name() {
   return "__display_first_scratch";
 }
 
-bool items_match_formatted_coord_report_shape(const std::vector<DisplayItem>& items) {
-  if (items.size() != 4U)
-    return false;
-  const DisplayItem& prefix = items.at(0);
-  const DisplayItem& cell = items.at(1);
-  const DisplayItem& separator = items.at(2);
-  const DisplayItem& bearing = items.at(3);
-  if (prefix.kind != "literal" || cell.kind != "source" || separator.kind != "literal" ||
-      bearing.kind != "source") {
-    return false;
-  }
-  return normalize_display_template_literal(prefix.text) == "--" &&
-         normalize_display_template_literal(separator.text) == "--" &&
-         cell.width.value_or(2) == 2 && bearing.width.value_or(1) == 1;
+std::optional<CoordReportLayout>
+formatted_coord_report_layout(const std::vector<DisplayItem>& items) {
+  if (items.size() != 4U || items[0].kind != "literal" || items[1].kind != "source" ||
+      items[2].kind != "literal" || items[3].kind != "source" ||
+      items[3].width.value_or(1) != 1)
+    return std::nullopt;
+  const auto prefix = normalize_display_template_literal(items[0].text);
+  const auto middle = normalize_display_template_literal(items[2].text);
+  const int width = items[1].width.value_or(2);
+  // A fixed XOR mask cannot distinguish a leading zero from a blank.
+  // Let the general field formatter handle these reports instead.
+  if (width > 1 && items[1].pad == "space")
+    return std::nullopt;
+  // One minus is the machine sign. The last two columns hold a blank
+  // and a one-digit reading; the leading 8 is stripped by K {x}.
+  if (prefix.empty() || middle.empty() || prefix.find_first_not_of('-') != std::string::npos ||
+      middle.find_first_not_of('-') != std::string::npos || width < 1 || width > 7 ||
+      prefix.size() - 1U + static_cast<std::size_t>(width) + middle.size() + 2U != 7U)
+    return std::nullopt;
+  return CoordReportLayout{
+      .cell_scale_exp = static_cast<int>(middle.size()) + 2,
+      .mask = "8," + prefix.substr(1) + std::string(static_cast<std::size_t>(width), '0') +
+              middle + "_",
+  };
 }
 
-bool statement_uses_formatted_coord_report(const V2Statement& statement) {
-  if (statement.kind == "v2_show" && statement.items.has_value() &&
-      items_match_formatted_coord_report_shape(*statement.items)) {
-    return true;
-  }
-  for (const V2Statement& child : statement.body) {
-    if (statement_uses_formatted_coord_report(child))
-      return true;
-  }
-  for (const V2Statement& child : statement.then_body) {
-    if (statement_uses_formatted_coord_report(child))
-      return true;
-  }
-  for (const V2Statement& child : statement.else_body) {
-    if (statement_uses_formatted_coord_report(child))
-      return true;
-  }
-  for (const V2MatchCase& match_case : statement.cases) {
-    if (match_case.action != nullptr && statement_uses_formatted_coord_report(*match_case.action)) {
-      return true;
+bool items_match_formatted_coord_report_shape(const std::vector<DisplayItem>& items) {
+  return formatted_coord_report_layout(items).has_value();
+}
+
+std::optional<std::string> formatted_coord_report_mask(const V2Program& program) {
+  // A single shared register must not acquire two different meanings.
+  std::optional<std::string> mask;
+  const auto collect = [&](const auto& self, const V2Statement& statement) -> bool {
+    if (statement.kind == "v2_show" && statement.items) {
+      if (const auto layout = formatted_coord_report_layout(*statement.items)) {
+        if (mask && *mask != layout->mask) return false;
+        mask = layout->mask;
+      }
     }
-  }
-  return statement.otherwise != nullptr &&
-         statement_uses_formatted_coord_report(*statement.otherwise);
+    for (const auto* block : {&statement.body, &statement.then_body, &statement.else_body})
+      for (const auto& child : *block)
+        if (!self(self, child)) return false;
+    for (const auto& arm : statement.cases)
+      if (arm.action && !self(self, *arm.action)) return false;
+    return !statement.otherwise || self(self, *statement.otherwise);
+  };
+  for (const auto& statement : program.body)
+    if (!collect(collect, statement)) return std::nullopt;
+  for (const auto& rule : program.rules)
+    for (const auto& statement : rule.body)
+      if (!collect(collect, statement)) return std::nullopt;
+  return mask;
 }
 
 bool program_uses_formatted_coord_report(const V2Program& program) {
-  for (const V2Statement& statement : program.body) {
-    if (statement_uses_formatted_coord_report(statement))
-      return true;
-  }
-  for (const V2Rule& rule : program.rules) {
-    for (const V2Statement& statement : rule.body) {
-      if (statement_uses_formatted_coord_report(statement))
-        return true;
-    }
-  }
-  return false;
+  return formatted_coord_report_mask(program).has_value();
 }
 
 std::vector<std::string> display_scratch_register_names_for_program(
@@ -1229,17 +1256,21 @@ std::vector<std::string> display_scratch_register_names_for_program(
   return names;
 }
 
+std::map<std::string, std::string> display_template_masks_for_program(const V2Program& program) {
+  std::map<std::string, std::string> masks;
+  for (const V2Statement& statement : program.body)
+    collect_display_template_masks(statement, masks);
+  for (const V2Rule& rule : program.rules)
+    for (const V2Statement& statement : rule.body)
+      collect_display_template_masks(statement, masks);
+  return masks;
+}
+
 std::vector<std::string> display_template_mask_scratch_names_for_program(
     const V2Program& program) {
   std::vector<std::string> names;
-  for (const V2Statement& statement : program.body)
-    collect_display_template_mask_scratch_register_names(statement, names);
-  for (const V2Rule& rule : program.rules) {
-    for (const V2Statement& statement : rule.body)
-      collect_display_template_mask_scratch_register_names(statement, names);
-  }
-  std::sort(names.begin(), names.end());
-  names.erase(std::unique(names.begin(), names.end()), names.end());
+  for (const auto& entry : display_template_masks_for_program(program))
+    names.push_back(entry.first);
   return names;
 }
 
@@ -1727,15 +1758,36 @@ bool paint_fields(DisplayEmitApi& api, LoweringContext& context, DisplayLayout l
   return true;
 }
 
+// Decompose each video nibble into decimal operands. The last decimal
+// position is reserved for the input so addition cannot carry into a glyph.
+std::optional<std::pair<std::string, std::string>>
+dynamic_line_operands(const LoweringContext& context, const std::vector<DisplayItem>& items) {
+  if (items.size() != 2U || items.front().kind != "literal" ||
+      items.back().kind != "source" || items.back().width.value_or(1) != 1 ||
+      !is_one_digit_display_source(context, items.back()))
+    return std::nullopt;
+  const auto prefix = normalize_display_template_literal(items.front().text);
+  if (!prefix.starts_with("8.") || prefix.find('.', 2) != std::string::npos)
+    return std::nullopt;
+  const auto cells = display_literal_mantissa_cells(prefix.substr(2));
+  if (!cells || cells->empty() || cells->size() > 6U ||
+      std::none_of(cells->begin(), cells->end(), [](int code) { return code > 9; }))
+    return std::nullopt;
+  std::string left = "9", right = "1";
+  for (int code : *cells) {
+    left += static_cast<char>('0' + (code & 8));
+    right += static_cast<char>('0' + (code & 7));
+  }
+  return std::pair{left + '0', right + '0'};
+}
+
 } // namespace
 
 std::optional<bool> lower_formatted_fields(DisplayEmitApi& api, LoweringContext& context,
                                            const std::vector<DisplayItem>& items, int line) {
   if (items.empty() || (items.size() == 1 && items.front().kind != "literal") ||
-      items_match_formatted_coord_report_shape(items) ||
-      (items.size() == 2 && items.front().text == "8.-0" &&
-       is_one_digit_display_source(context, items.back())) ||
-      looks_like_mantissa_exponent_display_template(items))
+      (context.uses_formatted_coord_report && items_match_formatted_coord_report_shape(items)) ||
+      dynamic_line_operands(context, items) || looks_like_mantissa_exponent_display_template(items))
     return std::nullopt;
   const auto fail = [&](const std::string& message) {
     context.diagnostics.push_back(
@@ -1956,23 +2008,18 @@ bool lower_dynamic_line_report_display_statement(DisplayEmitApi& api, LoweringCo
                                                  int source_line) {
   if (!machine_supports(mk61_profile(), "display-bytes"))
     return false;
-  if (items.size() != 2U)
-    return false;
-  const DisplayItem& prefix = items.at(0);
-  const DisplayItem& source = items.at(1);
-  if (prefix.kind != "literal" || source.kind != "source" || prefix.text != "8.-0" ||
-      !is_one_digit_display_source(context, source)) {
-    return false;
-  }
+  const auto operands = dynamic_line_operands(context, items);
+  if (!operands) return false;
+  const DisplayItem& source = items.back();
 
   if (!api.lower_display_item_to_x(source, "display dynamic line report source"))
     return false;
   api.emitter.emit_op(0x0e, "В↑", "display dynamic line report source", source_line);
-  api.emit_number_or_preload("9800", std::nullopt, source_line);
+  api.emit_number_or_preload(operands->first, std::nullopt, source_line);
   api.emitter.emit_op(0x14, "<->", "display dynamic line report digit operand order", source_line);
   api.emitter.emit_op(0x10, "+", "display dynamic line report digit", source_line);
   api.emitter.emit_op(0x0e, "В↑", "display dynamic line report right value", source_line);
-  api.emit_number_or_preload("1200", std::nullopt, source_line);
+  api.emit_number_or_preload(operands->second, std::nullopt, source_line);
   api.emitter.emit_op(0x14, "<->", "display dynamic line report operand order", source_line);
   api.emitter.emit_op(0x39, "К ⊕", "display dynamic line report video bytes", source_line);
   api.emitter.emit_stop(api.stop_disposition, "С/П", "show dynamic line report",
@@ -1980,7 +2027,7 @@ bool lower_dynamic_line_report_display_statement(DisplayEmitApi& api, LoweringCo
   context.optimizations.push_back(OptimizationReport{
       .name = "screen-dynamic-line-report-lowering",
       .detail = "Lowered screen at line " + std::to_string(source_line) +
-                " as a dynamic 8.-0n calculator line report.",
+                " as a dynamic " + items.front().text + "n calculator line report.",
   });
   return true;
 }
@@ -2081,20 +2128,47 @@ bool lower_mantissa_exponent_display_statement(DisplayEmitApi& api, LoweringCont
   if (!loop_opcode.has_value())
     return false;
 
-  if (!api.lower_display_item_to_x(*template_plan->score, "display " + display_name + " score"))
-    return false;
-  api.emit_display_scale("1000", source_line);
-  api.emitter.emit_op(0x13, "/", "display template score shift", source_line);
-  if (!api.lower_display_item_to_x(*template_plan->total, "display " + display_name + " total"))
-    return false;
-  api.emit_display_scale("10000000", source_line);
-  api.emitter.emit_op(0x13, "/", "display template total shift", source_line);
-  api.emitter.emit_op(0x10, "+", "display template total append", source_line);
+  for (std::size_t i = 0; i < template_plan->fields.size(); ++i) {
+    const auto& field = template_plan->fields.at(i);
+    const auto role = i == 0 ? std::string("score") : i == 1 ? std::string("total")
+                                                            : "field " + std::to_string(i + 1);
+    if (!api.lower_display_item_to_x(*field.item, "display " + display_name + " " + role))
+      return false;
+    api.emit_display_scale(std::to_string(decimal_power10(field.places)), source_line);
+    api.emitter.emit_op(0x13, "/", "display template " + role + " shift", source_line);
+    if (i != 0)
+      api.emitter.emit_op(0x10, "+", "display template " + role + " append", source_line);
+  }
   api.emitter.emit_op(0x09, "9", "display template numeric anchor", source_line);
   api.emitter.emit_op(0x10, "+", "display template numeric body", source_line);
   api.emit_recall(mask_scratch);
   api.emitter.items.back().comment = "display " + display_name + " separator mask";
   api.emitter.emit_op(0x38, "К ∨", "display template body merge", source_line);
+  // The static mask has zeroes in all numeric columns. For a space-padded
+  // field, blank exactly those higher places for which value < 10^place.
+  // The two OR operands set one nibble to 8 | 7 (the blank glyph) without
+  // modifying any other column. Both paths rejoin with the body in Y.
+  for (const auto& field : template_plan->fields) {
+    if (field.item->pad != "space" || *field.item->width < 2)
+      continue;
+    const auto done = api.emitter.fresh_label("display_padding_done");
+    for (int place = *field.item->width - 1; place > 0; --place) {
+      if (!api.lower_display_item_to_x(*field.item, "display padding value"))
+        return false;
+      api.emit_display_scale(std::to_string(decimal_power10(place)), source_line);
+      api.emitter.emit_op(0x11, "-", "display padding threshold", source_line);
+      api.emitter.emit_jump(0x5c, "F x<0", done, "display significant digit", source_line);
+      api.emitter.emit_op(0x14, "X↔Y", "display padding body", source_line);
+      const std::string offset(static_cast<std::size_t>(field.places - place - 1), '0');
+      api.emitter.emit_number("8" + offset + "8");
+      api.emitter.emit_op(0x38, "К ∨", "display blank high bit", source_line);
+      api.emitter.emit_number("1" + offset + "7");
+      api.emitter.emit_op(0x38, "К ∨", "display blank low bits", source_line);
+    }
+    api.emitter.emit_op(0x14, "X↔Y", "display padded body to Y", source_line);
+    api.emitter.emit_label(done, {.hidden = true});
+    api.emitter.emit_op(0x14, "X↔Y", "display padded body", source_line);
+  }
   api.emit_store(value_scratch, "display " + display_name + " body");
 
   const std::string exponent_zero_label = api.emitter.fresh_label("display_exponent_zero");

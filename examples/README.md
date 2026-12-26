@@ -774,7 +774,9 @@ Its range includes zero even though the first roll displays one.
 
 ## Loops
 
-- [E to 94 digits](e-94-digits.mkpro) counts down with `for n in 65..1 step -1`.
+- [E to 94 digits](e-94-digits.mkpro) counts down with `for n in 66..1 step -1`.
+  The precision declaration `precision 94` requests the finite recurrence, not
+  its limit: 65 iterations give the last two digits `23`, while 66 give `25`.
 - [Guess the digit](zagaday-tsifru.mkpro) predicts from the high bit down
   with `for neuron_index in 1..3` and trains from the low bit up with
   `for neuron_index in 3..1 step -1`. Both loops use the same seven moves.

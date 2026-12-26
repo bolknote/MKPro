@@ -386,6 +386,13 @@ bank cell** at setup time.
 
 ## State Configuration
 
+The `precision 94` directive at the start of `program` requests significant
+digits for the computation, not a display width. Extended precision currently
+supports the [descending recurrence](../examples/e-94-digits.mkpro)
+`x = 1 + x / n` down to `n = 1`. The result occupies R0..RE. Unsupported
+requests are errors rather than an implicit fallback to eight digits.
+Assigning `digits = 94` only assigns a variable.
+
 State fields carry only data that affects the program:
 
 ```mkpro

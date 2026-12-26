@@ -10551,7 +10551,7 @@ program BadConstAssignment {
 
   const CompileResult decimal_series = compile_source(R"mkpro(
 program E94Digits {
-  digits = 94
+  precision 94
   n = 65
   e = 1
 
@@ -10576,7 +10576,7 @@ program E94Digits {
 
   const CompileResult unverified_decimal_series = compile_source(R"mkpro(
 program E64Digits {
-  digits = 94
+  precision 94
   n = 64
   e = 1
 

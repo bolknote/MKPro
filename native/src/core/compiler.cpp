@@ -17878,18 +17878,18 @@ bool display_source_fits_unsigned_width(const LoweringContext& context, const Di
 
 struct FormattedCoordReportPlan {
   FormattedCoordReportBodyFact fact;
-  int cell_scale_exp = 4;
+  int cell_scale_exp = 0;
 };
 
 std::optional<FormattedCoordReportPlan>
 formatted_coord_report_plan_after_line_count(LoweringContext& context, const std::string& target,
                                              const Expression& line_count_call,
                                              const V2Statement* next_statement) {
-  if (next_statement == nullptr || next_statement->kind != "v2_show" ||
-      !next_statement->items.has_value() ||
-      !core::emit::items_match_formatted_coord_report_shape(*next_statement->items)) {
+  if (!context.uses_formatted_coord_report || next_statement == nullptr ||
+      next_statement->kind != "v2_show" || !next_statement->items)
     return std::nullopt;
-  }
+  const auto layout = core::emit::formatted_coord_report_layout(*next_statement->items);
+  if (!layout) return std::nullopt;
   const std::optional<CoordListCall> call = coord_list_line_count_call(context, line_count_call);
   if (!call.has_value() || call->cell.kind != "identifier")
     return std::nullopt;
@@ -17909,7 +17909,7 @@ formatted_coord_report_plan_after_line_count(LoweringContext& context, const std
               .bearing = bearing.name,
               .bearing_width = bearing.width.value_or(1),
           },
-      .cell_scale_exp = 4,
+      .cell_scale_exp = layout->cell_scale_exp,
   };
 }
 
@@ -47108,13 +47108,100 @@ bool lower_bit_mask_helper(LoweringContext& context) {
   return true;
 }
 
+// A reciprocal supplies the same seven BCD payload nibbles, but neither
+// the same magnitude nor the same leading digit. Search only for programs
+// where the constant actually feeds a logical operation. This is a cost
+// filter, not permission to change any physical register in place.
+bool has_plane_mask_operand(const CompileResult& compiled, const std::string& mask) {
+  for (const auto& preload : compiled.preloads) {
+    if (preload.setup_expression || normalize_number_key(preload.value) != mask)
+      continue;
+    const int recall = 0x60 + register_index(preload.register_name);
+    int depth = -1;
+    for (const auto& item : compiled.items) {
+      if (item.kind != MachineItemKind::Op || item.raw) {
+        depth = -1;
+        continue;
+      }
+      if (depth >= 0 && ((item.opcode >= 0x37 && item.opcode <= 0x39) ||
+                         (depth == 0 && item.opcode == 0x3a)))
+        return true;
+      if (item.opcode == recall)
+        depth = 0;
+      else if (depth == 0 && item.opcode >= 0x60 && item.opcode <= 0x6f)
+        depth = 1;
+      else
+        depth = -1;
+    }
+  }
+  return false;
+}
+
+// Rebuild only a direct argument of a built-in logical operator, never
+// a numeric use of the same literal. Raw code could observe the different
+// operand through X1, so it is outside this source-level equivalence.
+int rematerialize_plane_operands(V2Program& program, const std::string& mask) {
+  const auto logical = [](const std::string& fn) {
+    return fn == "bit_and" || fn == "bit_or" || fn == "bit_xor" || fn == "bit_not";
+  };
+  const auto walk = [&](const auto& visit) {
+    core::visit_statements(program.body, visit);
+    for (auto& rule : program.rules)
+      core::visit_statements(rule.body, visit);
+  };
+  for (const auto& rule : program.rules)
+    if (logical(rule.name)) return 0;
+  bool opaque = false;
+  walk([&](const V2Statement& stmt) {
+    if (!stmt.lines.empty() || stmt.kind == "v2_raw") opaque = true;
+  });
+  if (opaque) return 0;
+
+  int count = 0;
+  const auto rewrite = [&](std::string& text, int line) {
+    if (text.find("bit_") == std::string::npos) return;
+    Expression expr;
+    try {
+      expr = parse_expression(text, line);
+    } catch (const ParseError&) {
+      return;
+    }
+    const int before = count;
+    core::visit_expression_nodes(expr, [&](Expression& node) {
+      if (node.kind != "call" || !logical(node.callee)) return;
+      for (auto& arg : node.args) {
+        if (arg.kind == "number" && !arg.retunable_natural_fractional_prefix &&
+            normalize_number_key(arg.raw) == mask) {
+          arg = parse_expression("1 / 9", line);
+          ++count;
+        }
+      }
+    });
+    if (before != count) text = core::expression_source(expr);
+  };
+  walk([&](V2Statement& stmt) {
+    if (stmt.kind.starts_with("v2_internal_")) return;
+    if (stmt.expr) rewrite(*stmt.expr, stmt.line);
+    if (stmt.kind == "v2_stop" && stmt.target) rewrite(*stmt.target, stmt.line);
+    if (stmt.items) {
+      for (auto& item : *stmt.items) {
+        if (item.kind != "source" || !item.expr) continue;
+        const int before = count;
+        rewrite(item.name, item.line);
+        if (before != count) item.expr = parse_expression(item.name, item.line);
+      }
+    }
+  });
+  return count;
+}
+
 bool lower_packed_bcd_helpers(LoweringContext& context) {
   if (context.packed_bcd_split_helper_label.has_value()) {
     const std::string& label = *context.packed_bcd_split_helper_label;
     context.emitter.emit_label(
         label, {.procedure_boundary = "start", .procedure_name = label, .hidden = true});
     const std::string low_mask = normalize_number_key(*context.packed_bcd_low_mask);
-    if (low_mask == "1111111.1" && context.suppress_constant_preloads.contains(low_mask)) {
+    if (low_mask == core::packed_bcd_plane_mask() && context.suppress_constant_preloads.contains(low_mask)) {
       context.emitter.emit_number("9");
       context.emitter.emit_op(0x23, "F 1/x", "packed BCD repeated-one mask", std::nullopt);
       context.optimizations.push_back(OptimizationReport{
@@ -47857,10 +47944,10 @@ std::vector<PreloadReport> build_preload_reports(const LoweringContext& context,
   for (const auto& [preload, logical_owner] : deferred_indexed_initializer_preloads)
     add_preload_report(preload, logical_owner);
 
-  if (context.uses_formatted_coord_report) {
+  if (const auto mask = core::emit::formatted_coord_report_mask(program)) {
     const auto register_it = context.registers.find(std::string(kCoordListDx));
     if (register_it != context.registers.end())
-      add_preload(std::string(kCoordListDx), register_it->second, "8,-00--_");
+      add_preload(std::string(kCoordListDx), register_it->second, *mask);
   }
 
   for (const auto& [value, name] : preloaded_numbers_in_js_object_order(context)) {
@@ -47884,11 +47971,10 @@ std::vector<PreloadReport> build_preload_reports(const LoweringContext& context,
       add_preload(name, register_name, value);
   }
 
-  for (const std::string& name :
-       core::emit::display_template_mask_scratch_names_for_program(program)) {
+  for (const auto& [name, mask] : core::emit::display_template_masks_for_program(program)) {
     const auto register_it = context.registers.find(name);
     if (register_it != context.registers.end())
-      add_preload(name, register_it->second, "8,-00-000");
+      add_preload(name, register_it->second, mask);
   }
 
   if (context.negative_zero_degree_register.has_value() &&
@@ -55514,8 +55600,21 @@ CompileResult compile_source_once(std::string source, const CompileOptions& requ
       hoist_machine_item_blocks(context.emitter.items, context.emitter.items.size(),
                                 context.emitter.items.size(), options.hoist_shared_helpers,
                                 options.hoist_procs);
+    } else if (ast.v2->decimal_precision) {
+      context.diagnostics.push_back(Diagnostic{
+          .severity = DiagnosticSeverity::Error,
+          .code = "native-unsupported",
+          .message = "No verified extended-precision lowering for this computation; "
+                     "refusing to fall back to eight digits."});
     } else {
       (void)core::fold_proved_packed_bcd_popcount_loops(*ast.v2, context.optimizations);
+      if (const auto mask = core::packed_bcd_plane_mask();
+          options.suppress_constant_preloads.contains(mask) &&
+          rematerialize_plane_operands(*ast.v2, mask) != 0) {
+        context.optimizations.push_back(OptimizationReport{
+            .name = "packed-bcd-reciprocal-one-mask",
+            .detail = "Synthesized the seven low-bit nibbles with 1/9 at logical operands."});
+      }
       pack_counter_stripes(*ast.v2, context.optimizations, false, std::nullopt);
       if (options.pack_counter_stripes) {
         const std::optional<std::vector<std::string>> requested_names =
@@ -78990,23 +79089,20 @@ CompileResult compile_source_for_optimizer_profile(
         },
         "-stack-abi", " with liveness-selected stack ABI lowering");
   };
-  const bool has_repeated_one_mask_preload =
-      std::any_of(best.preloads.begin(), best.preloads.end(), [](const PreloadReport& preload) {
-        return normalize_number_key(preload.value) == "1111111.1";
-      });
-  if (has_repeated_one_mask_preload &&
-      !options.suppress_constant_preloads.contains("1111111.1")) {
+  const auto plane_mask = core::packed_bcd_plane_mask();
+  if (!options.suppress_constant_preloads.contains(plane_mask) &&
+      has_plane_mask_operand(best, plane_mask)) {
     CompileOptions candidate_options = options;
-    candidate_options.suppress_constant_preloads.insert("1111111.1");
-    candidate_options.reserve_suppressed_constant_preload_slots.insert("1111111.1");
+    candidate_options.suppress_constant_preloads.insert(plane_mask);
+    candidate_options.reserve_suppressed_constant_preload_slots.insert(plane_mask);
     add_configured_candidate(
         std::move(candidate_options), "cheap-constant-materialization",
         "Synthesized a repeated-one BCD mask to free its preload register for final layout");
     if (allow_aggressive_post_layout) {
       CompileOptions aggressive_candidate_options = options;
-      aggressive_candidate_options.suppress_constant_preloads.insert("1111111.1");
+      aggressive_candidate_options.suppress_constant_preloads.insert(plane_mask);
       aggressive_candidate_options.reserve_suppressed_constant_preload_slots.insert(
-          "1111111.1");
+          plane_mask);
       aggressive_candidate_options.aggressive_post_layout_indirect_flow = true;
       add_configured_candidate(
           std::move(aggressive_candidate_options),
