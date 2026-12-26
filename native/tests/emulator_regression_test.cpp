@@ -54,12 +54,6 @@ bool has_optimization(const CompileResult& result, const std::string& name) {
   });
 }
 
-bool diagnostics_contain(const CompileResult& result, const std::string& needle) {
-  return std::ranges::any_of(result.diagnostics, [&](const Diagnostic& diagnostic) {
-    return diagnostic.message.find(needle) != std::string::npos;
-  });
-}
-
 std::string compact(std::string text) {
   text.erase(std::remove_if(text.begin(), text.end(),
                             [](unsigned char ch) {
