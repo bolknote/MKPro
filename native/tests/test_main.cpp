@@ -98,6 +98,7 @@ void emulator_packed_bcd_partial_horner_preserves_threshold();
 void emulator_binary_call_shared_operand_matches_rom();
 void emulator_log_selector_premise_matches_typescript_contract();
 void emulator_mk61_execution_matches_typescript_contract();
+void emulator_chet_nechet_reference_and_source_contract();
 void emulator_nekromant_reference_and_source_contract();
 void finite_display_reduction_contract();
 void ms_affine_reduction_contract();
@@ -440,6 +441,7 @@ int main(int argc, char** argv) {
       MKPRO_TEST(emulator_binary_call_shared_operand_matches_rom),
       MKPRO_TEST(emulator_log_selector_premise_matches_typescript_contract),
       MKPRO_TEST(emulator_mk61_execution_matches_typescript_contract),
+      MKPRO_TEST(emulator_chet_nechet_reference_and_source_contract),
       MKPRO_TEST(emulator_nekromant_reference_and_source_contract),
       MKPRO_TEST(finite_display_reduction_contract),
       MKPRO_TEST(ms_affine_reduction_contract),

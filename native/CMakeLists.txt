@@ -256,6 +256,7 @@ add_executable(mkpro_tests
   tests/language_fuzz_regression_test.cpp
   tests/emulator_log_selector_premise_test.cpp
   tests/emulator_mk61_test.cpp
+  tests/emulator_chet_nechet_test.cpp
   tests/emulator_nekromant_test.cpp
   tests/finite_display_test.cpp
   tests/emulator_near_any_helper_test.cpp
@@ -471,6 +472,7 @@ set(MKPRO_NATIVE_TEST_NAMES
   emulator_labyrinth777_preserves_gameplay_contract
   emulator_tic_tac_toe_preserves_gameplay_contract
   emulator_mk61_execution_matches_typescript_contract
+  emulator_chet_nechet_reference_and_source_contract
   emulator_nekromant_reference_and_source_contract
   finite_display_reduction_contract
   ms_affine_reduction_contract

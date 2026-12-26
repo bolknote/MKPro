@@ -432,6 +432,7 @@ void example_sizes_match_typescript_baselines() {
       {"cave-highlevel-baseline", 103},
       {"cave-sketch", 38},
       {"cave-treasure", 105},
+      {"chet-nechet-3", 102},
       {"clock", 33}, // The incremented counter needs a value recall after D0..D6.
       {"dangerous-loading", 84},
       {"dungeon", 75},

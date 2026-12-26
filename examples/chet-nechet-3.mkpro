@@ -1,0 +1,61 @@
+// Чёт-нечёт-3. Сергей Храмов.
+// Оригинал: games/logic/chet-nechet-3-modern.txt (105 команд).
+// Режим Р (радианы). Выполните установку, затем запустите игру: В/О С/П.
+// На экране счёт, умноженный на 1000. Введите 0 или 1 и нажмите С/П.
+// ПМК покажет заранее выбранный прогноз, а ↔ напомнит ваш ход.
+// Нажмите С/П для следующего раунда. За ошибку ПМК вы получаете очко,
+// за верный прогноз или неверный ввод теряете одно. При 10000 вы выиграли,
+// при -10000 проиграли. Границу отслеживайте сами. Новая игра: повторите установку.
+
+program ChetNechet3 {
+  state {
+    expected_mode_only("rad")
+
+    // Для каждой тройки ходов: сколько раз за ней шла 1 минус сколько раз 0.
+    balance: packed[0..7] = 0
+    history: counter 0..7 = 0
+    score: packed = 0
+    seed: packed = 0.1234
+    prediction: packed
+    move: packed
+  }
+
+  fn predict() {
+    prediction = balance[history]
+    if abs(prediction) < 2 {
+      // ВП 9 после чтения нуля даёт 10^9, не ноль (адреса 92..A1).
+      if seed == 0 { seed = 1 }
+      seed = frac(acos(cos(seed * 1E9)) * 77)
+      if prediction == 0 {
+        // При равенстве голосов порог выбора единицы равен 1/2.
+        prediction = 2 * seed - 1
+      }
+      else {
+        // При перевесе на один голос меняем фаворита в нижней четверти.
+        prediction *= sign(4 * seed - 1)
+      }
+    }
+    // При отрицательной оценке выбираем 0, иначе 1.
+    prediction = sign(1 + sign(prediction))
+  }
+
+  loop {
+    predict()
+    loop {
+      pause(score * 1000)
+      move = entered()
+      if move == 0 || move == 1 { break }
+      // Штраф без изменения прогноза, истории и состояния генератора.
+      score--
+    }
+
+    preview(move)
+    pause(prediction)
+    score += 2 * sqr(move - prediction) - 1
+
+    balance[history] = balance[history] + 2 * move - 1
+    // frac(history / 4) оставляет два младших бита с весами 1/4 и 1/2.
+    // После умножения на 8 их веса 2 и 4, единицы заняты новым ходом.
+    history = frac(history / 4) * 8 + move
+  }
+}

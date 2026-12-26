@@ -1,0 +1,135 @@
+# Setup Listing
+ Step | Code | Command                 | Comment
+------+------+-------------------------+----------------
+   00 |  02  | 2                       |
+   01 |  15  | F 10ˣ                   | expected_mode("rad") probe
+   02 |  1D  | F cos                   | expected_mode("rad") cosine
+   03 |  18  | F ln                    | expected_mode("rad") domain guard
+   04 |  00  | 0                       |
+   05 |  4A  | X→П a                   | setup Ra
+   06 |  40  | X→П 0                   | setup R0
+   07 |  41  | X→П 1                   | setup R1
+   08 |  42  | X→П 2                   | setup R2
+   09 |  43  | X→П 3                   | setup R3
+   10 |  44  | X→П 4                   | setup R4
+   11 |  45  | X→П 5                   | setup R5
+   12 |  46  | X→П 6                   | setup R6
+   13 |  47  | X→П 7                   | setup R7
+   14 |  48  | X→П 8                   | setup R8
+   15 |  00  | 0                       |
+   16 |  0A  | .                       |
+   17 |  01  | 1                       |
+   18 |  02  | 2                       |
+   19 |  03  | 3                       |
+   20 |  04  | 4                       |
+   21 |  4E  | X→П e                   | setup Re
+   22 |  01  | 1                       |
+   23 |  0C  | ВП                      | exponent
+   24 |  09  | 9                       |
+   25 |  49  | X→П 9                   | setup R9
+   26 |  50  | С/П                     | setup complete
+
+# Main Listing
+ Step | Code  | Command                 | Comment
+------+-------+-------------------------+----------------
+   00 | 6A    | П→X a                   | indexed selector history
+   01 | 01    | 1                       |
+   02 | 10    | +                       | indexed selector offset
+   03 | 4B    | X→П b                   | indexed selector balance
+   04 | DB    | К П→X b                 | indexed recall balance; indirect-memory-targets=1,2,3,4,5,6,7,8
+   05 | 4D    | X→П d                   | set prediction
+   06 | 31    | К |x|                   | current-X abs
+   07 | 02    | 2                       |
+   08 | 11    | −                       | condition compare
+   09 | 5C    | F x<0                   | false branch for <
+   10 | 45    | 45                      | false branch for <
+   11 | 6E    | П→X e                   | recall seed
+   12 | 5E    | F x=0                   | false branch for ==
+   13 | 16    | 16                      | false branch for ==
+   14 | 01    | 1                       |
+   15 | 4E    | X→П e                   | set seed
+   16 | 07 07 | 77                      |
+   18 | 6E    | П→X e                   | recall seed
+   19 | 69    | П→X 9                   | preload const 1000000000
+   20 | 12    | ×                       | expr *
+   21 | 1D    | F cos                   | cos()
+   22 | 1A    | F cos⁻¹                 | acos()
+   23 | 12    | ×                       | expr *
+   24 | 35    | К {x}                   | frac()
+   25 | 4E    | X→П e                   | set seed
+   26 | 6D    | П→X d                   | recall prediction
+   27 | 5E    | F x=0                   | false branch for ==
+   28 | 37    | 37                      | false branch for ==
+   29 | 02    | 2                       |
+   30 | 6E    | П→X e                   | recall seed
+   31 | 12    | ×                       | expr *
+   32 | 01    | 1                       |
+   33 | 11    | −                       | expr -
+   34 | 4D    | X→П d                   | set prediction
+   35 | 51    | БП                      | if end
+   36 | 45    | 45                      | if end
+   37 | 04    | 4                       |
+   38 | 6E    | П→X e                   | recall seed
+   39 | 12    | ×                       | expr *
+   40 | 01    | 1                       |
+   41 | 11    | −                       | expr -
+   42 | 32    | К ЗН                    | sign()
+   43 | 12    | ×                       | expr *
+   44 | 4D    | X→П d                   | set prediction
+   45 | 01    | 1                       |
+   46 | 6D    | П→X d                   | recall prediction
+   47 | 32    | К ЗН                    | sign()
+   48 | 10    | +                       | expr +
+   49 | 32    | К ЗН                    | sign()
+   50 | 4D    | X→П d                   | set prediction
+   51 | 03    | 3                       |
+   52 | 15    | F 10ˣ                   | constant 1000
+   53 | 60    | П→X 0                   | recall score
+   54 | 12    | ×                       | expr *
+   55 | 50    | С/П                     | show __inline_show_45_0
+   56 | 4C    | X→П c                   | set move
+   57 | 57    | F x≠0                   | false branch for !=
+   58 | 70    | 70                      | false branch for !=
+   59 | 6C    | П→X c                   | recall move
+   60 | 01    | 1                       |
+   61 | 11    | −                       | condition compare
+   62 | 57    | F x≠0                   | false branch for !=
+   63 | 70    | 70                      | false branch for !=
+   64 | 60    | П→X 0                   | recall score
+   65 | 01    | 1                       |
+   66 | 11    | −                       | expr -
+   67 | 40    | X→П 0                   | set score
+   68 | 51    | БП                      | loop back
+   69 | 51    | 51                      | loop back
+   70 | 6C    | П→X c                   | recall move
+   71 | 6D    | П→X d                   | display __inline_show_53_1 source
+   72 | 50    | С/П                     | show __inline_show_53_1
+   73 | 60    | П→X 0                   | recall score
+   74 | 02    | 2                       |
+   75 | 6C    | П→X c                   | recall move
+   76 | 6D    | П→X d                   | recall prediction
+   77 | 11    | −                       | expr -
+   78 | 22    | F x²                    | sqr()
+   79 | 12    | ×                       | expr *
+   80 | 10    | +                       | expr +
+   81 | 01    | 1                       |
+   82 | 11    | −                       | expr -
+   83 | 40    | X→П 0                   | set score
+   84 | DB    | К П→X b                 | indexed recall balance; indirect-memory-targets=1,2,3,4,5,6,7,8
+   85 | 02    | 2                       |
+   86 | 6C    | П→X c                   | recall move
+   87 | 12    | ×                       | expr *
+   88 | 10    | +                       | expr +
+   89 | 01    | 1                       |
+   90 | 11    | −                       | expr -
+   91 | BB    | К X→П b                 | indexed set balance; indirect-memory-targets=1,2,3,4,5,6,7,8
+   92 | 08    | 8                       |
+   93 | 6A    | П→X a                   | recall history
+   94 | 04    | 4                       |
+   95 | 13    | ÷                       | expr /
+   96 | 35    | К {x}                   | frac()
+   97 | 12    | ×                       | expr *
+   98 | 6C    | П→X c                   | recall move
+   99 | 10    | +                       | expr +
+   A0 | 4A    | X→П a                   | set history
+   A1 | 89    | К БП 9                  | loop back; reused runtime-charged R9=1000000000 indirect-target=0 direct flow
