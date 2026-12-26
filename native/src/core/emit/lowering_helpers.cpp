@@ -754,9 +754,8 @@ Expression comparison_value_expression(const Expression& comparison, const Lower
              (context->emitter.current_x_variable == input->name ||
               context->emitter.current_x_aliases.contains(input->name));
     };
-    // Equality is symmetric. Consume a live call result before entering
-    // any constants, since a stack-only temporary has no register to recall.
-    if (!test_zero && in_x(right))
+    // Swapping the difference can change zero at a decimal alignment tie.
+    if (!test_zero && in_x(right) && reversible_condition_difference(*context, left, right))
       difference = binary_expression(right, "-", left);
     if (test_zero && left.kind == "binary" && left.op == "%" &&
         numeric_literal_value(*left.right) != 0)

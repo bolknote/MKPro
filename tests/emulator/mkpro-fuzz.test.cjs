@@ -45,7 +45,8 @@ test('expanded corpus includes distinct deep, indexed, fractional and loop progr
     'match', 'typed', 'bank', 'while', 'board', 'grid', 'prompt', 'read',
     'shadow', 'precision', 'popcount', 'grouping', 'constant', 'bound', 'threshold', 'preview',
     'return', 'dispatch', 'normalize', 'static', 'operands', 'case', 'alignment',
-    'initializer', 'square', 'preload', 'offsets', 'rollover'])
+    'initializer', 'square', 'preload', 'offsets', 'rollover', 'residue', 'relation',
+    'readBranch', 'macroDraw', 'bankInit', 'stops', 'assigned'])
     assert.ok(forms.has(target));
   assert.ok(deep && power && variableDivisor && fractional);
 });
@@ -222,10 +223,11 @@ test('while conditions, bank copies and board membership have independent oracle
 });
 
 test('reducing non-expression programs removes transfers and simplifies indexed updates', () => {
-  const cases = [...corpus({ seed: 61, start: 0, count: 512, expanded: true })];
+  const cases = [...corpus({ seed: 61, start: 0, count: 1024, expanded: true })];
   for (const form of ['loop', 'nested', 'while', 'array', 'group', 'match', 'read', 'board',
     'grid', 'prompt', 'bank', 'typed']) {
     const example = cases.find(({ test }) => test.form === form && test.factor !== 1);
+    assert.ok(example, 'missing ' + form + ' example for reduction');
     const reduced = [...smallerTests(example.test)];
     assert.ok(reduced.length, form);
     for (const item of reduced) {
@@ -270,6 +272,41 @@ test('expanded probes compare call spelling, live counters, initializers and exa
     assert.deepEqual(program({ form: 'square', a: 3, b: 4, formula }).expected, [9, 16]);
 });
 
+test('computed values, input branches and startup dependencies have independent oracles', () => {
+  const wrap = { form: 'residue', width: 10, amount: 2 };
+  assert.deepEqual(program({ ...wrap, up: true }).expected, [1, 1]);
+  assert.deepEqual(program({ ...wrap, up: false }).expected, [-1, -1]);
+  const at = { form: 'relation', places: 7, gap: 5, op: '>' };
+  assert.deepEqual(program(at).expected, [1, 1]);
+  assert.deepEqual(program({ ...at, op: '<=' }).expected, [0, 0]);
+  assert.deepEqual(program({ ...at, op: '==', reverse: true }).expected, [1, 1]);
+  const branch = program({ form: 'readBranch', input: 4, limit: 3, second: true,
+    op: '>', marker: 19 });
+  assert.deepEqual(branch.inputs, [4, 3]);
+  assert.deepEqual(branch.expected, [19]);
+  assert.deepEqual(branch.opposite.expected, [1]);
+  assert.deepEqual(branch.replay.map(probe => probe.expected), [[19], [0]]);
+  const adjusted = program({ form: 'readBranch', input: 2, limit: 3, offset: 2,
+    op: '>', marker: 19 });
+  assert.match(adjusted.source, /read\(\) \+ 2 > 3/);
+  assert.deepEqual(adjusted.expected, [19]);
+  for (const [macro, value] of Object.entries({ digit_at: 3, digit_set: 24, eq_any: -4, near_any: -1 })) {
+    const probe = program({ form: 'macroDraw', base: 23, digit: 4, macro });
+    assert.deepEqual(probe.expected, [value]);
+    assert.equal(probe.setupDraws, 1);
+  }
+  const bank = program({ form: 'bankInit', values: [2, 3, 4], index: 2, draw: true });
+  assert.deepEqual(bank.expected, [4]);
+  assert.match(bank.source, /random\(3\.\.3\)/);
+  const stops = program({ form: 'stops', value: 4, offset: 2 });
+  assert.deepEqual(stops.expected, [4, 4]);
+  assert.equal(stops.stops, 2);
+  assert.deepEqual(stops.opposite.expected, stops.expected);
+  const assigned = { form: 'assigned', value: 7, k: 12, draw: true };
+  assert.deepEqual(program(assigned).expected, [7]);
+  assert.deepEqual(program({ ...assigned, sum: true }).expected, [31]);
+});
+
 test('alignment keeps the sign of a half tick and direct loads keep eight digits', () => {
   const at = { form: 'alignment', places: 7, gap: 5 };
   assert.deepEqual(program(at).expected, [1e-6, 1e-6, 0, 0]);
@@ -280,7 +317,7 @@ test('alignment keeps the sign of a half tick and direct loads keep eight digits
   assert.deepEqual(literal.expected, literal.opposite.expected);
   assert.match(literal.opposite.source, /expected_mode_only/);
   for (const value of ['0.12345678', '1.2345678E-1', '12345678E-8', '-0.00000001',
-    '0.00012345678', '12345678E-7', '001.2345678']) {
+    '0.00012345678', '12345678E-7', '001.2345678', '1E+21', '-1.23e+45']) {
     const steps = [{ opcode: 0x60 }, { opcode: 0x50 }];
     const [screen] = execute({ steps, preloads: [{ register: '0', value }] }, 1);
     assert.ok(matchesDisplay(screen, Number(value)), value + ' displayed ' + screen);
@@ -379,4 +416,31 @@ test('ROM runner loads either the installer or preloads and resumes the same mac
   const reads = steps(0x50, 0x40, 0x50, 0x60, 0x11, 0x50);
   assert.deepEqual(execute({ steps: reads, preloads: [] }, 1, [2, 9]), ['7,']);
   assert.throws(() => execute({ steps: steps(...Array(106).fill(0)), preloads }, 1), /truncated/);
+});
+
+test('boundary cases replay draws, raw inputs, setup, rejected exponents and cell limits', () => {
+  const cases = new Map();
+  for (let i = 19; i < 8000; i += 20) {
+    const probe = generate(61020, i, true);
+    assert.equal(probe.form, 'boundary');
+    cases.set(probe.variant, program(probe));
+    for (const smaller of smallerTests(probe)) {
+      assert.equal(smaller.variant, probe.variant);
+      assert.ok(program(smaller).expected.every(Number.isFinite));
+    }
+  }
+  assert.equal(cases.size, 20);
+  assert.deepEqual(cases.get(0).expected, [4, 6, 9, 1, 8, 9, 4]);
+  assert.equal(cases.get(4).draws, 1);
+  assert.equal(cases.get(13).setupDraws, 2);
+  assert.match(cases.get(11).rejection.source, /E-1\d\d/);
+  assert.match(cases.get(15).source, /takes T = .*Z = .*Y = .*X = n - /);
+  assert.equal(cases.get(16).source.match(/done:/g).length, 2);
+  assert.match(cases.get(17).source, /F x\^\{2\}/);
+  const replace = cases.get(18), sum = cases.get(19);
+  assert.equal(replace.maxCells, 3);
+  assert.equal(replace.expected[0], replace.inputs[1]);
+  assert.equal(sum.maxCells, 6);
+  assert.equal(sum.expected[0], sum.inputs[0] + sum.inputs[1]);
+  assert.deepEqual(sum.replay, [{ inputs: [1, 0], expected: [1] }]);
 });

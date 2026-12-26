@@ -18,10 +18,14 @@ std::vector<int> opcodes(const std::vector<ResolvedStep>& steps) {
   return result;
 }
 
-void check_single_draw(const std::vector<int>& codes) {
+void check_draw_effect(const std::vector<int>& codes) {
   require(std::count(codes.begin(), codes.end(), 0x3b) == 1, "one К СЧ per integer draw");
   require(std::count(codes.begin(), codes.end(), 0x34) == 0,
           "К [x] can trap the MK-61 generator in a short cycle");
+}
+
+void check_single_draw(const std::vector<int>& codes) {
+  check_draw_effect(codes);
   const std::vector<int> workaround{0x0e, 0x35, 0x11};
   require(std::search(codes.begin(), codes.end(), workaround.begin(), workaround.end()) !=
               codes.end(),
@@ -152,13 +156,15 @@ void emulator_random_ranges() {
   compare("random(0..9)", "int(random(0, 10))");
   compare("random(1..6)", "int(random(6)) + 1");
   compare("random(-5..-1)", "int(random(5)) - 5");
-  compare("random(4..4)", "int(random()) + 4");
+  for (const std::string expr : {"random(4..4)", "int(random()) + 4"})
+    require(opcodes(formula(expr).steps) == std::vector<int>{0x3b, 4, 0x50},
+            "a known result still advances the generator exactly once");
   for (const std::string expr :
        {"a,random(20..20)", "a,int(random(20,21))", "min(random(20..20),0)", "random(20..20) == 20",
         "random(20..20) % 1", "random(20..20) && 0"}) {
     const auto test =
         compile_probe("program Draw {\nstate { a: counter 1..9 = 1 }\nhalt(" + expr + ")\n}");
-    check_single_draw(opcodes(test.steps));
+    check_draw_effect(opcodes(test.steps));
   }
   const auto named = compile_probe("program Named {\nconst LO = 2\nconst HI = LO + 1\n"
                                    "halt(random(-LO..HI))\n}");
@@ -172,7 +178,7 @@ program Shadow {
   halt(random(3..3) + int(4) + random())
 }
 )mkpro");
-  check_single_draw(opcodes(shadow.steps));
+  check_draw_effect(opcodes(shadow.steps));
   check_display(shadow, {}, 22, "range draws bypass user functions but explicit calls use them");
   check_display(formula("10 - random(4..4)"), {}, 6, "preserve X before the right draw");
   check_display(formula("random(2..2) * random(3..3)"), {}, 6, "two successive draws");
@@ -234,7 +240,9 @@ program Draw {
 )mkpro");
   require(setup.setup_program.has_value(), "random initializers must run in setup");
   const auto installer = opcodes(setup.setup_program->steps);
-  check_single_draw(installer);
+  check_draw_effect(installer);
+  require(std::find(installer.begin(), installer.end(), 0x35) == installer.end(),
+          "singleton setup needs no fractional-part extraction");
   emulator::MK61 init;
   require(init.load_program(installer).diagnostics.empty(), "installer must fit");
   init.press_sequence({"В/О", "С/П"});

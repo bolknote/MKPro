@@ -6612,12 +6612,14 @@ program ErrorStop {
 
   CompileOptions domain_options;
   domain_options.domain_error_guards = true;
+  // Use runtime operands for guard lowering. Fixed packed values allow the
+  // comparison to disappear before instruction selection.
   const CompileResult domain_guards = compile_source(R"mkpro(
 program DomainErrorGuards {
   state {
-    x: packed = 0
-    y: packed = 1
-    z: packed = 2
+    x: packed
+    y: packed
+    z: packed
     result: counter 0..9 = 0
   }
 
@@ -6780,8 +6782,8 @@ program ReciprocalMultiwayDomainTrapGuard {
   const CompileResult domain_difference = compile_source(R"mkpro(
 program DomainErrorDifference {
   state {
-    x: packed = 0
-    y: packed = 1
+    x: packed
+    y: packed
     result: counter 0..9 = 0
   }
 
@@ -6900,7 +6902,7 @@ program RangedArcDomainGuard {
   const CompileResult unranged_arc = compile_source(R"mkpro(
 program UnrangedArcDomainGuard {
   state {
-    x: packed = 0
+    x: packed
     result: counter 0..9 = 0
   }
 
@@ -8629,20 +8631,14 @@ program DuplicateTerminalDisplay {
   }
 }
 )mkpro");
-  require(duplicate_terminal_display.implemented,
-          "native compiler should fuse duplicate terminal displays");
-  require(duplicate_terminal_display.diagnostics.empty(),
-          "duplicate terminal display compile should not report diagnostics");
-  require(has_optimization(duplicate_terminal_display, "terminal-display-fusion"),
-          "duplicate terminal display should report terminal-display-fusion");
+  require(duplicate_terminal_display.implemented && duplicate_terminal_display.diagnostics.empty(),
+          "duplicate display must compile");
+  require(!has_optimization(duplicate_terminal_display, "terminal-display-fusion"),
+          "an explicit numeric pause is resumable");
   require(std::count_if(duplicate_terminal_display.steps.begin(),
                         duplicate_terminal_display.steps.end(),
-                        [](const ResolvedStep& step) { return step.opcode == 0x50; }) == 1,
-          "duplicate terminal display should emit one calculator stop");
-  require(std::none_of(duplicate_terminal_display.steps.begin(),
-                       duplicate_terminal_display.steps.end(),
-                       [](const ResolvedStep& step) { return step.comment == "pause"; }),
-          "duplicate terminal display should not emit the preceding pause");
+                        [](const ResolvedStep& step) { return step.opcode == 0x50; }) == 2,
+          "duplicate display must keep both stops");
 
   const CompileResult literal_terminal_display = compile_source(R"mkpro(
 program LiteralTerminalDisplay {
@@ -8712,20 +8708,14 @@ program InitialValueTerminalDisplay {
   }
 }
 )mkpro");
-  require(initial_value_terminal_display.implemented,
-          "native compiler should fuse initial-value terminal displays");
-  require(initial_value_terminal_display.diagnostics.empty(),
-          "initial-value terminal display compile should not report diagnostics");
-  require(has_optimization(initial_value_terminal_display, "terminal-display-fusion"),
-          "initial-value terminal display should report terminal-display-fusion");
+  require(initial_value_terminal_display.implemented && initial_value_terminal_display.diagnostics.empty(),
+          "initial-value display must compile");
+  require(!has_optimization(initial_value_terminal_display, "terminal-display-fusion"),
+          "an explicit numeric pause is resumable");
   require(std::count_if(initial_value_terminal_display.steps.begin(),
                         initial_value_terminal_display.steps.end(),
-                        [](const ResolvedStep& step) { return step.opcode == 0x50; }) == 1,
-          "initial-value terminal display should emit one calculator stop");
-  require(std::none_of(initial_value_terminal_display.steps.begin(),
-                       initial_value_terminal_display.steps.end(),
-                       [](const ResolvedStep& step) { return step.comment == "show"; }),
-          "initial-value terminal display should not emit the preceding show");
+                        [](const ResolvedStep& step) { return step.opcode == 0x50; }) == 2,
+          "initial-value display must keep both stops");
 
   const CompileResult show_read_fusion = compile_source(R"mkpro(
 program ShowReadFusion {
@@ -9134,7 +9124,7 @@ program ResidualGuardedUpdate {
 program NestedDelayedResidualGuardedUpdate {
   state {
     dynamite: counter 0..9 = 4
-    blocked: packed = 7
+    blocked: packed
     player: packed = 0
   }
   loop {

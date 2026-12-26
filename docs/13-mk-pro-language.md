@@ -248,6 +248,13 @@ With `a = 5`, entering `3` for `a += read()` gives `8`. In
 `pause(x)` displays the current value of `x`. If `x` starts at zero
 and you assign `x = 7`, the sequence `pause(x)` followed by `halt(0)`
 shows `7` first and `0` after you press `С/П`.
+Two numeric displays still give two stops when the values agree.
+For example, `pause(2 + 2)` followed by `halt(4)` shows 4 twice.
+Use `halt(4)` alone for a single final screen.
+
+You can compare keyboard input directly. The condition in
+`if read() > 3 { halt(1) }` reads one answer. The condition in
+`if read() < read() { halt(1) }` reads two, from left to right.
 
 A function that ends in `pause` supplies the stop for a following `read()`.
 Enter `3` and `7` in this example. The calculator shows `42` twice, then `37`.
@@ -453,6 +460,33 @@ with `random(1000..1999)` and the installer draws once, computes `y`
 and extracts its last digit. Later writes to `x` leave `y` and `last`
 unchanged. You can also start with `x: packed = stack.X`. Referring to
 the field itself, a later field or a field without an initializer is an error.
+
+Setup evaluates random draws in declaration order and list elements from
+left to right. If `a: packed[1..2] = [random(1..9), 0]` precedes
+`b: packed = random(1..9)`, the first draw goes to `a[1]` and the second
+to `b`, regardless of register allocation.
+
+You can read an initialized element of an earlier array or group at a
+constant index. The index can be a constant expression, as in
+`tickets[1 + 1]`. Put reads with runtime indices in the program body.
+
+```mkpro
+program Ticket {
+  state {
+    tickets: packed[1..3] = [12, random(23..23), 45]
+    saved: packed = tickets[2]
+    digit: packed = digit_at(random(67..67), 1)
+  }
+  tickets[2] = 0
+  pause(saved)
+  halt(digit)
+}
+```
+
+The screens show `23` and `7`. The installer draws twice. Reading
+`tickets[2]` reuses the value stored in the slot. In `digit_at`, `digit_set`, `eq_any`
+and `near_any`, the installer evaluates each argument once, left to right,
+even if the formula uses the value several times.
 
 ### Indexed State Banks
 
@@ -716,6 +750,13 @@ just after `i++` is 10. The condition `if i > 9` succeeds, the expression
 with `i: counter 1..9 = 1`, the value after `i--` is 0. Then `max(i, 1)`
 returns 1 and the hardware `max0(i, 1)` returns 0. The program decides
 when to reset the counter.
+
+At `i = 10`, `i % 10` gives 0 and `i %= 10` writes that zero to the counter.
+If every assignment preserves the declared range, the compiler can keep
+using it. For `i: counter 0..9` after `i = random(1..9)`, it reduces
+`10 - (10 - i)` to `i` and `sum(i, 12, 12)` to `i + 24`. The draw runs once.
+After a temporary overflow, a direct assignment like `i = 7` can restore
+the range for the following arithmetic.
 
 The compiler can simplify a second test on a comparison result. It reduces
 `(n < 5) == 1` to `n < 5` and `0 == (n < 5)` to `n >= 5`.
@@ -1161,6 +1202,9 @@ defined as `const SMALL = 1.2 / 1E10` give the same value.
 Leading zeros locate the decimal point. Loading a register with
 `0.12345678` or `1.2345678E-1` gives the same value, and `0.00000001`
 equals `1E-8`.
+The exponent after `E` must be between −99 and 99. The compiler rejects
+`1E-100`. The mantissa and exponent have independent signs, so `(-1E-8) ^ 1`
+remains a negative fraction. Setup can enter `999999990.0` as `99999999E1`.
 The value `1E-13` is distinct from zero even when selecting between
 `halt(0)` and `halt(1E-13)`.
 
@@ -1169,6 +1213,8 @@ test the sign of the difference. For example, `9.9999999 - 10` gives 0 and
 `9.9999999 == 10` gives 1. The compiler applies this rule to constants too.
 At a rounding boundary the order matters. The result of `10 - 9.9999995`
 is `1E-6`, while `9.9999995 - 10` gives 0.
+With `x = 9.9999995`, `10 > x` gives 1 and `if 10 > x` takes the branch.
+Swapping the operands changes the rounding, so `x < 10` gives 0 here.
 
 Parentheses control the order of operations, which matters for rounding
 on the MK-61. With `a` set to `1` and both `b` and `c` set to `1E12`,
@@ -1271,6 +1317,11 @@ Each bound has an absolute value of at most 99,999,999 and the range can
 contain up to 100,000,000 integers. Even `random(4..4)`, which always
 returns 4, advances the generator once. Defining `fn random` or `fn int`
 does not affect the range form `random(a..b)`.
+
+The compiler knows the result of `halt(9 - (3 == random(3..3)))` in advance.
+It emits three instructions `К СЧ`, `8`, `С/П`. Writing `halt(8)` would skip
+a draw. In `int(random(1..9))` the outer `int` is redundant. The range already
+returns an integer, and both forms produce the same sequence.
 
 The compiler calculates the width at compile time. `random(0..9)` emits the
 same code as `int(random(10))`. For `random(-2..2)` it evaluates
@@ -1397,10 +1448,25 @@ is zero. Use these forms when porting a listing that relies on this behavior.
 | `-5, 0` | 0 | 0 | -5 | 0 |
 | `-5, 3` | 3 | 3 | -5 | -5 |
 
+Both `min` and `max` select one of the original operands. With `x = 9.9999995`
+and `y = 10`, the MK-61 rounds `x - y` to zero. Even here `min(x, y)`
+returns `9.9999995` and `max(x, y)` returns `10` in either argument order.
+
 To save cells, the compiler selects the shorter form whenever it can prove
 equivalence from the operand ranges. For two counters in `1..7`,
 `max(a, b)` takes just one `К max` instruction after loading the operands.
 For two counters in `0..7`, the shortcut is valid for `min` alone.
+
+If the program never changes `a: packed = -4` and `b: packed = -1`, the
+compiler can evaluate the entire expression `b * max(3, a)` at compile time.
+Then `halt(b * max(3, a))` takes two cells to load `-3` and stop.
+
+With `i: counter 1..9` and `j: counter 0..9`, `digit_set(i, 1, j)` reduces
+to `j` and `max(i, j) + min(i, j)` reduces to `i + j`. Both calls to `read()`
+for `i` and `j` still run.
+
+A write to an array element can put it outside the declared range. If `a[1]` holds 9, then after `a[1]++` the expression
+`a[1] % 10` gives 0.
 
 In [labyrinth777](../examples/labyrinth777.mkpro) a move changes a coordinate
 in `1..7` by one cell. The expression `min(max(room + delta, 1), SIDE)` keeps
@@ -1464,8 +1530,17 @@ fn invert_sum() {
 
 `takes` loads stack inputs before the raw code. Stack inputs must be contiguous
 from `X`: `Y` requires `X`, `Z` requires `Y` and `X`, and `T` requires `Z`, `Y`,
-and `X`. The compiler loads them bottom-to-top, so `takes Y = left, X = right`
-enters the raw code with `X = right` and `Y = left`.
+and `X`. With `takes Y = left, X = right`, the first instruction sees
+`X = right` and `Y = left`.
+The two slots in `takes Y = n, X = n` each receive a copy of the value.
+For `takes T = 1, Z = 2, Y = 3, X = n - 3`, computing the final operand
+preserves the other three. The compiler can load the literal for `T` last
+and rotate the stack once. This leaves room for subtraction on the stack.
+Three additions give `n + 3`.
+
+Labels are local to the `code` block. Two blocks can each declare `done:`
+and jump to it with `БП done`. The braces in `F x^{2}` and `F x^{y}` belong
+to the instruction name.
 
 `clobbers` and `code` are required. List the stack slots, registers and other
 resources the commands may change. Use `clobbers none` for a block with no
@@ -1559,6 +1634,10 @@ The program evaluates the expression after `match` once and remembers its
 value. It checks cases from top to bottom and labels within each case from
 left to right. The first match selects the action. All remaining labels
 and their calls are skipped. If no label matches, `otherwise` runs when present.
+
+A range label tests for an integer even when its endpoints are adjacent.
+For example, `0.99999999` skips `0..1` and matches a subsequent label
+`0.99999999`.
 
 Numeric labels compare against the original value without a tolerance.
 When `x = 0`, consecutive labels `1E-13` and `1` both miss. The same holds

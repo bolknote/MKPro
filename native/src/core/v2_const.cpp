@@ -100,7 +100,10 @@ std::string format_number_literal(double value) {
   // defaultfloat trims the mantissa. A trailing zero may belong to the exponent.
   std::ostringstream out;
   out << std::setprecision(15) << value;
-  return out.str();
+  auto text = out.str();
+  if (const auto sign = text.find("e+"); sign != std::string::npos)
+    text.erase(sign + 1, 1); // Register preloads use E21, without a '+' key.
+  return text;
 }
 
 // Host arithmetic validates constant syntax and estimates literal cost. Its

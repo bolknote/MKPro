@@ -13,6 +13,7 @@
 #include "mkpro/core/address_formula_solver.hpp"
 #include "mkpro/core/compiler_static_proof_gate.hpp"
 #include "mkpro/core/constant_folder.hpp"
+#include "mkpro/core/builtin_stack_effects.hpp"
 #include "mkpro/core/cyclic_end_return.hpp"
 #include "mkpro/core/dark_side_suffix_helper.hpp"
 #include "mkpro/core/bounded_updates.hpp"
@@ -491,7 +492,7 @@ std::string normalize_exponent_text(std::string text) {
   suffix.erase(0, std::min(suffix.find_first_not_of('0'), suffix.size()));
   if (suffix.empty())
     suffix = "0";
-  return mantissa + "e" + (sign == '\0' ? std::string{} : std::string(1, sign)) + suffix;
+  return mantissa + "e" + (sign == '-' ? "-" : "") + suffix;
 }
 
 std::string js_number_string(long double value) {
@@ -1064,7 +1065,11 @@ bool expression_can_consume_identifier_from_x(const Expression& expression,
     if (left_uses)
       return expression_can_consume_identifier_from_x(*expression.left, name) &&
              expression_pure_for_substitution(*expression.right);
+    // The emitter can swap a direct X operand into first position, but
+    // it won't move an entire subtree such as 2 * input before the left
+    // operand. Keep the keyboard value in memory in that case.
     return (expression.op == "+" || expression.op == "*") &&
+           expression.right->kind != "binary" &&
            expression_can_consume_identifier_from_x(*expression.right, name) &&
            expression_pure_for_substitution(*expression.left);
   }
@@ -6742,7 +6747,8 @@ std::optional<IntegerIntervalCase> integer_interval_case(const V2Statement& stat
       else
         merged.back().second = range.second;
     }
-    if (std::any_of(merged.begin(), merged.end(),
+    if (!branch.ranges.empty() ||
+        std::any_of(merged.begin(), merged.end(),
                     [](const auto& range) { return range.first + 2LL <= range.second; }))
       interval = IntegerIntervalCase{index, check_fraction, std::move(merged)};
   }
@@ -19582,14 +19588,69 @@ bool lower_raw_statement(LoweringContext& context, const V2Statement& statement)
   if (statement.kind != "v2_raw")
     return false;
 
-  for (const V2RawInput& input : ordered_raw_inputs(statement.inputs)) {
-    if (!lower_expression_to_x(context, parse_expression(input.expr, input.line)))
+  // Each takes slot needs its own stack entry, even for equal values.
+  // Compute a complex prefix before loading T/Z/Y if it cannot coexist
+  // with the preceding operands. Preserve the declared bottom-up order.
+  std::vector<Expression> inputs;
+  const auto fits = [&](const Expression& value, unsigned held) {
+    const auto peak = core::emit::pure_numeric_stack_peak(value);
+    return peak && *peak + held <= 4U &&
+           (!held || !core::BuiltinStackEffects(&context).clobbers_pending_operands(value, held - 1));
+  };
+  std::size_t stage = 0;
+  for (const auto& input : ordered_raw_inputs(statement.inputs)) {
+    const auto& value = inputs.emplace_back(parse_expression(input.expr, input.line));
+    const auto held = static_cast<unsigned>(inputs.size() - 1);
+    if (held && !fits(value, held))
+      stage = inputs.size();
+  }
+  // With a literal T and pure operands we can load Z, Y, X, T and
+  // rotate once. This leaves an extra slot for X without a spill.
+  const bool rotate = stage && inputs.size() == 4 && inputs.front().kind == "number" &&
+                      fits(inputs[1], 0) && fits(inputs[2], 1) && fits(inputs[3], 2);
+  if (rotate) {
+    std::rotate(inputs.begin(), inputs.begin() + 1, inputs.end());
+    stage = 0;
+  }
+  for (std::size_t i = 0; i < stage; ++i) {
+    const auto& value = inputs[i];
+    if (value.kind == "number")
+      continue;
+    const auto name = context.emitter.fresh_label("raw_operand");
+    if (!ensure_hidden_register(context, name) || !lower_expression_to_x(context, value))
+      return false;
+    emit_store(context, name, "preserve raw input");
+    inputs[i] = Expression{.kind = "identifier", .name = name};
+  }
+  for (std::size_t i = 0; i < inputs.size(); ++i) {
+    if (i != 0 && inputs[i].kind == "identifier" &&
+        (context.emitter.current_x_variable == inputs[i].name ||
+         context.emitter.current_x_aliases.contains(inputs[i].name))) {
+      context.emitter.emit_op(0x0e, "В↑", "duplicate raw input", statement.line, true);
+      continue;
+    }
+    if (i != 0)
+      clear_current_x_facts(context);
+    if (!lower_expression_to_x(context, inputs[i]))
       return false;
   }
+  if (rotate)
+    context.emitter.emit_op(0x25, "F reverse", "restore raw input T", statement.line, true);
 
+  std::map<std::string, std::string> labels;
+  for (const auto& line : statement.lines) {
+    if (!line.text.ends_with(":"))
+      continue;
+    const auto name = line.text.substr(0, line.text.size() - 1U);
+    if (!labels.emplace(name, context.emitter.fresh_label("raw_local")).second) {
+      context.diagnostics.push_back(diagnostic(DiagnosticSeverity::Error, "parse-error",
+                                               "Duplicate raw label '" + name + "'"));
+      return false;
+    }
+  }
   for (const RawBlockLine& line : statement.lines) {
     if (line.text.ends_with(":")) {
-      context.emitter.emit_label(line.text.substr(0, line.text.size() - 1U));
+      context.emitter.emit_label(labels.at(line.text.substr(0, line.text.size() - 1U)));
       continue;
     }
     std::optional<RawInstruction> parsed;
@@ -19619,7 +19680,10 @@ bool lower_raw_statement(LoweringContext& context, const V2Statement& statement)
       if (parsed->target->formal_opcode.has_value()) {
         context.emitter.emit_formal_address(*parsed->target->formal_opcode, comment, line.line);
       } else {
-        context.emitter.emit_address(parsed->target->target, comment, line.line);
+        auto target = parsed->target->target;
+        if (auto* name = std::get_if<std::string>(&target); name && labels.contains(*name))
+          *name = labels.at(*name);
+        context.emitter.emit_address(target, comment, line.line);
       }
     }
   }
@@ -22676,34 +22740,25 @@ bool statement_directly_consumes_current_x_identifier(LoweringContext& context,
              plan_it->second.input == target;
     };
 
-    auto branch_predicate_consumes_current_x = [&](const V2Predicate& predicate,
-                                                   bool negated,
-                                                   int line) -> bool {
+    auto branch_predicate_consumes_current_x = [&](const V2Predicate& predicate, int line) -> bool {
       if (predicate.kind != "v2_compare" ||
           count_identifier_reads_in_predicate(predicate, target, line) != 1) {
         return false;
       }
       Expression left = parse_expression(predicate.left, line);
       Expression right = parse_expression(predicate.right, line);
-      std::string op = predicate.op;
-      if (negated)
-        op = invert_comparison_op(op);
       const bool left_current = expression_derives_current_x_identifier(left, target);
       const bool right_current = expression_derives_current_x_identifier(right, target);
       if (left_current == right_current)
         return false;
-      // Nonzero > and <= are compiled as right - left. Loading the
-      // right operand first would overwrite a left operand held only in X.
-      if (left_current) {
-        if ((op == ">" || op == "<=") && !is_zero_expression(context, right))
-          return false;
+      if (left_current)
         return expression_preserves_previous_x_as_y_for_stack_analysis(right) &&
                !expression_contains_identifier(right, target);
-      }
-      if (!expression_preserves_previous_x_as_y_for_stack_analysis(left) ||
-          expression_contains_identifier(left, target))
-        return false;
-      return op == "==" || op == "!=" || op == ">" || op == "<=";
+      // The right operand can be kept in X if the left pushes it to Y.
+      // The comparison restores source order before subtracting.
+      return right.kind == "identifier" &&
+             expression_preserves_previous_x_as_y_for_stack_analysis(left) &&
+             !expression_contains_identifier(left, target);
     };
 
     if ((statement.kind == "v2_stop" || statement.kind == "v2_show") &&
@@ -22771,8 +22826,7 @@ bool statement_directly_consumes_current_x_identifier(LoweringContext& context,
              expression_derives_current_x_identifier(expression, target);
     }
     if (statement.kind == "v2_if" && statement.predicate.has_value()) {
-      if (!branch_predicate_consumes_current_x(*statement.predicate, statement.negated,
-                                               statement.line)) {
+      if (!branch_predicate_consumes_current_x(*statement.predicate, statement.line)) {
         return false;
       }
       return !statements_read_identifier_before_write(context, statement.then_body, target) &&
@@ -23271,6 +23325,22 @@ bool emit_predecrement_indexed_stack_producer_preload(LoweringContext& context,
 bool stack_carried_consumer_requires_stored_state_after_entry(
     LoweringContext& context, const V2Statement& consumer, const std::string& target);
 
+// A whole statement has no pending operand to displace with К СЧ.
+bool fold_singleton_draw(LoweringContext& context, Expression& expression, int line,
+                         bool terminal = false) {
+  const auto value = core::emit::singleton_draw_result(expression, terminal ? nullptr : context.program);
+  if (!value)
+    return false;
+  context.emitter.emit_op(0x3b, "К СЧ", "advance singleton draw", line);
+  clear_current_x_facts(context);
+  context.optimizations.push_back(OptimizationReport{
+      .name = "int-random-range-lowering",
+      .detail = "Kept one draw and folded the known integer result to " + *value + ".",
+  });
+  expression = parse_expression(*value, line);
+  return true;
+}
+
 bool lower_stack_carried_assignment_run(LoweringContext& context,
                                         const std::vector<V2Statement>& statements,
                                         std::size_t start, std::size_t& consumed) {
@@ -23312,6 +23382,8 @@ bool lower_stack_carried_assignment_run(LoweringContext& context,
 
   if (!emit_predecrement_indexed_stack_producer_preload(context, assignment))
     return false;
+  if (assignment.expr->find("random") != std::string::npos)
+    fold_singleton_draw(context, expression, assignment.line);
   if (!lower_expression_to_x(context, expression))
     return false;
   mark_current_x(context, target.name);
@@ -25565,7 +25637,11 @@ bool lower_random_integer_call_to_x(LoweringContext& context, const Expression& 
   }
   if (!lower_expression_to_x(context, expression.args.front()))
     return false;
-  core::emit::emit_random_integer(context.emitter);
+  const auto& input = expression.args.front();
+  if (input.kind == "call" && input.callee == "random" && input.args.empty())
+    context.emitter.emit_op(0x0d, "Cx", "int of a unit draw is zero");
+  else
+    core::emit::emit_random_integer(context.emitter);
   context.emitter.current_x_variable.reset();
   context.emitter.current_x_aliases.clear();
   context.optimizations.push_back(OptimizationReport{
@@ -26773,6 +26849,9 @@ bool is_known_integer_condition_expression(const LoweringContext& context,
                                            const Expression& expression) {
   if (expression.kind != "identifier")
     return false;
+  if (context.unstable_scalar_ranges.contains(expression.name) &&
+      !core::integral_steps_only(context, expression))
+    return false;
   const auto field_it = context.state_fields.find(expression.name);
   if (field_it == context.state_fields.end() || field_it->second == nullptr)
     return false;
@@ -26799,6 +26878,8 @@ std::optional<std::pair<std::string, long long>> shifted_integer_boundary(const 
   return std::nullopt;
 }
 
+using core::reversible_condition_difference;
+
 std::vector<V2Predicate> equivalent_condition_candidates(const LoweringContext& context,
                                                          const V2Predicate& predicate, int line) {
   std::vector<V2Predicate> candidates{predicate};
@@ -26813,7 +26894,7 @@ std::vector<V2Predicate> equivalent_condition_candidates(const LoweringContext& 
   try {
     const Expression left = parse_expression(predicate.left, line);
     const Expression right = parse_expression(predicate.right, line);
-    if (left.kind == "number") {
+    if (left.kind == "number" && reversible_condition_difference(context, left, right)) {
       V2Predicate flipped = predicate;
       flipped.left = predicate.right;
       flipped.op = swap_comparison_sides_op(predicate.op);
@@ -26822,6 +26903,7 @@ std::vector<V2Predicate> equivalent_condition_candidates(const LoweringContext& 
     }
     if (guarded_expression_is_zero(right) && left.kind == "binary" && left.op == "-" &&
         left.left != nullptr && left.right != nullptr &&
+        reversible_condition_difference(context, *left.left, *left.right) &&
         common_branch_expression_is_deterministic(*left.left) &&
         common_branch_expression_is_deterministic(*left.right)) {
       V2Predicate negated = predicate;
@@ -26977,6 +27059,8 @@ bool lower_equality_with_current_x(LoweringContext& context, const V2Predicate& 
       expression_preserves_previous_x_as_y_for_stack_analysis(left)) {
     if (!lower_current_x_preserving_operand_to_x(context, left))
       return false;
+    if (!reversible_condition_difference(context, left, right))
+      context.emitter.emit_op(0x14, "X↔Y", "restore comparison order", source_line);
   } else if (left.kind == "identifier" && x_holds_identifier(context, left.name) &&
              !expression_contains_identifier(right, left.name) &&
              expression_preserves_previous_x_as_y_for_stack_analysis(right)) {
@@ -27665,6 +27749,15 @@ bool lower_condition_difference(LoweringContext& context, const Expression& left
                                 const Expression& right, int source_line) {
   if (is_zero_expression(context, right))
     return lower_expression_to_x(context, left);
+  if (right.kind == "identifier" && x_holds_identifier(context, right.name) &&
+      !expression_contains_identifier(left, right.name) &&
+      expression_preserves_previous_x_as_y_for_stack_analysis(left)) {
+    if (!lower_current_x_preserving_operand_to_x(context, left))
+      return false;
+    context.emitter.emit_op(0x14, "X↔Y", "restore comparison order", source_line);
+    context.emitter.emit_op(0x11, "-", "condition compare", source_line);
+    return true;
+  }
   // Independent literals and register reads simply lift X. Keep unary
   // derivations and the established condition-specific instruction order.
   if (right.kind == "number" ||
@@ -27814,8 +27907,8 @@ bool lower_condition_false_branch(LoweringContext& context, const V2Predicate& p
     return true;
 
   const std::string op = selected_predicate.op;
-  std::string left_text = selected_predicate.left;
-  std::string right_text = selected_predicate.right;
+  Expression left = parse_expression(selected_predicate.left, source_line);
+  Expression right = parse_expression(selected_predicate.right, source_line);
   int branch_opcode = 0;
   std::string branch_mnemonic;
 
@@ -27825,20 +27918,12 @@ bool lower_condition_false_branch(LoweringContext& context, const V2Predicate& p
   } else if (op == "!=") {
     branch_opcode = 0x57;
     branch_mnemonic = "F x!=0";
-  } else if (op == ">=") {
+  } else if (op == ">=" || op == "<=") {
     branch_opcode = 0x59;
     branch_mnemonic = "F x>=0";
-  } else if (op == "<") {
+  } else if (op == "<" || op == ">") {
     branch_opcode = 0x5c;
     branch_mnemonic = "F x<0";
-  } else if (op == ">") {
-    std::swap(left_text, right_text);
-    branch_opcode = 0x5c;
-    branch_mnemonic = "F x<0";
-  } else if (op == "<=") {
-    std::swap(left_text, right_text);
-    branch_opcode = 0x59;
-    branch_mnemonic = "F x>=0";
   } else {
     context.diagnostics.push_back(
         diagnostic(DiagnosticSeverity::Error, "native-unsupported",
@@ -27846,10 +27931,25 @@ bool lower_condition_false_branch(LoweringContext& context, const V2Predicate& p
     return false;
   }
 
-  const Expression left = parse_expression(left_text, source_line);
-  const Expression right = parse_expression(right_text, source_line);
+  bool negate = op == ">" || op == "<=";
+  // A pending input may be nested in the left operand, e.g. read() + 2.
+  // Consume it before loading the right side, even when subtraction is exact.
+  const auto uses_left = [&](const std::string& name) {
+    return expression_contains_identifier(left, name);
+  };
+  if (negate &&
+      !(context.emitter.current_x_variable && uses_left(*context.emitter.current_x_variable)) &&
+      !std::ranges::any_of(context.emitter.current_x_aliases, uses_left) &&
+      reversible_condition_difference(context, left, right)) {
+    std::swap(left, right);
+    negate = false;
+  }
   if (!lower_condition_difference(context, left, right, source_line))
     return false;
+  if (negate) {
+    context.emitter.emit_op(0x0b, "/-/", "negate rounded difference", source_line);
+    clear_current_x_facts(context);
+  }
   context.emitter.emit_jump(branch_opcode, branch_mnemonic, false_label,
                             branch_comment.value_or("false branch for " + op), source_line);
   return true;
@@ -34543,7 +34643,9 @@ std::optional<V2Statement> smaller_guarded_value(const LoweringContext& context,
   };
   const auto arithmetic = cost(false);
   const auto branch = cost(true);
-  if (branch && (!arithmetic || *branch < *arithmetic))
+  // Tied branches can shed an address cell during indirect layout.
+  if (branch && (!arithmetic || *branch < *arithmetic ||
+                 (*branch == *arithmetic && !stop && (test.op == "<=" || test.op == ">"))))
     return guard;
   return std::nullopt;
 }
@@ -36321,6 +36423,18 @@ bool lower_statement(LoweringContext& context, const V2Statement& statement,
                      const V2Statement* next_statement) {
   const bool entered_with_errors = has_errors(context.diagnostics);
 
+  if ((statement.kind == "v2_assign" || statement.kind == "v2_return" ||
+       statement.kind == "v2_preview") && statement.expr &&
+      statement.expr->find("random") != std::string::npos &&
+      (!statement.target || statement.target->find('[') == std::string::npos)) {
+    auto expression = parse_expression(*statement.expr, statement.line);
+    if (fold_singleton_draw(context, expression, statement.line)) {
+      V2Statement folded = statement;
+      folded.expr = expression_to_source(expression);
+      return lower_statement(context, folded, next_statement);
+    }
+  }
+
   if (statement.kind == core::kPackedBcdPopcountStatement ||
       statement.kind == core::kPackedBcdHornerThresholdStatement ||
       statement.kind == core::kPackedBcdBinaryPrepareStatement ||
@@ -36655,7 +36769,9 @@ bool lower_statement(LoweringContext& context, const V2Statement& statement,
       return lowered;
     }
     if (statement.target.has_value()) {
-      const Expression expression = parse_expression(*statement.target, statement.line);
+      Expression expression = parse_expression(*statement.target, statement.line);
+      if (statement.target->find("random") != std::string::npos)
+        fold_singleton_draw(context, expression, statement.line, true);
       if (expression.kind == "string")
         return lower_literal_terminal_stop(context, expression.text, statement.line);
       if (const auto guard = smaller_guarded_value(context, statement, expression, false))
@@ -39187,56 +39303,8 @@ bool statement_is_plain_zero_halt(LoweringContext& context, const V2Statement& s
   }
 }
 
-bool show_target_equals_halt_target(const V2Statement& show, const V2Statement& halt) {
-  if (show.kind != "v2_show" || halt.kind != "v2_stop" || !show.target.has_value() ||
-      !halt.target.has_value() || halt.items.has_value()) {
-    return false;
-  }
-  try {
-    const auto value = parse_expression(*show.target, show.line);
-    return core::expression_is_call_free(value) &&
-           expression_equals(value, parse_expression(*halt.target, halt.line));
-  } catch (const std::exception&) {
-    return false;
-  }
-}
-
-std::optional<std::string> single_source_display_name(const V2Statement& show) {
-  if (show.kind != "v2_show" || show.target.has_value() || !show.items.has_value() ||
-      show.items->size() != 1U) {
-    return std::nullopt;
-  }
-  const DisplayItem& item = show.items->front();
-  if (item.kind != "source" || item.width.has_value() || item.pad.has_value())
-    return std::nullopt;
-  if (item.expr.has_value() && item.expr->kind == "identifier")
-    return item.expr->name;
-  if (!item.expr.has_value() && !item.name.empty())
-    return item.name;
-  return std::nullopt;
-}
-
-bool show_displays_same_initial_value_as_halt(LoweringContext& context, const V2Statement& show,
-                                              const V2Statement& halt) {
-  if (halt.kind != "v2_stop" || halt.items.has_value() || !halt.target.has_value())
-    return false;
-  const std::optional<std::string> source = single_source_display_name(show);
-  if (!source.has_value())
-    return false;
-  const auto field_it = context.state_fields.find(*source);
-  if (field_it == context.state_fields.end() || field_it->second == nullptr ||
-      !field_it->second->initial.has_value() || program_may_write_scalar(context, *source)) {
-    return false;
-  }
-  try {
-    const auto initial = parse_expression(*field_it->second->initial, field_it->second->line);
-    return initial.kind == "number" &&
-           expression_equals(initial, parse_expression(*halt.target, halt.line));
-  } catch (const std::exception&) {
-    return false;
-  }
-}
-
+// A numeric pause is resumable even when the final value is identical.
+// Only the calculator's terminal error display can absorb a bare halt.
 bool lower_terminal_literal_show_halt(LoweringContext& context, const V2Statement& show,
                                       const V2Statement& halt) {
   if (show.kind != "v2_show" || !show.items.has_value() ||
@@ -39258,34 +39326,6 @@ bool lower_terminal_literal_show_halt(LoweringContext& context, const V2Statemen
                 " into a terminal error stop.",
   });
   return true;
-}
-
-bool lower_terminal_display_fusion(LoweringContext& context, const V2Statement& show,
-                                   const V2Statement& halt) {
-  if (show.kind != "v2_show" || halt.kind != "v2_stop")
-    return false;
-  if (show_target_equals_halt_target(show, halt)) {
-    if (!lower_statement(context, halt, nullptr))
-      return false;
-    context.optimizations.push_back(OptimizationReport{
-        .name = "terminal-display-fusion",
-        .detail = "Dropped duplicate terminal display before stop at line " +
-                  std::to_string(halt.line) + ".",
-    });
-    return true;
-  }
-  if (lower_terminal_literal_show_halt(context, show, halt))
-    return true;
-  if (show_displays_same_initial_value_as_halt(context, show, halt)) {
-    if (!lower_statement(context, halt, nullptr))
-      return false;
-    context.optimizations.push_back(OptimizationReport{
-        .name = "terminal-display-fusion",
-        .detail = "Dropped duplicate screen before stop at line " + std::to_string(halt.line) + ".",
-    });
-    return true;
-  }
-  return false;
 }
 
 std::optional<std::string> single_plain_show_source(const V2Statement& show) {
@@ -46002,7 +46042,7 @@ bool lower_statement_block(LoweringContext& context, const std::vector<V2Stateme
     if (has_errors(context.diagnostics))
       return false;
     if (index + 1U < statements.size() &&
-        lower_terminal_display_fusion(context, statements.at(index), statements.at(index + 1U))) {
+        lower_terminal_literal_show_halt(context, statements.at(index), statements.at(index + 1U))) {
       ++index;
       continue;
     }
@@ -47237,12 +47277,31 @@ std::vector<PreloadReport> build_preload_reports(const LoweringContext& context,
     return saw_recall ? std::optional<std::string>{family->second} : std::nullopt;
   };
   auto add_preload = [&](const std::string& logical_owner, const std::string& register_name,
-                         const std::string& value,
+                         std::string value,
                          std::optional<std::string> setup_target_name = std::nullopt,
                          bool setup_expression = false,
                          std::optional<int> setup_source_line = std::nullopt,
                          std::optional<std::string> setup_expression_text = std::nullopt,
                          std::optional<std::string> proved_fractional_prefix = std::nullopt) {
+    // Resolve group members and storage-name collisions while the bank
+    // declarations are available. Keep the subscript through serialization:
+    // a negative index would not form a valid scalar identifier.
+    if (setup_expression) {
+      auto& text = setup_expression_text ? *setup_expression_text : value;
+      if (text.find('[') != std::string::npos) {
+        auto expr = parse_expression(text, setup_source_line.value_or(0));
+        core::visit_expression_nodes(expr, [&](Expression& operand) {
+          if (operand.kind != "indexed")
+            return;
+          const auto bank = context.state_banks.find(bank_member_key(operand.base, operand.field));
+          if (bank != context.state_banks.end()) {
+            operand.base = core::state_bank_storage_prefix(*bank->second);
+            operand.field.reset();
+          }
+        });
+        text = expression_to_source(expr);
+      }
+    }
     if (mandatory_logical_owners != nullptr) {
       const PreloadReport ownership_probe{
           .register_name = register_name,
@@ -47362,6 +47421,9 @@ std::vector<PreloadReport> build_preload_reports(const LoweringContext& context,
       return true;
     if (expression.kind == "identifier")
       return context.state_fields.contains(expression.name);
+    if (expression.kind == "indexed" && expression.index)
+      return core::numeric_index_value(*expression.index).has_value() &&
+             context.state_banks.contains(bank_member_key(expression.base, expression.field));
     if (expression.kind == "unary")
       return expression.op == "-" && expression.expr != nullptr && self(self, *expression.expr);
     if (expression.kind == "binary")

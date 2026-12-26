@@ -22,7 +22,7 @@ inline void emit_minmax_zero(MachineEmitter& emitter, bool minimum) {
 // in one cell. Save other left operands once, including random draws.
 template <typename LowerRight, typename SaveLeft>
 bool emit_minmax_selection(MachineEmitter& emitter, bool minimum, std::size_t start,
-                           bool stable_registers, bool isolate_right,
+                           bool stable_registers, bool isolate_right, bool integral,
                            LowerRight lower_right, SaveLeft save_left) {
   std::function<void()> recall;
   if (emitter.items.size() == start + 1U) {
@@ -34,6 +34,39 @@ bool emit_minmax_selection(MachineEmitter& emitter, bool minimum, std::size_t st
         emitter.items.back().logical_register_name = item.logical_register_name;
       };
     }
+  }
+  if (!integral) {
+    // Decimal subtraction can round 9.9999995 - 10 to zero on the MK-61.
+    // К max compares the original operands, but returns zero if either
+    // operand is zero. In that case Y and X1 still hold the two inputs.
+    if (isolate_right) {
+      if (!recall)
+        recall = save_left();
+      if (!recall || !lower_right())
+        return false;
+      recall();
+      if (minimum)
+        emitter.emit_op(0x0b, "/-/", "negate min operand");
+      emitter.emit_op(0x14, "<->", "restore min/max operand order");
+    } else {
+      if (minimum)
+        emitter.emit_op(0x0b, "/-/", "negate min operand");
+      if (!lower_preserving_x_before_random(emitter, lower_right))
+        return false;
+    }
+    if (minimum)
+      emitter.emit_op(0x0b, "/-/", "negate min operand");
+    const auto done = emitter.fresh_label("minmax_done");
+    emitter.emit_op(0x36, "К max", "compare original operands");
+    emitter.emit_jump(0x5e, "F x=0", done, "keep nonzero maximum");
+    emitter.emit_op(0x0f, "F Вx", "restore right operand");
+    emitter.emit_op(0x10, "+", "drop zero");
+    emitter.emit_op(0x10, "+", "recover remaining operand");
+    emit_minmax_zero(emitter, false);
+    emitter.emit_label(done, {.hidden = true});
+    if (minimum)
+      emitter.emit_op(0x0b, "/-/", "restore minimum sign");
+    return true;
   }
   if (!recall)
     recall = save_left();

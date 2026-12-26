@@ -4,6 +4,7 @@
 #include "mkpro/core/emit/lowering/proc_raw_setup.hpp"
 
 #include "mkpro/core/builtin_stack_effects.hpp"
+#include "mkpro/core/constant_folder.hpp"
 #include "mkpro/core/emit/integer_power.hpp"
 #include "mkpro/core/emit/lowering/expr.hpp"
 #include "mkpro/core/emit/lowering_helpers.hpp"
@@ -807,9 +808,20 @@ std::string exact_setup_number_entry(const std::string& raw) {
     return compact_setup_exponent(normalized);
 
   const std::size_t point = unsigned_value.find('.');
+  const std::string_view integer = unsigned_value.substr(0, point);
+  // Long integer entries silently drop digits after the eighth key. Move
+  // trailing zeroes into VP, including in decimal forms like 999999990.0.
+  if (integer.size() > 8U && integer.front() != '0' &&
+      integer.find_first_not_of("0123456789") == std::string_view::npos &&
+      (point == std::string_view::npos ||
+       unsigned_value.find_first_not_of('0', point + 1U) == std::string_view::npos)) {
+    const auto digits = integer.find_last_not_of('0') + 1U;
+    if (digits <= 8U && integer.size() <= 100U)
+      return normalized.substr(0, sign_size + digits) + "e" +
+             std::to_string(integer.size() - digits);
+  }
   if (point == std::string_view::npos)
     return normalized;
-  const std::string_view integer = unsigned_value.substr(0, point);
   const std::string_view fraction = unsigned_value.substr(point + 1U);
   // This is a keyboard entry, not an address literal. Only strip the
   // decimal part after classification, so -1.0 cannot become a dark address.
@@ -1493,9 +1505,9 @@ void collect_setup_expression_identifiers(const Expression& expression,
     return;
   }
   if (expression.kind == "indexed") {
-    identifiers.insert(expression.name);
-    if (expression.index != nullptr)
-      collect_setup_expression_identifiers(*expression.index, identifiers);
+    // The parser resolves setup indices to a single, earlier bank element.
+    if (const auto name = indexed_setup_storage_name(expression))
+      identifiers.insert(*name);
     return;
   }
   if (expression.kind == "unary") {
@@ -1643,16 +1655,26 @@ bool lower_setup_expression_to_x(MachineEmitter& setup, const Expression& expres
                                           "constant " + normalize_setup_constant_text(raw));
     return true;
   }
-  if (expression.kind == "identifier") {
+  if (expression.kind == "identifier" || expression.kind == "indexed") {
+    const auto name = indexed_setup_storage_name(expression).value_or(expression.name);
     for (const PreloadReport& preload : preloads) {
-      if (preload.setup_target_name.has_value() && *preload.setup_target_name == expression.name) {
-        emit_setup_recall(setup, preload.register_name, "recall " + expression.name);
+      if (preload.setup_target_name == name) {
+        emit_setup_recall(setup, preload.register_name, "recall " + name);
         return true;
       }
     }
     return false;
   }
   if (expression.kind == "unary" && expression.op == "-" && expression.expr != nullptr) {
+    // After ВП the sign key belongs to the exponent. Let emit_number
+    // enter the signed mantissa before it opens exponent entry.
+    if (expression.expr->kind == "number") {
+      const auto& operand = *expression.expr;
+      const auto& raw = operand.raw.empty() ? operand.text : operand.raw;
+      const auto signed_text = raw.starts_with('-') ? raw.substr(1) : "-" + raw;
+      emit_setup_number_or_preload_or_pow10(setup, preloads, signed_text, "signed constant");
+      return true;
+    }
     if (!lower_setup_expression_to_x(setup, *expression.expr, preloads, reserved))
       return false;
     setup.emit_op(0x0b, "/-/", "unary minus", std::nullopt, true);
@@ -1738,23 +1760,40 @@ bool lower_setup_expression_to_x(MachineEmitter& setup, const Expression& expres
       setup.emit_label(done, {.hidden = true});
       return true;
     }
-    // Arithmetic macros may reuse their operands. A recall of a previous
-    // draw is safe to repeat, a fresh random() inside the macro is not.
-    if (!setup_expression_contains_any_random(expression)) {
-      if (packed_grid_macro_arity(callee) == expression.args.size()) {
-        if (auto expanded = packed_grid_expression_macro(callee, expression.args))
-          return lower_setup_expression_to_x(setup, *expanded, preloads, reserved);
+    const bool grid = packed_grid_macro_arity(callee) == expression.args.size();
+    if (grid || small_set_macro_arity_ok(callee, expression.args.size())) {
+      // Expansion can repeat or reorder operands. Materialize only operands
+      // containing draws, in source order. These slots live in setup alone.
+      auto args = expression.args;
+      auto locals = preloads;
+      for (auto& arg : args) {
+        if (!setup_expression_contains_any_random(arg))
+          continue;
+        const int scratch = setup_operand_scratch(locals, reserved);
+        if (scratch < 0 || !lower_setup_expression_to_x(setup, arg, locals, reserved))
+          return false;
+        const std::string reg(1, "0123456789abcde"[scratch]);
+        const auto name = setup.fresh_label("setup_argument");
+        emit_setup_store(setup, reg, "capture " + callee + " argument");
+        locals.push_back(PreloadReport{.register_name = reg,
+                                      .value = expression_source(arg),
+                                      .setup_target_name = name,
+                                      .setup_expression = true});
+        arg = identifier_expression(name);
       }
-      if (small_set_macro_arity_ok(callee, expression.args.size())) {
-        if (auto expanded = small_set_expression_macro(callee, expression.args))
-          return lower_setup_expression_to_x(setup, *expanded, preloads, reserved);
-      }
+      const auto expanded = grid ? packed_grid_expression_macro(callee, args)
+                                 : small_set_expression_macro(callee, args);
+      return expanded && lower_setup_expression_to_x(setup, *expanded, locals, reserved);
     }
     if (callee == "int" && expression.args.size() == 1U &&
         random_setup_operand(expression.args.front(), preloads)) {
       if (!lower_setup_expression_to_x(setup, expression.args.front(), preloads, reserved))
         return false;
-      emit_random_integer(setup, std::nullopt, true);
+      const auto& input = expression.args.front();
+      if (input.kind == "call" && input.callee == "random" && input.args.empty())
+        setup.emit_op(0x0d, "Cx", "int of a unit draw is zero", std::nullopt, true);
+      else
+        emit_random_integer(setup, std::nullopt, true);
       return true;
     }
     if (callee == "min0" && expression.args.size() == 2U)
@@ -1786,7 +1825,7 @@ bool lower_setup_expression_to_x(MachineEmitter& setup, const Expression& expres
         return [&, name] { emit_setup_recall(setup, name, "restore min/max operand"); };
       };
       return emit_minmax_selection(setup, callee == "min", start, true,
-          BuiltinStackEffects().clobbers_pending_operands(right),
+          BuiltinStackEffects().clobbers_pending_operands(right), false,
           [&] { return lower_setup_expression_to_x(setup, right, preloads, nested); }, save_left);
     }
     if (callee == "pow" && expression.args.size() == 2) {
@@ -2783,18 +2822,28 @@ SetupProgramReport build_setup(const std::map<std::string, const V2Board*>& boar
     if (const auto& target = preloads[i].setup_target_name)
       producers.emplace(*target, i);
   std::vector<std::set<std::size_t>> needs(preloads.size());
+  std::vector<std::size_t> draws;
   for (const auto i : preload_order) {
     const auto& p = preloads[i];
     if (!p.setup_expression)
       continue;
     const auto expr = parse_expression(p.setup_expression_text.value_or(p.value),
                                        p.setup_source_line.value_or(0));
+    if (setup_expression_contains_any_random(expr))
+      draws.push_back(i);
     std::set<std::string> names;
     collect_setup_expression_identifiers(expr, names);
     for (const auto& name : names)
       if (auto source = producers.find(name); source != producers.end())
         needs[i].insert(source->second);
   }
+  // Banks are allocated separately from scalar fields. Restore declaration
+  // order across both lists while leaving unrelated constants schedulable.
+  std::stable_sort(draws.begin(), draws.end(), [&](auto a, auto b) {
+    return preloads[a].setup_source_line < preloads[b].setup_source_line;
+  });
+  for (std::size_t i = 1; i < draws.size(); ++i)
+    needs[draws[i]].insert(draws[i - 1]);
   for (auto pos = preload_order.begin(); pos != preload_order.end(); ++pos) {
     const auto next = std::find_if(pos, preload_order.end(),
                                    [&](auto i) { return needs[i].empty(); });
@@ -2914,7 +2963,23 @@ SetupProgramReport build_setup(const std::map<std::string, const V2Board*>& boar
       const std::string expr_text = preload.setup_expression_text.value_or(preload.value);
       const Expression expression =
           parse_expression(expr_text, preload.setup_source_line.value_or(0));
-      if (lower_setup_expression_to_x(setup, expression, preloads)) {
+      // Delay replacing the entire expression until we know that the
+      // resulting Y cannot be observed by a subsequent К СЧ.
+      const auto known = delivered && draws.size() == 1 && draws.front() == index &&
+                                 std::ranges::count(delivered->setup_program->steps, 0x3b,
+                                                    &ResolvedStep::opcode) == 1 &&
+                                 std::ranges::none_of(delivered->steps, [](const auto& step) {
+                                   return step.opcode == 0x3b;
+                                 })
+                             ? singleton_draw_result(expression)
+                             : std::nullopt;
+      if (known) {
+        setup.emit_op(0x3b, "К СЧ", "advance singleton draw", std::nullopt, true);
+        emit_setup_number_or_preload_or_pow10(setup, preloads, *known, "singleton draw result");
+        optimizations.push_back({"int-random-range-lowering",
+                                 "Folded a constant initializer after its only draw."});
+      }
+      if (known || lower_setup_expression_to_x(setup, expression, preloads)) {
         std::vector<std::string> stored_registers;
         std::set<std::string> seen_registers;
         seen_registers.insert(preload.register_name);
@@ -3394,8 +3459,13 @@ compile_setup_program_with_preloads(const std::map<std::string, const V2Board*>&
 }
 
 void compact_delivered_setup(CompileResult& result, const CompileOptions& options) {
-  if (!result.implemented || !result.setup_program ||
-      std::none_of(result.preloads.begin(), result.preloads.end(), [](const auto& p) {
+  if (!result.implemented || !result.setup_program)
+    return;
+  const auto& steps = result.setup_program->steps;
+  const bool unit_draw = std::adjacent_find(steps.begin(), steps.end(), [](const auto& a, const auto& b) {
+    return a.opcode == 0x3b && b.opcode == 0x0d;
+  }) != steps.end();
+  if (!unit_draw && std::none_of(result.preloads.begin(), result.preloads.end(), [](const auto& p) {
         const auto word = decode_raw_single_hex_word(p.value);
         return word && word->exponent == -2 && (word->digit ^ 5) <= 9;
       })) return;
@@ -3406,7 +3476,10 @@ void compact_delivered_setup(CompileResult& result, const CompileOptions& option
                                &result);
     if (shorter.steps.size() >= result.setup_program->steps.size() ||
         std::none_of(shorter.optimizations.begin(), shorter.optimizations.end(),
-                     [](const auto& o) { return o.name == "setup-reciprocal-mantissa-xor"; }))
+                     [](const auto& o) {
+                       return o.name == "setup-reciprocal-mantissa-xor" ||
+                              o.name == "int-random-range-lowering";
+                     }))
       return;
     result.setup_hex = format_hex_steps(shorter.steps, model);
     result.setup_listing = format_listing_steps(shorter.steps, model);

@@ -49,7 +49,7 @@ distinct programs.
 ```sh
 node --test tests/emulator/mkpro-fuzz.test.cjs
 cmake --preset release && cmake --build --preset release --target mkpro-native
-node tests/emulator/mkpro-fuzz.cjs --expanded --seed 61 --count 10000 --jobs 4
+node tests/emulator/mkpro-fuzz.cjs --expanded --seed 61020 --count 20000 --jobs 4
 ```
 
 The generator builds small expression trees and bounded `for` loops. A separate
@@ -102,6 +102,16 @@ draw, sometimes using an intermediate only in setup. The remaining cases
 call a square function twice or add two offsets with `sum`. The size
 snapshot tracks each spelling independently.
 
+Another slot checks remainders after crossing a counter bound, comparisons
+in both a display and a branch at a decimal rounding boundary, and branches
+that consume one or two keyboard inputs. Two-input comparisons also replay
+`10` and `9.9999995` in both orders against the same code. Initializers read an earlier bank
+element or use a draw in a macro. The runner counts draw instructions in
+these straight-line installers. A pair of programs shows the same number
+twice, using a literal or a constant expression for the first stop. The
+runner checks both stop instructions to catch an accidental restart at
+address 00. Other probes assign a counter before cancelling offsets or using `sum`.
+
 Precision cases add a small integer to a power of ten large enough to
 discard it on the MK-61. The expected result follows from the grouping.
 Paired screens compare `a + (b - c)` with `a - -(b - c)` and the corresponding
@@ -138,6 +148,16 @@ coordinates are equal. Input cases cover consecutive `read()` calls and
 prompts ending in `pause()` inside one or two function calls. For each read
 the runner waits for a stop, enters a digit through the emulator keyboard
 and resumes the program. An extra stop changes the observed result.
+
+The expanded corpus also covers twenty boundary cases. These include repeated
+draws after `int`, input order in a calculation or condition, counter array
+updates, close decimal operands of `min`, `max` and `match`, and logical
+constants with inexact division. The installer cases check exponent signs,
+long mantissas, declaration order and preserved operands. Each invalid exponent
+has a valid companion. The raw blocks exercise repeated inputs, a full stack,
+reused labels and braced mnemonics. Two digit programs replay a zero input and
+check absolute size limits of three and six cells, including the two input
+stops. The singleton draw test also counts `К СЧ` in the listing.
 
 The original mode keeps its seed and index mapping. Expanded runs skip duplicate
 sources and keep drawing until they have the requested count. Each worker runs

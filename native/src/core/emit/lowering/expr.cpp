@@ -111,8 +111,8 @@ bool lower_remainder(ExpressionEmitApi& api, LoweringContext& context,
   }
   if (!api.lower_expression_to_x(left))
     return false;
-  if (divisor && std::abs(*divisor) > 1 && !expression_calls_any(left, context.rules)) {
-    const auto range = integer_bounds(left, context.constants, context.state_fields, &context);
+  if (divisor && std::abs(*divisor) > 1) {
+    const auto range = runtime_integer_bounds(left, context);
     if (range && static_cast<double>(std::max(std::abs(range->first), std::abs(range->second))) <
                      std::abs(*divisor))
       return true;
@@ -1179,6 +1179,9 @@ Expression digit_set_expression(Expression value, Expression index, Expression d
 std::optional<Expression> packed_grid_expression_macro_impl(const std::string& name,
     const std::vector<Expression>& args,
     std::string_view packed_score_center = {}) {
+  // Size and stack estimators can ask for expansion before arity validation.
+  if (const auto arity = packed_grid_macro_arity_impl(name); arity && *arity != args.size())
+    return std::nullopt;
   if (is_grid_norm_name(name)) {
     const std::optional<int> width = grid_norm_call_width_impl(args);
     if (!width.has_value())
@@ -1452,6 +1455,9 @@ std::optional<bool> lower_basic_expression_to_x(ExpressionEmitApi& api, Lowering
     return true;
   }
 
+  if (expression.kind == "unary" && expression.op == "!" && expression.expr)
+    return api.lower_expression_to_x(binary_expression(*expression.expr, "==", number_expression("0")));
+
   if (expression.kind == "unary" && expression.op != "-" && expression.expr != nullptr)
     return lower_calculator_builtin_call_to_x(api, context,
                                               call_expression(expression.op, {*expression.expr}));
@@ -1499,6 +1505,30 @@ bool lower_binary_expression_to_x(ExpressionEmitApi& api, LoweringContext& conte
 
   if (expression.left == nullptr || expression.right == nullptr)
     return false;
+
+  // A const with inexact division can survive folding and be substituted
+  // after normal short-circuit lowering has already run.
+  if (expression.op == "&&" || expression.op == "||") {
+    const auto truth = [&](const Expression& operand) {
+      return api.lower_expression_to_x(binary_expression(operand, "!=", number_expression("0")));
+    };
+    if (!truth(*expression.left))
+      return false;
+    const auto done = api.emitter.fresh_label("logical_done");
+    const bool conjunction = expression.op == "&&";
+    api.emitter.emit_jump(conjunction ? 0x57 : 0x5e, conjunction ? "F x!=0" : "F x=0",
+                          done, "short-circuit logical expression");
+    if (!truth(*expression.right))
+      return false;
+    api.emitter.emit_label(done, {.hidden = true});
+    api.emitter.current_x_variable.reset();
+    api.emitter.current_x_aliases.clear();
+    api.emitter.current_x_expression.reset();
+    api.emitter.current_x_known_zero = false;
+    context.current_x_memory_aliases.clear();
+    context.current_y_variable.reset();
+    return true;
+  }
 
   if (is_comparison_operator(expression.op))
     return api.lower_expression_to_x(comparison_value_expression(expression, &context));
@@ -2115,6 +2145,7 @@ std::optional<bool> lower_calculator_builtin_call_to_x(ExpressionEmitApi& api,
       };
       if (!emit_minmax_selection(
               api.emitter, callee == "min", start, stable, isolate,
+              exact_integer_order(context, left, right),
               [&] {
                 return isolate ? api.lower_expression_to_x(right)
                                : lower_binary_operand_above_x(api, context, right);

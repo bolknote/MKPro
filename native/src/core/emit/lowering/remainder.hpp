@@ -24,9 +24,9 @@ inline bool fractional_remainder_safe(const Expression& dividend, std::optional<
     n /= 10;
   if (n == 1)
     return true;
-  if (!context || expression_calls_any(dividend, context->rules))
+  if (!context)
     return false;
-  const auto range = integer_bounds(dividend, context->constants, context->state_fields, context);
+  const auto range = runtime_integer_bounds(dividend, *context);
   if (!range)
     return false;
   const auto magnitude = std::max(std::abs(range->first), std::abs(range->second));

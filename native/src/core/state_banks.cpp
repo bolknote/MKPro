@@ -33,10 +33,19 @@ std::string state_bank_key(const V2StateField& field) {
   return bank_member_key(field.bank->name, field.bank->member);
 }
 
+std::string state_bank_storage_prefix(const V2StateField& field) {
+  return field.bank && !field.bank->storage_prefix.empty() ? field.bank->storage_prefix : field.name;
+}
+
 std::string state_bank_element_name(const V2StateField& field, int index) {
-  const auto& prefix =
-      field.bank && !field.bank->storage_prefix.empty() ? field.bank->storage_prefix : field.name;
-  return prefix + "_" + std::to_string(index);
+  return state_bank_storage_prefix(field) + "_" + std::to_string(index);
+}
+
+std::optional<std::string> indexed_setup_storage_name(const Expression& expression) {
+  if (expression.kind == "indexed" && expression.index)
+    if (const auto i = numeric_index_value(*expression.index))
+      return expression.base + "_" + std::to_string(*i);
+  return std::nullopt;
 }
 
 std::optional<int> numeric_index_value(const Expression& expression) {

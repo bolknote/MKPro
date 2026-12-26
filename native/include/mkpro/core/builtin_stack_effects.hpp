@@ -3,6 +3,8 @@
 #include "mkpro/core/ast.hpp"
 #include "mkpro/core/emit/integer_power.hpp"
 #include "mkpro/core/emit/lowering_context.hpp"
+#include "mkpro/core/emit/lowering_helpers.hpp"
+#include "mkpro/core/expression_operators.hpp"
 #include "mkpro/core/parser.hpp"
 #include "mkpro/core/state_banks.hpp"
 #include "mkpro/core/v2_const.hpp"
@@ -24,6 +26,14 @@ public:
   explicit BuiltinStackEffects(const LoweringContext* context = nullptr) : context_(context) {}
 
   bool clobbers_pending_operands(const Expression& expression, unsigned held = 0) {
+    // Count the stack used by the emitted formula, including the leading
+    // 1 in an equality. One additional value belongs to the caller.
+    if (held >= 3)
+      return true;
+    if (expression.kind == "binary" && is_comparison_operator(expression.op))
+      return clobbers_pending_operands(emit::comparison_value_expression(expression), held);
+    if (expression.op == "&&" || expression.op == "||")
+      return true;
     // Computing an indirect address can leave the selector in Y after the
     // recall. Keep caller operands out of the way until the value is in X.
     if (expression.index && !numeric_index_value(*expression.index) &&
@@ -38,7 +48,9 @@ public:
       // A scaled integer draw needs X and Y, including the В↑ in x - frac(x).
       // With two more values held inside this operand the four-level stack
       // cannot also retain the caller's pending value.
-      if (callee == "max0" || callee == "min0" || callee == "max" || callee == "min" ||
+      if (callee == "digit_set" || callee == "near_any" ||
+          (callee == "eq_any" && held > 0) ||
+          callee == "max0" || callee == "min0" || callee == "max" || callee == "min" ||
           (callee == "random" && (expression.args.size() == 3U || held >= 2U)) ||
           rule_clobbers(expression.callee))
         return true;

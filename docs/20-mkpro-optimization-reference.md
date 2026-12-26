@@ -1122,6 +1122,18 @@ pipeline phase.
 
 ## 4) AST and source-level rewrites
 
+For bounded scalar operands, the constant folder can replace
+`max(i, j) + min(i, j)` with `i + j` when both expressions read the same two
+integers. For two decimal digits it can replace `digit_set(i, 1, j)` with
+`j`. These rules require stable reads. They preserve preceding keyboard
+stops and exclude calls and indexed expressions. An update that could put
+an array element out of range invalidates the corresponding bound.
+
+An unconditionally evaluated singleton draw has a known result and advances
+the generator. For example, `halt(9 - (3 == random(3..3)))` emits `3B 08 50`.
+The compiler keeps the draw in its branch, including when a short circuit
+can skip that branch.
+
 These transformations run on source constructs before machine lowering:
 
 - `constant-indexed-state-resolution` substitutes a direct register access for an array or group element with a known index. The index must be integral and within the declared bounds. A scalar such as `slots_1` has its own register even when the program also uses `slots[1]`.
@@ -1212,14 +1224,14 @@ These transformations run on source constructs before machine lowering:
 - `guarded-prologue-gadget` — creates one guarded prologue for multiple branches where logic is equivalent.
 - `dead-state-elimination` — removes state fields that do not affect outcomes.
 - `identity-assignment-elimination` — removes useless assignments like `x = x`.
-- `terminal-display-fusion` — merges duplicate terminal displays when evaluating them has no side effects. Using a field's initial literal as proof requires checking writes to the field throughout the program, including in functions and raw blocks.
+- `terminal-display-fusion` — folds a terminal calculator error display followed by a bare halt into the error instruction. Numeric `pause` and `halt` keep their separate stops, even when both display the same value.
 
 ## 5) Control-flow and jump strategy rewriting
 
 The control-flow family is where the largest byte savings are found.
 
 - `branch-removal` — removes `if/else` when the target value can be computed arithmetically.
-- `comparison-boundary-normalization` — rewrites comparisons into an equivalent, cheaper form.
+- `comparison-boundary-normalization` — shifts integer thresholds when writes preserve integrality. Swapping the operands also requires the same zero and sign tests after decimal alignment. In a sensitive comparison such as `10 > x`, the compiler subtracts in source order before changing the sign of the rounded difference.
 - `residual-guarded-update` — compacts guarded self-updates such as `if x >= N { x -= N }` by reusing the comparison residual already left in X. The same residual is now exposed to the first statement of the opposite branch when that statement consumes the exact `x - N` value.
 - `branch-residual-x-reuse` — after an ordinary comparison branch, reuses the residual left in X for the first branch statement when it is the same expression (`pause(expr)`, `halt(expr)`, or `target = expr`). Special condition lowerings with different X contracts, such as small-set helpers and remainder-zero tests, are excluded.
 - `arithmetic-if-select` — performs conditional selection through arithmetic instead of jumps.
@@ -2031,7 +2043,7 @@ Display rewrites are separated into strategy selection + body lowering.
 - `random-cell-helper` — extracts shared random-cell handling into one helper.
 - `random-cell-helper-call` — calls the extracted helper instead of repeating logic.
 - `coord-list-scaled-read` — in random coordinate paths, reduces table-unfold cost.
-- `remainder-fraction-lowering` — chooses quick modulo paths through fraction operations.
+- `remainder-fraction-lowering` — chooses compact modulo paths through fraction operations. Shortcuts that depend on the dividend's range require bounds that still hold after updates, calls and loop iterations.
 
 ## 11) Arithmetic and operator normalization
 

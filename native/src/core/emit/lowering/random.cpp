@@ -1,5 +1,6 @@
 #include "random.hpp"
 
+#include "mkpro/core/constant_folder.hpp"
 #include "mkpro/core/parser.hpp"
 #include "mkpro/core/state_banks.hpp"
 #include "mkpro/core/statement_expressions.hpp"
@@ -57,21 +58,23 @@ bool has_continuous_feedback(const V2Program& program) {
   return safe && seed && !overwritten.contains(*seed);
 }
 
-// An already truncated draw is an integer. In particular, random(lo..hi)
-// has its own protected int() and needs no second workaround.
+// Even a truncated draw can feed another К [x] and lock the MK-61
+// generator. Track its origin through int(), including inside macros.
 bool from_draw(const Expression& e, const std::set<std::string>& values,
                const std::set<std::string>& results) {
   if (e.kind == "identifier")
     return values.contains(e.name);
-  if (e.kind == "indexed")
-    return values.contains(bank_member_key(e.base, e.field));
+  if (e.kind == "indexed") {
+    const auto element = indexed_setup_storage_name(e);
+    return values.contains(bank_member_key(e.base, e.field)) || (element && values.contains(*element));
+  }
   if (e.kind == "call") {
     if (results.contains(e.callee))
       return true;
     const auto name = lower_ascii(e.callee);
     if (name == "random")
       return e.args.size() <= 3;
-    if (name == "int" || name == "read" || name == "entered")
+    if (name == "read" || name == "entered")
       return false;
   }
   const auto contains = [&](const Expression& sub) { return from_draw(sub, values, results); };
@@ -80,6 +83,63 @@ bool from_draw(const Expression& e, const std::set<std::string>& values,
 }
 
 } // namespace
+
+// At a statement boundary a single unconditionally evaluated draw can
+// be separated from its known value. Never pull it out of a short circuit.
+std::optional<std::string> singleton_draw_result(const Expression& expression,
+                                                 const V2Program* resumable) {
+  unsigned draws = 0;
+  auto substitute = [&](auto& self, Expression& e) -> bool {
+    if (e.kind == "number")
+      return true;
+    if (e.kind == "call") {
+      if (e.callee != "int" || e.args.size() != 1 || e.args[0].kind != "call" ||
+          e.args[0].callee != "random" || !e.args[0].args.empty() || ++draws > 1)
+        return false;
+      e = Expression{.kind = "number", .raw = "0"};
+      return true;
+    }
+    if ((e.kind != "binary" && e.kind != "unary") || e.op == "&&" || e.op == "||")
+      return false;
+    for (auto* child : {&e.left, &e.right, &e.expr}) {
+      if (!*child)
+        continue;
+      *child = std::make_shared<Expression>(**child);
+      if (!self(self, **child))
+        return false;
+    }
+    return true;
+  };
+  auto value = expression;
+  if (!substitute(substitute, value) || draws != 1)
+    return std::nullopt;
+
+  // К СЧ depends on Y. A different sequence of pushes for the known
+  // result can change a later draw, even if the draw count is unchanged.
+  if (resumable) {
+    unsigned calls = 0;
+    const auto count = [&](const V2Statement& statement) {
+      if (statement.kind == "v2_raw")
+        calls = 2;
+      visit_statement_expressions(statement, [&](const std::string& text, int line) {
+        if (calls > 1 || text.find('(') == std::string::npos)
+          return;
+        visit_expression_nodes(parse_expression(text, line), [&](const Expression& node) {
+          if (node.kind == "call" && lower_ascii(node.callee) == "random")
+            ++calls;
+        });
+      });
+    };
+    visit_statements(resumable->body, count);
+    for (const auto& rule : resumable->rules)
+      visit_statements(rule.body, count);
+    if (calls != 1)
+      return std::nullopt;
+  }
+  if (const auto folded = fold_numeric_constant(value, {}))
+    return expression_source(*folded);
+  return std::nullopt;
+}
 
 bool random_operand(const LoweringContext& context, const Expression& expression) {
   return from_draw(expression, context.random_values, context.random_results);

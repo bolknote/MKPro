@@ -1088,7 +1088,8 @@ void emulator_initial_values_and_alignment() {
     const auto compile = [&](const std::string& body) {
       return compile_source("program Startup {\n" + body + "\n}", options);
     };
-    const auto screens = [&](const std::string& body, std::initializer_list<std::string> expected) {
+    const auto screens = [&](const std::string& body, std::initializer_list<std::string> expected,
+                             std::initializer_list<std::string> inputs = {}) {
       const auto result = compile(body);
       require(result.implemented && result.diagnostics.empty(), "compile " + body);
       emulator::MK61 calc;
@@ -1098,6 +1099,11 @@ void emulator_initial_values_and_alignment() {
         for (const auto& preload : result.preloads)
           calc.set_register(preload.register_name, preload.value);
       run_listing(calc, result.steps, body);
+      for (const auto& input : inputs) {
+        calc.input_number(input, true);
+        calc.press("С/П");
+        require(calc.run_until_stable(2000, 6).stopped, "input for " + body);
+      }
       for (auto it = expected.begin(); it != expected.end(); ++it) {
         if (it != expected.begin()) {
           calc.press("С/П");
@@ -1107,8 +1113,84 @@ void emulator_initial_values_and_alignment() {
       }
       return result;
     };
+    screens("loop { pause(int(random(1..9))) }", {"4,", "6,", "9,", "1,", "8,", "9,", "4,"});
+    const auto singleton = screens("halt(9 - (3 == random(3..3)))", {"8,"});
+    require(singleton.steps.size() == 3 && singleton.steps[0].opcode == 0x3b &&
+                singleton.steps[1].opcode == 8 && singleton.steps[2].opcode == 0x50,
+            "fold the singleton result but retain its draw");
+    // The following draw depends on Y as well as the number of draws.
+    screens("pause(9 - (3 == random(3..3)))\nhalt(random(1..9))", {"8,", "1,"});
+    screens("pause(random(3..3))\nhalt(random(1..9))", {"3,", "8,"});
+    screens("if 0 && random(3..3) { halt(4) }\nhalt(random(1..9))", {"4,"});
+    screens("state { x: packed = 9 - (3 == random(3..3)) }\nhalt(x)", {"8,"});
+    screens("if read() + 2 * read() > 3 { halt(1) }\nhalt(0)", {"1,"}, {"2", "1"});
+    screens("state { a: counter[1..2] 0..9 = 9 }\na[1]++\nhalt(a[1] % 10)", {"0,"});
+    screens("halt(3 - digit_set(read(), read(), read()))", {"-271,"}, {"234", "2", "7"});
+    screens("state {\nx: packed = 9.9999995\ny: packed = 10\n}\n"
+            "pause(max(x, y))\nhalt(min(x, y))", {"10,", "9,9999995"});
+    screens("state { x: packed = 0.99999999 }\nmatch x {\n0..1 => halt(1)\n"
+            "0.99999999 => halt(2)\notherwise => halt(3)\n}", {"2,"});
+    screens("state { x: packed }\nx = read()\nmatch x {\n0..1 => halt(1)\n"
+            "0.99999999 => halt(2)\notherwise => halt(3)\n}", {"2,"}, {"99999999E-8"});
+    for (const std::string expr : {"b * max(3, a)", "min(a, 3) + 1"}) {
+      const auto fixed = screens("state {\na: packed = -4\nb: packed = -1\n}\nhalt(" + expr + ")",
+                                 {"-3,"});
+      require(fixed.steps.size() == 2, "fold the complete constant expression " + expr);
+    }
+    const auto decimal_inputs = "state {\nx: packed\ny: packed\n}\nx = read()\ny = read()\n"
+                                "pause(max(x,y))\nhalt(min(x,y))";
+    screens(decimal_inputs, {"10,", "9,9999995"}, {"9.9999995", "10"});
+    screens(decimal_inputs, {"4,", "0,"}, {"0", "4"});
+    screens("const Q = !(1 / 3)\nhalt(Q)", {"0,"});
+    screens("const Q = (1 / 3) || 0\nhalt(Q)", {"1,"});
+    screens("const Q = (1 / 3) && 0\nhalt(Q)", {"0,"});
+    screens("state {\nx: packed = random(3..3)\ny: packed = 100 - (x > 1 && x < 5)\n}\nhalt(y)",
+            {"99,"});
+    screens("state { x: packed = (-1E-8) ^ 1 }\nhalt(x)", {"-1,       -08"});
+    screens("state {\nx: packed = 999999990.0\ny: packed = random(1..1)\n}\npause(x)\nhalt(y)",
+            {"9,9999999 08", "1,"});
+    for (const std::string exp : {"-100", "100", "-99999999999999999"})
+      require(!compile("state { x: packed = 1E" + exp + " }\nhalt(x + 1)").implemented,
+              "reject an unenterable exponent " + exp);
+    screens("halt(1E21)", {"1,        21"});
+    screens("state { x: packed = 1E+21 }\nhalt(x)", {"1,        21"});
+    screens("state { x: packed = inv(-1.2E-10) }\nhalt(x)", {"-8,3333333 09"});
+    screens("state {\na: packed[1..2] = [random(1..9), 0]\ny: packed = random(1..9)\n}\n"
+            "pause(a[1])\nhalt(y)", {"4,", "6,"});
+    const auto raw = [](const std::string& takes, const std::string& code) {
+      return "raw {\ntakes " + takes + "\nreturns X -> a\nclobbers X, Y, Z, T, X1\ncode {\n" +
+             code + "\n}\n}\n";
+    };
+    const std::string raw_fields = "state {\nn: packed = 7\na: packed\n}\n";
+    screens(raw_fields + raw("Y = n, X = n", "-") + "halt(a)", {"0,"});
+    const std::string four_inputs = "T = 1, Z = 2, Y = 3, X = n - 3";
+    const auto four = screens(raw_fields + raw(four_inputs, "+\n+\n+") + "halt(a)", {"10,"});
+    require(four.steps.size() <= 12, "load four raw slots without a spill");
+    screens(raw_fields + raw(four_inputs, "/\n+\n-") + "halt(a)", {"-1,75"});
+    screens(raw_fields + raw("X = n", "БП done\n9\ndone:\n0D\n1") + "pause(a)\n" +
+                raw("X = n", "БП done\n9\ndone:\n0D\n2") + "halt(a)", {"1,", "2,"});
+    screens(raw_fields + raw("X = n", "F x^{2}") + "halt(a)", {"49,"});
+    const std::string digits = "state {\ni: counter 1..9\nj: counter 0..9\n}\ni = read()\nj = read()\n";
+    require(screens(digits + "halt(digit_set(i, 1, j))", {"2,"}, {"3", "2"}).steps.size() <= 3,
+            "a one-digit replacement keeps both input stops and returns the second input");
+    require(screens(digits + "halt(max(i, j) + min(i, j))", {"5,"}, {"3", "2"}).steps.size() <= 6,
+            "a pair of extrema of stable digits adds up to their sum");
     screens("state { i: counter 0..9 = 9 }\ni++\npause(i)\npause(i > 9)\n"
             "pause(min(i, 9))\nif i > 9 { halt(1) }\nhalt(0)", {"10,", "1,", "9,", "1,"});
+    screens("state { i: counter 0..9 = 9 }\ni++\npause(i % 10)\nhalt(i % 10 == 0)", {"0,", "1,"});
+    screens("state { i: counter 0..9 = 9 }\ni++\ni %= 10\nhalt(i)", {"0,"});
+    screens("state { i: counter 0..9 = 9 }\nfn inc() { i++ }\ninc()\nhalt((i + 1) % 11)",
+            {"0,"});
+    for (const std::string writes : {"i = 7", "i = random(1..9)", "i++\ni = 7"}) {
+      const auto prefix = "state { i: counter 0..9 = 9 }\n" + writes + "\n";
+      const auto size = [&](const std::string& expr) {
+        const auto result = compile(prefix + "halt(" + expr + ")");
+        require(result.implemented && !result.steps.empty(), "compile " + expr);
+        return result.steps.size();
+      };
+      require(size("10 - (10 - i)") == size("i"), "recover assigned bounds for cancellation");
+      require(size("sum(i, 12, 12)") == size("i + 24"), "recover assigned bounds for sum");
+    }
     screens("state { i: counter 0..9 = 0 }\nfn dec() { i-- }\ndec()\n"
             "pause(abs(i))\nhalt(max(i, 0))", {"1,", "0,"});
     screens("state { i: counter 0..9 = 1 }\ni += 0.5\nhalt(frac(i))", {"5,       -01"});
@@ -1129,6 +1211,32 @@ void emulator_initial_values_and_alignment() {
             "pause(-9.9999995 + 10)\nhalt(9.9999995 + -10)",
             {"0,", "1,       -06", "1,       -06", "0,"});
     screens("if 9.9999999 == 10 { halt(1) }\nhalt(0)", {"1,"});
+    const std::string edge = "state { x: packed = 9.9999995 }\n";
+    screens(edge + "pause(10 > x)\nif 10 > x { halt(1) }\nhalt(0)", {"1,", "1,"});
+    screens(edge + "pause(10 <= x)\nif 10 <= x { halt(1) }\nhalt(0)", {"0,", "0,"});
+    const auto fixed = screens(edge + "halt(10 > x)", {"1,"});
+    require(fixed.steps.size() == compile("halt(1)").steps.size(),
+            "a fixed comparison folds in its original operand order");
+    screens(edge + "if x == 10 { halt(1) }\nhalt(0)", {"1,"});
+    screens("if read() > 3 { halt(1) }\nhalt(0)", {"1,"}, {"5"});
+    screens("if read() + 2 > 3 { halt(1) }\nhalt(0)", {"1,"}, {"2"});
+    screens("if read() * 2 <= 3 { halt(1) }\nhalt(0)", {"0,"}, {"2"});
+    screens("state { x: packed }\nx = read()\nif x <= 3 { halt(1) }\nhalt(0)", {"0,"}, {"5"});
+    screens("if read() < read() { halt(1) }\nhalt(0)", {"1,"}, {"3", "5"});
+    screens("if 10 > read() { halt(1) }\nhalt(0)", {"1,"}, {"9.9999995"});
+    screens("if 10 == read() { halt(1) }\nhalt(0)", {"0,"}, {"9.9999995"});
+    screens("if read() > read() { halt(1) }\nhalt(0)", {"1,"}, {"10", "9.9999995"});
+    screens("halt(read() == read())", {"1,"}, {"9.9999995", "10"});
+    const auto reused = screens(
+        "state {\nb: packed = -1\nn: packed = 5\n}\nfn tick() {\nn++\nreturn n\n}\n"
+        "fn last(x, y) { return y }\npause(last(tick(), b) || b)\nhalt(n)", {"1,", "6,"});
+    require(reused.steps.size() <= 16, "reuse the result in X before testing a fixed field");
+    for (const std::string body : {"pause(4)\nhalt(4)", "pause(2 + 2)\nhalt(4)",
+                                   "state { x: packed = 4 }\npause(x)\nhalt(4)"}) {
+      const auto result = screens(body, {"4,", "4,"});
+      require(std::ranges::count(result.steps, 0x50, &ResolvedStep::opcode) == 2,
+              "both stops must occur before the PC wraps");
+    }
     screens("pause(0.12345678)\nhalt(0.00000001)", {"1,2345678-01", "1,       -08"});
     const auto direct = screens("state {\nx: packed = 1234\ny: packed = x + 1\n"
                                 "z: packed = digit_at(y, 1)\n}\nhalt(z)", {"5,"});
@@ -1141,7 +1249,35 @@ void emulator_initial_values_and_alignment() {
     screens("state {\nx: packed = random(34..34)\ny: packed = digit_at(x, 1)\n"
             "z: packed = x % 10\n}\npause(y)\nhalt(z)", {"4,", "4,"});
     screens("state {\nx: packed = 7\ny: packed = x\n}\nx = 3\nhalt(x + y)", {"10,"});
+    for (const auto& [expr, value] : std::map<std::string, std::string>{
+             {"digit_at(random(23..23), 1)", "3,"}, {"digit_set(random(23..23), 1, 4)", "24,"},
+             {"eq_any(random(3..3), 2, 3)", "0,"}, {"near_any(random(3..3), 1, 2, 7)", "0,"}}) {
+      const auto result = screens("state { x: packed = " + expr + " }\nhalt(x)", {value});
+      require(result.setup_program &&
+                  std::ranges::count(result.setup_program->steps, 0x3b, &ResolvedStep::opcode) == 1,
+              "draw once in " + expr);
+    }
+    screens("state {\na: packed[1..3] = [2,3,4]\ny: packed = a[1+1]\n}\nhalt(y)", {"3,"});
+    screens("state {\na: packed[1..3] = [2,random(3..3),4]\ny: packed = a[2] + 1\n}\n"
+            "a[2] = 7\npause(y)\nhalt(a[2])", {"4,", "7,"});
+    screens("state {\na: packed[1..3] = 8\ny: packed = a[2]\n}\nhalt(y)", {"8,"});
+    screens("state {\na_2: packed = 2\na: packed[1..3] = [1,random(3..3),2]\n"
+            "y: packed = a[2] + a_2\n}\nhalt(y)", {"5,"});
+    screens("state {\na: packed[-2..1] = [1,random(3..3),2,1]\n"
+            "y: packed = a[-1] + 1\n}\nhalt(y)", {"4,"});
+    screens("state {\ng: group(1..2) {\na: packed = [1, random(3..3)]\nb: packed = 2\n}\n"
+            "y: packed = g[2].a + g[1].b\n}\nhalt(y)", {"5,"});
+    const auto nested = screens(
+        "state { x: packed = digit_at(digit_set(random(23..23), 1, random(4..4)), 1) }\n"
+        "halt(x)", {"4,"});
+    require(nested.setup_program &&
+                std::ranges::count(nested.setup_program->steps, 0x3b, &ResolvedStep::opcode) == 2,
+            "nested macros evaluate both draws exactly once");
     for (const std::string fields : {"x: packed = x", "x: packed = y\ny: packed = 1",
+                                     "x: packed = a[1]\na: packed[1..2] = 1",
+                                     "a: packed[1..2]\nx: packed = a[2]",
+                                     "a: packed[1..2] = 0\nx: packed = a[3]",
+                                     "a: packed[1..2] = 0\nx: packed = a[random(1..2)]",
                                      "x: packed\ny: packed = x", "x: packed = 9\ny: flag = x"})
       require(!compile("state {\n" + fields + "\n}\nhalt(0)").implemented,
               "reject invalid initializer " + fields);

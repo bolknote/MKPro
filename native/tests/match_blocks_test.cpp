@@ -181,9 +181,11 @@ program Test {
 )mkpro");
   const auto& cases = range_program.v2->body.at(1).cases;
   const auto& range = cases.at(0).ranges.at(0);
+  const auto& pair = cases.at(1).ranges.at(0);
   require(range.min == 1 && range.max == 3 &&
-              cases.at(1).values == std::vector<std::string>{"4", "6", "7"},
-          "keep interval bounds and use compact dispatch for pairs");
+              cases.at(1).values == std::vector<std::string>{"4"} &&
+              pair.before_value == 1 && pair.min == 6 && pair.max == 7,
+          "preserve short ranges and their source order for the integer test");
   require_clean_compile(compile_budget_999(R"mkpro(
 program Test {
   key = read()

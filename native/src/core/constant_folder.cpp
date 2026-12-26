@@ -1286,9 +1286,17 @@ class ConstantFolder {
         visit_statements(region, record_writes);
       }
     }
+    // Retain a declared interval across stores only when every store
+    // preserves it, including calls and writes on a loop back edge.
+    const auto unstable = unstable_scalar_ranges(program, constants_);
+    for (const auto& [name, field] : fields_)
+      if ((field->type == "counter" || field->type == "flag") && !unstable.contains(name))
+        invariant_.insert(name);
+    indirect_writes_ = written_;
     ranges_ = fields_;
     for (const auto& name : written_)
-      ranges_.erase(name);
+      if (!invariant_.contains(name))
+        ranges_.erase(name);
     visit_statements(program.body, record_writes);
     for (V2StateField& field : program.state) {
       if (field.initial.has_value())
@@ -1302,11 +1310,16 @@ class ConstantFolder {
         const auto initial = parse_expression(*field->initial, field->line);
         if (initial.kind == "number")
           fixed_values_.emplace(name, initial);
+        else if (initial.kind == "unary" && initial.op == "-" && initial.expr &&
+                 initial.expr->kind == "number")
+          if (auto literal = negate_number_expression(*initial.expr))
+            fixed_values_.emplace(name, *literal);
       }
     }
     fold_statements(program.body);
     for (const auto& name : written_)
-      ranges_.erase(name);
+      if (!invariant_.contains(name))
+        ranges_.erase(name);
     for (auto& rule : program.rules)
       fold_statements(rule.body);
     return result_;
@@ -1334,6 +1347,8 @@ class ConstantFolder {
   std::set<std::string> functions_;
   std::map<std::string, Expression> literal_returns_;
   std::set<std::string> written_;
+  std::set<std::string> indirect_writes_;
+  std::set<std::string> invariant_;
   std::map<std::string, Expression> fixed_values_;
   BoundedFields fields_;
   BoundedFields ranges_;
@@ -1381,6 +1396,15 @@ class ConstantFolder {
 
   std::optional<Expression> fold_bounded_call(const std::string& name,
                                               const std::vector<Expression>& args) const {
+    if ((name == "digit_set" || name == "digit_at") &&
+        args.size() == (name == "digit_set" ? 3U : 2U) && is_numeric_value(args[1], 1)) {
+      const auto digit = [&](const Expression& arg) {
+        const auto range = scalar_bounds(arg);
+        return range && range->first >= 0 && range->second <= 9;
+      };
+      if (digit(args[0]) && (args.size() == 2 || digit(args[2])))
+        return args.size() == 2 ? args[0] : args[2];
+    }
     if (args.size() == 1 && (name == "abs" || name == "int" || name == "frac")) {
       const auto a = scalar_bounds(args[0]);
       if (a && args[0].kind == "identifier") {
@@ -1405,12 +1429,14 @@ class ConstantFolder {
     return std::nullopt;
   }
 
-  // Evaluate the original grouped expression if all its operands are fixed.
+  // Evaluate grouped expressions and comparisons in their original order
+  // if all operands are fixed. Even a simple comparison can be asymmetric.
   // Avoid replacing individual register reads with expensive literals.
   std::optional<Expression> fold_fixed_expression(const std::string& op, const Expression& left,
                                                  const Expression& right) const {
     const auto grouped = [](const Expression& e) { return e.kind == "binary" || e.kind == "call"; };
-    if (fixed_values_.empty() || (!grouped(left) && !grouped(right)) ||
+    if (fixed_values_.empty() ||
+        (!is_comparison_operator(op) && !grouped(left) && !grouped(right)) ||
         !is_numeric_constant(left, fixed_values_) || !is_numeric_constant(right, fixed_values_))
       return std::nullopt;
     auto value = fold_numeric_constant(binary_expression(left, op, right), fixed_values_);
@@ -1626,6 +1652,24 @@ class ConstantFolder {
            is_numeric_value(expression.args.front(), 10));
       if (mode_ == ConstantFoldMode::DecimalPowersOnly && !decimal_power)
         return expression;
+      // A ranged draw is already integral. Keep the draw itself, but
+      // never emit a second К [x] for int(random(lo..hi)).
+      if (!validating_ && !evaluating_constant_ &&
+          ((callee == "int" && expression.args.size() == 1) ||
+           (callee == "digit_at" && expression.args.size() == 2 &&
+            is_numeric_value(expression.args[1], 1)))) {
+        const auto& input = expression.args[0];
+        if (!expression_is_call_free(input) && !expression_calls_any(input, functions_)) {
+          const auto bounds = integer_bounds(input, constants_, ranges_);
+          if (bounds && (callee == "int" || (bounds->first >= 0 && bounds->second <= 9)))
+            return folded(input);
+        }
+      }
+      if ((callee == "max" || callee == "min") && expression.args.size() == 2 &&
+          !fixed_values_.empty() && is_numeric_constant(expression, fixed_values_)) {
+        if (auto value = fold_numeric_constant(expression, fixed_values_))
+          return folded(*value);
+      }
       if (auto macro = fold_macro(callee, expression.args))
         return folded(*macro);
       // Reuse the same proof as for a left-associated + chain. Keep the
@@ -1652,6 +1696,40 @@ class ConstantFolder {
       return expression;
     }
     if (expression.kind == "binary" && expression.left != nullptr && expression.right != nullptr) {
+      // Only pair repeatable scalar reads, never two calls or a volatile
+      // index. Integer bounds also rule out a rounded comparison at a tie.
+      const auto& lhs = *expression.left;
+      const auto& rhs = *expression.right;
+      // Try the whole group before replacing an extremum with its value.
+      // Otherwise b * max(3, a) becomes b * 3 and the fixed register read
+      // looks cheaper to keep, even when the entire product is known.
+      const auto extremum = [](const Expression& e) {
+        if (e.kind != "call" || e.args.size() != 2)
+          return false;
+        const auto name = lower_ascii(e.callee);
+        return name == "min" || name == "max";
+      };
+      if (!fixed_values_.empty() && (extremum(lhs) || extremum(rhs)) &&
+          !expression_calls_any(expression, functions_)) {
+        if (auto value = fold_fixed_expression(expression.op, lhs, rhs))
+          return folded(*value);
+      }
+      if (mode_ == ConstantFoldMode::Full && expression.op == "+" &&
+          lhs.kind == "call" && rhs.kind == "call" && lhs.args.size() == 2 &&
+          rhs.args.size() == 2 && !functions_.contains(lhs.callee) &&
+          !functions_.contains(rhs.callee) &&
+          ((lhs.callee == "max" && rhs.callee == "min") ||
+           (lhs.callee == "min" && rhs.callee == "max"))) {
+        const auto& a = lhs.args[0];
+        const auto& b = lhs.args[1];
+        const auto same = [&](const Expression& x, const Expression& y) {
+          return expression_to_source(x) == expression_to_source(rhs.args[0]) &&
+                 expression_to_source(y) == expression_to_source(rhs.args[1]);
+        };
+        if (scalar_read(a) && scalar_read(b) && scalar_bounds(a) && scalar_bounds(b) &&
+            (same(a, b) || same(b, a)))
+          return folded(add_expression(a, b));
+      }
       Expression left = fold_expression(*expression.left);
       if (mode_ == ConstantFoldMode::Full && left.kind == "number") {
         if (expression.op == "&&" && is_numeric_value(left, 0))
@@ -1840,12 +1918,18 @@ class ConstantFolder {
     bool pure_prefix = true;
     for (auto& child : group.body) {
       if (simple_test(child)) {
-        const auto& p = *child.predicate;
-        if (p.op == "!=" && p.right == "0" && (p.left == "1" || p.left == "0")) {
-          const bool value = (p.left == "1") != child.negated;
+        auto& p = *child.predicate;
+        const auto fixed = fixed_values_.find(p.left);
+        if (p.op == "!=" && p.right == "0" &&
+            (p.left == "1" || p.left == "0" || fixed != fixed_values_.end())) {
+          const bool truth = fixed == fixed_values_.end() ? p.left == "1"
+                                                         : !is_numeric_value(fixed->second, 0);
+          const bool value = truth != child.negated;
           if (value != conjunction) {
-            if (pure_prefix)
+            if (pure_prefix) {
               kept.clear();
+              p.left = truth ? "1" : "0";
+            }
             kept.push_back(std::move(child));
             break;
           }
@@ -1873,11 +1957,39 @@ class ConstantFolder {
     }
   }
 
+  // A direct assignment can re-establish the declared interval after a
+  // temporary overflow. Only propagate it along a straight-line lifetime.
+  bool restores_range(const V2Statement& s, const std::string& name) const {
+    if (indirect_writes_.contains(name) || !fields_.contains(name) ||
+        fields_.at(name)->type == "packed")
+      return false;
+    // The declared counter interval is the keyboard input contract. A
+    // later update or unknown store can still invalidate that interval.
+    if (s.kind == "v2_read")
+      return true;
+    if (s.kind != "v2_assign" || !s.expr)
+      return false;
+    const auto value = parse_expression(*s.expr, s.line);
+    if (expression_calls_any(value, functions_))
+      return false;
+    const auto target = integer_bounds(Expression{.kind = "identifier", .name = name},
+                                       constants_, fields_);
+    const auto stored = integer_bounds(value, constants_, ranges_);
+    return target && stored && stored->first >= target->first && stored->second <= target->second;
+  }
+
   void fold_statements(std::vector<V2Statement>& statements) {
     for (auto it = statements.begin(); it != statements.end(); ++it) {
       const bool conditional = it->kind == "v2_if" || it->kind == "v2_logical_if";
       fold_statement(*it);
-      visit_writes(*it, [&](const auto& name) { ranges_.erase(name); });
+      visit_writes(*it, [&](const auto& name) {
+        if (invariant_.contains(name))
+          return;
+        if (restores_range(*it, name))
+          ranges_[name] = fields_.at(name);
+        else
+          ranges_.erase(name);
+      });
       // Selecting a branch with a terminal halt also makes the fallback
       // after the original if unreachable. A resumable pause must keep it.
       if (conditional && it->kind == "v2_block" && !it->body.empty() &&
@@ -1928,6 +2040,12 @@ class ConstantFolder {
     }
     if (statement.predicate && statement.predicate->kind == "v2_compare") {
       auto& p = *statement.predicate;
+      // Let the enclosing logical group decide if it can remove this
+      // test. After an observable prefix the register may already be in X,
+      // and materializing a Boolean literal would cost an extra cell.
+      if (statement.kind == "v2_condition" && p.op == "!=" && p.right == "0" &&
+          fixed_values_.contains(p.left))
+        return;
       const auto lhs = parse_expression(p.left, statement.line);
       const auto rhs = parse_expression(p.right, statement.line);
       auto result = fold_numeric_binary(p.op, lhs, rhs);

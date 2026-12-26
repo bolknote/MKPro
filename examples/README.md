@@ -30,6 +30,19 @@ program Roll {
 }
 ```
 
+Try `loop { pause(int(random(1..9))) }` in place of the loop above. The
+integer draw needs no second truncation. The first seven rolls are
+4, 6, 9, 1, 8, 9 and 4.
+
+This single-value range still advances the generator. The whole program
+fits in three cells, `3B 08 50`, and the display reads 8.
+
+```mkpro
+program FixedRoll {
+  halt(9 - (3 == random(3..3)))
+}
+```
+
 [Rambo III](rambo-iii.mkpro) feeds each full draw back into Y with
 `random_state = random(0, 1, random_state)`, following steps 92–95 of
 the original listing.
@@ -104,38 +117,93 @@ program Slots {
 
 ### Initial values and rollover
 
-The installer draws one number. The starting digit depends on that draw.
-The counter starts at 9 and crosses its upper bound before the program
-clamps it. The first screen shows 1 and the second shows 9. The last
-screen shows the units digit of the draw plus 24.
+The installer draws one ticket number and reads its last digit from the
+second slot. The counter crosses its upper bound. The first two screens
+show 1 and 9. The next two show 0, first as a remainder and then as the
+new counter value. The final screen shows the last digit plus 24.
 
 ```mkpro
 program Rollover {
   state {
-    ticket: packed = random(100..999)
-    digit: counter 0..9 = digit_at(ticket, 1)
+    tickets: packed[1..3] = [100, random(100..999), 999]
+    digit: counter 0..9 = digit_at(tickets[2], 1)
     i: counter 0..9 = 9
   }
   i++
   pause(i > 9)
   pause(min(i, 9))
+  pause(i % 10)
+  i %= 10
+  pause(i)
   halt(sum(digit, 12, 12))
+}
+```
+
+### A draw in a macro and a keyboard comparison
+
+The installer draws once. Enter 5 to see 7 twice, or enter 3 to see 0.
+Try `if read() < read()` instead, entering 3 and then 5.
+
+```mkpro
+program DrawAndCompare {
+  state { digit: packed = digit_at(random(27..27), 1) }
+  if read() > 3 {
+    pause(digit)
+    halt(digit)
+  }
+  halt(0)
+}
+```
+
+### Two digits from the keyboard
+
+Enter 3 and 2. The result is 5. Try replacing the final expression with
+`digit_set(i, 1, j)` to see 2. This changes the size from six cells to
+three. Both versions stop twice for input.
+
+```mkpro
+program TwoDigits {
+  state {
+    i: counter 1..9
+    j: counter 0..9
+  }
+  i = read()
+  j = read()
+  halt(max(i, j) + min(i, j))
+}
+```
+
+### Exact arithmetic after assignment
+
+The two screens show the same number. The intermediate values are small
+integers, so the compiler can drop both subtractions and combine the offsets.
+
+```mkpro
+program Offsets {
+  state { i: counter 0..9 = 0 }
+  i = random(1..9)
+  pause(10 - (10 - i) + 24)
+  halt(sum(i, 12, 12))
 }
 ```
 
 ### Precision at a power of ten
 
-The first two screens both show 1. The last screen shows `1E-8`.
-Try `0.12345678` on the last line to see all eight mantissa digits.
+Both screens show 1. The calculator rounds `10 - x` to `1E-6` and
+`x - 10` to zero, so changing both comparisons to `x < 10` gives two zeros.
 
 ```mkpro
 program Precision {
-  state { x: packed = 9.9999999 }
-  pause(x == 10)
-  pause(9.9999999 == 10)
-  halt(0.00000001)
+  state { x: packed = 9.9999995 }
+  pause(10 > x)
+  if 10 > x { halt(1) }
+  halt(0)
 }
 ```
+
+To see how selecting a value differs from testing a rounded difference,
+use `pause(max(x, y))` and `halt(min(x, y))` with `y: packed = 10` in
+the same state block. The two screens show 10 and 9.9999995.
 
 ### Negation in arithmetic
 
@@ -362,6 +430,32 @@ program Points {
     otherwise => score = 0
   }
   halt(score)
+}
+```
+
+## Filling the raw stack
+
+The fourth input needs a subtraction. The three earlier inputs stay in
+their slots. The three additions give 10. Try `takes Y = n, X = n` with
+a single `-` instruction to see 0, or `takes X = n` and `F x^{2}` to see 49.
+
+```mkpro
+program FourInputs {
+  state {
+    n: packed = 7
+    result: packed
+  }
+  raw {
+    takes T = 1, Z = 2, Y = 3, X = n - 3
+    returns X -> result
+    clobbers X, Y, Z, T, X1
+    code {
+      +
+      +
+      +
+    }
+  }
+  halt(result)
 }
 ```
 

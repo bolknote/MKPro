@@ -272,8 +272,9 @@ ParsedNumber parse_number_literal(std::string value) {
   if (exponent_pos != std::string::npos && exponent_pos + 1U < text.size()) {
     std::string maybe_exponent = text.substr(exponent_pos + 1U);
     bool ok = true;
-    if (!maybe_exponent.empty() && maybe_exponent.front() == '-') {
-      exponent_negative = true;
+    if (!maybe_exponent.empty() &&
+        (maybe_exponent.front() == '-' || maybe_exponent.front() == '+')) {
+      exponent_negative = maybe_exponent.front() == '-';
       maybe_exponent.erase(maybe_exponent.begin());
     }
     ok = !maybe_exponent.empty() &&

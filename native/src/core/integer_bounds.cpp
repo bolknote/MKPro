@@ -5,6 +5,7 @@
 #include "mkpro/core/emit/lowering_context.hpp"
 #include "mkpro/core/expression_operators.hpp"
 #include "mkpro/core/parser.hpp"
+#include "mkpro/core/rule_cfg.hpp"
 #include "mkpro/core/state_banks.hpp"
 #include "mkpro/core/statement_expressions.hpp"
 #include "mkpro/core/v2_const.hpp"
@@ -13,6 +14,7 @@
 #include <cctype>
 #include <cmath>
 #include <memory>
+#include <span>
 
 namespace mkpro::core {
 
@@ -337,12 +339,360 @@ std::optional<IntegerBounds> integer_bounds(const Expression& e,
   return std::nullopt;
 }
 
+std::optional<IntegerBounds> runtime_integer_bounds(const Expression& expression,
+                                                    const LoweringContext& context) {
+  if (expression_calls_any(expression, context.rules))
+    return std::nullopt;
+  if (!context.unstable_scalar_ranges.empty()) {
+    bool unstable = false;
+    visit_expression_nodes(expression, [&](const Expression& node) {
+      if ((node.kind == "identifier" && context.unstable_scalar_ranges.contains(node.name)) ||
+          (node.kind == "indexed" &&
+           context.unstable_scalar_ranges.contains(bank_member_key(node.base, node.field))))
+        unstable = true;
+    });
+    if (unstable)
+      return std::nullopt;
+  }
+  return integer_bounds(expression, context.constants, context.state_fields, &context);
+}
+
+// Subtraction orders small integers exactly. In a finite block, lifted
+// expressions and packed locals can have that property without a declared
+// counter range. Join every store, including stores on alternative paths.
+// Back edges, unknown writes and non-leaf calls require the decimal selector.
+bool exact_integer_order(const LoweringContext& context, const Expression& left,
+                         const Expression& right) {
+  const auto small = [](const std::optional<IntegerBounds>& r) {
+    return r && r->first >= -99999999 && r->second <= 99999999;
+  };
+  if (small(runtime_integer_bounds(left, context)) && small(runtime_integer_bounds(right, context)))
+    return true;
+  if (!context.program || expression_calls_any(left, context.rules) ||
+      expression_calls_any(right, context.rules))
+    return false;
+
+  std::map<std::string, V2StateField> storage;
+  BoundedFields bounds;
+  const auto interval = [](IntegerBounds r) {
+    return V2StateField{.type = "counter", .min = static_cast<int>(r.first),
+                        .max = static_cast<int>(r.second)};
+  };
+  const auto infer = [&](const Expression& e) {
+    return integer_bounds(e, context.constants, bounds);
+  };
+  for (const auto& field : context.program->state) {
+    if (field.bank || field.initial_stack)
+      return false;
+    if (field.initial) {
+      auto r = infer(parse_expression(*field.initial, field.line));
+      if (!small(r))
+        return false;
+      bounds[field.name] = &(storage[field.name] = interval(*r));
+    }
+  }
+
+  const auto write = [&](const V2Statement& s, std::optional<IntegerBounds> r) {
+    if (!s.target || !small(r))
+      return false;
+    const auto& name = *s.target;
+    if (s.kind == "v2_update") {
+      if (!bounds.contains(name) || (s.op != "+=" && s.op != "-="))
+        return false;
+      if (s.op == "-=")
+        r = IntegerBounds{-r->second, -r->first};
+      r->first += *bounds.at(name)->min;
+      r->second += *bounds.at(name)->max;
+      if (!small(r))
+        return false;
+    }
+    if (const auto found = bounds.find(name); found != bounds.end()) {
+      r->first = std::min<long long>(r->first, *found->second->min);
+      r->second = std::max<long long>(r->second, *found->second->max);
+    } else if (!name.starts_with("__mkpro_")) {
+      // Only a compiler temporary is guaranteed initialized before its
+      // first use. Never infer the incoming value of a user field.
+      return true;
+    }
+    bounds[name] = &(storage[name] = interval(*r));
+    return true;
+  };
+
+  const auto assignment = [&](const V2Statement& s, const Expression& e) {
+    if (!expression_calls_any(e, context.rules))
+      return write(s, infer(e));
+    const auto fn = context.rules.find(e.callee);
+    if (e.kind != "call" || fn == context.rules.end())
+      return false;
+    const auto& rule = *fn->second;
+    if (rule.params.size() != e.args.size() || rule.body.empty() ||
+        rule.body.back().kind != "v2_return" || !rule.body.back().expr)
+      return false;
+    for (std::size_t i = 0; i + 1 < rule.body.size(); ++i) {
+      const auto& step = rule.body[i];
+      if (!rule.params.empty() || step.kind != "v2_update" || !step.expr)
+        return false;
+      const auto value = parse_expression(*step.expr, step.line);
+      if (expression_calls_any(value, context.rules) || !write(step, infer(value)))
+        return false;
+    }
+    auto local = bounds;
+    std::vector<V2StateField> parameters(e.args.size());
+    for (std::size_t i = 0; i < e.args.size(); ++i) {
+      const auto r = infer(e.args[i]);
+      if (!small(r) || expression_calls_any(e.args[i], context.rules))
+        return false;
+      parameters[i] = interval(*r);
+      local[rule.params[i]] = &parameters[i];
+    }
+    const auto value = parse_expression(*rule.body.back().expr, rule.body.back().line);
+    return !expression_calls_any(value, context.rules) &&
+           write(s, integer_bounds(value, context.constants, local));
+  };
+
+  bool safe = true;
+  visit_statements(context.program->body, [&](const V2Statement& s) {
+    if (!safe)
+      return;
+    if ((s.kind == "v2_assign" || s.kind == "v2_update") && s.expr && s.target &&
+        s.target->find('[') == std::string::npos) {
+      safe = assignment(s, parse_expression(*s.expr, s.line));
+      return;
+    }
+    if (!s.is_if() && s.kind != "v2_condition" && s.kind != "v2_block" &&
+        s.kind != "v2_stop" && s.kind != "v2_preview" && s.kind != "v2_show") {
+      safe = false;
+      return;
+    }
+    visit_statement_expressions(s, [&](const std::string& text, int line) {
+      if (text.find('(') != std::string::npos && expression_calls_any(parse_expression(text, line), context.rules))
+        safe = false;
+    });
+  });
+  return safe && small(infer(left)) && small(infer(right));
+}
+
+// An out-of-range counter can still be integral. In particular incrementing
+// past 9 invalidates the upper bound but doesn't introduce fractional digits.
+bool integral_steps_only(const LoweringContext& context, const Expression& e) {
+  if (e.kind == "call" && e.callee == "abs" && e.args.size() == 1 &&
+      !context.rules.contains(e.callee))
+    return integral_steps_only(context, e.args.front());
+  if (!context.program || e.kind != "identifier" || !context.state_fields.contains(e.name))
+    return false;
+  const auto& field = *context.state_fields.at(e.name);
+  if (field.type != "counter" || !field.initial || field.initial_stack || field.bank)
+    return false;
+  const auto literal = [&](const std::string& text, int line) {
+    const auto expr = parse_expression(text, line);
+    if (expression_calls_any(expr, context.rules))
+      return false;
+    const auto value = numeric_value_of_expression(expr, context.constants);
+    return value && std::isfinite(*value) && std::trunc(*value) == *value;
+  };
+  bool integral = literal(*field.initial, field.line);
+  const auto check = [&](const V2Statement& s) {
+    if (s.kind == "v2_raw")
+      integral = false;
+    if (s.target != e.name)
+      return;
+    if (s.kind == "v2_read")
+      integral = false;
+    if ((s.kind == "v2_assign" || s.kind == "v2_update") &&
+        (!s.expr || (s.op && s.op != "+=" && s.op != "-=") || !literal(*s.expr, s.line)))
+      integral = false;
+  };
+  visit_statements(context.program->body, check);
+  for (const auto& rule : context.program->rules)
+    visit_statements(rule.body, check);
+  return integral;
+}
+
+namespace {
+
+// Acyclic copies, offsets and unit steps also occur in match selectors and
+// lifted call results, which have no declared range. Bound the total absolute
+// change in tenths along any path, charging all arms and every call site.
+// Each expression may carry at most one previous value, so it cannot double
+// the accumulated bound. Reject loops and nested calls instead of guessing.
+bool short_decimal_comparison(const LoweringContext& context, const Expression& a,
+                              const Expression& b) {
+  const auto absolute = [&](const Expression& e) {
+    return e.kind == "call" && e.callee == "abs" && e.args.size() == 1 &&
+           !context.rules.contains(e.callee);
+  };
+  if (absolute(a))
+    return short_decimal_comparison(context, a.args.front(), b);
+  if (absolute(b))
+    return short_decimal_comparison(context, a, b.args.front());
+  if (!context.program || a.kind != "identifier" || b.kind != "identifier")
+    return false;
+  const auto& program = *context.program;
+  std::set<std::string> available;
+  double magnitude = 10; // Boolean results can contribute one.
+  bool integral = true;
+  int products = 0;
+  const auto literal = [&](const Expression& e) {
+    if (e.kind != "number" &&
+        !(e.kind == "unary" && e.op == "-" && e.expr && e.expr->kind == "number"))
+      return false;
+    const auto n = numeric_value_of_expression(e, context.constants);
+    if (!n || !std::isfinite(*n) || std::trunc(*n * 10) != *n * 10)
+      return false;
+    integral = integral && std::trunc(*n) == *n;
+    magnitude += std::abs(*n * 10);
+    return true;
+  };
+  for (const auto& field : program.state) {
+    if (field.initial_stack || field.bank)
+      return false;
+    if (field.initial) {
+      if (!literal(parse_expression(*field.initial, field.line)))
+        return false;
+      available.insert(field.name);
+    }
+  }
+  // Lifted values are assigned in a condition's prelude before its use.
+  // Their assignments are checked below, including both arms of a flag.
+  visit_statements(program.body, [&](const V2Statement& s) {
+    if (s.kind == "v2_assign" && s.target &&
+        (s.target->starts_with("__mkpro_value_") || s.target->starts_with("__mkpro_call_")))
+      available.insert(*s.target);
+  });
+  const auto known = [&](const std::string& name) { return available.contains(name); };
+  const auto offset = [&](const auto& self, const Expression& e) -> bool {
+    if (e.kind == "identifier")
+      return known(e.name);
+    if (e.kind == "call" && (e.callee == "max" || e.callee == "min") &&
+        !context.rules.contains(e.callee) && e.args.size() == 2)
+      return self(self, e.args[0]) && self(self, e.args[1]);
+    if (e.kind == "call") {
+      // Parameterized rules accepted below only forward an argument.
+      return context.rules.contains(e.callee) &&
+             std::ranges::all_of(e.args, [&](const auto& arg) { return self(self, arg); });
+    }
+    if (e.kind == "unary" && e.op == "-" && e.expr)
+      return self(self, *e.expr);
+    if ((e.kind == "binary" && is_comparison_operator(e.op)) ||
+        (e.kind == "unary" && e.op == "!"))
+      return true;
+    if (e.kind == "binary" && e.op == "*" && e.left && e.right) {
+      ++products;
+      return self(self, *e.left) && self(self, *e.right);
+    }
+    if (e.kind == "binary" && e.left && e.right && (e.op == "+" || e.op == "-"))
+      return (literal(*e.right) && self(self, *e.left)) ||
+             (literal(*e.left) && self(self, *e.right));
+    return literal(e);
+  };
+  bool valid = true;
+  int calls = 0;
+  const auto inspect = [&](const V2Statement& s) {
+    if (s.kind == "v2_raw" || s.kind == "v2_read" || s.kind == "v2_invoke" ||
+        s.kind == "v2_loop" || s.kind == "v2_while" || s.kind == "v2_logical_while")
+      valid = false;
+    if (!valid)
+      return;
+    if (s.kind == "v2_update")
+      valid = s.target && known(*s.target) && (s.op == "+=" || s.op == "-=") &&
+              s.expr && literal(parse_expression(*s.expr, s.line));
+    if (s.kind == "v2_assign" || s.kind == "v2_return")
+      valid = s.expr && offset(offset, parse_expression(*s.expr, s.line));
+    visit_statement_expressions(s, [&](const std::string& text, int line) {
+      if (text.find('(') != std::string::npos)
+        visit_expression_nodes(parse_expression(text, line), [&](const Expression& node) {
+          if (node.kind == "call")
+            ++calls;
+        });
+    });
+  };
+  // An entry assignment may feed a later rule (e.g. a common n + 1
+  // already computed by the caller). Only accept a call-free prefix.
+  for (const auto& s : program.body) {
+    if (s.kind != "v2_assign" || !s.target || !s.expr)
+      break;
+    const auto value = parse_expression(*s.expr, s.line);
+    if (!expression_is_call_free(value) || !offset(offset, value))
+      break;
+    available.insert(*s.target);
+  }
+  for (const auto& rule : program.rules) {
+    if (!rule.params.empty()) {
+      if (rule.body.size() != 1 || rule.body.front().kind != "v2_return" ||
+          !rule.body.front().expr ||
+          std::ranges::find(rule.params, *rule.body.front().expr) == rule.params.end())
+        return false;
+      continue;
+    }
+    visit_statements(rule.body, inspect);
+    if (!valid || calls || products)
+      return false;
+  }
+  for (const auto& s : program.body) {
+    const std::span region(&s, 1);
+    visit_statements(region, inspect);
+    if (!valid)
+      return false;
+    if (s.kind == "v2_assign" && s.target)
+      available.insert(*s.target);
+  }
+  magnitude *= calls + 1.0;
+  // One integral product can at most square the sum of absolute inputs.
+  if (products)
+    return known(a.name) && known(b.name) && products == 1 && integral && magnitude < 100000;
+  return known(a.name) && known(b.name) && magnitude < 1e8;
+}
+
+} // namespace
+
+// The MK-61 rounds the smaller signed operand while aligning decimal orders.
+// Only neighbours straddling a power of ten can disagree about zero. An
+// interior integer literal is safe even when the other value is unknown.
+bool reversible_condition_difference(const LoweringContext& context, const Expression& a,
+                                     const Expression& b) {
+  for (const auto* operand : {&a, &b}) {
+    if (operand->kind != "number")
+      continue;
+    const auto number = numeric_value_of_expression(*operand, context.constants);
+    if (!number)
+      continue;
+    double n = std::abs(*number);
+    if (n == 0)
+      return true;
+    if (n <= 99999999 && std::trunc(n) == n) {
+      while (std::fmod(n, 10) == 0)
+        n /= 10;
+      if (n != 1)
+        return true;
+    }
+  }
+  if (!expression_is_call_free(a) && !expression_is_call_free(b))
+    return false;
+  const auto small = [&](const Expression& value) {
+    const auto range = runtime_integer_bounds(value, context);
+    return range && range->first >= -9999999 && range->second <= 9999999;
+  };
+  if ((small(a) && (small(b) || integral_steps_only(context, b))) ||
+      (small(b) && integral_steps_only(context, a)))
+    return true;
+  return short_decimal_comparison(context, a, b);
+}
+
 std::set<std::string> unstable_scalar_ranges(
     const V2Program& program, const std::map<std::string, Expression>& constants) {
   BoundedFields stable;
-  for (const auto& field : program.state)
-    if (!field.bank && (field.type == "counter" || field.type == "flag"))
+  std::map<std::string, const V2StateField*> banks;
+  for (const auto& field : program.state) {
+    if (field.type != "counter" && field.type != "flag")
+      continue;
+    if (!field.bank) {
       stable.emplace(field.name, &field);
+      continue;
+    }
+    banks.emplace(state_bank_key(field), &field);
+    for (int i = field.bank->min; i <= field.bank->max; ++i)
+      stable.emplace(state_bank_element_name(field, i), &field);
+  }
   if (stable.empty())
     return {};
 
@@ -353,8 +703,6 @@ std::set<std::string> unstable_scalar_ranges(
   std::map<std::string, const V2Rule*> procedures;
   std::set<std::string> supplied;
   for (const auto& rule : program.rules) {
-    if (rule.params.empty())
-      continue;
     procedures.emplace(rule.name, &rule);
     for (const auto& param : rule.params)
       stable.try_emplace(param, &unit);
@@ -362,8 +710,11 @@ std::set<std::string> unstable_scalar_ranges(
   std::set<std::string> invalid;
   const auto invalidate = [&](const std::string& name) {
     if (const auto it = stable.find(name); it != stable.end()) {
-      if (it->second != &unit)
+      if (it->second != &unit) {
         invalid.insert(name);
+        if (it->second->bank)
+          invalid.insert(state_bank_key(*it->second));
+      }
       stable.erase(it);
     }
   };
@@ -397,11 +748,41 @@ std::set<std::string> unstable_scalar_ranges(
       invalidate(output.target);
     for (const auto& name : s.clobbers)
       invalidate(name);
+    // Indexed writes may still have source syntax, or a previous pass may
+    // have turned a constant subscript into the element's storage name.
+    if (!banks.empty() && s.target && s.target->find('[') != std::string::npos &&
+        (s.kind == "v2_assign" || s.kind == "v2_update" || s.kind == "v2_read")) {
+      const auto target = parse_expression(*s.target, s.line);
+      const auto bank = banks.find(bank_member_key(target.base, target.field));
+      if (bank != banks.end()) {
+        const auto& field = *bank->second;
+        const auto slot = indexed_setup_storage_name(target);
+        for (int i = field.bank->min; i <= field.bank->max; ++i) {
+          const auto name = state_bank_element_name(field, i);
+          if (slot && name != *slot)
+            continue;
+          // A dynamic index can write any slot, but a value within
+          // the declared bounds preserves the invariant for all of them.
+          if (s.kind == "v2_assign" && s.expr) {
+            const auto value = parse_expression(*s.expr, s.line);
+            if (!expression_calls_any(value, procedures)) {
+              stores.emplace_back(name, value);
+              continue;
+            }
+          }
+          invalidate(name);
+        }
+      }
+    }
     if (!s.target || !stable.contains(*s.target))
       return;
-    if (s.kind == "v2_assign" && s.expr)
-      stores.emplace_back(*s.target, parse_expression(*s.expr, s.line));
-    else if ((s.kind == "v2_update" && !guarded.contains(&s)) || s.kind == "v2_read")
+    if (s.kind == "v2_assign" && s.expr) {
+      auto value = parse_expression(*s.expr, s.line);
+      if (expression_calls_any(value, procedures))
+        invalidate(*s.target);
+      else
+        stores.emplace_back(*s.target, std::move(value));
+    } else if ((s.kind == "v2_update" && !guarded.contains(&s)) || s.kind == "v2_read")
       invalidate(*s.target);
   };
   visit_statements(program.body, collect);

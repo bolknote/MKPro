@@ -87,6 +87,26 @@ function generate(seed, index, expanded = false) {
     if (slot === 10)
       return { form: 'prompt', inputs: [next(10), next(10)], prompt: 10 + next(90),
         nested: !!next(2), scale: 1 + next(9) };
+    if (slot === 19)
+      return { form: 'boundary', variant: next(20), x: 1 + next(9), y: 1 + next(9),
+        k: 10 + next(89), digit: next(10) };
+    if (slot === 18) {
+      switch (next(7)) {
+        case 0: return { form: 'residue', width: 2 + next(98), amount: 1 + next(9), up: !!next(2) };
+        case 1: return { form: 'relation', places: next(8), gap: pick([4, 5, 5, 6, 15, 25]),
+          reverse: !!next(2), op: pick(['>', '<=', '==', '!=', '<', '>=']) };
+        case 2: return { form: 'readBranch', op: pick(['>', '<=', '<', '>=', '==', '!=']),
+          limit: 1 + next(8), input: next(10), second: !!next(2), marker: 2 + next(90),
+          offset: next(3) };
+        case 3: return { form: 'macroDraw', base: 11 + next(88), digit: next(10),
+          macro: pick(['digit_at', 'digit_set', 'eq_any', 'near_any']) };
+        case 4: return { form: 'bankInit', values: [next(90), next(90), next(90)],
+          index: 1 + next(3), draw: !!next(2) };
+        case 5: return { form: 'stops', value: 1 + next(99), offset: 1 + next(9) };
+        default: return { form: 'assigned', value: next(10), k: 10 + next(90),
+          sum: !!next(2), draw: !!next(2) };
+      }
+    }
     if (slot === 16 || slot === 17) {
       switch (next(7)) {
         case 0: return { form: 'rollover', high: 1 + next(99), up: !!next(2), amount: 1 + next(9) };
@@ -690,7 +710,7 @@ function rolloverProgram({ up, high, amount }) {
 ` };
 }
 
-function alignmentProgram({ places, gap, reverse }) {
+function alignmentProgram({ places, gap, reverse, op }) {
   // The operands differ in order by exactly one. Count ticks at the
   // larger operand's precision, rounding a half tick towards +infinity.
   const small = (100000000 - gap) + (places ? 'E-' + places : '');
@@ -698,6 +718,16 @@ function alignmentProgram({ places, gap, reverse }) {
   const ticks = Math.floor(((reverse ? -gap : gap) + 5) / 10);
   const value = Number(ticks + 'e' + (1 - places));
   const diff = (x, op) => reverse ? `${x} ${op} ${large}` : `${large} ${op} ${x}`;
+  if (op) {
+    const hit = binary[op](ticks, 0);
+    return { expected: [hit, hit], source: `program Fuzz {
+  state { x: packed = ${small} }
+  pause(${diff('x', op)})
+  if ${diff('x', op)} { halt(1) }
+  halt(0)
+}
+` };
+  }
   return { expected: [value, value, +(ticks === 0), +(ticks === 0)], source: `program Fuzz {
   state { x: packed = ${small} }
   pause(${diff('x', '-')})
@@ -745,15 +775,192 @@ function squareProgram({ formula, a, b }) {
 ` };
 }
 
+// The inputs, expectations and draw counts are independent of compiler output.
+// Fixed ROM sequences below start with a fresh machine, just like execute().
+function boundaryProgram({variant, x, y, k, digit}) {
+  const sample = (body, expected, opts = {}) => ({
+    source: 'program Fuzz {\n' + body + '\n}\n',
+    expected: Array.isArray(expected) ? expected : [expected], ...opts,
+  });
+  const raw = (takes, code) => `raw {
+  takes ${takes}
+  returns X -> result
+  clobbers X, Y, Z, T, X1
+  code {
+    ${code}
+  }
+}`;
+  const block = value => raw('X = ' + value, 'БП done\n    9\n    done:\n    0D\n    ' + value);
+  const vars = 'state {\n i: counter 1..9\n j: counter 0..9\n}\ni = read()\nj = read()\n';
+  const power = 1 + x % 6;
+  const label = (10 ** 8 - 1 - digit % 5) + 'E' + (power - 8);
+  switch (variant) {
+    case 0:
+      return sample('loop { pause(int(random(1..9))) }', [4, 6, 9, 1, 8, 9, 4], {draws: 1});
+    case 1:
+      return sample(`if read() + ${x} * read() > ${k} { halt(1) }\nhalt(0)`,
+        +(y + x * digit > k), {inputs: [y, digit]});
+    case 2:
+      return sample(`state { a: counter[1..3] 0..${k - 1} = ${k - 1} }
+a[${1 + x % 3}] += ${y}
+halt(a[${1 + x % 3}] % ${k})`, (k - 1 + y) % k);
+    case 3: {
+      const n = 100 * x + 10 * y + digit;
+      return sample(`halt(${k} - digit_set(read(), read(), read()))`,
+        k - (n + (digit - y) * 10), {inputs: [n, 2, digit]});
+    }
+    case 4:
+      return sample(`halt(${k} - (${y} == random(${x}..${x})))`, k - (y === x), {draws: 1});
+    case 5:
+      return sample(`state {\n a: packed = ${label}\n b: packed = 1E${power}\n}
+pause(max(a,b))\nhalt(min(a,b))`, [10 ** power, Number(label)]);
+    case 6:
+      return sample(`state { x: packed = ${label} }
+match x {
+  ${10 ** power - 1}..${10 ** power} => halt(1)
+  ${label} => halt(2)
+  otherwise => halt(0)
+}`, 2);
+    case 7: {
+      const q = `(${k} / ${x})`;
+      const expr = [`!${q}`, `${q} && 0`, `${q} || 0`][digit % 3];
+      return sample(`const A = ${expr}\nhalt(A)`, +(digit % 3 === 2));
+    }
+    case 8:
+      return sample(`state {
+  x: packed = random(${x}..${x})
+  y: packed = ${k} - (x > ${digit} && x < ${y})
+}\nhalt(y)`, k - (x > digit && x < y), {setupDraws: 1});
+    case 9:
+      return sample(`state { x: packed = (-${x}E-${k}) ^ 1 }\nhalt(x)`, Number('-' + x + 'e-' + k));
+    case 10: {
+      const n = (10000000 + k * 100 + x * 10 + y) * 10;
+      return sample(`state {\n x: packed = ${n}.0\n y: packed = random(1..1)\n}\npause(x)\nhalt(y)`,
+        [n, 1], {setupDraws: 1});
+    }
+    case 11:
+      return sample(`halt(${x}E-${k})`, Number(x + 'e-' + k), {rejection: {
+        source: `program Bad {\n state { x: packed = ${x}E-${100 + k} }\n halt(x)\n}\n`,
+        message: 'Number exponent is out of range'}});
+    case 12:
+      return sample(`halt(${y}E${k})`, Number(y + 'e' + k));
+    case 13:
+      return sample(`state {\n a: packed[1..2] = [random(1..9), ${k}]\n b: packed = random(1..9)\n}
+pause(a[1])\nhalt(b)`, [4, 6], {setupDraws: 2});
+    case 14:
+      return sample(`state {\n n: packed = ${k}\n result: packed\n}\n${raw('Y = n, X = n', '-')}\nhalt(result)`, 0);
+    case 15:
+      return sample(`state {\n n: packed = ${k}\n result: packed\n}
+${raw(`T = ${x}, Z = ${y}, Y = ${digit}, X = n - ${x}`, '+\n    +\n    +')}\nhalt(result)`, k + y + digit);
+    case 16:
+      return sample(`state { result: packed }\n${block(x)}\npause(result)\n${block(digit)}\nhalt(result)`, [x, digit]);
+    case 17:
+      return sample(`state { result: packed }\n${raw('X = ' + k, 'F x^{2}')}\nhalt(result)`, k * k);
+    case 18:
+      return sample(vars + 'halt(digit_set(i, 1, j))', digit, {
+        inputs: [x, digit], maxCells: 3, replay: [{ inputs: [9, 0], expected: [0] }],
+      });
+    case 19:
+      return sample(vars + 'halt(max(i, j) + min(i, j))', x + digit, {
+        inputs: [x, digit], maxCells: 6, replay: [{ inputs: [1, 0], expected: [1] }],
+      });
+  }
+  throw new Error('Unknown boundary case ' + variant);
+}
+
 function program(test) {
+  if (test.form === 'boundary') return boundaryProgram(test);
   const { form, n } = test;
+  if (form === 'residue') {
+    const { width, amount, up } = test;
+    const start = up ? width - 1 : 1 - width;
+    const residue = (start + (up ? amount : -amount)) % width;
+    return { expected: [residue, residue], source: `program Fuzz {
+  state { i: counter ${1 - width}..${width - 1} = ${start} }
+  i ${up ? '+=' : '-='} ${amount}
+  pause(i % ${width})
+  i %= ${width}
+  halt(i)
+}
+` };
+  }
+  if (form === 'readBranch') {
+    const { op, input, limit, second, marker } = test;
+    const offset = second ? 0 : test.offset || 0;
+    const left = offset ? `read() + ${offset}` : 'read()';
+    const condition = `${left} ${op} ${second ? 'read()' : limit}`;
+    const hit = binary[op](input + offset, limit);
+    const inputs = second ? [input, limit] : [input];
+    // At the half tick the ROM rounds 10 - x up, but x - 10 to zero.
+    // Replay both orders against the same code, including equality tests.
+    const replay = value => second ? [
+      { inputs: [10, 9.9999995], expected: [binary[op](1, 0) ? value : 0] },
+      { inputs: [9.9999995, 10], expected: [binary[op](0, 0) ? value : 0] },
+    ] : undefined;
+    return { inputs, expected: [hit ? marker : 0], replay: replay(marker), source: `program Fuzz {
+  if ${condition} { halt(${marker}) }
+  halt(0)
+}
+`, opposite: { inputs, expected: [hit], replay: replay(1), source: `program Fuzz {
+  halt(${condition})
+}
+` } };
+  }
+  if (form === 'macroDraw') {
+    const { base, digit, macro } = test;
+    const draw = `random(${base}..${base})`;
+    const [formula, result] = {
+      digit_at: [`digit_at(${draw}, 1)`, base % 10],
+      digit_set: [`digit_set(${draw}, 1, ${digit})`, base - base % 10 + digit],
+      eq_any: [`eq_any(${draw}, ${base - 1}, ${base + digit})`, 0 - digit],
+      near_any: [`near_any(${draw}, 1, ${base + 2}, ${base + digit})`, 1 - Math.min(2, digit)],
+    }[macro];
+    return { expected: [result], setupDraws: 1, source: `program Fuzz {
+  state { y: packed = ${formula} }
+  halt(y)
+}
+` };
+  }
+  if (form === 'bankInit') {
+    const { values, index, draw } = test;
+    const items = values.map((v, i) => draw && i === index - 1 ? `random(${v}..${v})` : v);
+    return { expected: [values[index - 1] + 1], source: `program Fuzz {
+  state {
+    a: packed[1..3] = [${items.join(', ')}]
+    y: packed = a[${index}] + 1
+  }
+  halt(y)
+}
+` };
+  }
+  if (form === 'stops') {
+    const { value, offset } = test;
+    // A lone stop can return to address 00 through unused program cells.
+    // Seeing the same value again would miss this lost continuation.
+    const pair = expr => ({ expected: [value, value], stops: 2, source: `program Fuzz {
+  pause(${expr})
+  halt(${value})
+}
+` });
+    return { ...pair(value), opposite: pair(`${value + offset} - ${offset}`) };
+  }
+  if (form === 'assigned') {
+    const { value, k, sum, draw } = test;
+    const rhs = draw ? `random(${value}..${value})` : value;
+    return { expected: [value + (sum ? 2 * k : 0)], source: `program Fuzz {
+  state { i: counter 0..9 = 0 }
+  i = ${rhs}
+  halt(${sum ? `sum(i, ${k}, ${k})` : `${k} - (${k} - i)`})
+}
+` };
+  }
   if (form === 'rollover') return rolloverProgram(test);
   if (form === 'case') {
     const sample = operandProgram(test);
     return { ...sample, source: sample.source.replaceAll('read()', 'ReAd()')
       .replace(/digit_set|eq_any|near_any/g, name => name.toUpperCase()) };
   }
-  if (form === 'alignment') return alignmentProgram(test);
+  if (form === 'alignment' || form === 'relation') return alignmentProgram(test);
   if (form === 'preload') return preloadProgram(test);
   if (form === 'initializer') return initializerProgram(test);
   if (form === 'square') return squareProgram(test);
@@ -936,6 +1143,27 @@ async function check({ compiler, budget }, file, flags, report, expectedError) {
       : message.includes('BUDGET_EXCEEDED') ? 'budget' : 'compile';
     return { status, message };
   }
+  if (report.draws !== undefined) {
+    const draws = compiled.steps.filter(s => s.opcode === 0x3b).length;
+    if (draws !== report.draws)
+      return { status: 'mismatch', message: `Expected ${report.draws} draws, got ${draws}` };
+  }
+  if (report.maxCells !== undefined && compiled.steps.length > report.maxCells)
+    return { status: 'growth', cells: compiled.steps.length, previousCells: report.maxCells };
+  if (report.setupDraws !== undefined) {
+    const draws = compiled.setupProgram?.steps.filter(s => s.opcode === 0x3b).length ?? 0;
+    if (draws !== report.setupDraws)
+      return { status: 'mismatch', message: `Expected ${report.setupDraws} setup draws, got ${draws}` };
+  }
+  if (report.stops !== undefined) {
+    const stops = compiled.steps.filter(s => s.opcode === 0x50).length;
+    if (stops !== report.stops)
+      return { status: 'mismatch', message: `Expected ${report.stops} stops, got ${stops}` };
+  }
+  for (const replay of report.replay ?? []) {
+    const result = compare(compiled, replay.expected, budget ?? 105, replay.inputs);
+    if (result.status !== 'pass') return { ...result, replay };
+  }
   return compare(compiled, report.expected, budget ?? 105, report.inputs);
 }
 
@@ -974,6 +1202,17 @@ function* reductions(expr) {
 // Reduce the shape first, then the data. Keep indices in range, steps
 // nonzero, and each expression within the original exact arithmetic domain.
 function* smallerTests(test) {
+  if (test.form === 'boundary') {
+    for (const [field, value] of Object.entries({x: 1, y: 1, k: 10, digit: 0}))
+      if (test[field] > value) yield {...test, [field]: value};
+    return;
+  }
+  if (test.form === 'residue' && test.amount > 1) yield { ...test, amount: 1 };
+  if (test.form === 'relation' && test.gap > 5) yield { ...test, gap: 5 };
+  if (test.form === 'readBranch' && test.second) yield { ...test, second: false };
+  if (test.form === 'readBranch' && test.offset) yield { ...test, offset: 0 };
+  if ((test.form === 'bankInit' || test.form === 'assigned') && test.draw)
+    yield { ...test, draw: false };
   if (test.form === 'rollover' && test.amount > 1) yield { ...test, amount: 1 };
   if (test.form === 'alignment' && test.gap > 1) yield { ...test, gap: 1 };
   if (test.form === 'preload' && test.zeros) yield { ...test, zeros: 0 };

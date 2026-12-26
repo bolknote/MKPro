@@ -61,6 +61,7 @@ program JackPot {
       while draw_count >= 1 {
         digit = 0
 
+        // The range already returns an integer. Reroll zero for a reel in 1..9.
         while digit == 0 {
           digit = random(0..9)
         }

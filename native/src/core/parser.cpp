@@ -150,8 +150,10 @@ std::vector<std::string> tokenize_inline_grammar(const std::string& text,
       token.clear();
       continue;
     }
+    // Braces in the documented raw mnemonics F x^{2} and F x^{y}
+    // belong to the instruction, even before the raw block is parsed.
     if (ch == '{' && paren_depth == 0 && bracket_depth == 0 &&
-        starts_setup_value_set(trim(token))) {
+        (starts_setup_value_set(trim(token)) || trim(token) == "F x^")) {
       token.push_back(ch);
       setup_value_set = true;
       continue;
@@ -602,8 +604,15 @@ std::vector<std::string> tokenize_expression(const std::string& source, int line
                std::isdigit(static_cast<unsigned char>(source.at(index))) != 0) {
           ++index;
         }
-        if (digits == index)
+        if (digits == index) {
           index = exponent;
+        } else {
+          int order = 0;
+          const auto parsed = std::from_chars(source.data() + digits, source.data() + index, order);
+          if (parsed.ec != std::errc{} || order > 99)
+            throw ParseError("Number exponent is out of range: " +
+                                 source.substr(start, index - start), line);
+        }
       }
       while (index < source.size() &&
              is_machine_numeric_literal_continue(static_cast<unsigned char>(source.at(index)))) {
@@ -2423,9 +2432,12 @@ public:
     // a draw, or read the startup stack a second time.
     std::set<std::string> scalars, initialized;
     std::map<std::string, Expression> initial_literals;
+    std::map<std::string, const V2StateField*> banks;
     for (const auto& field : program_.state)
-      if (!field.bank && (field.type == "packed" || field.type == "counter" ||
-                          field.type == "flag" || field.type == "coord"))
+      if (field.bank)
+        banks.emplace(core::state_bank_key(field), &field);
+      else if (field.type == "packed" || field.type == "counter" ||
+               field.type == "flag" || field.type == "coord")
         scalars.insert(field.name);
     std::map<std::string, const V2StateField*> bounded;
     for (auto& field : program_.state) {
@@ -2441,6 +2453,27 @@ public:
         auto expr = parse_expression(item, field.line);
         bool substituted = false;
         core::visit_expression_nodes(expr, [&](Expression& node) {
+          if (node.kind == "indexed" && node.index) {
+            const auto key = core::bank_member_key(node.base, node.field);
+            if (!banks.contains(key) || !initialized.contains(banks.at(key)->name))
+              throw ParseError("Initializer for '" + field.name + "' requires an earlier initial "
+                               "value for '" + key + "'", field.line);
+            const auto index = core::validation_literal(*node.index, constants);
+            const auto slot = index ? core::numeric_index_value(*index) : std::nullopt;
+            if (!slot)
+              throw ParseError("Initializer index for '" + key + "' must be constant", field.line);
+            const auto& bank = *banks.at(key);
+            const auto literal = initial_literals.find(
+                bank.initial && bank.initial->starts_with('[')
+                    ? core::state_bank_element_name(bank, *slot) : bank.name);
+            if (literal != initial_literals.end())
+              node = literal->second;
+            else
+              node.index = std::make_shared<Expression>(
+                  parse_expression(std::to_string(*slot), field.line));
+            substituted = true;
+            return;
+          }
           if (node.kind != "identifier" || !scalars.contains(node.name))
             return;
           if (!initialized.contains(node.name))
@@ -2456,9 +2489,15 @@ public:
           changed = true;
         }
         check_value(field, items.back(), field.line);
-        if (!field.bank && scalars.contains(field.name))
-          if (auto value = core::fold_numeric_constant(expr, constants))
-            initial_literals.emplace(field.name, std::move(*value));
+        if (field.bank || scalars.contains(field.name)) {
+          if (auto value = core::fold_numeric_constant(expr, constants)) {
+            const auto key = field.bank && field.initial->starts_with('[')
+                ? core::state_bank_element_name(field, field.bank->min +
+                                                       static_cast<int>(items.size() - 1))
+                : field.name;
+            initial_literals.emplace(key, std::move(*value));
+          }
+        }
       });
       if (changed) {
         if (field.initial->starts_with('[')) {
@@ -2647,14 +2686,9 @@ private:
       if (min > max)
         throw ParseError("Match range '" + part + "' must be ascending", line);
       labels.add(min, max, part, line);
-      // One or two equalities can use the normal compact dispatch.
-      if (min + 2LL <= max) {
-        branch.ranges.push_back({branch.values.size(), min, max});
-      } else {
-        branch.values.push_back(std::to_string(min));
-        if (max != min)
-          branch.values.push_back(std::to_string(max));
-      }
+      // Even a two-element range excludes fractions. On the MK-61
+      // 0.99999999 - 1 rounds to zero, so plain equality isn't sufficient.
+      branch.ranges.push_back({branch.values.size(), min, max});
     }
     return branch;
   }

@@ -6,6 +6,8 @@
 namespace mkpro::core::emit {
 
 void collect_random_origins(LoweringContext& context, const V2Program& program);
+std::optional<std::string> singleton_draw_result(const Expression& expression,
+                                                 const V2Program* resumable = nullptr);
 bool random_operand(const LoweringContext& context, const Expression& expression);
 bool random_setup_operand(const Expression& expression, const std::vector<PreloadReport>& preloads);
 

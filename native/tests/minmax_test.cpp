@@ -204,6 +204,8 @@ program Initial {
             "min/max setup value for " + name);
   }
 
+  // The ROM tests below supply values through registers. Leave input fields
+  // uninitialized so a constant initializer cannot fold away the branch.
   // Compiler-generated comparison selectors have mathematical semantics too.
   for (const bool bounded : {false, true}) {
     for (const bool minimum : {false, true}) {
@@ -212,7 +214,7 @@ program Initial {
                                 (minimum ? "minimum" : "maximum");
       const CompileResult conditional = compile_source(
           "program Conditional {\n  state {\n    left: " + type +
-          " = 3\n    right: " + type + " = 5\n    out: packed = 0\n  }\n" +
+          "\n    right: " + type + "\n    out: packed = 0\n  }\n" +
           "  if left " + (minimum ? "<" : ">") + " right { out = left }\n" +
           "  else { out = right }\n  halt(out)\n}\n", options);
       require_no_errors(conditional, label);
@@ -231,7 +233,7 @@ program Initial {
 
   for (const bool lower : {false, true}) {
     const CompileResult clamp = compile_source(
-        "program Clamp {\n  state { value: packed = 0 }\n  if value " +
+        "program Clamp {\n  state { value: packed }\n  if value " +
         std::string(lower ? "<" : ">") +
         " 0 { value = 0 }\n  halt(value)\n}\n", options);
     for (const int value : {-5, -1, 0, 1, 5})
@@ -243,7 +245,7 @@ program Initial {
 program ClampAndDelta {
   state {
     expected_mode("grd")
-    depth: counter 0..3 = 0
+    depth: counter 0..3
     next: counter -1..4 = 0
     movement: counter -1..1 = 0
   }
@@ -266,7 +268,7 @@ program ClampAndDelta {
 
   const CompileResult guarded_decrement = compile_source(R"mkpro(
 program GuardedDecrement {
-  state { value: counter 1..99 = 1 }
+  state { value: counter 1..99 }
   if value > 1 { value-- }
   halt(value)
 }
@@ -279,7 +281,7 @@ program GuardedDecrement {
 
   const CompileResult indirect_decrement = compile_source(R"mkpro(
 program IndirectDecrement {
-  state { value: counter 1..4 = 1 }
+  state { value: counter 1..4 }
   if value > 1 { value-- }
   halt(value)
 }
@@ -295,7 +297,7 @@ program IndirectDecrement {
   for (const std::string comparison : {">", "<="}) {
     for (const int bound : {-2, 1, 3}) {
       const CompileResult residual = compile_source(
-          "program ReversedResidual {\n  state { value: counter -99..99 = 1 }\n" +
+          "program ReversedResidual {\n  state { value: counter -99..99 }\n" +
           std::string("  if value ") + comparison + " " + std::to_string(bound) +
           " { value -= " + std::to_string(bound) + " }\n  halt(value)\n}\n", options);
       for (const int value : {-9, -3, -2, -1, 0, 1, 2, 3, 4, 9}) {
@@ -305,7 +307,7 @@ program IndirectDecrement {
       }
     }
     const CompileResult unknown = compile_source(
-        "program UnknownResidual {\n  state { value: packed = 1 }\n  if value " +
+        "program UnknownResidual {\n  state { value: packed }\n  if value " +
         comparison + " 1 { value-- }\n  halt(value)\n}\n", options);
     require(!has_optimization(unknown, "residual-guarded-update"),
             "unknown domains must retain the original arithmetic");
@@ -319,8 +321,8 @@ program IndirectDecrement {
   const CompileResult boolean_or = compile_source(R"mkpro(
 program BooleanOr {
   state {
-    flag: flag = 0
-    other: flag = 1
+    flag: flag
+    other: flag
     out: flag = 0
   }
   if flag == 1 { out = 1 }

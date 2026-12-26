@@ -20,7 +20,9 @@ program MonatkodenisClock {
     pause(hour, minute:02)
     wait_tick()
 
-    minute++ // The guard below must see 60 before the counter rolls over.
+    // At 59 this produces 60. Here minute % 60 is 0, while minute is
+    // still 60. Test the carry before resetting the counter.
+    minute++
     if minute < 60 {
       continue
     }
