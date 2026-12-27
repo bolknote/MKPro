@@ -822,7 +822,7 @@ void callee_hole_boundary_fusion_final_artifact_contract() {
   const auto rejection = optimizer_static_proof_gate_rejection_reason_for_testing(options, result);
   require(!rejection.has_value(), "complete fused artifact must pass its final proof: " +
                                  rejection.value_or(""));
-  // This bound includes exact signed remainder normalization; all entry,
+  // This bound includes the original signed fractional residue. All entry,
   // callback, stack and selector proofs below remain independent ratchets.
   require(result.steps.size() <= 134,
           "traversal sharing must compose with the retained selector-store fallthrough");

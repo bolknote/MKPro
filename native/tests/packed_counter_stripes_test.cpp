@@ -283,6 +283,7 @@ program TwoDigitPackedCounters {
   }
 
   loop {
+    b++
     halt(b)
   }
 }

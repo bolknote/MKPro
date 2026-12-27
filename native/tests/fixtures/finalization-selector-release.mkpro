@@ -17,6 +17,11 @@ program SelectorReleaseRegression {
     line: packed
     slot: packed
   }
+  // Freeze the original calculator's signed fractional quotient as well.
+  // grid_norm now implements exact modulo even for eight-digit dividends.
+  fn wrap(value) {
+    return (frac(frac(int(value) / 4) - 1) + 1) * 4
+  }
   fn draw() {
     halt(0)
   }
@@ -28,8 +33,8 @@ program SelectorReleaseRegression {
     pause(x)
     x = entered()
     y = entered()
-    y = grid_norm(y)
-    x = grid_norm(x)
+    y = wrap(y)
+    x = wrap(x)
     line = cell_mask(x, y)
     previous_occupied = occupied
     occupied = bit_or(occupied, line)
@@ -94,6 +99,6 @@ program SelectorReleaseRegression {
     score += packed_score(lines[4], line, 0.41200076)
   }
   fn normalize(raw_line) {
-    line = grid_norm(raw_line)
+    line = wrap(raw_line)
   }
 }

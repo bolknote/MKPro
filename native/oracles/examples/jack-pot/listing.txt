@@ -73,8 +73,8 @@
    00 |  69  | П→X 9                   | recall reels
    01 |  5E  | F x=0                   | false branch for ==
    02 |  83  | 83                      | false branch for ==
-   03 |  6A  | П→X a                   | display __inline_show_28_0 literal
-   04 |  50  | С/П                     | show __inline_show_28_0
+   03 |  6A  | П→X a                   | display __inline_show_29_0 literal
+   04 |  50  | С/П                     | show __inline_show_29_0
    05 |  6C  | П→X c                   | preload const 100
    06 |  1D  | F cos                   | cos()
    07 |  CC  | К x<0 c                 | false branch for <; preloaded Rc=100 indirect-target=0 shifted-forward indirect flow
@@ -84,8 +84,8 @@
    11 |  48  | X→П 8                   | set money
    12 |  5C  | F x<0                   | false branch for <
    13 |  17  | 17                      | false branch for <
-   14 |  66  | П→X 6                   | display __inline_show_23_3 literal
-   15 |  50  | С/П                     | show __inline_show_23_3
+   14 |  66  | П→X 6                   | display __inline_show_24_3 literal
+   15 |  50  | С/П                     | show __inline_show_24_3
    16 |  8C  | К БП c                  | if end; preloaded Rc=100 indirect-target=0 shifted-forward indirect flow
    17 |  03  | 3                       |
    18 |  41  | X→П 1                   | set draw_count
@@ -153,14 +153,14 @@
    80 |  10  | +                       | expr +
    81 |  48  | X→П 8                   | set money
    82 |  8C  | К БП c                  | if end; preloaded Rc=100 indirect-target=0 shifted-forward indirect flow
-   83 |  50  | С/П                     | show __inline_show_36_1
+   83 |  50  | С/П                     | show __inline_show_37_1
    84 |  6C  | П→X c                   | preload const 100
    85 |  1D  | F cos                   | cos()
    86 |  9C  | К x≥0 c                 | false branch for >=; preloaded Rc=100 indirect-target=0 shifted-forward indirect flow
    87 |  5E  | F x=0                   | false branch for ==
    88 |  91  | 91                      | false branch for ==
-   89 |  68  | П→X 8                   | display __inline_show_41_2 source
-   90 |  50  | С/П                     | show __inline_show_41_2
+   89 |  68  | П→X 8                   | display __inline_show_42_2 source
+   90 |  50  | С/П                     | show __inline_show_42_2
    91 |  00  | 0                       | set reels
    92 |  49  | X→П 9                   | set reels
    93 |  8C  | К БП c                  | loop back; preloaded Rc=100 indirect-target=0 shifted-forward indirect flow

@@ -1592,14 +1592,14 @@ program StackFunctionPackedScorePairSumEntry {
     const CompileResult result = compile_stack_analysis(R"mkpro(
 program ValueAwareDirectStackInputNestedCall {
   state {
-    x: packed = 2
-    seed: packed = 1
+    x: packed
+    seed: packed
     scratch: packed = 0
     score: packed = 0
   }
 
   fn cold() {
-    scratch = seed + 1
+    scratch += seed + 1
   }
 
   fn hot() {
@@ -1611,7 +1611,7 @@ program ValueAwareDirectStackInputNestedCall {
     hot()
     hot()
     cold()
-    halt(score)
+    halt(score + scratch)
   }
 }
 )mkpro");
@@ -2834,7 +2834,7 @@ program StackCarriedDelayedThroughSafeControlFlow {
   state {
     x: packed = 2
     y: packed = 3
-    z: packed = 0
+    z: packed
     tmp: packed = 0
   }
 
@@ -2999,21 +2999,21 @@ program StackCarriedReadRegisterPressure {
     const CompileResult result = compile_stack_variant(R"mkpro(
 program StackCarriedShowReadRegisterPressure {
   state {
-    v0: packed = 1
-    v1: packed = 2
-    v2: packed = 3
-    v3: packed = 4
-    v4: packed = 5
-    v5: packed = 6
-    v6: packed = 7
-    v7: packed = 8
-    v8: packed = 9
-    v9: packed = 10
-    v10: packed = 11
-    v11: packed = 12
-    v12: packed = 13
-    v13: packed = 14
-    v14: packed = 15
+    v0: packed
+    v1: packed
+    v2: packed
+    v3: packed
+    v4: packed
+    v5: packed
+    v6: packed
+    v7: packed
+    v8: packed
+    v9: packed
+    v10: packed
+    v11: packed
+    v12: packed
+    v13: packed
+    v14: packed
   }
 
   loop {
@@ -3734,7 +3734,7 @@ program StackCarriedDelayedUpdateConsumer {
   state {
     score: packed = 10
     delta: packed = 4
-    gate: packed = 0
+    gate: packed
   }
 
   loop {
@@ -3763,7 +3763,7 @@ program StackCarriedDelayedUpdateBranchConsumer {
   state {
     score: packed = 10
     delta: packed = 4
-    gate: packed = 0
+    gate: packed
     target: packed = 14
   }
 
@@ -4233,7 +4233,7 @@ program CrossFlowIf {
     x: packed = 1
     y: packed = 2
     z: packed = 0
-    gate: packed = 0
+    gate: packed
   }
   loop {
     a = x
@@ -4258,7 +4258,7 @@ program CrossFlowIf {
 program StackResidentRepeatedSumControlFlow {
   state {
     x: packed = 2
-    gate: packed = 0
+    gate: packed
     z: packed = 0
   }
   loop {
@@ -4290,7 +4290,7 @@ program StackResidentUnaryCallControlFlow {
   state {
     x: packed = 8.75
     y: packed = 3
-    gate: packed = 0
+    gate: packed
     z: packed = 0
   }
   loop {
@@ -4405,7 +4405,7 @@ program DirectStackAbiCallerYNegative {
 program IndexedSubtractIndirectYReuse {
   state {
     floor: counter 1..2 = 1
-    pos: packed = 0.1
+    pos: packed
     rows: group(1..2) {
       row: packed = 8.5555555
     }

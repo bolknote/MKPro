@@ -201,7 +201,7 @@ static void check_neutral_call_selection() {
   const std::string source = R"mkpro(
 program Buckets {
   state {
-    direction: packed = 0
+    direction: packed
     east: packed = 4
     west: packed = 5
   }
@@ -418,6 +418,7 @@ program Reverse {
     n: packed = 123
   }
   loop {
+    if n == 1 { n = 2 }
     halt(digit_at(n, 1) * 100 + digit_at(n, 2) * 10 + digit_at(n, 3))
   }
 }

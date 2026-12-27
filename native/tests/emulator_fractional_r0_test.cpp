@@ -26,10 +26,23 @@ std::vector<int> stop_program() {
 } // namespace
 
 void emulator_fractional_r0_matches_typescript_contract() {
+  // The same numeric input has two distinct ROM write-backs. A normalized
+  // preload decrements the mantissa, an order-zero word underflows.
+  emulator::MK61 normalized;
+  normalized.load_program({0xd0, 0x50});
+  normalized.set_register("0", "0.5").set_register("3", "42");
+  normalized.press_sequence({"В/О", "С/П"});
+  emulator::MK61 expected;
+  expected.set_register_word("0", "4.9999999E-1");
+  require(normalized.run_until_stable(200, 5).stopped &&
+              compact(normalized.read_register("x")) == "42," &&
+              normalized.read_register("0") == expected.read_register("0"),
+          "normalized 0.5 should recall R3 and decrement its mantissa at order -1");
+
   for (const std::string r0 : {"0.5", "0.1", "0.7"}) {
     emulator::MK61 calc;
     calc.load_program({0xd0, 0x50});
-    calc.set_register("0", r0);
+    calc.set_register_word("0", r0);
     calc.set_register("3", "42");
     calc.press_sequence({"В/О", "С/П"});
     const emulator::RunResult run = calc.run_until_stable(200, 5);
@@ -49,7 +62,7 @@ void emulator_fractional_r0_matches_typescript_contract() {
 
     emulator::MK61 calc;
     calc.load_program(program);
-    calc.set_register("0", "0.5");
+    calc.set_register_word("0", "0.5");
     calc.press_sequence({"В/О", "С/П"});
     const emulator::RunResult run = calc.run_until_stable(300, 5);
     require(run.stopped, "К БП 0 with fractional R0 should stop after jumping to 99");
@@ -69,7 +82,7 @@ void emulator_fractional_r0_matches_typescript_contract() {
 
     emulator::MK61 calc;
     calc.load_program(program);
-    calc.set_register("0", "0.5");
+    calc.set_register_word("0", "0.5");
     calc.press_sequence({"В/О", "С/П"});
     const emulator::RunResult run = calc.run_until_stable(500, 5);
     require(run.stopped, "К ПП 0 with fractional R0 should return and stop");
@@ -102,7 +115,7 @@ void emulator_fractional_r0_matches_typescript_contract() {
 
     emulator::MK61 fallthrough;
     fallthrough.load_program(fallthrough_program);
-    fallthrough.set_register("0", "0.5");
+    fallthrough.set_register_word("0", "0.5");
     fallthrough.set_register("x", test_case.fallthrough_x);
     fallthrough.press_sequence({"В/О", "С/П"});
     require(fallthrough.run_until_stable(300, 5).stopped,
@@ -121,7 +134,7 @@ void emulator_fractional_r0_matches_typescript_contract() {
 
     emulator::MK61 jumping;
     jumping.load_program(jump_program);
-    jumping.set_register("0", "0.5");
+    jumping.set_register_word("0", "0.5");
     jumping.set_register("x", test_case.jump_x);
     jumping.press_sequence({"В/О", "С/П"});
     require(jumping.run_until_stable(300, 5).stopped,

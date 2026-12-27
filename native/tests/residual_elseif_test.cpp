@@ -25,7 +25,7 @@ void residual_elseif_matches_typescript_contract() {
   const CompileResult result = compile_source(R"mkpro(
 program ResidualElseIfProbe {
   state {
-    pos: packed = 2
+    pos: packed
     food: counter 0..99 = 0
     dynamite: counter 0..9 = 0
     treasure: counter 0..9 = 0

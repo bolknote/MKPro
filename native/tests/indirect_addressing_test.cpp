@@ -116,12 +116,12 @@ void indirect_addressing_matches_typescript_contract() {
               "flow and memory addressing must share the same word mutation");
 
       emulator::MK61 expected;
-      expected.set_register(selector, changed_word);
+      expected.set_register_word(selector, changed_word);
       const std::string expected_word = expected.read_register(selector);
       emulator::MK61 jump;
       require(jump.load_program({0x80 + reg, 0x50}).diagnostics.empty(),
               "selector-flow ROM fixture must load");
-      jump.set_register(selector, word.value);
+      jump.set_register_word(selector, word.value);
       jump.press_sequence({"В/О", "ПП"});
       const std::string expected_pc =
           (target < 10 ? "0" : "") + std::to_string(target);
@@ -138,7 +138,7 @@ void indirect_addressing_matches_typescript_contract() {
                                           : std::string(1, static_cast<char>('a' + bank - 10));
         recall.set_register(name, std::to_string(200 + bank));
       }
-      recall.set_register(selector, word.value);
+      recall.set_register_word(selector, word.value);
       const std::string memory_name = memory < 10 ? std::to_string(memory)
                                                   : std::string(1, static_cast<char>('a' + memory - 10));
       // A recall normalizes the copy in X without rewriting the source word:
@@ -241,9 +241,9 @@ void indirect_addressing_matches_typescript_contract() {
                 : std::string(1, static_cast<char>('a' + bank - 10));
             expected.set_register(name, std::to_string(200 + bank));
           }
-          expected.set_register(selector, write_back);
+          expected.set_register_word(selector, write_back);
           const std::string expected_word = expected.read_register(selector);
-          replay_word.set_register(selector, *flow->result_value);
+          replay_word.set_register_word(selector, *flow->result_value);
           require(replay_word.read_register(selector) == expected_word,
                   "model write-back must recreate the exact stored word: " + context);
 

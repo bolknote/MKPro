@@ -95,7 +95,7 @@
    06 |  11  | −                       | expr -
    07 |  61  | П→X 1                   | recall angle
    08 |  31  | К |x|                   | abs()
-   09 |  11  | −                       | condition compare
+   09 |  11  | −                       | expr -
    10 |  97  | К x≥0 7                 | false branch for <=; preloaded R7=49 indirect-target=49 shifted-forward indirect flow
    11 |  6E  | П→X e                   | preload const 13251587
    12 |  3A  | К ИНВ                   | display literal video bytes

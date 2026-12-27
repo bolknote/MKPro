@@ -1,4 +1,5 @@
 #include "mkpro/core/compiler.hpp"
+#include "mkpro/core/detail/compiler_analysis.hpp"
 #include "mkpro/core/guarded_tuple_witness.hpp"
 #include "mkpro/core/parser.hpp"
 #include "mkpro/emulator/mk61.hpp"
@@ -62,6 +63,7 @@ std::string replace(std::string source, const std::string& from, const std::stri
 }
 bool accepts(const std::string& src, bool decimal = false) {
   auto p = *parse_program(src).v2;
+  inline_scalar_returns(p, true);
   const auto before = v2_program_to_json(p);
   const bool ok = core::factor_witnessed_bitmap_processors(p, decimal);
   if (!ok)
@@ -281,9 +283,11 @@ void test() {
   // Ordinary size search, with no forced lowering options: it must actually
   // select the candidate and the selected program must run in stock ROM.
   std::string suffix = "account(3)";
-  for (int i = 4; i <= 6; ++i) {
-    const auto n = std::to_string(i);
-    suffix += "\n      choose(" + n + ")\n      squares = bit_or(squares, probe)\n      account(" + n + ")";
+  // Use distinct two-digit amounts so sharing wins over the cheaper
+  // direct layout that can reuse every row literal as its own amount.
+  for (const auto& [row, amount] : {std::pair{4, 4}, {5, 11}, {6, 12}}) {
+    suffix += "\n      choose(" + std::to_string(row) +
+              ")\n      squares = bit_or(squares, probe)\n      account(" + std::to_string(amount) + ")";
   }
   CompileOptions automatic;
   automatic.analysis = true;
@@ -294,7 +298,7 @@ void test() {
                                   [](const auto& o) { return o.name == "guarded-tuple-processor"; }),
           "ordinary size search must use the admission proof without a forced option");
   for (const auto& [board, expected] :
-       std::vector<std::pair<std::string, int>>{{"8", 27}, {"8.1", -3}, {"8.00001", 7}})
+       std::vector<std::pair<std::string, int>>{{"8", 39}, {"8.1", -3}, {"8.00001", 7}})
     require(std::stoi(play(selected, board)) == expected, "selected stock ROM outcome: " + board);
 }
 } // namespace

@@ -124,7 +124,7 @@ ProgramRun run_program_with_registers(const std::vector<int>& codes,
   emulator::MK61 calc;
   calc.load_program(codes);
   for (const auto& [reg, value] : registers)
-    calc.set_register(reg, value);
+    calc.set_register_word(reg, value);
   calc.press_sequence({"В/О", "С/П"});
   const emulator::RunResult run = calc.run_until_stable(700, 5);
   const std::string display = calc.display_text();
@@ -466,7 +466,7 @@ void emulator_rom_tables_match_typescript_contract() {
       emulator::MK61 calc;
       require(calc.load_program({0x8a, 0x50}).diagnostics.empty(),
               "fractional selector fixture should load");
-      calc.set_register("a", fixture.value);
+      calc.set_register_word("a", fixture.value);
       // Execute the indirect command itself, not a guard that can skip it.
       calc.press_sequence({"В/О", "ПП"});
       const std::string expected_pc =
@@ -475,7 +475,7 @@ void emulator_rom_tables_match_typescript_contract() {
               "fractional selector must enter its independently expected cell: " +
                   fixture.value);
       emulator::MK61 expected;
-      expected.set_register("a", fixture.write_back);
+      expected.set_register_word("a", fixture.write_back);
       require(calc.read_register("a") == expected.read_register("a"),
               "fractional selector must preserve the independent ROM write-back: " +
                   fixture.value);

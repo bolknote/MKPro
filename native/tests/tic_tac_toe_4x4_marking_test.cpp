@@ -45,7 +45,7 @@ std::string run_marking_source(const std::string& function, const std::string& i
       ", " + value + "]\n"
       "    slot: packed = 8\n"
       "    line: packed = " + index + "\n"
-      "    best_score: packed = " + std::to_string(sign) + "\n"
+      "    best_score: packed\n"
       "    report: packed\n"
       "    display_x: packed = 0\n"
       "  }\n"
@@ -72,6 +72,7 @@ std::string run_marking_source(const std::string& function, const std::string& i
   require_marking(calculator.load_program(codes).diagnostics.empty(), "fixture load failed");
   for (const auto& preload : result.preloads)
     calculator.set_register(preload.register_name, preload.value);
+  calculator.set_register(result.registers.at("best_score"), std::to_string(sign));
   const std::array<std::string, 3> untouched_banks = {
       calculator.read_register("4"), calculator.read_register("5"),
       calculator.read_register("6")};

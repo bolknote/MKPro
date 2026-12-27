@@ -426,7 +426,8 @@ void power_of_ten_range_contracts() {
       Row{"1", {10, 10, true}},
       Row{"0.25", {1, 10, false}},
       Row{"0.5", {1, 10, false}},
-      Row{"0.99999999", {1, 10, false}},
+      Row{"0.99999997", {1, 10, false}},
+      Row{"-0.99999997", {0, 1, false}},
       Row{"1.0000001", {10, 100, false}},
       Row{"-0.25", {0, 1, false}},
       Row{"-1.5", {0, 1, false}},
@@ -448,6 +449,25 @@ void power_of_ten_range_contracts() {
     require(actual >= static_cast<double>(row.expected.lower) &&
                 actual <= static_cast<double>(row.expected.upper),
             "ROM exponentiation must stay inside the outward enclosure");
+  }
+
+  require(!bound_ordinary_unary(0x15, {0, 1, false}) &&
+              !bound_ordinary_unary(0x15, {-1, 0, false}) &&
+              bound_ordinary_unary(0x15, {0, 1, true}) == OrdinaryNumericRange{1, 10, true},
+          "only integral inputs can exclude the ROM faults from these coarse ranges");
+  for (const char* exponent : {"0.99999998", "0.99999999", "-0.99999998", "-0.99999999"}) {
+    std::vector<MachineItem> items;
+    append(items, {0x68, 0x15});
+    const auto query = items.size();
+    stop(items);
+    const std::vector<PreloadReport> preloads{{.register_name = "8", .value = exponent}};
+    require(ranges(items, {query}, preloads).x_before.empty(),
+            "a faulting power must never export an ordinary numeric range");
+    emulator::MK61 calc;
+    require(calc.load_program(bytecode(items)).diagnostics.empty(), "power boundary ROM load");
+    calc.set_register("8", exponent).press_sequence({"В/О", "С/П"});
+    require(calc.run_until_stable(12000, 8).stopped && calc.display_text() == "ЕГГ0Г",
+            "ROM must confirm the exponentiation fault on both sides of zero");
   }
 
   for (int exponent = -8; exponent <= 7; ++exponent) {
@@ -493,6 +513,15 @@ void power_of_ten_range_contracts() {
   stop(unknown);
   require(ranges(unknown, {at}).x_before.empty(),
           "10^x must not manufacture a domain for an unknown input");
+  // A magnitude bound and a normal-completion fact have different uses.
+  // On paths that reach frac, its operand is still an ordinary number.
+  std::vector<MachineItem> quantized;
+  append(quantized, {0x68, 0x15, 0x35});
+  const auto fraction = quantized.size();
+  stop(quantized);
+  require(ranges(quantized, {fraction}).x_before.at(fraction) ==
+              OrdinaryNumericRange{-1, 1, false},
+          "frac must bound a normally completed power even after exponent widening");
 }
 
 std::vector<MachineItem> exponential_carrier_fixture(int carrier) {

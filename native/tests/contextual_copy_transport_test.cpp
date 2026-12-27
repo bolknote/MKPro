@@ -2116,7 +2116,14 @@ void total_return_decimal_boundary_facts(){
 }
 
 void total_readonly_return_completions(){
-  for(int kind=0;kind<9;++kind)for(const char* input:{"0","0.25","1"}){
+  // All of these fractions have the same coarse magnitude bound. The
+  // extra F 10^x must be total even if its entire result is discarded.
+  struct Exponent { const char* input; bool safe; };
+  for(int kind=0;kind<9;++kind)for(const auto [input, safe] : {
+      Exponent{"0", true}, Exponent{"0.25", true}, Exponent{"1", true},
+      Exponent{"8.9999999", true}, Exponent{"0.99999997", true},
+      Exponent{"0.99999998", false}, Exponent{"0.99999999", false},
+      Exponent{"-0.99999998", false}, Exponent{"-0.99999999", false}}){
     MachineEmitter e;e.emit_op(0x52);e.emit_label("main");
     for(int i=0;i<4;++i)e.emit_op(0x69);e.emit_op(0x68);
     e.emit_jump(0x53,"existing observed scalar call","scalar-total");e.emit_op(0x4b);
@@ -2140,7 +2147,7 @@ void total_readonly_return_completions(){
     const auto ops=raise_machine_to_ir(e.items);CompileOptions options;
     const auto candidates=passes::contextual_total_return_completion_candidates(ops,{options},
         {.maximum_work=200000,.maximum_candidates=4,.maximum_copy_sites=8,.runtime_preloads=&words});
-    require(!candidates.empty()==(kind==0),
+    require(!candidates.empty()==(kind==0 && safe),
         "readonly completion needs total arithmetic, immutable decimal words and dead stack/X1/X2; raw, mutable, unknown and observable cases reject");
     for(const auto& candidate:candidates){
       const auto image=lower_ir_to_machine(candidate.transformation.ops);

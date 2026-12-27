@@ -201,7 +201,11 @@ long double parse_mk61_input(std::string text) {
                                 mantissa.end(),
                                 [](unsigned char ch) { return !std::isdigit(ch); }),
                  mantissa.end());
-  if (mantissa.empty()) return 0.0L;
+  // Match decimal register entry: leading zeroes locate the decimal point
+  // and do not consume any of the eight significant mantissa cells.
+  const auto first = mantissa.find_first_not_of('0');
+  if (first == std::string::npos) return 0.0L;
+  mantissa.erase(0, first);
   if (mantissa.size() < 8) mantissa.append(8 - mantissa.size(), '0');
   if (mantissa.size() > 8) mantissa.resize(8);
 
@@ -209,7 +213,8 @@ long double parse_mk61_input(std::string text) {
   for (const char ch : mantissa) digits = digits * 10 + digit_value(ch);
   if (digits == 0) return 0.0L;
 
-  const int exponent = explicit_exponent + static_cast<int>(integer_part.size()) - 1;
+  const int exponent = explicit_exponent + static_cast<int>(integer_part.size()) - 1 -
+                       static_cast<int>(first);
   const long double value = static_cast<long double>(digits) * powl(10.0L, exponent - 7);
   return negative ? -value : value;
 }

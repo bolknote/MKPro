@@ -28,16 +28,15 @@
    22 |  62  | П→X 2                   | setup constant 100 base 10
    23 |  22  | F x²                    | setup constant 100
    24 |  4E  | X→П e                   | setup Re
-   25 |  00  | 0                       |
-   26 |  08  | 8                       |
-   27 |  47  | X→П 7                   | setup R7
-   28 |  01  | 1                       |
-   29 |  04  | 4                       |
-   30 |  48  | X→П 8                   | setup R8
-   31 |  01  | 1                       |
-   32 |  08  | 8                       |
-   33 |  49  | X→П 9                   | setup R9
-   34 |  50  | С/П                     | setup complete
+   25 |  08  | 8                       |
+   26 |  47  | X→П 7                   | setup R7
+   27 |  01  | 1                       |
+   28 |  04  | 4                       |
+   29 |  48  | X→П 8                   | setup R8
+   30 |  01  | 1                       |
+   31 |  08  | 8                       |
+   32 |  49  | X→П 9                   | setup R9
+   33 |  50  | С/П                     | setup complete
 
 # Main Listing
  Step | Code | Command                 | Comment

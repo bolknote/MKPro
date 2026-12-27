@@ -26,6 +26,9 @@ void expect_display(AngleMode mode,
 }  // namespace
 
 void mk61_trig_matches_emulator_contract() {
+  expect_display(AngleMode::Rad, Function::Sin, "0.00010000001", "1,0000001-04");
+  expect_display(AngleMode::Rad, Function::Sin, "-0001.0000001E-4", "-1,0000001-04");
+  expect_display(AngleMode::Rad, Function::Sin, "0.00000000", "0,");
   expect_display(AngleMode::Rad, Function::Sin, "0.25", "2,4740395-01");
   expect_display(AngleMode::Rad, Function::Sin, "-0.25", "-2,4740395-01");
   expect_display(AngleMode::Rad, Function::Tg, "-0.25", "-2,5534191-01");

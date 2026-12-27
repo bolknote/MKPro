@@ -4,12 +4,12 @@
    00 |  09  | 9                       |
    01 |  4D  | X→П d                   | setup Rd
    02 |  00  | 0                       |
-   03 |  4A  | X→П a                   | setup Ra
+   03 |  4B  | X→П b                   | setup Rb
    04 |  02  | 2                       |
    05 |  15  | F 10ˣ                   | setup constant 100
-   06 |  4B  | X→П b                   | setup Rb
+   06 |  4C  | X→П c                   | setup Rc
    07 |  02  | 2                       |
-   08 |  4C  | X→П c                   | setup Rc
+   08 |  4A  | X→П a                   | setup Ra
    09 |  01  | 1                       |
    10 |  03  | 3                       |
    11 |  4E  | X→П e                   | setup Re
@@ -65,9 +65,9 @@
    02 | DD       | К П→X d                 | indexed recall rows.row; indirect-memory-targets=1,2,3,4,5,6,7,8,9
    03 | 05       | 5                       |
    04 | 60       | П→X 0                   | recall pos
-   05 | 12       | ×                       | expr *
-   06 | 05       | 5                       |
-   07 | 10       | +                       | expr +
+   05 | 01       | 1                       |
+   06 | 10       | +                       | expr +
+   07 | 12       | ×                       | expr *
    08 | 37       | К ∧                     | bit_and()
    09 | 35       | К {x}                   | frac()
    10 | 60       | П→X 0                   | recall pos
@@ -78,7 +78,7 @@
    15 | 11       | −                       | decrement/test floor
    16 | 4D       | X→П d                   | set floor
    17 | 23       | F 1/x                   | decrement zero domain guard trap
-   18 | AC       | К ПП c                  | expr frac(bit_and(rows[floor].row, 5 * pos + 5)) / pos; preloaded Rc=B4 indirect-target=2 indirect flow
+   18 | AA       | К ПП a                  | expr frac(bit_and(rows[floor].row, 5 * (1 + pos))) / pos; preloaded Ra=B4 indirect-target=2 indirect flow
    19 | 7E       | К x≠0 e                 | case mismatch; preloaded Re=13 indirect-target=13 indirect flow
    20 | 04       | 4                       |
    21 | 11       | −                       | dispatch residual compare
@@ -89,48 +89,48 @@
    26 | 10       | +                       | expr +
    27 | BD       | К X→П d                 | indexed set rows.row; indirect-memory-targets=1,2,3,4,5,6,7,8,9
    28 | 01       | 1                       |
-   29 | 6A       | П→X a                   | recall treasure
+   29 | 6B       | П→X b                   | recall treasure
    30 | 10       | +                       | expr +
-   31 | 4A       | X→П a                   | set treasure
+   31 | 4B       | X→П b                   | set treasure
    32 | DD       | К П→X d                 | indexed recall rows.row; indirect-memory-targets=1,2,3,4,5,6,7,8,9
    33 | 02       | 2                       |
    34 | 60       | П→X 0                   | recall pos
    35 | 12       | ×                       | expr *
    36 | 10       | +                       | expr +
    37 | 3A       | К ИНВ                   | bit_not()
-   38 | 6D       | П→X d                   | display __inline_show_115_0 floor
+   38 | 6D       | П→X d                   | display __inline_show_117_0 floor
    39 | 14       | ↔                       | display packed row expression merge
    40 | 0E       | В↑                      | display packed row expression copy
    41 | 25       | F reverse               | display packed row expression rotate
    42 | 14       | ↔                       | display packed row floor restore
    43 | 25       | F reverse               | display packed row preserve
    44 | 0C       | ВП                      | display packed row restore
-   45 | 50       | С/П                     | show __inline_show_115_0
+   45 | 50       | С/П                     | show __inline_show_117_0
    46 | 5E       | F x=0                   | false branch for ==
    47 | 54       | 54                      | false branch for ==
-   48 | AC       | К ПП c                  | expr frac(bit_and(rows[floor].row, 5 * pos + 5)) / pos; preloaded Rc=B4 indirect-target=2 indirect flow
+   48 | AA       | К ПП a                  | expr frac(bit_and(rows[floor].row, 5 * (1 + pos))) / pos; preloaded Ra=B4 indirect-target=2 indirect flow
    49 | 60       | П→X 0                   | recall pos
    50 | 12       | ×                       | expr *
    51 | 11       | −                       | expr -
    52 | BD       | К X→П d                 | indexed set rows.row; indirect-memory-targets=1,2,3,4,5,6,7,8,9
    53 | 8E       | К БП e                  | tail jump descend; preloaded Re=13 indirect-target=13 indirect flow
-   54 | 6B       | П→X b                   | preload const 100
+   54 | 6C       | П→X c                   | preload const 100
    55 | 1D       | F cos                   | cos()
    56 | 5E       | F x=0                   | false branch for ==
    57 | 70       | 70                      | false branch for ==
-   58 | AC       | К ПП c                  | expr frac(bit_and(rows[floor].row, 5 * pos + 5)) / pos; preloaded Rc=B4 indirect-target=2 indirect flow
-   59 | 7E       | К x≠0 e                 | case mismatch; preloaded Re=13 indirect-target=13 indirect flow
+   58 | AA       | К ПП a                  | expr frac(bit_and(rows[floor].row, 5 * (1 + pos))) / pos; preloaded Ra=B4 indirect-target=2 indirect flow
+   59 | 7E       | К x≠0 e                 | direct tail branch for ==; preloaded Re=13 indirect-target=13 indirect flow
    60 | 01       | 1                       |
-   61 | 11       | −                       | dispatch residual compare
-   62 | 5E       | F x=0                   | case mismatch
-   63 | 32       | 32                      | case mismatch
+   61 | 11       | −                       | condition compare
+   62 | 5E       | F x=0                   | false branch for ==
+   63 | 32       | 32                      | false branch for ==
    64 | 01       | 1                       |
    65 | 6D       | П→X d                   | recall floor
    66 | 10       | +                       | expr +
    67 | 4D       | X→П d                   | set floor
    68 | 51       | БП                      | tail jump inspect_cell
    69 | 18       | 18                      | proc call inspect_cell
-   70 | 6B       | П→X b                   | preload const 100
+   70 | 6C       | П→X c                   | preload const 100
    71 | 1D       | F cos                   | cos()
    72 | 5C       | F x<0                   | false branch for <
    73 | 81       | 81                      | false branch for <
@@ -150,7 +150,7 @@
    90 | 11       | −                       | condition compare
    91 | 5E       | F x=0                   | false branch for ==
    92 | 32       | 32                      | false branch for ==
-   93 | 6A       | П→X a                   | recall treasure
+   93 | 6B       | П→X b                   | recall treasure
    94 | 50       | С/П                     | halt
    95 | 51       | БП                      | if end
    96 | 32       | 32                      | if end

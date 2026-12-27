@@ -57,6 +57,9 @@ struct OrdinaryStackValue {
   // memory, a magnitude bound, or permission to change a selector word.
   bool ordinary = false;
   std::optional<OrdinaryDecimalEnclosure> enclosure = std::nullopt;
+  // The exact decimal lattice excludes the ROM's exceptional words just
+  // below |x| = 1. This does not certify the exponent's magnitude.
+  bool excludes_pow10_faults = false;
 };
 
 struct PostLayoutMemorySelectorFact {
@@ -178,7 +181,7 @@ PostLayoutNumericRangeProof prove_post_layout_bounded_stack_numeric_values(
     NumericRangeInputPolicy input_policy = NumericRangeInputPolicy::ValidatedRegisterTransport);
 
 std::optional<OrdinaryNumericRange> bound_ordinary_unary(
-    int opcode, const OrdinaryNumericRange& input);
+    int opcode, const OrdinaryNumericRange& input, bool excludes_pow10_faults = false);
 std::optional<OrdinaryNumericRange> bound_ordinary_binary(
     int opcode, const OrdinaryNumericRange& y, const OrdinaryNumericRange& x);
 

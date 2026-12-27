@@ -547,6 +547,13 @@ program DispatchProbe {
 
   CompileOptions rescued_options;
   rescued_options.budget = 4;  // force the size-rescue path, exercising discovery
+  const auto strict = compile_source(source, rescued_options);
+  require(!strict.implemented && std::any_of(strict.diagnostics.begin(), strict.diagnostics.end(),
+                                            [](const auto& diagnostic) {
+                                              return diagnostic.code == "BUDGET_EXCEEDED";
+                                            }),
+          "normal compilation must reject the deliberately impossible budget");
+  rescued_options.analysis = true;  // Inspect the result even when it cannot fit.
   const CompileResult rescued = compile_source(source, rescued_options);
   require(rescued.implemented,
           "forcing computed-dispatch discovery must keep the program implemented");
@@ -587,6 +594,7 @@ program DispatchProbeAngle {
 )mkpro";
   CompileOptions angle_options;
   angle_options.budget = 4;
+  angle_options.analysis = true;
   const CompileResult angle_fixed = compile_source(angle_fixed_source, angle_options);
   require(angle_fixed.implemented,
           "computed-dispatch discovery under expected_mode_only must stay implemented");
@@ -627,6 +635,7 @@ program GuardedDispatchProbe {
 
   CompileOptions rescued_options;
   rescued_options.budget = 4;
+  rescued_options.analysis = true;
   const CompileResult rescued = compile_source(source, rescued_options);
   require(rescued.implemented,
           "forcing guarded computed-dispatch discovery must keep the program implemented");

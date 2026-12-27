@@ -286,7 +286,7 @@ program CrossFlowEq {
     x: packed = 3
     y: packed = 4
     z: packed = 0
-    gate: packed = 0
+    gate: packed
   }
   loop {
     a = x

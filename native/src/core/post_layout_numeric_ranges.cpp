@@ -209,6 +209,34 @@ std::int64_t decimal_power(std::int64_t exponent) {
   return powers[static_cast<std::size_t>(exponent)];
 }
 
+// A must lattice of ordinary values n / denominator. Each integer n between
+// the endpoints is admitted. Non-integral lattices survive only operations
+// whose complete result set is exactly representable with eight digits.
+struct QuantizedRange {
+  std::int64_t lower, upper, denominator;
+  bool operator==(const QuantizedRange&) const = default;
+};
+using Quantum = std::optional<QuantizedRange>;
+
+// F 10^x raises ЕГГ0Г at the last two eight-digit words below
+// |x| = 1. Its unchanged X register is not a numeric result. A coarse
+// interval crossing those words needs a lattice that excludes all four.
+bool may_fault_pow10(const OrdinaryNumericRange& range, const Quantum& quantum) {
+  if (range.integral || range.lower >= 1 || range.upper <= -1 ||
+      (range.lower == 0 && range.upper == 0))
+    return false;
+  if (!quantum)
+    return true;
+  constexpr std::int64_t scale = 100000000;
+  for (const auto word : {-99999999, -99999998, 99999998, 99999999}) {
+    const auto scaled = word * quantum->denominator;
+    if (scaled % scale == 0 && scaled / scale >= quantum->lower &&
+        scaled / scale <= quantum->upper)
+      return true;
+  }
+  return false;
+}
+
 Range unary(int opcode, const Range& input) {
   if (!input)
     return std::nullopt;
@@ -280,16 +308,6 @@ Range binary(int opcode, const Range& y, const Range& x) {
   }
   return std::nullopt;
 }
-
-
-// A must lattice of ordinary values n / denominator. Each integer n between
-// the endpoints is admitted. Non-integral lattices survive only operations
-// whose complete result set is exactly representable with eight digits.
-struct QuantizedRange {
-  std::int64_t lower, upper, denominator;
-  bool operator==(const QuantizedRange&) const = default;
-};
-using Quantum = std::optional<QuantizedRange>;
 
 Quantum quantized(std::int64_t lo, std::int64_t hi, std::int64_t denominator) {
   if (denominator <= 0 || lo > hi)
@@ -1129,6 +1147,7 @@ struct NumericProgressProjection {
       target.range = join(target.range, slots[slot].range);
       target.ordinary = target.ordinary && slots[slot].ordinary;
       target.enclosure = join_enclosure(target.enclosure, slots[slot].enclosure);
+      target.excludes_pow10_faults &= slots[slot].excludes_pow10_faults;
     }
   }
 
@@ -2035,7 +2054,12 @@ static PostLayoutNumericRangeProof prove_numeric_ranges_on_graph(
         return bitwise(0x39, ones, x);
       }
       if (!x.grounded) return Fact{};
-      auto fact = constant(unary(code, x.range), unary_quantized(code, x.quantum));
+      // The range describes paths that reach the successor. A known
+      // fault has no such path. Speculative execution additionally needs
+      // to prove totality over every value (bound_ordinary_unary).
+      const bool fault = code == 0x15 && x.range && x.quantum &&
+          x.quantum->lower == x.quantum->upper && may_fault_pow10(*x.range, x.quantum);
+      auto fact = constant(fault ? Range{} : unary(code, x.range), unary_quantized(code, x.quantum));
       if (precise_memory_values && !fact.quantum) if (auto tight = unary_enclosure(code, x.enclosure)) {
         fact.enclosure = tight;
         if (const auto r = enclosure_range(tight))
@@ -2045,6 +2069,8 @@ static PostLayoutNumericRangeProof prove_numeric_ranges_on_graph(
       // Squaring clears the sign independently of the mantissa. Unknown raw
       // values remain nonnumeric; only the sign-byte invariant is exported.
       fact.nonnegative_word = code == 0x22;
+      // F 10^x returns an ordinary decimal on normal completion even
+      // when no magnitude bound is available for the exponent.
       fact.ordinary_value = code == 0x15 ||
           (x.ordinary_value && (code == 0x31 || code == 0x32 ||
            code == 0x34 || code == 0x35 || code == 0x22));
@@ -2224,7 +2250,8 @@ static PostLayoutNumericRangeProof prove_numeric_ranges_on_graph(
       if (register_queries && register_results) if (const auto query = register_queries->find(item); query != register_queries->end())
         for (int reg : query->second) {
           const auto& value = cached_value(Key{state, 4 + reg});
-          (*register_results)[state][reg] = {value.range, value.grounded && value.ordinary_value, value.enclosure};
+          (*register_results)[state][reg] = {value.range, value.grounded && value.ordinary_value, value.enclosure,
+              value.range && !may_fault_pow10(*value.range, value.quantum)};
         }
       if (complete_stack) {
         const int code = items[item].opcode, family = code & 0xf0, reg = code & 15;
@@ -2239,7 +2266,8 @@ static PostLayoutNumericRangeProof prove_numeric_ranges_on_graph(
         for (int slot = 0; slot < 4; ++slot) {
           const auto& value = cached_value(Key{state, slot});
           values[static_cast<std::size_t>(slot)] = {value.range,
-              value.grounded && value.ordinary_value, value.enclosure};
+              value.grounded && value.ordinary_value, value.enclosure,
+              value.range && !may_fault_pow10(*value.range, value.quantum)};
         }
         if (projection) projection->add_stack(state, values);
         else result.stack_before_state[state] = std::move(values);
@@ -2609,8 +2637,10 @@ PostLayoutRegisterNumericProof prove_post_layout_register_numeric_values(
 }
 
 std::optional<OrdinaryNumericRange> bound_ordinary_unary(
-    int opcode, const OrdinaryNumericRange& input) {
+    int opcode, const OrdinaryNumericRange& input, bool excludes_pow10_faults) {
   if (!bounded(input.lower,input.upper,input.integral)) return std::nullopt;
+  if (opcode == 0x15 && !excludes_pow10_faults && may_fault_pow10(input, {}))
+    return std::nullopt;
   return unary(opcode, input);
 }
 std::optional<OrdinaryNumericRange> bound_ordinary_binary(

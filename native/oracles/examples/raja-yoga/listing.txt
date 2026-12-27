@@ -33,16 +33,15 @@
    29 |  07  | 7                       |
    30 |  09  | 9                       |
    31 |  47  | X→П 7                   | setup R7
-   32 |  00  | 0                       |
-   33 |  06  | 6                       |
-   34 |  48  | X→П 8                   | setup R8
-   35 |  08  | 8                       |
-   36 |  01  | 1                       |
-   37 |  4A  | X→П a                   | setup Ra
-   38 |  04  | 4                       |
-   39 |  06  | 6                       |
-   40 |  4B  | X→П b                   | setup Rb
-   41 |  50  | С/П                     | setup complete
+   32 |  06  | 6                       |
+   33 |  48  | X→П 8                   | setup R8
+   34 |  08  | 8                       |
+   35 |  01  | 1                       |
+   36 |  4A  | X→П a                   | setup Ra
+   37 |  04  | 4                       |
+   38 |  06  | 6                       |
+   39 |  4B  | X→П b                   | setup Rb
+   40 |  50  | С/П                     | setup complete
 
 # Main Listing
  Step | Code | Command                 | Comment

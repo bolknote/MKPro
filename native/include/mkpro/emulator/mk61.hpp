@@ -64,9 +64,13 @@ class MK61 {
   std::vector<int> read_program_codes(int count = -1);
 
   MK61& set_register(const std::string& register_name, const std::string& value);
+  // Load a physical BCD word, retaining leading mantissa zeroes. For example,
+  // 0.5 has order zero here, while set_register normalizes it to 5E-1.
+  MK61& set_register_word(const std::string& register_name, const std::string& spelling);
   std::string read_register(const std::string& register_name);
 
  private:
+  MK61& write_register(const std::string& name, const std::string& value, bool normalize);
   struct Impl;
   std::unique_ptr<Impl> impl_;
 };

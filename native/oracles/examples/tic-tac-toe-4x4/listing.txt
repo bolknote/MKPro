@@ -110,8 +110,8 @@
 ------+-------+-------------------------+----------------
    00 | 52    | В/О                     | transparent empty-stack startup return to physical 01; callee-hole leaf entry __nullable_callback_plain_return
    01 | 62    | П→X 2                   | recall y
-   02 | 63    | П→X 3                   | display __inline_show_55_0 source
-   03 | 50    | С/П                     | show __inline_show_55_0
+   02 | 63    | П→X 3                   | display __inline_show_61_0 source
+   03 | 50    | С/П                     | show __inline_show_61_0
    04 | 43    | X→П 3                   | set x
    05 | AB    | К ПП b                  | preloaded Rb=88888834 indirect-target=34
    06 | 6C    | П→X c                   |

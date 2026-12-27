@@ -205,18 +205,22 @@ void scientific_and_fractional_contracts() {
 
 void fl_rom_and_range_contracts() {
   constexpr std::array<int, 4> loops{0x5d, 0x5b, 0x58, 0x5a};
-  struct Row { const char* value; double next; bool branch; bool admitted; };
+  struct Row { const char* value; double next; bool branch; bool admitted; bool raw = false; };
   for (int reg = 0; reg < 4; ++reg)
     for (const auto& row : {
         Row{"-2", -99999991, true, false}, Row{"0", -99999999, true, false},
-        Row{"0.5", -99999999, true, false}, Row{"1.5", 1.5, false, false},
+        Row{"0.5", -99999999, true, false, true}, Row{"0.5", 0.49999999, true, false},
+        Row{"1.5", 1.5, false, false},
         Row{"2.5", 1, true, false}, Row{"1", 1, false, true},
         Row{"2", 1, true, true}, Row{"4", 3, true, true}}) {
       const int opcode = loops[static_cast<std::size_t>(reg)];
       emulator::MK61 calc;
       require(calc.load_program({opcode, 6, 2, 0x50, 0x54, 0x54, 3, 0x50})
                   .diagnostics.empty(), "FL ROM load");
-      calc.set_register(std::to_string(reg), row.value);
+      if (row.raw)
+        calc.set_register_word(std::to_string(reg), row.value);
+      else
+        calc.set_register(std::to_string(reg), row.value);
       calc.press_sequence({"В/О", "С/П"});
       require(calc.run_until_stable(1000, 8).stopped, "FL ROM must stop");
       require(numeric(calc.read_register(std::to_string(reg))) == row.next &&

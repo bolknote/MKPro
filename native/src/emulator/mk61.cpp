@@ -256,7 +256,7 @@ std::vector<int> nibbles_from_text(std::string_view text) {
   return nibbles;
 }
 
-ParsedNumber parse_number_literal(std::string value) {
+ParsedNumber parse_number_literal(std::string value, bool normalize) {
   std::string text = ascii_upper(trim_ascii(std::move(value)));
   replace_all(text, ".", ",");
 
@@ -303,7 +303,8 @@ ParsedNumber parse_number_literal(std::string value) {
   mantissa.insert(mantissa.end(), fractional_nibbles.begin(), fractional_nibbles.end());
   // Normalize decimal input before writing the eight mantissa cells. Raw
   // register words with non-decimal nibbles must keep their exact positions.
-  if (std::all_of(mantissa.begin(), mantissa.end(), [](int digit) { return digit < 10; })) {
+  if (normalize &&
+      std::all_of(mantissa.begin(), mantissa.end(), [](int digit) { return digit < 10; })) {
     const auto first = std::find_if(mantissa.begin(), mantissa.end(), [](int d) { return d != 0; });
     if (first != mantissa.end()) {
       signed_order -= first - mantissa.begin();
@@ -1023,11 +1024,20 @@ std::vector<int> MK61::read_program_codes(int count) {
 }
 
 MK61& MK61::set_register(const std::string& register_name, const std::string& value) {
+  return write_register(register_name, value, true);
+}
+
+MK61& MK61::set_register_word(const std::string& register_name, const std::string& spelling) {
+  return write_register(register_name, spelling, false);
+}
+
+MK61& MK61::write_register(const std::string& register_name, const std::string& value,
+                           bool normalize) {
   impl_->power_on();
   impl_->sync_memory_phase(1);
 
   const RegisterTarget target = normalize_register(register_name);
-  const ParsedNumber parsed = parse_number_literal(value);
+  const ParsedNumber parsed = parse_number_literal(value, normalize);
   if (target.memory) {
     const auto& permutation = impl_->extended ? kPagePermutationsExtended : kPagePermutationsBasic;
     const auto address = kMemoryPageAddresses[idx(permutation[1][idx(target.index)])];

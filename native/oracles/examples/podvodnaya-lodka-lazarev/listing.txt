@@ -79,13 +79,12 @@
    75 |  00  | 0                       |
    76 |  41  | X→П 1                   | setup R1
    77 |  00  | 0                       |
-   78 |  00  | 0                       |
-   79 |  47  | X→П 7                   | setup R7
-   80 |  20  | F π                     | pi()
-   81 |  3A  | К ИНВ                   | bit_not()
-   82 |  35  | К {x}                   | frac()
-   83 |  42  | X→П 2                   | setup R2
-   84 |  50  | С/П                     | setup complete
+   78 |  47  | X→П 7                   | setup R7
+   79 |  20  | F π                     | pi()
+   80 |  3A  | К ИНВ                   | bit_not()
+   81 |  35  | К {x}                   | frac()
+   82 |  42  | X→П 2                   | setup R2
+   83 |  50  | С/П                     | setup complete
 
 # Main Listing
  Step | Code  | Command                 | Comment

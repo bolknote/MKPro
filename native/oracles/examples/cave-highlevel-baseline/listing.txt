@@ -147,7 +147,7 @@
    28 | 15    | F 10ˣ                   | pow10()
    29 | 10    | +                       | expr +
    30 | 0E    | В↑                      | x-param inline keep displayed value
-   31 | 50    | С/П                     | show __inline_show_133_1
+   31 | 50    | С/П                     | show __inline_show_134_1
    32 | 1C    | F sin                   | risk input read()
    33 | 01    | 1                       | risk multiplier
    34 | 10    | +                       | risk multiplier

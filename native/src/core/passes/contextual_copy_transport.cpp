@@ -1459,7 +1459,7 @@ bool total_readonly_completion(const Model& m, const std::vector<Id>& body,
     }
     const auto x=values[0];if(!x.ordinary)return false;
     std::optional<OrdinaryNumericRange> range;
-    if(x.range)range=bound_ordinary_unary(code,*x.range);
+    if(x.range)range=bound_ordinary_unary(code,*x.range,x.excludes_pow10_faults);
     if(code==0x35&&!range)range=OrdinaryNumericRange{-1,1,false};
     bool total=code==0x31||code==0x32||code==0x34||code==0x35;
     if(code==0x15)total=x.range&&x.range->lower>=-99&&x.range->upper<=7&&range.has_value();
@@ -2343,7 +2343,7 @@ NullableBodyProof total_nullable_body(const Model& m,Id start,int selector,
       if(!total)return result;drop({range,true});
     }else{
       const auto x=values[0];if(!x.ordinary)return result;std::optional<OrdinaryNumericRange> range;
-      if(x.range)range=bound_ordinary_unary(code,*x.range);if(code==0x35&&!range)range=OrdinaryNumericRange{-1,1,false};
+      if(x.range)range=bound_ordinary_unary(code,*x.range,x.excludes_pow10_faults);if(code==0x35&&!range)range=OrdinaryNumericRange{-1,1,false};
       bool total=code==0x31||code==0x32||code==0x34||code==0x35;
       if(code==0x15)total=x.range&&x.range->lower>=-99&&x.range->upper<=7&&range.has_value();
       if(code==0x22)total=range.has_value();if(!total)return result;values[0]={range,true};

@@ -46,6 +46,16 @@ void inline_floor_packed_row_matches_typescript_contract() {
   options.budget = 999;
   options.inline_floor_packed_row_expressions = true;
 
+  for (const std::string fields : {"floor, \".\", 5 / 9", "floor, \".\", -1",
+                                   "floor, bit_not(5 / 9)"}) {
+    const auto invalid = compile_source(
+        "program DecimalFields {\n  state {\n    floor: counter 1..4 = 2\n  }\n"
+        "  pause(" + fields + ")\n}", options);
+    require(!invalid.implemented && diagnostics_text(invalid).find("nonnegative integer") !=
+                                        std::string::npos,
+            "ordinary decimal fields must still reject non-digits: " + fields);
+  }
+
   const CompileResult result = compile_source(R"mkpro(
 program InlineFloorPackedRow {
   state {

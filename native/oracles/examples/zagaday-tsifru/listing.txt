@@ -71,11 +71,11 @@
    25 |  47  | X→П 7                   | packed BCD Horner accumulator
    26 |  5D  | F L0                    | packed BCD Horner loop
    27 |  02  | 02                      | packed BCD Horner loop
-   28 |  66  | П→X 6                   | display __inline_show_63_0 source
-   29 |  50  | С/П                     | show __inline_show_63_0
+   28 |  66  | П→X 6                   | display __inline_show_66_0 source
+   29 |  50  | С/П                     | show __inline_show_66_0
    30 |  44  | X→П 4                   | set player
-   31 |  67  | П→X 7                   | display __inline_show_65_1 source
-   32 |  50  | С/П                     | show __inline_show_65_1
+   31 |  67  | П→X 7                   | display __inline_show_68_1 source
+   32 |  50  | С/П                     | show __inline_show_68_1
    33 |  64  | П→X 4                   | recall player
    34 |  6B  | П→X b                   | preload const 10
    35 |  10  | +                       | encode packed binary value

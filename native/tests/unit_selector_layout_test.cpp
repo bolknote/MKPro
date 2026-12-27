@@ -1130,7 +1130,7 @@ void indexed_flow_and_explicit_scores() {
           "neither recurring nor rounded quotients certify exact decimal execution");
 
   const auto score = [](const std::string& expr) {
-    return parse_program("program Distance {\n  state {\n    line: packed = 2\n"
+    return parse_program("program Distance {\n  state {\n    line: packed\n"
                          "    out: packed\n  }\n  out = " + expr + "\n  halt(out)\n}");
   };
   bool rejected = false;

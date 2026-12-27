@@ -14,6 +14,7 @@
 #include "mkpro/core/address_formula_solver.hpp"
 #include "mkpro/core/compiler_static_proof_gate.hpp"
 #include "mkpro/core/constant_folder.hpp"
+#include "mkpro/core/detail/compiler_analysis.hpp"
 #include "mkpro/core/builtin_stack_effects.hpp"
 #include "mkpro/core/cyclic_end_return.hpp"
 #include "mkpro/core/dark_side_suffix_helper.hpp"
@@ -72369,6 +72370,9 @@ SizeAttributionReport build_size_attribution_report(
     int opportunity_savings = value_aware_register_traffic_cells;
     details["estimatedGrossRegisterTrafficCells"] =
         std::to_string(value_aware_register_traffic_cells);
+    const auto plan = details.find("valueAwareProfitableStackInputPlanStatus");
+    const bool no_profitable_input = plan != details.end() &&
+        plan->second == "no-profitable-stack-input-materialization";
     if (const auto net_it = details.find("valueAwareEstimatedNetSavingsAfterMaterialization");
         net_it != details.end()) {
       try {
@@ -72384,9 +72388,7 @@ SizeAttributionReport build_size_attribution_report(
       } catch (const std::exception&) {
         opportunity_savings = value_aware_register_traffic_cells;
       }
-    } else if (const auto plan_it = details.find("valueAwareProfitableStackInputPlanStatus");
-               plan_it != details.end() &&
-               plan_it->second == "no-profitable-stack-input-materialization") {
+    } else if (no_profitable_input) {
       opportunity_savings = 0;
       details["savingsModel"] = "estimated-net-after-callsite-materialization";
       details["estimateKind"] = "estimated-net-after-materialization";
@@ -72397,6 +72399,10 @@ SizeAttributionReport build_size_attribution_report(
       details["valueAwareEstimatedNetSavingsAfterMaterialization"] = "0";
       details["valueAwareEstimatedNetSavingsModel"] =
           "profitable-stack-input-recalls-minus-callsite-materialization-plus-state-outputs";
+    }
+    // Excluding persistent state updates can already have supplied an
+    // explicit zero estimate. Keep that model and report the blocked plan.
+    if (no_profitable_input && opportunity_savings <= 0) {
       details["costModelAction"] =
           "find-profitable-stack-input-call-sites-or-reduce-materialization-cost";
     }
@@ -85811,6 +85817,9 @@ CompileResult compile_source(std::string source, const CompileOptions& options) 
   // once, after all profile searches, including a cached winning layout.
   auto result = compile_source_for_layout(source, options);
   consider_finite_display_layout(source, options, result);
+  // Layout replays can use a larger analysis budget. Report the same
+  // caller budget that we enforce, including for a cached winning layout.
+  result.budget = options.budget;
   if (!options.analysis && result.implemented) {
     const auto limit = options.budget && *options.budget > 0
         ? static_cast<std::size_t>(*options.budget)

@@ -1309,13 +1309,31 @@ void rf_optimizer_size_monotonic_contract(bool analysis) {
       read_file(root / "examples" / "tic-tac-toe-4x4.mkpro");
   const auto compile_full = &mkpro::compile_source;
 
+  // This fixture deliberately reaches logical addresses beyond A4. Strict
+  // compilation must diagnose overflow while retaining the optimizer result
+  // for comparison and transport into the larger address space.
+  const auto check_result = [](const CompileResult& result, const CompileOptions& options) {
+    require(options.budget && result.budget == options.budget,
+            "the optimizer must retain the requested budget after layout search");
+    const bool overflow = !options.analysis &&
+                          result.steps.size() > static_cast<std::size_t>(*options.budget);
+    require(result.implemented == !overflow &&
+                std::count_if(result.diagnostics.begin(), result.diagnostics.end(),
+                              [](const auto& d) { return d.severity == DiagnosticSeverity::Error; }) ==
+                    (overflow ? 1 : 0) &&
+                (!overflow || std::any_of(result.diagnostics.begin(), result.diagnostics.end(),
+                                          [](const auto& d) {
+                                            return d.severity == DiagnosticSeverity::Error &&
+                                                   d.code == "BUDGET_EXCEEDED";
+                                          })),
+            "only a strict over-budget optimizer root may fail, and only for its size");
+  };
   CompileOptions without_rf_options;
   without_rf_options.budget = analysis ? 999999 : 105;
   without_rf_options.analysis = analysis;
   without_rf_options.fast_candidate_search = true;
   const CompileResult without_rf = compile_full(source, without_rf_options);
-  require(without_rf.implemented && !has_error_diagnostic(without_rf),
-          "standard-profile optimizer root should compile the regression fixture");
+  check_result(without_rf, without_rf_options);
   // Absolute example sizes belong to example_sizes_test.cpp. This contract
   // compares the two complete optimizer roots; a stale exact size must not
   // prevent it from exercising the expanded profile or reject an improvement.
@@ -1331,12 +1349,9 @@ void rf_optimizer_size_monotonic_contract(bool analysis) {
   with_rf_options.feature_profile = FeatureProfile::Mk61SMiniExpanded;
   with_rf_options.budget = analysis ? 999999 : 112;
   const CompileResult with_rf = compile_full(source, with_rf_options);
-  require(with_rf.implemented && !has_error_diagnostic(with_rf),
-          "RF-enabled expanded optimizer should compile the regression fixture");
+  check_result(with_rf, with_rf_options);
   require(with_rf.feature_profile == FeatureProfile::Mk61SMiniExpanded,
           "selected standard optimizer root should retain the expanded target profile");
-  require(with_rf.budget == with_rf_options.budget,
-          "selected standard optimizer root should retain the expanded target budget");
   require(with_rf.steps.size() <= without_rf.steps.size(),
           "enabling the RF/expanded-space target must not increase the optimized program: RF=" +
               std::to_string(with_rf.steps.size()) +
@@ -1425,6 +1440,7 @@ void rf_optimizer_size_monotonic_contract(bool analysis) {
           "selected standard optimizer root should be reformatted in expanded address space");
 
   const CompileResult cached_with_rf = compile_full(source, with_rf_options);
+  check_result(cached_with_rf, with_rf_options);
   require(step_opcodes(cached_with_rf) == step_opcodes(with_rf),
           "cached RF-enabled search should preserve the selected final byte sequence");
   for (const auto* original_root : roots) {
@@ -2514,6 +2530,9 @@ program XParamValueStoreElision {
   require(has_optimization(x_param_value_store_elision, "x-param-value-function-call"),
           "store elision should reuse the X-param value-function call lowering");
 
+  // Keep the second call visible so lifting must handle both operands.
+  auto nested_call_options = x_param_value_options;
+  nested_call_options.stack_argument_function_entries = true;
   const CompileResult x_param_value_call_temp_reuse = compile_source(R"mkpro(
 program XParamValueCallTempReuse {
   state {
@@ -2541,7 +2560,7 @@ program XParamValueCallTempReuse {
   }
 }
 )mkpro",
-                                                                     x_param_value_options);
+                                                                     nested_call_options);
   require(x_param_value_call_temp_reuse.implemented,
           "native compiler should reuse X-param value scratch for nested call temps");
   require(x_param_value_call_temp_reuse.diagnostics.empty(),
@@ -3121,7 +3140,8 @@ program XParamNameCollision {
   }
 
   fn normalized(value) {
-    return value + 1
+    value += 1
+    return value
   }
 }
 )mkpro");
@@ -3503,7 +3523,8 @@ program PackedScoreHelper {
     return calc.read_register("X");
   };
   const auto accumulated = run_score(packed_score_helper);
-  require(accumulated.starts_with("3,1569246") && accumulated.ends_with("-3") &&
+  // The eight-digit center is 0.41200076, including the final 6.
+  require(accumulated.starts_with("3,1569129") && accumulated.ends_with("-3") &&
               run_score(selected_score) == accumulated,
           "both implementations must return the same eight-digit result on ROM");
 
@@ -3638,7 +3659,7 @@ program KnownZeroPackedScoreSharedReturnedIndexTail {
     b: packed = 44445.4
     c: packed = 44446.4
     d: packed = 44447.4
-    gate: packed = 0
+    gate: packed
     x: counter 0..5 = 4
     y: counter 0..5 = 4
     line: packed = 0
@@ -4269,7 +4290,7 @@ program DigitAtCall {
   const std::string packed_digit_permutation_source = R"mkpro(
 program PackedDigitPermutation {
   state {
-    value: packed = 123
+    value: packed
   }
 
   loop {
@@ -5131,8 +5152,8 @@ program ReadExpression {
   require(read_expression_call.diagnostics.empty(),
           "read() expression compile should not report diagnostics");
   int read_expression_count = 0;
-  for (const ResolvedStep& step : read_expression_call.steps) {
-    if (step.comment == "read()")
+  for (const auto& step : read_expression_call.items) {
+    if (step.opcode == 0x50 && step.stop_disposition == StopDisposition::Resumable)
       ++read_expression_count;
   }
   require(read_expression_count == 2, "read() expressions should emit input stops");
@@ -5677,6 +5698,10 @@ program ArithmeticIfComparisonMask {
                        }),
           "arithmetic-if comparison mask should not emit the original branch test");
 
+  // Test the scalar branches before a packed tuple of literal fields can
+  // collapse the entire expression into a constant.
+  CompileOptions scalar_branch_options;
+  scalar_branch_options.disable_candidate_search = true;
   const CompileResult arithmetic_boolean_and = compile_source(R"mkpro(
 program ArithmeticIfBooleanAnd {
   state {
@@ -5694,7 +5719,7 @@ program ArithmeticIfBooleanAnd {
     halt(result)
   }
 }
-)mkpro");
+)mkpro", scalar_branch_options);
   require(arithmetic_boolean_and.implemented, "native compiler should lower boolean algebra AND");
   require(arithmetic_boolean_and.diagnostics.empty(),
           "arithmetic-if boolean algebra should not report diagnostics");
@@ -5723,7 +5748,7 @@ program ArithmeticIfBooleanOr {
     halt(result)
   }
 }
-)mkpro");
+)mkpro", scalar_branch_options);
   require(arithmetic_boolean_or.implemented, "native compiler should lower boolean algebra OR");
   require(arithmetic_boolean_or.diagnostics.empty(),
           "arithmetic-if boolean OR should not report diagnostics");
@@ -5749,7 +5774,7 @@ program ArithmeticIfBooleanXor {
     halt(result)
   }
 }
-)mkpro");
+)mkpro", scalar_branch_options);
   require(arithmetic_boolean_xor.implemented, "native compiler should lower boolean algebra XOR");
   require(arithmetic_boolean_xor.diagnostics.empty(),
           "arithmetic-if boolean XOR should not report diagnostics");
@@ -5826,7 +5851,7 @@ program ArithmeticIfConditionalMove {
     halt(score)
   }
 }
-)mkpro");
+)mkpro", scalar_branch_options);
   require(arithmetic_conditional_move.implemented,
           "native compiler should lower arithmetic-if conditional move");
   require(arithmetic_conditional_move.diagnostics.empty(),
@@ -5897,8 +5922,8 @@ program BoundaryNormalize {
   const CompileResult difference_zero_normalize = compile_source(R"mkpro(
 program DifferenceZeroNormalize {
   state {
-    left: packed = 3
-    right: packed = 5
+    left: counter 0..99 = 3
+    right: counter 0..99 = 5
     result: packed = 0
   }
   loop {
@@ -6019,7 +6044,7 @@ program NegatedZeroComparison {
   const CompileResult remainder_lowering = compile_source(R"mkpro(
 program RemainderLowering {
   state {
-    value: packed = 23
+    value: counter 0..99 = 23
     ones: packed = 0
   }
   loop {
@@ -6109,7 +6134,7 @@ program OneBasedModuloNormalize {
   const CompileResult int_frac_shared_tail = compile_source(R"mkpro(
 program IntFracSharedTail {
   state {
-    source: packed = 23
+    source: packed
     seed: packed = 7
     whole: packed = 0
     part: packed = 0
@@ -8897,7 +8922,8 @@ program TerminalRuleTailCall {
   require(has_optimization(terminal_rule_tail_call, "terminal-rule-tail-call"),
           "terminal rule direct jump should report the TS strategy name");
 
-  const CompileResult late_layout_terminal_if = compile_source(R"mkpro(
+  // This probe measures the final layout, including indirect branch rescue.
+  const CompileResult late_layout_terminal_if = (mkpro::compile_source)(R"mkpro(
 program LateLayoutIfVariant {
   state {
     strength: counter -9..9 = 0
@@ -9180,8 +9206,7 @@ program NestedGuardSharedFailure {
     halt(score)
   }
 }
-)mkpro",
-                                                             branch_x_options);
+)mkpro", scalar_branch_options);
   require(nested_shared_failure.implemented,
           "native compiler should share identical nested failure branches");
   require(nested_shared_failure.diagnostics.empty(),

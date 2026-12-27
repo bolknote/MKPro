@@ -2004,6 +2004,18 @@ class ValueExpressions {
       const auto e = item.expr ? *item.expr : Expression{.kind = "identifier", .name = item.name};
       if (core::expression_calls_any(e, observable_calls_))
         continue;
+      // The one-digit floor display splices a bitwise row into the
+      // mantissa. No decimal field is added for its packed payload.
+      if (items.size() == 3 && &item == &items.back() && !item.width &&
+          items[0].kind == "source" && !items[0].expr && items[0].width.value_or(1) == 1 &&
+          items[1].kind == "literal" && items[1].text == "." && e.kind == "call" &&
+          (e.callee == "bit_not" || e.callee == "bit_and" || e.callee == "bit_or" ||
+           e.callee == "bit_xor")) {
+        const auto floor = fields.find(items[0].name);
+        if (floor != fields.end() && floor->second->min.value_or(0) >= 0 &&
+            floor->second->max.value_or(0) <= 9)
+          continue;
+      }
       const auto bounds = core::integer_bounds(e, constants, fields);
       // The packer shifts the preceding fields by a power of ten and adds
       // this field. Even an implicit width requires unsigned integer digits.

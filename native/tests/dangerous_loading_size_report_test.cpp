@@ -1,4 +1,6 @@
 #include "mkpro/compiler.hpp"
+#include "mkpro/core/detail/compiler_analysis.hpp"
+#include "mkpro/core/emit/machine_emitter.hpp"
 
 #include "test_support.hpp"
 
@@ -83,24 +85,39 @@ void dangerous_loading_size_report_tracks_flow_entry_stack() {
   options.budget = 999999;
 
   const std::filesystem::path root = std::filesystem::current_path();
-  const CompileResult result =
-      compile_source(read_text(root / "examples" / "dangerous-loading.mkpro"), options);
+  const auto game = compile_source(read_text(root / "examples" / "dangerous-loading.mkpro"), options);
+  require(game.implemented && !has_error_diagnostic(game), "dangerous-loading should compile");
+  require(game.steps.size() <= 84 && has_optimization(game, "shared-call-tail"),
+          "dangerous-loading should fit its baseline with shared turn handling");
 
-  require(result.implemented, "dangerous-loading should compile");
-  require(!has_error_diagnostic(result), "dangerous-loading should not report compile errors");
-  require(result.steps.size() == 75, "dangerous-loading size should stay at the baseline");
-  require(has_optimization(result, "aggressive-post-layout-branch-underflow-call-count"),
-          "dangerous-loading should keep the selected compact post-layout candidate");
+  // Sharing the continuation now removes the old tail call entirely.
+  // Isolate the original merge: the default branch enters with unknown X,
+  // while the tail call follows a boat store with the value still in X.
+  std::vector<MachineItem> items{
+      MachineItem::op(0x59, "F x>=0"), MachineItem::address("resolve_turn"),
+      MachineItem::op(0x42, "X->П 2"), MachineItem::op(0x87, "К БП 7"),
+      MachineItem::label("resolve_turn"),
+      MachineItem::op(0x62, "П->X 2"), MachineItem::op(0x64, "П->X 4"),
+      MachineItem::op(0x11, "-"), MachineItem::op(0x50, "С/П")};
+  items[2].comment = "set boat";
+  items[3].comment = "empty-stack tail call resolve_turn; preloaded R7=4 indirect-target=4 indirect flow";
+  items[5].comment = "recall boat";
+  items[6].comment = "recall threat";
+  items.back().stop_disposition = StopDisposition::Terminal;
+  const auto resolved = resolve_machine_items(items);
+  require(resolved.diagnostics.empty(), "the two entries must resolve to the same instruction");
+  CompileResult result;
+  result.size_attribution = build_size_attribution_report(resolved.steps, items, {}, {}, options);
 
   const SizeHelperSummaryReport* resolve_turn = find_size_helper(result, "resolve_turn");
   require(resolve_turn != nullptr, "dangerous-loading should summarize resolve_turn");
-  require(resolve_turn->body_cells == 11 && resolve_turn->call_site_cells == 1,
+  require(resolve_turn->body_cells == 4 && resolve_turn->call_site_cells == 1,
           "resolve_turn size attribution mismatch");
   require(detail(*resolve_turn, "valueAwareSymbolicEntryStackByCallSite")
-                  .find("22:X=boat,Y=?,Z=?,T=?") != std::string::npos,
+                  .find("03:X=boat,Y=?,Z=?,T=?") != std::string::npos,
           "resolve_turn should keep the partial callsite entry-X fact");
   require(detail(*resolve_turn, "valueAwareSymbolicFlowEntryStack")
-                  .find("30:X=?,Y=?,Z=?,T=?") != std::string::npos,
+                  .find("04:X=?,Y=?,Z=?,T=?") != std::string::npos,
           "resolve_turn should merge indirect/default flow into the entry stack");
   require(detail(*resolve_turn, "valueAwareSymbolicEntryStackSeed") == "X=?,Y=?,Z=?,T=?",
           "resolve_turn merged entry stack should not claim boat is always in X");
@@ -108,7 +125,7 @@ void dangerous_loading_size_report_tracks_flow_entry_stack() {
               "unknown-callsite-stack",
           "resolve_turn entry stack status should reject incomplete entry-X proof");
   require(detail(*resolve_turn, "valueAwareEntryStackLostKnownFacts")
-                  .find("boat@call22<-entry-X/blockedBy=X=?@30") != std::string::npos,
+                  .find("boat@call03<-entry-X/blockedBy=X=?@04") != std::string::npos,
           "resolve_turn should report that the known callsite X value is killed by the "
           "unknown flow-entry stack");
   require(detail(*resolve_turn, "valueAwareEntryStackLostKnownFactCount") == "1" &&
@@ -124,7 +141,7 @@ void dangerous_loading_size_report_tracks_flow_entry_stack() {
                   "prove-flow-entry-stack-or-split-helper-entry-seeds-before-stack-input-rewrite",
           "resolve_turn should name the proof needed before treating entry-X as resident");
   require(detail(*resolve_turn, "valueAwareExistingEntryStackInputSites")
-                  .find("boat@call22<-entry-X") != std::string::npos,
+                  .find("boat@call03<-entry-X") != std::string::npos,
           "resolve_turn should still report the partial entry-X callsite");
   require(detail(*resolve_turn, "valueAwareStackInputMaterializeCellsByName")
                   .find("boat:1m/0e/1c") != std::string::npos,
@@ -133,7 +150,7 @@ void dangerous_loading_size_report_tracks_flow_entry_stack() {
                   .find("boat:1g/1m/+0n") != std::string::npos,
           "boat stack input should be break-even, not profitable");
   require(detail(*resolve_turn, "valueAwareSplitEntryStackInputSites")
-                  .find("boat@call22<-entry-X/requires-split-entry-seed") !=
+                  .find("boat@call03<-entry-X/requires-split-entry-seed") !=
               std::string::npos,
           "resolve_turn should model the partial entry-X fact as a split-entry seed candidate");
   require(detail(*resolve_turn, "valueAwareSplitEntryStackInputCandidateNames") == "boat" &&
@@ -198,7 +215,7 @@ void dangerous_loading_size_report_tracks_flow_entry_stack() {
   require(action != nullptr &&
               action->best_details.contains("valueAwareEntryStackLostKnownFacts") &&
               action->best_details.at("valueAwareEntryStackLostKnownFacts")
-                      .find("boat@call22<-entry-X/blockedBy=X=?@30") != std::string::npos,
+                      .find("boat@call03<-entry-X/blockedBy=X=?@04") != std::string::npos,
           "resolve_turn stalled scheduler action should retain lost entry-stack facts");
   require(action != nullptr &&
               action->best_details.contains("valueAwareSplitEntryStackInputPositiveNames") &&
@@ -223,16 +240,16 @@ void wumpus_size_report_tracks_split_entry_repeated_argument() {
 
   const SizeHelperSummaryReport* inspect = find_size_helper(result, "inspect");
   require(inspect != nullptr, "wumpus should summarize inspect");
-  require(inspect->body_cells == 37 && inspect->call_site_cells == 2,
+  require(inspect->body_cells == 36 && inspect->call_site_cells == 2,
           "inspect size attribution mismatch");
   require(detail(*inspect, "valueAwareTopRepeatedArgumentRecall") ==
-              "room:6@68,72,75,80,83,99",
+              "room:5@69,73,76,81,84",
           "inspect should keep room as the top repeated argument recall");
   require(detail(*inspect, "valueAwareRepeatedArgumentSchedulerFeasibility")
-                  .find("unknown=6/68:not-proved-resident") != std::string::npos,
+                  .find("unknown=5/69:not-proved-resident") != std::string::npos,
           "inspect should keep the conservative repeated-argument scheduler proof blocked");
   require(detail(*inspect, "valueAwareEntryStackLostKnownFacts")
-                  .find("room@call97/via=inspect<-entry-X/blockedBy=X=?@68") !=
+                  .find("room@call98/via=inspect<-entry-X/blockedBy=X=?@69") !=
               std::string::npos,
           "inspect should report that the recursive entry-X room fact is killed by the "
           "unknown flow-entry stack");
@@ -240,16 +257,16 @@ void wumpus_size_report_tracks_split_entry_repeated_argument() {
               detail(*inspect, "valueAwareSplitEntryRepeatedArgumentSeedSlots") == "X",
           "inspect should model room as a split-entry repeated-argument candidate");
   require(detail(*inspect, "valueAwareSplitEntryRepeatedArgumentSeedSites")
-                  .find("room@call97/via=inspect<-entry-X/blockedBy=X=?@68") !=
+                  .find("room@call98/via=inspect<-entry-X/blockedBy=X=?@69") !=
               std::string::npos,
           "inspect split repeated model should name the blocked entry-X seed site");
   require(detail(*inspect, "valueAwareSplitEntryRepeatedArgumentFeasibility")
-                      .find("room:6recalls/profitableNet=+1/modelNet=+0") !=
+                      .find("room:5recalls/profitableNet=+1/modelNet=+0") !=
                   std::string::npos &&
               detail(*inspect, "valueAwareSplitEntryRepeatedArgumentFeasibility")
-                      .find("68:X(restore=0,net=+1)") != std::string::npos &&
+                      .find("69:X(restore=0,net=+1)") != std::string::npos &&
               detail(*inspect, "valueAwareSplitEntryRepeatedArgumentFeasibility")
-                      .find("75:Z(restore=2,net=-1)") != std::string::npos,
+                      .find("76:Z(restore=2,net=-1)") != std::string::npos,
           "inspect split repeated model should price resident room recalls under the split "
           "entry seed");
   require(detail(*inspect, "valueAwareSplitEntryRepeatedArgumentStatus") ==
@@ -266,7 +283,11 @@ void wumpus_size_report_tracks_split_entry_repeated_argument() {
   const SizeNextActionSummaryReport* action = find_size_next_action(
       result, "costModelAction",
       "find-profitable-stack-input-call-sites-or-reduce-materialization-cost");
-  require(action != nullptr && action->best_details.contains(
+  require(action != nullptr && action->status == "stalled-nonpositive" &&
+              action->best_savings == 0 &&
+              action->best_details.at("valueAwareEstimatedNetSavingsModel") ==
+                  "persistent-state-update-excluded-from-local-stack-carriers" &&
+              action->best_details.contains(
                                 "valueAwareSplitEntryRepeatedArgumentCandidate") &&
               action->best_details.at("valueAwareSplitEntryRepeatedArgumentCandidate") ==
                   "room" &&

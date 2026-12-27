@@ -3,6 +3,7 @@
 #include "mkpro/core/post_layout_control_flow.hpp"
 #include "mkpro/emulator/mk61.hpp"
 
+#include "example_input_contract.hpp"
 #include "test_support.hpp"
 #include "tic_tac_toe_4x4_opening_reference.hpp"
 #include "pending_rom_overlay.hpp"
@@ -697,13 +698,13 @@ void tic_tac_toe_4x4_source_manual_ui_contract_is_explicit() {
           "full source UI contract should compile through generic lowering");
   // Exercise the delivered setup program, not direct register injection. A
   // post-layout selector rebind must update both reports and executable setup.
-  CompileOptions final_options;
-  final_options.analysis = true;
-  final_options.budget = 999;
-  const auto finalized = compile_source(text, final_options);
-  require(finalized.implemented && finalized.setup_program.has_value() &&
+  // The unbounded lowering above checks both UI phases. Run the actual
+  // delivered game with its declared decimal keyboard and stock budget.
+  const auto finalized = compile_source(text, example_options(source));
+  require(finalized.implemented && finalized.steps.size() <= 105U &&
+              finalized.setup_program.has_value() &&
               finalized.setup_program->steps.size() <= 105U,
-          "the final preload environment must retain loadable setup code");
+          "the delivered game and its setup must both fit the stock calculator");
   const auto final_flow = core::build_post_layout_control_flow(
       finalized.items, {.empty_return_target = 1});
   require(final_flow.proved, "the finalized artifact must retain an exact CFG");
@@ -958,7 +959,8 @@ emulator::MK61 compile_response_contract(const std::string& source,
   // Keep the actual coordinate observable after the response stop. It must
   // not have been overwritten by either the retry sentinel or the win report.
   fixture += "  halt(x)\n";
-  for (const std::string& name : {"mark_one", "mark_lines_and_check", "normalize", "occupied_cell"})
+  for (const std::string& name :
+       {"mark_one", "mark_lines_and_check", "normalize", "wrap", "occupied_cell"})
     fixture += response_contract_rule(source, name);
   fixture += "}\n";
 
@@ -1138,7 +1140,8 @@ program MixedCenters {
             "  candidate_score()\n"
             "  halt(score)\n" +
             response_contract_rule(source, "candidate_score") +
-            response_contract_rule(source, "normalize") + "}\n";
+            response_contract_rule(source, "normalize") +
+            response_contract_rule(source, "wrap") + "}\n";
         CompileOptions options;
         options.analysis = true;
         options.budget = 105;
@@ -1256,6 +1259,7 @@ void tic_tac_toe_4x4_source_moves_match_original_listing() {
         response_contract_rule(source, "choose_calculator_move") +
         response_contract_rule(source, "candidate_score") +
         response_contract_rule(source, "normalize") +
+        response_contract_rule(source, "wrap") +
         response_contract_rule(source, "draw") + "}\n";
     CompileOptions options;
     options.analysis = true;

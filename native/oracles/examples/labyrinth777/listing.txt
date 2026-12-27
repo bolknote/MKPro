@@ -67,22 +67,22 @@
 # Main Listing
  Step | Code | Command                 | Comment
 ------+------+-------------------------+----------------
-   00 |  66  | П→X 6                   | display __inline_show_36_0 floor
-   01 |  67  | П→X 7                   | display __inline_show_36_0 packed row
+   00 |  66  | П→X 6                   | display __inline_show_37_0 floor
+   01 |  67  | П→X 7                   | display __inline_show_37_0 packed row
    02 |  14  | ↔                       | display packed row floor merge
    03 |  25  | F reverse               | display packed row preserve
    04 |  0C  | ВП                      | display packed row restore
-   05 |  50  | С/П                     | show __inline_show_36_0
+   05 |  50  | С/П                     | show __inline_show_37_0
    06 |  40  | X→П 0                   | read action
    07 |  05  | 5                       |
    08 |  11  | −                       | expr -
    09 |  40  | X→П 0                   | set action
    10 |  AE  | К ПП e                  | proc call generate_row; reused preloaded Re=77 indirect-target=77 direct flow
-   11 |  01  | 1                       |
-   12 |  63  | П→X 3                   | recall energy
-   13 |  10  | +                       | expr +
-   14 |  AD  | К ПП d                  | expr digit_at(row_view, room); preloaded Rd=93 indirect-target=93 shifted-forward indirect flow
-   15 |  11  | −                       | expr -
+   11 |  63  | П→X 3                   | recall energy
+   12 |  01  | 1                       |
+   13 |  AD  | К ПП d                  | expr digit_at(row_view, room); preloaded Rd=93 indirect-target=93 shifted-forward indirect flow
+   14 |  11  | −                       | expr -
+   15 |  10  | +                       | expr +
    16 |  43  | X→П 3                   | set energy
    17 |  5C  | F x<0                   | false branch for <
    18 |  20  | 20                      | false branch for <

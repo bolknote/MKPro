@@ -183,7 +183,7 @@ program SharedBitMaskHelper {
   variant_options.disable_candidate_search = true;
   const CompileResult repeated_clear = compile_source(R"mkpro(
 program RepeatedBitClearScratch {
-  board grid(1..7, 1..4)
+  board grid(0..27, 0..0)
   state {
     pos: coord(grid) = 11
     plans: cells(grid)

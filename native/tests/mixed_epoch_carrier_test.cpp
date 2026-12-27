@@ -644,7 +644,8 @@ void finite_exit_compiler_rom_and_sizes() {
 }
 
 std::vector<std::string> exponent_recovery_observation(
-    const std::string& word, int predicate, int shift, bool repair, int context) {
+    const std::string& word, int predicate, int shift, bool repair, int context,
+    bool raw_word = false) {
   std::vector<int> code;
   if (context == 1) code = {3, 0x0c, 2};
   if (context == 2) code = {0x0e};
@@ -658,7 +659,11 @@ std::vector<std::string> exponent_recovery_observation(
   require(calc.load_program(code).diagnostics.empty(), "exponent recovery ROM load");
   calc.set_register("X", "101").set_register("Y", "103")
       .set_register("Z", "107").set_register("T", "109")
-      .set_register("X1", "113").set_register("8", word);
+      .set_register("X1", "113");
+  if (raw_word)
+    calc.set_register_word("8", word);
+  else
+    calc.set_register("8", word);
   calc.press_sequence({"\u0412/\u041e", "\u0421/\u041f"});
   require(calc.run_until_stable(5000, 8).stopped, "exponent recovery ROM stop");
   std::vector<std::string> result;
@@ -685,7 +690,7 @@ void exponent_recovery_rom_facts() {
                     row.original + " / " + row.encoded + " context " + std::to_string(context));
   }
   require(exponent_recovery_observation("1", 0x5c, 1, false, 0) !=
-              exponent_recovery_observation("0.1", 0x5c, 1, true, 0),
+              exponent_recovery_observation("0.1", 0x5c, 1, true, 0, true),
           "taken-branch entry shadow is a real ROM counterexample, not an arbitrary restriction");
   for (const int predicate : {0x57, 0x59, 0x5c, 0x5e})
     for (const int value : {-1, 0, 1}) {

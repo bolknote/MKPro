@@ -1,6 +1,7 @@
 #include "mkpro/compiler.hpp"
 #include "mkpro/emulator/mk61.hpp"
 
+#include "control_flow_test_support.hpp"
 #include "test_support.hpp"
 
 #include <algorithm>
@@ -43,6 +44,8 @@ void emulator_wumpus_winning_shot_reaches_terminal_display() {
           "wumpus should exactly fill the standard MK-61 program window");
 
   emulator::MK61 calculator({.angle_mode = "rad"});
+  require(compiled.setup_program.has_value(), "wumpus needs its generated setup program");
+  control_flow::run_listing(calculator, compiled.setup_program->steps, "wumpus setup");
   const emulator::ProgramLoadResult loaded = calculator.load_program(wumpus_opcodes(compiled));
   require(loaded.diagnostics.empty(), "wumpus should load without truncation");
 
@@ -55,12 +58,6 @@ void emulator_wumpus_winning_shot_reaches_terminal_display() {
   calculator.set_register(compiled.registers.at("hazard_bat_2"), "17");
   calculator.set_register(compiled.registers.at("arrows"), "5");
   calculator.set_register(compiled.registers.at("clue"), "0");
-  calculator.set_register("b", "10");
-  calculator.set_register("e", "20");
-  calculator.set_register("d", "777");
-  calculator.set_register("c", "0.8");
-  calculator.set_register("9", "99");
-  calculator.set_register("a", "67");
 
   calculator.press_sequence({"В/О", "С/П"});
   require(calculator.run_until_stable(10000, 6).stopped,
