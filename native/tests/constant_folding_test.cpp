@@ -1,5 +1,6 @@
 #include "mkpro/core/passes/constant_folding.hpp"
 #include "mkpro/core/passes/finite_domain.hpp"
+#include "mkpro/core/emit/machine_emitter.hpp"
 #include "mkpro/core/opcodes.hpp"
 
 #include "mkpro/emulator/mk61.hpp"
@@ -175,6 +176,103 @@ void finite_domain_contract() {
   auto opaque = fixture(quarter, keep);
   opaque.at(12).raw = true;
   unchanged(opaque, "raw code is not an arithmetic operand");
+  // No comparison against a fixture-specific opcode spelling: execute the
+  // resolved images with the same nontrivial stack, including a VP probe
+  // after the stop. The relocated program counters themselves may differ.
+  const auto observe = [](const std::vector<MachineItem>& image) {
+    const auto resolved = resolve_machine_items(image);
+    require(resolved.diagnostics.empty(), "finite-domain label resolution");
+    std::vector<int> bytes;
+    for (const auto& step : resolved.steps) bytes.push_back(step.opcode);
+    bytes.insert(bytes.end(), {0x0c, 1, 0x50});
+    emulator::MK61 calc;
+    require(calc.load_program(bytes).diagnostics.empty(), "finite-domain CFG ROM load");
+    calc.set_register("7", "0.25");
+    calc.set_register("8", "2");
+    calc.set_register("x1", "17");
+    calc.set_register("x", "23");
+    calc.set_register("y", "31");
+    calc.set_register("z", "43");
+    calc.set_register("t", "57");
+    calc.press("В/О");
+    std::vector<std::string> seen;
+    for (int stop_index = 0; stop_index < 2; ++stop_index) {
+      calc.press("С/П");
+      require(calc.run_until_stable(1500, 5).stopped, "finite-domain CFG ROM stop");
+      for (const auto* reg : {"x", "y", "z", "t", "x1", "0", "7", "8"})
+        seen.push_back(calc.read_register(reg));
+    }
+    return seen;
+  };
+  auto registers = preloads;
+  registers.push_back({.register_name = "8", .value = "2", .lowered_data_value = "2"});
+  const auto smaller = [&](const std::vector<MachineItem>& image, std::size_t count) {
+    const auto answer = finite_domain_superoptimizer(image, registers);
+    require(answer.saved == count && answer.items.size() + count == image.size(),
+            "expected " + std::to_string(count) + " cells from finite composition: " + answer.reason);
+    require(observe(image) == observe(answer.items), "composed ROM trace and resumed X2 must agree");
+    return answer.items;
+  };
+  const auto label = [](const char* name) { return MachineItem::label(name); };
+  const auto target = [](const char* name) { return MachineItem::address(std::string(name)); };
+
+  // Both disjoint reductions depend on kills inside a common indirect
+  // callee. The two return addresses move by different amounts; R8 must
+  // continue to reach 02 without any setup change.
+  auto call = op(0xa8);
+  call.indirect_flow_targets = std::vector<IrTarget>{std::string("leaf")};
+  std::vector<MachineItem> calls{op(0x51), target("main"), label("leaf"), op(0x0e),
+                                 op(0x34), op(0x52), label("main")};
+  auto root = fixture(scale, {});
+  root.insert(root.end() - 3, {call, op(0x60), op(2), op(0x11), op(2), op(0x13),
+                                label("square"), op(0x0e), op(0x12), call});
+  calls.insert(calls.end(), root.begin(), root.end());
+  smaller(calls, 2);
+  auto unknown = calls;
+  (unknown.end() - 4)->indirect_flow_targets.reset();
+  unchanged(unknown, "an unresolved indirect edge cannot license a local proof");
+  auto moved = fixture(scale, keep);
+  auto jump = op(0x88);
+  jump.indirect_flow_targets = std::vector<IrTarget>{std::string("absolute")};
+  moved.insert(moved.end() - 1, {jump, label("absolute")});
+  unchanged(moved, "a symbolic name must not hide a changed physical indirect destination");
+
+  // Overlapping two- and four-cell choices must not count the same cell twice.
+  smaller(fixture({0x0e, 0x12, 0x0e, 0x12}, keep), 2);
+  auto diamond = fixture(scale, keep);
+  diamond.insert(diamond.begin() + 12,
+      {op(0x59), target("join"), op(0x54), label("join")});
+  smaller(diamond, 1);
+  auto escape = fixture(scale, keep);
+  escape.insert(escape.end() - 3, label("exit"));
+  escape.insert(escape.begin() + 12, {op(0x59), target("exit")});
+  unchanged(escape, "one branch exposing T and last-X forbids the replacement");
+
+  // The address of the direct jump is also a reachable digit on the
+  // other branch. It may survive a suffix contraction, never change byte.
+  auto operand = target("entry");
+  operand.roles.emplace_back("exec");
+  std::vector<MachineItem> overlay{op(0x57), target("operand"), op(0x51),
+                                   label("operand"), operand, label("entry")};
+  const auto body = fixture(scale, keep);
+  overlay.insert(overlay.end(), body.begin(), body.end());
+  const auto packed = smaller(overlay, 1);
+  require(resolve_machine_items(packed).steps.at(3).opcode == 4,
+          "executable operand retains the encoded digit 04");
+  auto unsafe = fixture(scale, keep);
+  auto late = target("end");
+  late.roles.emplace_back("exec");
+  unsafe.insert(unsafe.begin(), {op(0x57), target("word"), op(0x51), label("word"), late});
+  unsafe.insert(unsafe.end() - 1, label("end"));
+  unchanged(unsafe, "a changing address byte is not the same executable command");
+
+  // A VP consumer can distinguish the second contraction. Keep the
+  // independent first reduction; never drop the live entry shadow.
+  auto partial = fixture(scale, {});
+  partial.insert(partial.end() - 3, {label("second"), op(0x0e), op(0x12), op(0x20),
+                                      op(0x34), op(0x0c), op(1)});
+  smaller(partial, 1);
+
   const auto limited = finite_domain_superoptimizer(fixture(quarter, keep), preloads, 1);
   require(!limited.saved && limited.items.empty() && limited.reason.find("budget") != std::string::npos,
           "an exhausted search cannot publish a partial witness");

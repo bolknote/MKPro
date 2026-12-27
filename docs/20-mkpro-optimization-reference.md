@@ -3919,14 +3919,28 @@ X, entry mode and X2 must agree or be overwritten before observation.
 For example, doubling and sign coincide on {-0.5, 0, 0.5}, not on 0.25.
 Even the first domain is insufficient if T or hidden state remains live.
 
-Only direct symbolic control is moved. Compare labelled execution edges and
-return frames before and after contracting the linear fragment. Refuse interior
-entries, raw or scheduled fragments, address overlays, indirect control and
-unproved aliases. A missing alias set on an indirect *read* is conservatively
-all 15 stock homes in both the proof and the delivered candidate. The
-original image and existing alias sets are untouched. Numeric proofs and enumeration have
-independent deterministic limits; the default enumeration budget is 100,000
-state and scalar steps per listing. Exhaustion retains the incumbent.
+The optimizer enumerates independent reductions before publishing any of them.
+A bounded weighted interval search maximizes the total saving without counting
+overlapping cells twice. If a composition fails, try alternatives that exclude
+one of its edits. Recheck every outstanding stack difference on the delivered
+graph: a later replacement must not erase the overwrite required by an earlier
+one. The normal materializer and final proof gate still decide publication.
+
+Liveness is a backward fixed point over labelled edges and matched return
+contexts. A difference must disappear on every continuation before a read,
+trap, external interaction or exit. A cycle without a proved overwrite is not
+a kill. Binary consumers may use a bounded Cartesian product of certified
+ordinary integer Y values with the X domain, never an assumed correlation.
+
+Compare the contracted control graphs including external entries and return
+frames. Interior entries, raw/manual operations, unknown control targets and
+noncanonical counters remain barriers. Typed indirect control is allowed only
+with unchanged physical targets. Executable operands are analyzed as actual
+bytes and their position and byte must be preserved. A missing indirect read
+or write alias set conservatively covers all 15 stock homes in the proof and
+candidate, not in the original. Scalar enumeration has a deterministic budget
+of 100,000 steps. Only complete, independently validated proposals can survive
+exhaustion.
 
 Price the proposal after address resolution and final proof. A successful
 candidate must reduce the main listing without changing the setup or preloads.

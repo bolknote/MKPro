@@ -3,14 +3,18 @@
 #include "mkpro/core/callee_hole_boundary_normalization.hpp"
 #include "mkpro/core/opcodes.hpp"
 #include "mkpro/core/passes/helpers.hpp"
+#include "mkpro/core/stack_value_equivalence.hpp"
 #include "mkpro/core/post_layout_numeric_ranges.hpp"
 
 #include <algorithm>
 #include <array>
 #include <compare>
 #include <cstdint>
+#include <deque>
+#include <functional>
 #include <map>
 #include <optional>
+#include <queue>
 #include <set>
 #include <string>
 #include <tuple>
@@ -64,20 +68,24 @@ struct State {
   auto operator<=>(const State&) const = default;
 };
 
-struct Live {
-  bool t = true;
-  bool x1 = true;
-  bool x2 = true;
-};
+// Same lane numbering as stack_value_equality_key. X (and the entry mode)
+// always agree at a replacement boundary, including before a control edge.
+using Live = unsigned;
+constexpr Live x_bit = 1U, x2_bit = 16U, x1_bit = 32U, all_live = 63U;
 
-bool agrees(const State& a, const State& b, Live live) {
-  return a.entry == b.entry && a.entry == Entry::Lift &&
-      std::equal(a.stack.begin(), a.stack.begin() + 3, b.stack.begin()) &&
-      (!live.t || a.stack[3] == b.stack[3]) &&
-      (!live.x1 || a.stack[4] == b.stack[4]) &&
-      (!live.x2 || (!a.touches_x2 && !b.touches_x2));
+Live differences(const State& a, const State& b) {
+  if (a.entry != Entry::Lift || b.entry != Entry::Lift) return all_live;
+  Live mask = (a.touches_x2 || b.touches_x2) ? x2_bit : 0U;
+  for (std::size_t i = 0; i < 4; ++i)
+    if (a.stack[i] != b.stack[i]) mask |= 1U << i;
+  if (a.stack[4] != b.stack[4]) mask |= x1_bit;
+  return mask;
 }
 
+struct Sequence {
+  std::vector<int> code;
+  Live changed = 0;
+};
 struct Work {
   std::size_t limit;
   std::size_t used = 0;
@@ -151,16 +159,18 @@ class Search {
   }
 
 public:
-  Search(Work& meter, const Rows& input, const Constants& constants) : work(meter) {
+  Search(Work& meter, const Rows& input, const Constants& constants, const Rows& y = {}) : work(meter) {
     intern(input);
+    if (!y.empty()) initial_y = intern(y);
     for (int i = 0; i < 10; ++i)
       operands.emplace(i, intern(Rows(input.size(), std::to_string(i))));
     for (const auto& [op, value] : constants)
       operands.emplace(op, intern(Rows(input.size(), value)));
   }
 
-  std::vector<int> shorter(const std::vector<int>& program, bool lift, Live live) {
+  Sequence shorter(const std::vector<int>& program, bool lift, Live live) {
     State initial;
+    initial.stack[1] = initial_y;
     if (lift) initial.entry = Entry::Lift;
     State goal = initial;
     for (int op : program) {
@@ -168,7 +178,7 @@ public:
       if (!next) return {};
       goal = *next;
     }
-    if (live.x2 && goal.touches_x2) return {};
+    if ((live & x2_bit) && goal.touches_x2) return {};
     std::vector<int> alphabet(arithmetic.begin(), arithmetic.end());
     alphabet.push_back(0x0e);
     for (const auto& operand : operands) alphabet.push_back(operand.first);
@@ -184,10 +194,10 @@ public:
           const auto after = step(before, op);
           if (work.exhausted) return {};
           if (!after) continue;
-          if (alu(op) && agrees(goal, *after, live)) {
+          if (alu(op) && !(differences(goal, *after) & live)) {
             auto winner = code;
             winner.push_back(op);
-            return winner;
+            return {std::move(winner), differences(goal, *after)};
           }
           if (length + 1 < program.size() && seen.insert(*after).second) {
             next.emplace_back(*after, code);
@@ -199,83 +209,190 @@ public:
     }
     return {};
   }
+
+private:
+  int initial_y = -1;
 };
 
-// No relinking of computed addresses, phase-dependent entries, or overlays.
-// For a pure indirect read with no selector facts the whole stock register
-// file is a sound alias set. Publish this same set with a proved rewrite;
-// never add speculative facts to the incumbent.
-std::optional<AuthoritativePostLayoutControlFlow> ordinary_flow(
-    std::vector<MachineItem>& image) {
-  if (image.empty() || has_executable_address_words(image)) return std::nullopt;
-  for (auto& item : image) {
-    if (item.raw || item.manual_interaction || item.formal_opcode ||
-        item.indirect_flow_targets || item.indirect_flow_formal_targets)
-      return std::nullopt;
-    if (item.kind == MachineItemKind::Address && !std::holds_alternative<std::string>(item.target))
-      return std::nullopt;
-    if (item.kind != MachineItemKind::Op) continue;
-    if (item.opcode >= 0x70 && (item.opcode < 0xd0 || item.opcode > 0xde))
-      return std::nullopt;
-    if (item.opcode >= 0xd0 && !item.indirect_memory_targets) {
-      item.indirect_memory_targets.emplace();
-      for (int i = 0; i < 15; ++i) item.indirect_memory_targets->push_back(i);
+// Keep executable operands as typed addresses in the published image, but
+// analyze the actual bytes that can be entered as commands. With unchanged
+// preloads no contraction may slide an indirect target or an absolute word.
+struct Image {
+  PostLayoutByteImage bytes;
+  AuthoritativePostLayoutControlFlow flow;
+  std::vector<bool> lift;
+  int pinned_through = 0;
+  std::vector<std::pair<int, int>> overlays;
+};
+
+std::optional<Image> prepare(const std::vector<MachineItem>& items) {
+  auto bytes = materialize_post_layout_byte_image(items, {.empty_return_target = 1});
+  if (!bytes) return std::nullopt;
+  Image image{.bytes = std::move(*bytes)};
+  auto& ops = image.bytes.items;
+  int pc = 0;
+  for (std::size_t i = 0; i < items.size(); ++i) {
+    const auto& item = items[i];
+    if (item.raw || item.manual_interaction) return std::nullopt;
+    if (item.kind == MachineItemKind::Label) continue;
+    if (item.kind == MachineItemKind::Address) {
+      if (const auto* target = std::get_if<int>(&item.target))
+        image.pinned_through = std::max(image.pinned_through, *target);
+      if (ops[i].kind == MachineItemKind::Op) {
+        image.overlays.emplace_back(pc, ops[i].opcode);
+        image.pinned_through = std::max({image.pinned_through, pc, code_to_address(ops[i].opcode)});
+      }
     }
+    ++pc;
   }
-  auto graph = build_post_layout_control_flow(image, {.empty_return_target = 1});
-  if (!graph.proved) return std::nullopt;
-  for (const auto& state : graph.execution_states)
-    if (has_noncanonical_post_layout_counter(state, graph.address_space_model))
+  image.flow = build_post_layout_control_flow(ops, image.bytes.options);
+  if (!image.flow.proved) return std::nullopt;
+  for (const auto& [site, targets] : image.flow.indirect_flow_targets) {
+    (void)site;
+    for (const auto& target : targets)
+      image.pinned_through = std::max(image.pinned_through, target.address);
+  }
+  for (const auto& state : image.flow.execution_states)
+    if (has_noncanonical_post_layout_counter(state, image.flow.address_space_model))
       return std::nullopt;
-  return graph;
+  auto lift = analyze_post_layout_automatic_entry_lift_with_indirect_flow_facts(
+      ops, image.flow, 100000);
+  if (!lift) return std::nullopt;
+  image.lift = std::move(*lift);
+  return image;
 }
 
 bool plain(const MachineItem& it) {
   return it.kind == MachineItemKind::Op && !it.raw && !it.compiler_scheduled &&
       !it.procedure_boundary && !it.manual_interaction && it.roles.empty() &&
       !it.formal_opcode && !it.indirect_memory_targets && !it.indirect_flow_targets &&
+      !it.indirect_flow_formal_targets &&
       !it.logical_register_name && !it.logical_indirect_memory_targets &&
       !it.discarded_indirect_recall_value && !it.borrowed_entry_phase_selector &&
       it.semantic_call_origins.empty() && it.stop_disposition == StopDisposition::Unknown;
 }
 
-// Only count definite kills in an uninterrupted prefix of the continuation.
-// K[x] preserves X2; a following VP, F Bx, stop, label or unknown instruction
-// ends the proof, not the lifetime. All other stack words must match exactly.
-Live continuation(const std::vector<MachineItem>& image, std::size_t next) {
-  Live live;
-  for (; next < image.size() && plain(image[next]); ++next) {
-    const int op = image[next].opcode;
-    if (op == 0x0e || (op >= 0x60 && op <= 0x6e)) {
-      live.t = false;
-      live.x2 = false;
-      if (op != 0x0e) break;
-    } else if (op == 0x22 || op == 0x31 || op == 0x32 || op == 0x34 || op == 0x35) {
-      live.x1 = false;
-      if (opcode_by_code(op).x2_effect == X2Effect::Affects) live.x2 = false;
-    } else {
-      break;
+// Treat one incoming lane at a time as different. A lane can be discarded
+// only if no transfer reads it and all its descendants are killed on EVERY
+// labelled continuation. Unknown effects, input, traps and exits observe all.
+Live live_on_edge(int op, bool lifted, PostLayoutExecutionEdgeKind edge, Live next) {
+  const auto& info = opcode_by_code(op);
+  const int family = op & 0xf0;
+  const bool indirect = op >= 0x70 && op <= 0xee && (op & 15) != 15;
+  if (info.takes_address || op == 0x52 || op == 0x54 ||
+      (indirect && family != 0xb0 && family != 0xd0)) {
+    if (info.conditional_x2_effect) {
+      const auto effect = edge == PostLayoutExecutionEdgeKind::Fallthrough
+          ? info.conditional_x2_effect->fallthrough : info.conditional_x2_effect->jump;
+      if (effect == X2Effect::Affects) next &= ~x2_bit;
+      else if (effect != X2Effect::Preserves) next |= x2_bit;
     }
+    // Never use a call or return as an implicit kill of the entry shadow.
+    return next | x_bit;
   }
-  return live;
+
+  auto kind = StackValueEqualityStepKind::Plain;
+  if ((op >= 0x60 && op <= 0x6e) || (indirect && family == 0xd0))
+    kind = StackValueEqualityStepKind::Recall;
+  else if ((op >= 0x40 && op <= 0x4e) || (indirect && family == 0xb0))
+    kind = StackValueEqualityStepKind::Store;
+  else if (!(op >= 0 && op <= 9 && lifted) && op != 0x0d && op != 0x0e &&
+           op != 0x0f && op != 0x14 && op != 0x20 && op != 0x25 &&
+           op != 0x34 && op != 0x35 && !(alu(op) && op != 0x13))
+    return all_live;
+
+  Live result = x_bit;
+  for (Live lane = 2U; lane <= x1_bit; lane <<= 1U) {
+    StackValueEqualityState state;
+    for (std::size_t i = 0; i < 4; ++i) state.stack_equal[i] = lane != (1U << i);
+    state.x1_equal = lane != x1_bit;
+    state.x2_equal = lane != x2_bit;
+    const auto step = op <= 9 ? transfer_decimal_digit_equality(state, false)
+                             : transfer_stack_value_equality(state, op, kind);
+    if (step == StackValueEqualityTransfer::Rejected ||
+        (next & ~static_cast<Live>(stack_value_equality_key(state))))
+      result |= lane;
+  }
+  return result;
 }
 
+std::vector<Live> continuation_liveness(const Image& image) {
+  const auto& flow = image.flow;
+  const std::size_t n = flow.execution_states.size();
+  std::vector<std::vector<std::size_t>> parents(n);
+  std::vector<Live> before(n, all_live);
+  std::vector<bool> queued(n, true);
+  std::deque<std::size_t> queue;
+  for (std::size_t i = 0; i < n; ++i) {
+    queue.push_back(n - 1U - i);
+    for (const auto& edge : flow.execution_edges[i]) parents[edge.target_state].push_back(i);
+  }
+  // Greatest live fixed point: an unbroken cycle is not a witnessed kill.
+  while (!queue.empty()) {
+    const auto id = queue.front();
+    queue.pop_front();
+    queued[id] = false;
+    const auto& op = image.bytes.items[flow.execution_states[id].item_index];
+    if (op.raw || op.manual_interaction || op.compiler_scheduled ||
+        flow.execution_edges[id].empty()) continue;
+    Live live = 0;
+    for (const auto& edge : flow.execution_edges[id]) {
+      live |= live_on_edge(op.opcode, image.lift[id], edge.kind, before[edge.target_state]);
+      if (live == all_live) break;
+    }
+    if (live == before[id]) continue;
+    before[id] = live;
+    for (const auto parent : parents[id]) {
+      if (queued[parent]) continue;
+      queued[parent] = true;
+      queue.push_back(parent);
+    }
+  }
+  // Keep matched return contexts distinct until the final per-site union.
+  std::vector<Live> after(image.bytes.items.size());
+  for (std::size_t id = 0; id < n; ++id) {
+    auto& mask = after[flow.execution_states[id].item_index];
+    if (flow.execution_edges[id].empty()) mask = all_live;
+    for (const auto& edge : flow.execution_edges[id]) mask |= before[edge.target_state];
+  }
+  for (auto& mask : after) if (!mask) mask = all_live;
+  return after;
+}
 
-// Compare the complete labelled control graphs modulo a single pure,
-// straight-line block. The return stack is part of each vertex. A resume,
-// call frame or branch into a removed instruction has no projection.
+// Project every replaced interval to one vertex. An entry, operand,
+// branch or return frame in the interior cannot be transported.
+struct Span {
+  int start, length;
+};
 using Vertex = std::pair<int, std::vector<int>>;
-using Graph = std::map<Vertex, std::set<std::pair<PostLayoutExecutionEdgeKind, Vertex>>>;
+struct Graph {
+  std::set<std::pair<ExternalEntryKind, Vertex>> roots;
+  std::map<Vertex, std::set<std::tuple<PostLayoutExecutionEdgeKind, Vertex,
+                                       std::optional<int>>>> edges;
+  bool operator==(const Graph&) const = default;
+};
 
 std::optional<Graph> contract(const AuthoritativePostLayoutControlFlow& flow,
-                              int start, int length) {
-  const auto project = [=](int pc) {
-    if (pc <= start) return pc;
-    return pc < start + length ? -1 : pc - length + 1;
+                              const std::vector<Span>& spans) {
+  const auto project = [&](int pc) {
+    int delta = 0;
+    for (const auto& span : spans) {
+      if (pc <= span.start) break;
+      if (pc < span.start + span.length) return -1;
+      delta += span.length - 1;
+    }
+    return pc - delta;
   };
-  if (start < 1) return std::nullopt;
-  for (const auto& entry : flow.external_entries)
-    if (project(entry.entry.address) < 0) return std::nullopt;
+  Graph result;
+  for (const auto& entry : flow.external_entries) {
+    Vertex root{project(entry.entry.address), {}};
+    if (root.first < 0) return std::nullopt;
+    for (const auto& frame : entry.return_stack) {
+      if (project(frame.address) < 0) return std::nullopt;
+      root.second.push_back(project(frame.address));
+    }
+    result.roots.emplace(entry.kind, std::move(root));
+  }
   const auto vertex = [&](std::size_t id) -> std::optional<Vertex> {
     const auto& state = flow.execution_states.at(id);
     Vertex key{project(state.address), {}};
@@ -286,15 +403,16 @@ std::optional<Graph> contract(const AuthoritativePostLayoutControlFlow& flow,
     }
     return key;
   };
-  Graph result;
   for (std::size_t id = 0; id < flow.execution_states.size(); ++id) {
-    if (project(flow.execution_states[id].address) < 0) continue;
+    const auto start = flow.execution_states[id].address;
+    if (project(start) < 0) continue;
     const auto from = vertex(id);
     if (!from) return std::nullopt;
-    auto& out = result[*from];
+    auto& out = result.edges[*from];
     auto last = id;
-    if (from->first == start) {
-      for (int i = 1; i < length; ++i) {
+    for (const auto& span : spans) {
+      if (span.start != start) continue;
+      for (int i = 1; i < span.length; ++i) {
         const auto& edges = flow.execution_edges.at(last);
         if (edges.size() != 1 || edges.front().kind != PostLayoutExecutionEdgeKind::Fallthrough)
           return std::nullopt;
@@ -305,7 +423,7 @@ std::optional<Graph> contract(const AuthoritativePostLayoutControlFlow& flow,
     for (const auto& edge : flow.execution_edges.at(last)) {
       const auto to = vertex(edge.target_state);
       if (!to) return std::nullopt;
-      out.emplace(edge.kind, *to);
+      out.emplace(edge.kind, *to, edge.indirect_formal_opcode);
     }
   }
   return result;
@@ -391,9 +509,35 @@ Rows inputs_at(const std::vector<MachineItem>& image, const std::vector<Inputs>&
   return {};
 }
 
+// If a binary window also consumes an incoming Y, prove its finite
+// enclosure in every caller. Cartesian rows deliberately assume no X/Y
+// correlation. An omitted or overly wide Y stays an independent symbol.
+Rows expand_second_operand(const PostLayoutNumericRangeProof& proof, const Inputs& entry, Rows& xs) {
+  if (proof.exhausted || entry.states.empty()) return {};
+  std::set<std::int64_t> values;
+  for (const auto id : entry.states) {
+    const auto found = proof.stack_before_state.find(id);
+    if (found == proof.stack_before_state.end()) return {};
+    const auto& y = found->second[1];
+    if (!y.ordinary || !y.range || !y.range->integral || y.range->lower < -9999 ||
+        y.range->upper > 9999 || y.range->lower > y.range->upper) return {};
+    for (auto v = y.range->lower; v <= y.range->upper; ++v) {
+      values.insert(v);
+      if (values.size() * xs.size() > max_rows) return {};
+    }
+  }
+  Rows product, ys;
+  for (auto y : values)
+    for (const auto& x : xs) {
+      product.push_back(x);
+      ys.push_back(std::to_string(y));
+    }
+  xs = std::move(product);
+  return ys;
+}
+
 struct Window {
   std::size_t start, length;
-  Live live;
 };
 
 std::vector<Window> windows(const std::vector<MachineItem>& items) {
@@ -401,7 +545,6 @@ std::vector<Window> windows(const std::vector<MachineItem>& items) {
   for (std::size_t length = max_window; length >= 2; --length) {
     for (std::size_t end = length; end < items.size(); ++end) {
       if (!alu(items[end - 1].opcode)) continue;
-      const Live live = continuation(items, end);
       const auto& first = items[end - length];
       bool eligible = true;
       for (auto i = end - length; i < end; ++i) {
@@ -409,16 +552,145 @@ std::vector<Window> windows(const std::vector<MachineItem>& items) {
         const int op = item.opcode;
         if (!plain(item) || item.procedure_name != first.procedure_name ||
             item.hidden != first.hidden || (!alu(op) &&
-                !(op == 0x0e || (op >= 0 && op <= 9) || (op >= 0x60 && op <= 0x6e))) ||
-            (live.x2 && opcode_by_code(op).x2_effect != X2Effect::Preserves)) {
+                !(op == 0x0e || (op >= 0 && op <= 9) || (op >= 0x60 && op <= 0x6e)))) {
           eligible = false;
           break;
         }
       }
-      if (eligible) result.push_back({end - length, length, live});
+      if (eligible) result.push_back({end - length, length});
     }
   }
   return result;
+}
+
+struct Rewrite {
+  Window window;
+  int address;
+  Sequence sequence;
+  std::size_t rows;
+
+  std::size_t saving() const { return window.length - sequence.code.size(); }
+};
+
+struct Schedule {
+  std::size_t saved = 0;
+  std::vector<std::size_t> chosen;
+  std::set<std::size_t> excluded;
+  bool operator<(const Schedule& other) const {
+    if (saved != other.saved) return saved < other.saved;
+    return chosen > other.chosen;
+  }
+};
+
+// Weighted interval scheduling in item space, including labels. Recompute
+// only when a final control or liveness certificate excludes a combination.
+Schedule schedule(const std::vector<Rewrite>& choices, std::size_t size,
+                  std::set<std::size_t> excluded) {
+  std::vector<std::size_t> score(size + 1U), take(size, choices.size());
+  auto next = choices.size();
+  for (std::size_t at = size; at-- > 0;) {
+    score[at] = score[at + 1U];
+    while (next && choices[next - 1U].window.start == at) {
+      const auto id = --next;
+      if (excluded.contains(id)) continue;
+      const auto& choice = choices[id];
+      const auto value = choice.saving() + score[at + choice.window.length];
+      if (value >= score[at]) {
+        score[at] = value;
+        take[at] = id;
+      }
+    }
+  }
+  Schedule result{.saved = score.front(), .excluded = std::move(excluded)};
+  for (std::size_t i = 0; i < size;) {
+    if (take[i] == choices.size()) { ++i; continue; }
+    result.chosen.push_back(take[i]);
+    i += choices[take[i]].window.length;
+  }
+  return result;
+}
+
+std::optional<FiniteDomainProposal> compose(const std::vector<MachineItem>& image,
+    const Image& original, const std::vector<Rewrite>& choices, const Schedule& plan) {
+  FiniteDomainProposal proposal{.saved = plan.saved};
+  std::vector<Span> before, after;
+  std::vector<std::pair<std::size_t, Live>> exits;
+  std::size_t cursor = 0;
+  int removed = 0;
+  auto& candidate = proposal.items;
+  candidate.reserve(image.size() - plan.saved);
+  for (const auto id : plan.chosen) {
+    const auto& edit = choices[id];
+    const auto [start, length] = edit.window;
+    while (cursor < start) candidate.push_back(image[cursor++]);
+    before.push_back({edit.address, static_cast<int>(length)});
+    after.push_back({edit.address - removed, static_cast<int>(edit.sequence.code.size())});
+    for (const int op : edit.sequence.code) {
+      auto inst = MachineItem::op(op, opcode_by_code(op).name);
+      inst.procedure_name = image[start].procedure_name;
+      inst.hidden = image[start].hidden;
+      inst.source_line = image[start].source_line;
+      inst.comment = "finite-domain arithmetic";
+      candidate.push_back(std::move(inst));
+    }
+    exits.emplace_back(candidate.size() - 1U, edit.sequence.changed);
+    removed += static_cast<int>(edit.saving());
+    cursor = start + length;
+    proposal.rows = std::max(proposal.rows, edit.rows);
+    if (!proposal.reason.empty()) proposal.reason += "; ";
+    proposal.reason += "At " + format_address(edit.address) + ", " + std::to_string(length) +
+        " -> " + std::to_string(edit.sequence.code.size()) + " cells over " +
+        std::to_string(edit.rows) + " exhaustive decimal rows";
+  }
+  while (cursor < image.size()) candidate.push_back(image[cursor++]);
+  const auto contracted = contract(original.flow, before);
+  if (!contracted) return std::nullopt;
+  const auto delivered = prepare(candidate);
+  if (!delivered || delivered->overlays != original.overlays ||
+      contract(delivered->flow, after) != contracted) return std::nullopt;
+
+  // A second rewrite may remove the very kill used to admit the first.
+  // Discharge every outstanding difference against the DELIVERED suffix,
+  // not against independently shortened copies of the original program.
+  const auto live = continuation_liveness(*delivered);
+  for (const auto& [last, changed] : exits)
+    if (live[last] & changed) return std::nullopt;
+  proposal.reason += "; live stack, entry, X2 and return-context graph proved.";
+  return proposal;
+}
+
+std::optional<FiniteDomainProposal> select_schedule(
+    const std::vector<MachineItem>& image, const Image& original, std::vector<Rewrite>& choices) {
+  std::stable_sort(choices.begin(), choices.end(), [](const auto& a, const auto& b) {
+    return a.window.start < b.window.start;
+  });
+  std::priority_queue<Schedule> pending;
+  pending.push(schedule(choices, image.size(), {}));
+  std::set<std::set<std::size_t>> visited;
+  std::set<std::vector<std::size_t>> attempted;
+  // Every alternative to a failed optimum omits at least one of its edits.
+  // Bound the exclusion search independently of scalar synthesis, preserving
+  // a standalone fallback even on a highly connected graph.
+  constexpr std::size_t max_schedules = 32;
+  while (!pending.empty() && attempted.size() < max_schedules) {
+    auto plan = pending.top();
+    pending.pop();
+    if (attempted.insert(plan.chosen).second)
+      if (auto result = compose(image, original, choices, plan)) return result;
+    for (auto id : plan.chosen) {
+      if (visited.size() >= max_schedules * 4U) break;
+      auto skip = plan.excluded;
+      skip.insert(id);
+      if (!visited.insert(skip).second) continue;
+      auto next = schedule(choices, image.size(), std::move(skip));
+      if (next.saved) pending.push(std::move(next));
+    }
+  }
+  const auto best = std::max_element(choices.begin(), choices.end(),
+      [](const auto& a, const auto& b) { return a.saving() < b.saving(); });
+  if (best == choices.end()) return std::nullopt;
+  return compose(image, original, choices, {.saved = best->saving(),
+      .chosen = {static_cast<std::size_t>(best - choices.begin())}});
 }
 
 } // namespace
@@ -429,10 +701,22 @@ FiniteDomainProposal finite_domain_superoptimizer(
   const auto candidates = windows(items);
   if (candidates.empty()) return {};
   auto image = items;
-  const auto graph = ordinary_flow(image);
-  if (!graph) return {.reason = "No closed direct-control graph for arithmetic relocation."};
-  const auto lift = analyze_post_layout_automatic_entry_lift(image, *graph);
-  if (!lift) return {.reason = "Unproved arithmetic entry mode."};
+  for (auto& item : image) {
+    if (item.kind != MachineItemKind::Op || item.indirect_memory_targets) continue;
+    if ((item.opcode >= 0xd0 && item.opcode <= 0xde) ||
+        (item.opcode >= 0xb0 && item.opcode <= 0xbe)) {
+      // An unknown store may clobber any home, just as a read can see any
+      // home. Never infer control targets this way or edit the incumbent.
+      item.indirect_memory_targets.emplace();
+      for (int reg = 0; reg < 15; ++reg) item.indirect_memory_targets->push_back(reg);
+    }
+  }
+  const auto original = prepare(image);
+  if (!original) return {.reason = "No closed control graph for arithmetic relocation."};
+  const auto* graph = &original->flow;
+  const auto& ops = original->bytes.items;
+  const auto& lift = original->lift;
+  const auto live = continuation_liveness(*original);
 
   std::vector<Inputs> inputs(items.size());
   std::vector<std::set<std::size_t>> incoming(items.size());
@@ -442,7 +726,7 @@ FiniteDomainProposal finite_domain_superoptimizer(
     const auto& state = graph->execution_states[id];
     auto& entry = inputs.at(state.item_index);
     entry.address = state.address;
-    entry.lift &= lift->at(id);
+    entry.lift &= lift.at(id);
     entry.states.push_back(id);
     for (const auto& edge : graph->execution_edges.at(id)) {
       const auto to = graph->execution_states.at(edge.target_state).item_index;
@@ -458,14 +742,14 @@ FiniteDomainProposal finite_domain_superoptimizer(
   }
   constexpr auto policy = NumericRangeInputPolicy::ValidatedRegisterTransport;
   const auto ranges = prove_post_layout_numeric_ranges(
-      image, *graph, *lift, queries, &preloads, 100000, policy);
+      ops, *graph, lift, queries, &preloads, 100000, policy);
   if (ranges.exhausted) return {.reason = "Numeric proof budget exhausted."};
 
   std::map<std::size_t, Rows> domains;
   std::map<std::size_t, std::vector<int>> requests;
   for (const auto& window : candidates) {
     const auto at = window.start;
-    if (inputs[at].address < 1 || domains.contains(at)) continue;
+    if (inputs[at].address < std::max(1, original->pinned_through) || domains.contains(at)) continue;
     auto rows = inputs_at(image, inputs, ranges, previous, at);
     if (rows.empty()) continue;
     domains.emplace(at, std::move(rows));
@@ -473,54 +757,49 @@ FiniteDomainProposal finite_domain_superoptimizer(
   }
   if (domains.empty()) return {.reason = "No exhaustive small decimal input domain."};
   const auto memory = prove_post_layout_register_numeric_values(
-      image, *graph, *lift, requests, &preloads, 100000, policy);
+      ops, *graph, lift, requests, &preloads, 100000, policy);
   if (memory.exhausted) return {.reason = "Register proof budget exhausted."};
 
   Work work{budget};
-  FiniteDomainProposal best{.reason = "No shorter sequence with the same live effects."};
+  std::vector<Rewrite> choices;
   std::map<std::size_t, Search> searches;
-  for (const auto& [at, rows] : domains)
-    searches.try_emplace(at, work, rows, available(memory, inputs[at]));
-  for (const auto& [start, length, live] : candidates) {
-    if (length <= best.saved + 1 || !domains.contains(start)) continue;
-    std::vector<int> original;
-    for (std::size_t i = start; i < start + length; ++i) original.push_back(items[i].opcode);
-    const auto replacement = searches.at(start).shorter(original, inputs[start].lift, live);
-    if (work.exhausted)
-      return {.work = work.used, .reason = "Arithmetic search budget exhausted; kept original."};
-    if (replacement.empty() || replacement.size() + best.saved >= length) continue;
-    const int address = inputs[start].address;
-    const auto before = contract(*graph, address, static_cast<int>(length));
-    if (!before) continue;
-    std::vector<MachineItem> candidate;
-    for (std::size_t i = 0; i < items.size(); ++i) {
-      if (i != start) {
-        candidate.push_back(items[i]);
-        continue;
+  std::optional<PostLayoutNumericRangeProof> stack;
+  for (const auto& window : candidates) {
+    const auto [start, length] = window;
+    if (!domains.contains(start)) continue;
+    const auto mask = live[start + length - 1U];
+    std::vector<int> code;
+    for (std::size_t i = start; i < start + length; ++i) code.push_back(items[i].opcode);
+    if ((mask & x2_bit) && std::any_of(code.begin(), code.end(), [](int op) {
+          return opcode_by_code(op).x2_effect != X2Effect::Preserves;
+        })) continue;
+
+    if (!searches.contains(start)) {
+      auto xs = domains.at(start);
+      Rows ys;
+      if (alu(code.front()) && code.front() <= 0x13) {
+        if (!stack)
+          stack = prove_post_layout_stack_numeric_values(
+              ops, *graph, lift, queries, &preloads, 100000, policy);
+        ys = expand_second_operand(*stack, inputs[start], xs);
       }
-      for (int op : replacement) {
-        auto inst = MachineItem::op(op, opcode_by_code(op).name);
-        inst.procedure_name = items[i].procedure_name;
-        inst.hidden = items[i].hidden;
-        inst.source_line = items[i].source_line;
-        inst.comment = "finite-domain arithmetic";
-        candidate.push_back(std::move(inst));
-      }
-      i += length - 1;
+      domains.at(start) = xs;
+      searches.try_emplace(start, work, xs, available(memory, inputs[start]), ys);
     }
-    const auto after = ordinary_flow(candidate);
-    if (!after || contract(*after, address, static_cast<int>(replacement.size())) != before)
-      continue;
-    best.items = std::move(candidate);
-    best.saved = length - replacement.size();
-    best.rows = domains.at(start).size();
-    best.reason = "At " + format_address(address) + ", " + std::to_string(length) +
-        " -> " + std::to_string(replacement.size()) + " cells over " +
-        std::to_string(best.rows) + " exhaustive decimal rows; live stack, entry, "
-        "X2 and return-context graph proved.";
+    auto sequence = searches.at(start).shorter(code, inputs[start].lift, mask);
+    if (work.exhausted) break;
+    if (sequence.code.empty()) continue;
+    choices.push_back({window, inputs[start].address, std::move(sequence), domains.at(start).size()});
   }
-  best.work = work.used;
-  return best;
+  if (!choices.empty()) {
+    if (auto result = select_schedule(image, *original, choices)) {
+      result->work = work.used;
+      return std::move(*result);
+    }
+  }
+  return {.work = work.used, .reason = work.exhausted
+      ? "Arithmetic search budget exhausted; kept original."
+      : "No shorter compatible sequence with the same live effects."};
 }
 
 } // namespace mkpro::core::passes
