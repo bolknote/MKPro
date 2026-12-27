@@ -1690,8 +1690,15 @@ static PostLayoutNumericRangeProof prove_numeric_ranges_on_graph(
     for (std::size_t rank = 0; rank < count; ++rank)
       rank_by_state[state_by_rank[rank]] = rank;
   }
-  std::vector<Fact> dense_cache(dense_slots);
-  std::vector<bool> dense_present(dense_slots, false), dense_queued(dense_slots, false);
+  // The progress product often queries only a fraction of the register
+  // lanes. Index them densely but construct only demanded facts. Reserve
+  // the full bound so that dependency discovery cannot invalidate a
+  // reference to the fact being evaluated.
+  constexpr std::uint32_t absent_fact = 0xffffffffU;
+  std::vector<std::uint32_t> dense_offsets(dense_slots, absent_fact);
+  std::vector<Fact> dense_cache;
+  dense_cache.reserve(dense_slots);
+  std::vector<bool> dense_queued(ordered_dense ? 0U : dense_slots, false);
   NumericDependents dense_dependents(dense_slots);
   std::vector<std::size_t> dense_changes(dense_slots, 0U);
   std::unordered_map<Key, Fact, KeyHash> cache;
@@ -1708,9 +1715,9 @@ static PostLayoutNumericRangeProof prove_numeric_ranges_on_graph(
   };
   const auto cached_value = [&](const Key& key) -> Fact& {
     if (!dense) return cache.at(key);
-    const auto index = dense_index(key);
-    if (!dense_present.at(index)) throw std::out_of_range("absent numeric fact");
-    return dense_cache.at(index);
+    const auto offset = dense_offsets.at(dense_index(key));
+    if (offset == absent_fact) throw std::out_of_range("absent numeric fact");
+    return dense_cache[offset];
   };
   const auto change_counter = [&](const Key& key) -> std::size_t& {
     return dense ? dense_changes.at(dense_index(key)) : changes[key];
@@ -1747,10 +1754,13 @@ static PostLayoutNumericRangeProof prove_numeric_ranges_on_graph(
     Fact* value = nullptr;
     bool inserted = false;
     if (dense) {
-      const auto index = dense_index(key);
-      inserted = !dense_present.at(index);
-      dense_present[index] = true;
-      value = &dense_cache.at(index);
+      auto& offset = dense_offsets.at(dense_index(key));
+      inserted = offset == absent_fact;
+      if (inserted) {
+        offset = static_cast<std::uint32_t>(dense_cache.size());
+        dense_cache.emplace_back();
+      }
+      value = &dense_cache[offset];
     } else {
       auto found = cache.try_emplace(key);
       value = &found.first->second;

@@ -3,6 +3,7 @@
 #include "mkpro/core/detail/post_layout_proof_cache.hpp"
 #include <array>
 #include "ir_analysis.hpp"
+#include "shared_x2_transfer.hpp"
 #include "mkpro/core/detail/decimal_mantissa_syntax.hpp"
 
 #include "mkpro/core/formal_address.hpp"
@@ -18001,16 +18002,12 @@ compute_x2_value_states(const std::vector<IrOp>& ops, const X2ValueStatesOptions
   return *shared_x2_values(ops, options);
 }
 
-static std::optional<X2ValueDataflowState> compute_x2_edge_transfer(
-    const X2ValueDataflowState&, const IrOp&, X2DataflowEdgeKind,
-    const X2TransferStateOptions&, std::optional<int>);
-
-std::optional<X2ValueDataflowState>
-transfer_x2_value_state_for_edge(const X2ValueDataflowState& input, const IrOp& op,
-                                X2DataflowEdgeKind edge, const X2TransferStateOptions& options,
-                                std::optional<int> producer_index) {
+static SharedX2State cached_x2_edge_transfer(
+    const X2ValueDataflowState& input, const SharedX2State& owned_input, const IrOp& op,
+    X2DataflowEdgeKind edge, const X2TransferStateOptions& options, std::optional<int> producer_index) {
   const auto compute = [&] {
-    return compute_x2_edge_transfer(input, op, edge, options, producer_index);
+    return std::make_shared<const X2ValueDataflowState>(internal_transfer_x2_value_dataflow_state(
+        input, op, edge, options.track_register_memory, producer_index, options.target_starts_with_vp));
   };
   const auto& owner = mkpro::core::detail::active_post_layout_proof_cache;
   if (!owner) return compute();
@@ -18023,12 +18020,12 @@ transfer_x2_value_state_for_edge(const X2ValueDataflowState& input, const IrOp& 
     X2DataflowEdgeKind edge;
     X2TransferStateOptions options;
     std::optional<int> producer;
-    X2ValueDataflowState before;
-    std::optional<X2ValueDataflowState> after;
+    SharedX2State before;
+    SharedX2State after;
   };
   struct Local {
     std::weak_ptr<mkpro::core::detail::PostLayoutProofCache> owner;
-    std::array<std::unique_ptr<Transfer>, 256> slots{};
+    std::array<std::unique_ptr<Transfer>, 1024> slots{};
   };
   static thread_local Local cache;
   if (cache.owner.owner_before(owner) || owner.owner_before(cache.owner)) {
@@ -18037,26 +18034,39 @@ transfer_x2_value_state_for_edge(const X2ValueDataflowState& input, const IrOp& 
   }
   auto index = static_cast<std::size_t>(producer_index.value_or(-1)) * 131U +
       static_cast<std::size_t>(op.opcode) * 17U + static_cast<std::size_t>(op.kind);
+  index = index * 31U + static_cast<std::size_t>(edge);
+  if (input.memory) index += input.memory->size() * 59U;
   if (!input.x.empty()) index ^= std::hash<std::string>{}(*input.x.begin());
   if (!input.x2.empty()) index += std::hash<std::string>{}(*input.x2.begin());
   auto& slot = cache.slots[index % cache.slots.size()];
   if (slot && slot->producer == producer_index && slot->edge == edge &&
       slot->options.track_register_memory == options.track_register_memory &&
       slot->options.target_starts_with_vp == options.target_starts_with_vp &&
-      slot->op == op && slot->before == input)
+      slot->op == op && (slot->before.get() == &input || *slot->before == input))
     return slot->after;
 
   auto result = compute();
-  slot = std::make_unique<Transfer>(Transfer{op, edge, options, producer_index, input, result});
+  // Never retain a reference to a caller's mutable worklist entry.
+  slot = std::make_unique<Transfer>(Transfer{op, edge, options, producer_index,
+      owned_input ? owned_input : std::make_shared<const X2ValueDataflowState>(input), result});
   return result;
 }
 
-static std::optional<X2ValueDataflowState>
-compute_x2_edge_transfer(const X2ValueDataflowState& input, const IrOp& op,
+SharedX2State shared_x2_edge_transfer(const SharedX2State& input, const IrOp& op,
+                                    X2DataflowEdgeKind edge, const X2TransferStateOptions& options,
+                                    std::optional<int> producer_index) {
+  if (!input) return {};
+  return cached_x2_edge_transfer(*input, input, op, edge, options, producer_index);
+}
+
+std::optional<X2ValueDataflowState>
+transfer_x2_value_state_for_edge(const X2ValueDataflowState& input, const IrOp& op,
                                 X2DataflowEdgeKind edge, const X2TransferStateOptions& options,
                                 std::optional<int> producer_index) {
-  return internal_transfer_x2_value_dataflow_state(input, op, edge, options.track_register_memory,
-                                                  producer_index, options.target_starts_with_vp);
+  if (!mkpro::core::detail::active_post_layout_proof_cache)
+    return internal_transfer_x2_value_dataflow_state(input, op, edge, options.track_register_memory,
+                                                    producer_index, options.target_starts_with_vp);
+  return *cached_x2_edge_transfer(input, {}, op, edge, options, producer_index);
 }
 
 std::optional<X2ValueDataflowState>

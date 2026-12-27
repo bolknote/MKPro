@@ -812,7 +812,10 @@ struct JointLayoutWork {
   JointWorkMemo<JointVariantsKey, std::vector<ConstrainedRepresentation>> variants{96};
   JointWorkMemo<JointLiteralKey, std::vector<LiteralLayout>> literals{128};
   JointWorkMemo<JointClosureKey, JointClosureProof> closures{96};
-  JointWorkMemo<JointOrderProofKey, std::optional<OrderReductionTranslationProof>> order_proofs{16};
+  // Keep the compact interval (including failed proofs) across sibling
+  // frontiers. Re-deriving it may require several bounded numeric products;
+  // the products themselves are never retained by this memo.
+  JointWorkMemo<JointOrderProofKey, std::optional<OrderReductionTranslationProof>> order_proofs{128};
   JointWorkMemo<JointFrontierKey, TransactionSearchResult<LayoutSearchArtifact>> frontiers{16};
 };
 

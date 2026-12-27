@@ -16,6 +16,7 @@
 #include "mkpro/core/selector_vacancy_layout.hpp"
 #include "mkpro/core/stable_register_value_flow.hpp"
 #include "mkpro/core/selector_writeback.hpp"
+#include "passes/shared_x2_transfer.hpp"
 
 #include <algorithm>
 #include <array>
@@ -3887,7 +3888,7 @@ struct FlowEffectProofMemo {
   std::map<FlowEffectProofKey, FlowEffectProofResult> completed;
 };
 
-using SymbolicFlowEntries = std::map<TraceState, passes::X2ValueDataflowState>;
+using SymbolicFlowEntries = std::map<TraceState, passes::SharedX2State>;
 using FlowIncomingEdges =
     std::map<TraceState, std::vector<std::pair<TraceState, TraceEdgeKind>>>;
 
@@ -4036,7 +4037,9 @@ SymbolicFlowEntries compute_symbolic_flow_entries(
   }
   std::vector<std::vector<Successor>> successors(ids.size());
   std::vector<const IrOp*> commands(ids.size(), nullptr);
-  std::vector<std::optional<passes::X2ValueDataflowState>> states(ids.size());
+  std::vector<passes::SharedX2State> states(ids.size());
+  const auto initial = std::make_shared<const passes::X2ValueDataflowState>(
+      passes::empty_x2_value_dataflow_state(true));
   std::vector<bool> queued(ids.size(), false);
   std::vector<int> producers(ids.size());
   std::deque<std::size_t> pending;
@@ -4051,7 +4054,7 @@ SymbolicFlowEntries compute_symbolic_flow_entries(
     if (const auto command = program.commands.find(state.command); command != program.commands.end())
       commands[id] = &command->second;
     if (program.external_commands.contains(state.command)) {
-      states[id] = passes::empty_x2_value_dataflow_state(true);
+      states[id] = initial;
       enqueue(id);
     }
     for (const auto& edge : edges) {
@@ -4069,31 +4072,34 @@ SymbolicFlowEntries compute_symbolic_flow_entries(
     if (!states[id] || commands[id] == nullptr) continue;
 
     // Compute each transfer before any join (including self-edges).
-    std::array<bool, 3> computed{};
-    std::array<std::optional<passes::X2ValueDataflowState>, 3> outputs;
+    std::array<passes::SharedX2State, 3> outputs;
     for (const auto& edge : successors[id]) {
       const auto slot = static_cast<std::size_t>(edge.kind);
-      if (computed[slot]) continue;
-      outputs[slot] = passes::transfer_x2_value_state_for_edge(
-          *states[id], *commands[id], edge.kind,
+      if (outputs[slot]) continue;
+      outputs[slot] = passes::shared_x2_edge_transfer(
+          states[id], *commands[id], edge.kind,
           passes::X2TransferStateOptions{.track_register_memory = true}, producers[id]);
-      computed[slot] = true;
     }
     for (const auto& edge : successors[id]) {
       const auto& output = outputs[static_cast<std::size_t>(edge.kind)];
       if (!output) continue;
       auto& existing = states[edge.id];
-      if (existing && passes::same_x2_value_dataflow_state(*existing, *output)) continue;
-      auto joined = passes::join_x2_value_dataflow_states(
-          existing ? &*existing : nullptr, *output, true);
-      if (existing && passes::same_x2_value_dataflow_state(*existing, joined)) continue;
-      existing = std::move(joined);
+      // With register tracking enabled the first incoming edge is an
+      // identity join. Only a genuine merge needs a new, distinct state.
+      if (!existing) {
+        existing = output;
+      } else {
+        if (existing == output || passes::same_x2_value_dataflow_state(*existing, *output)) continue;
+        auto joined = passes::join_x2_value_dataflow_states(existing.get(), *output, true);
+        if (passes::same_x2_value_dataflow_state(*existing, joined)) continue;
+        existing = std::make_shared<const passes::X2ValueDataflowState>(std::move(joined));
+      }
       enqueue(edge.id);
     }
   }
   SymbolicFlowEntries result;
   for (const auto& [state, id] : ids)
-    if (states[id]) result.emplace_hint(result.end(), state, std::move(*states[id]));
+    if (states[id]) result.emplace_hint(result.end(), state, std::move(states[id]));
   return result;
 }
 
@@ -4178,8 +4184,8 @@ bool converted_flow_effects_equivalent_uncached(
       const auto entry = symbolic_x2_entries.find(state);
       if (entry == symbolic_x2_entries.end())
         return false;
-      if (entry->second.x.size() != 1U || entry->second.x2.size() != 1U ||
-          *entry->second.x.begin() != *entry->second.x2.begin()) {
+      if (entry->second->x.size() != 1U || entry->second->x2.size() != 1U ||
+          *entry->second->x.begin() != *entry->second->x2.begin()) {
         return false;
       }
     }
@@ -4261,7 +4267,7 @@ bool converted_flow_effects_equivalent_uncached(
             return false;
 
           passes::X2ValueDataflowState input =
-              passes::clone_x2_value_dataflow_state(symbolic_entry->second);
+              passes::clone_x2_value_dataflow_state(*symbolic_entry->second);
           const std::string suffix = "@" + std::to_string(command);
           if (input.x.empty())
             input.x.insert("paired:x" + suffix);
