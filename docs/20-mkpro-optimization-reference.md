@@ -3900,6 +3900,22 @@ while later fixed-point iterations fail closed after targets are materialized.
 
 A fixed-point loop repeats while transformations continue, up to internal iteration limits.
 
+### Joint constant, mask and continuation placement
+
+For finite display transitions, schedule the opening before assigning
+immutable operands. A table word may simultaneously supply an exact
+arithmetic constant, an aligned mantissa and a stable indirect destination.
+Check the full word for every consumer, including the second digit of a
+two-digit address. Cursors and mutating selectors are not scalar homes.
+Retain an unpacked alternative and price the resolved main and checked setup.
+
+With `--allow-ms` on stock hardware, also fit a positive integer operand
+against all opening rows, independently of affine decomposition. The
+phase-bound load at 00..02 delivers U above one verified input. Use ordinary
+arithmetic thereafter, not displaced multiplication or division. A separate
+certificate allows the fused affine subtraction. Never select timed startup
+on a tie. See [the Ms startup contract](ms-affine.md).
+
 ### Finite-domain arithmetic after layout
 
 `finite-domain-arithmetic` runs once on the completed stock MK-61 listing.

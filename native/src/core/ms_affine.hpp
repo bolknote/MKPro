@@ -7,20 +7,24 @@
 
 namespace mkpro::core {
 
-// ABI of the timed F marker: at entry X carries an optional addend,
-// Z the variable. The three-cell prefix at PC=00 produces U-Z, X.
-// Slots are numbered from X; -1 is an unused incoming stack word.
-struct MsAffine {
+// Timed F-marker ABI. The plain read at 00 (swap, recall marker, rotate)
+// delivers U above the incoming X. Neither Z/T nor the entry shadow is an
+// output. Only a separately proved operation may replace the final rotate.
+struct MsConstant {
   static constexpr int marker = 1;
   static constexpr int scratch = 7;
 
+  std::string u;
+  std::vector<std::string> startup_keys() const;
+};
+
+// Fused subtraction at PC=00 produces U-Z, X instead. Slots are
+// numbered from X; -1 is an unused incoming stack word.
+struct MsAffine : MsConstant {
   int variable = -1;
   int addend = -1;
   int multiplier = 0;
   int scale = 1;
-  std::string u;
-
-  std::vector<std::string> startup_keys() const;
 };
 
 // For a nonnegative affine form over decimal digit inputs, find an exact

@@ -111,9 +111,145 @@ struct PlayTree {
   }
 };
 
+
+// A ten-cell prologue forces a two-digit address. Its second digit
+// also participates in the mask. Verify the three consumers independently.
+void check_projected_literal() {
+  const std::string source = R"mk(program DecimalAlias {
+  state {
+    a: counter 1..2 = stack.T in {1,2}
+    b: counter 1..2 = stack.X in {1,2}
+    c: counter 1..2 = stack.Y in {1,2}
+    d: counter 1..2 = stack.Z in {1,2}
+    hops: counter 1..4
+  }
+  d = 1
+  pause(d,a,b,c)
+  hops = entered(1, 4)
+  a = 1
+  b = 1
+  c = 1
+  halt(d,a,b,c)
+})mk";
+  const auto program = compile_source(source);
+  require(program.implemented && program.diagnostics.empty() && program.setup_program &&
+              program.steps.size() == 26U, "bind the mask after computing the join");
+  const auto& jump = program.steps.back();
+  require((jump.opcode & 0xf0) == 0x80 && (jump.opcode & 15) >= 7,
+          "use a stable home for the join");
+  const int home = jump.opcode & 15;
+  const std::string reg(1, "0123456789abcde"[home]);
+  const auto charged = std::find_if(program.preloads.begin(), program.preloads.end(),
+      [&](const auto& charge) { return charge.register_name == reg; });
+  require(charged != program.preloads.end() && charged->value == "10" &&
+              charged->lowered_data_value == "10" && program.steps.at(10).opcode == 0x10,
+          "retain the full numeric charge at the shared sum");
+  require(std::count_if(program.steps.begin(), program.steps.end(),
+                        [home](const auto& step) { return step.opcode == 0x60 + home; }) == 2,
+          "both decimal weights reuse the table word");
+  require(std::any_of(program.items.begin(), program.items.end(), [home](const auto& item) {
+            return item.indirect_memory_targets == std::vector<int>{home};
+          }), "the same physical word must be the mask read by the cursor");
+  CompileOptions proof;
+  proof.preloaded_indirect_flow = true;
+  require(optimizer_static_proof_gate_accepts_for_testing(proof, program),
+          "the projected address resolves in the completed layout");
+  auto changed = program;
+  for (auto& charge : changed.preloads)
+    if (charge.register_name == reg) charge.value = "11";
+  require(!optimizer_static_proof_gate_accepts_for_testing(proof, changed),
+          "a different integer part must not pass the selector proof");
+  for (unsigned bits = 0; bits < 16; ++bits) {
+    std::string digits(4, '1');
+    for (std::size_t i = 0; i < digits.size(); ++i)
+      if (bits & (1U << i)) digits[i] = '2';
+    MK61 machine;
+    start(machine, program, digits);
+    expect_stop(machine, std::string{'1', digits[0], digits[3], digits[2]}, "three-role word");
+    for (int shift = 1; shift <= 4; ++shift) {
+      auto child = machine.fork();
+      child.press_sequence({std::to_string(shift), "С/П"});
+      expect_stop(child, "1111", "two-digit return and zero projection");
+    }
+  }
+}
+
+void check_ms_literal() {
+  // The source has no division and no literal 22. Its complete observation
+  // table admits 22 / x, but not a positive affine opening.
+  const std::string source = R"mk(program Reciprocal {
+  state {
+    p: counter 1..2 = stack.T in {1,2}
+    q: counter 1..2 = stack.X in {1,2}
+    r: counter 1..2 = stack.Y in {1,2}
+    s: counter 1..2 = stack.Z in {1,2}
+    hops: counter 0..2
+  }
+  q = 3 - p
+  r = q
+  pause(q,r)
+  hops = entered(1, 2)
+  while hops > 0 {
+    s = r
+    r = q
+    q = s
+    hops--
+  }
+  q = 3 - q
+  halt(r,q)
+})mk";
+  const auto ordinary = compile_source(source);
+  CompileOptions timed;
+  timed.allow_ms = true;
+  const auto packed = compile_source(source, timed);
+  require(ordinary.implemented && ordinary.diagnostics.empty() && !ordinary.manual_startup_sequence &&
+              packed.implemented && packed.diagnostics.empty() && packed.manual_startup_sequence &&
+              ordinary.steps.size() == 24U && packed.steps.size() == 23U,
+          "select a strictly smaller literal placement, not a displaced division");
+  const auto image = bytes(packed.steps);
+  const std::vector<int> prefix{0x14, 0x61, 0x25, 0x14, 0x13};
+  require(std::equal(prefix.begin(), prefix.end(), image.begin()),
+          "load U above the digit, then perform ordinary division");
+  for (unsigned bits = 0; bits < 16; ++bits) {
+    std::string digits(4, '1');
+    for (std::size_t i = 0; i < digits.size(); ++i)
+      if (bits & (1U << i)) digits[i] = '2';
+    const auto other = digits.front() == '1' ? '2' : '1';
+    for (const auto* program : {&ordinary, &packed}) {
+      MK61 machine;
+      start(machine, *program, digits);
+      expect_stop(machine, std::string(2, other), "constant placement " + digits);
+      for (int shift = 1; shift <= 2; ++shift) {
+        auto child = machine.fork();
+        child.press_sequence({std::to_string(shift), "С/П"});
+        expect_stop(child, std::string{other, digits.front()}, "literal continuation " + digits);
+      }
+    }
+  }
+  auto relation = core::finite_display::observe(parse_program(source).v2.value());
+  require(relation.has_value(), "finite literal test needs a complete domain");
+  relation->openings.back().display = 12;
+  require(!core::finite_display::synthesize(*relation, timed),
+          "one disagreeing row must invalidate the inferred literal");
+  MK61 invalid;
+  setup(invalid, packed, "0111");
+  require(invalid.display_text() == "ЕГГ0Г", "reject a zero denominator during setup");
+  auto wrong_word = packed;
+  auto& steps = wrong_word.manual_startup_sequence->steps;
+  const auto store = std::find(steps.begin(), steps.end(), "X→П");
+  require(store != steps.end(), "missing marker store");
+  const auto next = std::find(store + 1, steps.end(), "X→П");
+  require(next != steps.end() && *(next - 1) == "2", "missing inferred positive scalar");
+  *(next - 1) = "4";
+  MK61 control;
+  start(control, wrong_word, "2111");
+  expect_stop(control, "12", "perturbing U alone changes the observed quotient");
+}
+
 } // namespace
 
 void finite_display_reduction_contract() {
+  check_projected_literal();
   const std::string source = R"mk(program Signal {
   state {
     right: counter 2..5 = stack.X in {2,5}
@@ -136,7 +272,7 @@ void finite_display_reduction_contract() {
   halt(left, middle, right)
 })mk";
   const auto program = compile_source(source);
-  require(program.implemented && program.steps.size() == 24U &&
+  require(program.implemented && program.steps.size() == 23U &&
               program.manual_setup_inputs.size() == 3U,
           "a different alphabet, width and stage count must use the same search");
   CompileOptions tied;
@@ -193,6 +329,7 @@ void finite_display_reduction_contract() {
 }
 
 void ms_affine_reduction_contract() {
+  check_ms_literal();
   const auto common = core::plan_ms_affine(1234, {0, 10, 0, 100});
   require(common && common->u == "-12.34" && common->variable == 3 &&
               common->addend == 1 && common->scale == 10 && common->multiplier == -10,
@@ -231,7 +368,7 @@ void ms_affine_reduction_contract() {
   const auto packed = compile_source(source, options);
   require(ordinary.implemented && !ordinary.manual_startup_sequence &&
               packed.implemented && packed.manual_startup_sequence &&
-              packed.steps.size() == 24U && packed.steps.size() < ordinary.steps.size(),
+              packed.steps.size() == 23U && packed.steps.size() < ordinary.steps.size(),
           "use a different bias, multiplier, width and incoming stack order");
   for (int bits = 0; bits < 16; ++bits) {
     std::string digits(4, '2');
@@ -263,8 +400,8 @@ void check_bochonok(bool allow_ms) {
   const auto program = compile_source(source, options);
   require(program.implemented && program.feature_profile == FeatureProfile::Standard &&
               program.manual_startup_sequence.has_value() == allow_ms &&
-              program.steps.size() == (allow_ms ? 27U : 29U) && program.setup_program &&
-              program.setup_program->steps.size() == (allow_ms ? 100U : 104U) &&
+              program.steps.size() == (allow_ms ? 26U : 28U) && program.setup_program &&
+              program.setup_program->steps.size() == (allow_ms ? 99U : 103U) &&
               program.manual_setup_inputs.size() == 4U,
           "Bochonok must fit ordinary MK-61 memory with a separate checked setup");
   require(std::none_of(program.items.begin(), program.items.end(),

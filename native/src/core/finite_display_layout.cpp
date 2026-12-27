@@ -14,6 +14,7 @@
 #include <string>
 #include <string_view>
 #include <utility>
+#include <variant>
 #include <vector>
 
 namespace mkpro::core::finite_display {
@@ -57,6 +58,7 @@ int decimal_mask(int bits, int plane) {
 // alignment nibble may round the tail. Require both truncation and
 // rounding to leave the complete observed window unchanged.
 std::optional<int> decimal_window(const Transition& row, int width) {
+  if (row.input < 1 || row.input > width) return std::nullopt;
   const int modulus = power10(width);
   const int shift = power10(row.input);
   const int product = row.previous * (modulus + 1);
@@ -100,22 +102,29 @@ std::vector<Masks> solve_row(const std::vector<Transition>& stage, int width,
   return choices;
 }
 
-// Decode the physical operand independently of the mask constructor. K
-// operations align mantissas and ignore the order. The high nibble drops
-// out under frac; all other observed nibbles must match exactly.
+// The same decimal word may be read as a truncated address. Restrict
+// that use to positive, ordinary targets, without wrapping or dark aliases.
+bool delivers_address(std::string_view word, int target) {
+  return target > 0 && target <= 99 && word.substr(0, word.find('.')) == std::to_string(target);
+}
+
+// K operations consume aligned mantissas, not the decimal order. The high
+// nibble drops out under frac; all other observed nibbles must match.
 bool delivers_mask(std::string_view word, int bits, int plane, int width, int target) {
-  if (word.empty() || word.front() < '0' || word.front() > '9') return false;
-  if (target && (word.front() - '0' != target || (word.size() > 1 && word[1] != '.')))
-    return false;
+  if (word.empty() || (word.front() == '0' && word != "0") ||
+      word.front() < '0' || word.front() > '9') return false;
+  if (target && !delivers_address(word, target)) return false;
   word.remove_prefix(1);
-  if (word.starts_with('.')) word.remove_prefix(1);
-  if (word.size() > static_cast<std::size_t>(width)) return false;
+  // Compare every nibble below the leading one, including trailing zeros.
+  // Advancing the point can encode a second address digit without changing
+  // any observed bit of the mantissa.
   for (int i = width - 1; i >= 0; --i) {
+    if (word.starts_with('.')) word.remove_prefix(1);
     const int expected = (bits & (1 << i)) ? plane : 0;
     if ((word.empty() ? 0 : word.front() - '0') != expected) return false;
     if (!word.empty()) word.remove_prefix(1);
   }
-  return true;
+  return word.find_first_not_of('0') == std::string_view::npos;
 }
 
 std::vector<Encoding> encodings(const Observations& trace) {
@@ -191,6 +200,51 @@ std::optional<Affine> affine_opening(const Observations& trace) {
   return out;
 }
 
+// A constant is a resource, not necessarily an affine intercept. Solve
+// each inverse exactly on every input row. In particular U/x is ordinary
+// division AFTER a plain read: displaced division can destroy the stack.
+struct LiteralOpening {
+  int slot;
+  int value;
+  int opcode;
+  bool reversed;
+  bool in_ms = false;
+};
+
+using Seed = std::variant<Affine, MsAffine, LiteralOpening>;
+
+std::vector<LiteralOpening> literal_openings(const Observations& trace) {
+  std::vector<LiteralOpening> out;
+  const int limit = power10(trace.width);
+  for (std::size_t slot = 0; slot < trace.inputs.size(); ++slot) {
+    for (int op : {0x10, 0x11, 0x12, 0x13}) {
+      for (bool reverse : {false, true}) {
+        if (reverse && (op == 0x10 || op == 0x12)) continue;
+        int word = 0;
+        for (const auto& row : trace.openings) {
+          const int x = row.inputs[slot];
+          const int y = row.display;
+          if (x < 0 || x > 9 || y <= 0 || y >= limit) { word = 0; break; }
+          int required = 0;
+          switch (op) {
+            case 0x10: required = y - x; break;
+            case 0x11: required = reverse ? y + x : x - y; break;
+            case 0x12: if (x && y % x == 0) required = y / x; break;
+            case 0x13:
+              if (reverse && x) required = y * x;
+              if (!reverse && x % y == 0) required = x / y;
+              break;
+          }
+          if (required <= 0 || (word && word != required)) { word = 0; break; }
+          word = required;
+        }
+        if (word) out.push_back({static_cast<int>(slot), word, op, reverse});
+      }
+    }
+  }
+  return out;
+}
+
 void emit(MachineEmitter& m, int code, const std::string& purpose) {
   m.emit_op(code, opcode_by_code(code).name, purpose);
 }
@@ -233,18 +287,29 @@ std::string mask_word(int bits, int plane, int width, int anchor) {
   std::string digits;
   for (int i = width - 1; i >= 0; --i)
     digits += static_cast<char>('0' + ((bits & (1 << i)) ? plane : 0));
+  const auto prefix = std::to_string(anchor);
+  if (anchor) {
+    if (!digits.starts_with(prefix.substr(1))) return {};
+    digits.erase(0, prefix.size() - 1U);
+  }
   while (!digits.empty() && digits.back() == '0') digits.pop_back();
-  // Logic consumes aligned mantissas, not the order. The first nibble
-  // is unobserved by frac and can instead encode a stable jump address.
-  if (anchor > 0) return std::to_string(anchor) + (digits.empty() ? "" : "." + digits);
+  if (anchor) return prefix + (digits.empty() ? "" : "." + digits);
   return digits.empty() ? "0" : "1" + digits;
 }
 
+struct LiteralUse {
+  std::string value;
+  std::vector<std::size_t> sites;
+};
+
 struct Layout {
-  const MsAffine* ms = nullptr;
+  std::optional<MsConstant> ms;
+  Slots wanted{-1, -1, -1, -1};
   MachineEmitter code;
   Registers charges;
-  std::map<std::string, int> pool;
+  std::vector<LiteralUse> literals;
+  int anchor = -1;
+  int shared_literals = 0;
   std::size_t join = 0;
   int cursor = -1;
   int exit = -1;
@@ -254,7 +319,7 @@ struct Layout {
 
   int reserve(int low, int high) {
     for (int i = low; i <= high; ++i) {
-      if ((!ms || i != MsAffine::marker) && !charges.contains(i)) {
+      if ((!ms || i != MsConstant::marker) && !charges.contains(i)) {
         charges.emplace(i, "");
         return i;
       }
@@ -262,15 +327,16 @@ struct Layout {
     return -1;
   }
 
-  bool constant(const std::string& word) {
-    if (!pool.contains(word)) {
-      const int home = reserve(0, last_register);
-      if (home < 0) return false;
-      charges[home] = word;
-      pool.emplace(word, home);
+  // Bind recalls only after the join and exit addresses are known.
+  void constant(const std::string& word) {
+    const auto site = code.items.size();
+    emit(code, 0x60, "unbound constant");
+    for (auto& use : literals) {
+      if (use.value != word) continue;
+      use.sites.push_back(site);
+      return;
     }
-    emit(code, 0x60 + pool.at(word), "constant " + word);
-    return true;
+    literals.push_back({word, {site}});
   }
 
   void read_column(int column) {
@@ -280,28 +346,48 @@ struct Layout {
     code.items.back().indirect_memory_targets = std::move(targets);
   }
 
-  bool seed_ms() {
-    // The F marker is phase-sensitive: this primitive starts at 00 and
-    // R1 cannot be renamed. No subsequent entry may execute it again.
-    if (!code.items.empty()) return false;
-    emit(code, 0x14, "align live addend for Ms");
-    emit(code, 0x60 + MsAffine::marker, "recall timed F marker");
-    emit(code, 0x11, "Ms: subtract input from U, retain addend");
-    if (!constant(std::to_string(ms->multiplier))) return false;
+  // Phase-sensitive: the marker load is at 01 and there is no edge
+  // back to this prefix. Setup has already placed the live operands.
+  void enter_ms(const MsConstant& word, int operation) {
+    ms = word;
+    emit(code, 0x14, "align live operand for Ms");
+    emit(code, 0x60 + MsConstant::marker, "recall timed F marker");
+    emit(code, operation, operation == 0x25 ? "Ms: load U above input" :
+                                            "Ms: subtract input from U, retain addend");
+  }
+
+  void seed_ms(const MsAffine& form) {
+    wanted[0] = form.addend;
+    wanted[2] = form.variable;
+    enter_ms(form, 0x11);
+    constant(std::to_string(form.multiplier));
     emit(code, 0x12, "scale displaced difference");
-    join = code.items.size();
-    if (ms->addend >= 0) emit(code, 0x10, "add retained input");
-    if (ms->scale != 1) {
-      if (!constant(std::to_string(ms->scale))) return false;
+    if (form.addend >= 0) emit(code, 0x10, "add retained input");
+    if (form.scale != 1) {
+      constant(std::to_string(form.scale));
       emit(code, 0x12, "apply common factor");
-      join = code.items.size();
     }
+  }
+
+  bool seed_literal(const LiteralOpening& form) {
+    if (form.in_ms) {
+      wanted[0] = form.slot;
+      enter_ms(MsConstant{std::to_string(form.value)}, 0x25);
+    } else {
+      wanted.at(static_cast<std::size_t>(form.slot)) = form.slot;
+      if (!permute(code, {0, 1, 2, 3}, {form.slot, -1, -1, -1})) return false;
+      constant(std::to_string(form.value));
+    }
+    if (form.reversed) emit(code, 0x14, "orient literal and input");
+    emit(code, form.opcode, "evaluate opening with proved literal");
     return true;
   }
 
   bool seed_ordinary(const Affine& form) {
     Slots order{-1, -1, -1, -1};
     for (std::size_t i = 0; i < form.terms.size(); ++i) order[i] = form.terms[i].second;
+    for (int slot : order)
+      if (slot >= 0) wanted.at(static_cast<std::size_t>(slot)) = slot;
     if (!permute(code, {0, 1, 2, 3}, order)) return false;
     for (std::size_t i = 0; i < form.terms.size(); ++i) {
       const auto weight = form.terms[i].first;
@@ -309,24 +395,35 @@ struct Layout {
       if (weight % next != 0 || (weight != next && i == 0 && form.terms.size() == 4U))
         return false;
       if (weight != next) {
-        if (!constant(std::to_string(weight / next))) return false;
+        constant(std::to_string(weight / next));
         emit(code, 0x12, "scale input column");
       }
       if (i + 1 < form.terms.size()) emit(code, 0x10, "append input column");
     }
-    if (form.offset && !constant(std::to_string(form.offset))) return false;
-    join = code.items.size();
-    if (form.offset) emit(code, 0x10, "add display origin");
+    if (form.offset) {
+      constant(std::to_string(form.offset));
+      emit(code, 0x10, "add display origin");
+    }
     return true;
   }
 
-  bool build(const Affine& form, const Encoding& encoding, int width) {
+  bool build(const Seed& seed, const Encoding& encoding, int width) {
+    if (const auto* bias = std::get_if<MsAffine>(&seed)) {
+      seed_ms(*bias);
+    } else if (const auto* literal = std::get_if<LiteralOpening>(&seed)) {
+      if (!seed_literal(*literal)) return false;
+    } else if (!seed_ordinary(std::get<Affine>(seed))) {
+      return false;
+    }
+    join = code.items.size();
+    const bool shared_sum = join && code.items.back().opcode == 0x10;
+    if (shared_sum) --join;
     const bool invert = std::any_of(encoding.rows.begin(), encoding.rows.end(),
                                     [](const Masks& row) { return row.flip != 0; });
     if (encoding.zero_exit && !invert) return false;
     stride = invert ? 2 : 1;
     table_begin = table_top + 1 - static_cast<int>(encoding.rows.size()) * stride;
-    if (table_begin <= 0 || (ms && table_begin <= MsAffine::marker)) return false;
+    if (table_begin <= 0 || (ms && table_begin <= MsConstant::marker)) return false;
     for (int r = table_begin; r <= table_top; ++r) charges[r] = "";
     cursor = reserve(0, 3);
     if (cursor < 0) return false;
@@ -336,16 +433,14 @@ struct Layout {
       for (int i = 6; i >= 4 && exit < 0; --i) exit = reserve(i, i);
       if (exit < 0) return false;
     }
-    if (!(ms ? seed_ms() : seed_ordinary(form))) return false;
-    const bool shared_sum = join < code.items.size();
     code.emit_stop(StopDisposition::Resumable, opcode_by_code(0x50).name, "display and await input");
 
     // On resumption k is in X and the visible state is already in Y.
-    emit(code, 0x0b, "negate decimal displacement");
-    emit(code, 0x15, "decimal displacement factor");
-    emit(code, 0x12, "displace visible word");
-    if (!constant("1." + std::string(static_cast<std::size_t>(width - 1), '0') + "1"))
-      return false;
+    // 1 <= k <= width <= 4. Dividing a width-digit integer by 10^k
+    // displaces the decimal point exactly, without materializing -k.
+    emit(code, 0x15, "decimal displacement divisor");
+    emit(code, 0x13, "displace visible word");
+    constant("1." + std::string(static_cast<std::size_t>(width - 1), '0') + "1");
     emit(code, 0x12, "duplicate decimal word");
     emit(code, 0x35, "take cyclic window");
     emit(code, 0x08, "mantissa anchor");
@@ -365,7 +460,7 @@ struct Layout {
     }
     emit(code, 0x35, "discard unobserved high nibble");
     if (encoding.scale != 1) {
-      if (!constant(std::to_string(encoding.scale))) return false;
+      constant(std::to_string(encoding.scale));
       emit(code, 0x12, "decode digit difference");
     }
     const auto decode_base = static_cast<int>(code.items.size());
@@ -374,43 +469,76 @@ struct Layout {
       code.items[branch].indirect_flow_targets = std::vector<IrTarget>{decode_base};
     }
     if (encoding.base) {
-      if (!constant(std::to_string(encoding.base))) return false;
+      constant(std::to_string(encoding.base));
       if (!shared_sum) emit(code, 0x10, "add display origin");
     } else if (shared_sum) {
       ++join; // return directly to the shared stop
     }
 
-    // Bind after the prologue is scheduled. More than one integer digit
-    // would move the data projection, so fall back to an ordinary branch.
-    const bool overlay = join > 0 && join < 10 && table_top >= 7;
-    int r = table_top;
-    for (const auto& row : encoding.rows) {
-      const int address = overlay && r == table_top ? static_cast<int>(join) : 0;
-      charges[r] = mask_word(row.keep, encoding.plane, width, address);
-      if (!delivers_mask(charges.at(r), row.keep, encoding.plane, width, address)) return false;
-      --r;
-      if (invert) {
-        charges[r] = mask_word(row.flip, encoding.plane, width, 0);
-        if (!delivers_mask(charges.at(r), row.flip, encoding.plane, width, 0)) return false;
-        --r;
-      }
-    }
-    if (overlay) {
-      emit(code, 0x80 + table_top, "preloaded R" + reg_name(table_top) + "=" +
-          charges.at(table_top) + " indirect-target=" + std::to_string(join));
-      code.items.back().indirect_flow_targets = std::vector<IrTarget>{static_cast<int>(join)};
-    } else {
-      code.emit_jump(0x51, opcode_by_code(0x51).name, static_cast<int>(join), "shared display");
-    }
     // R4..R6 increment only on the taken edge. solve_row permits that
     // edge only at a terminal observation. No other instruction may
     // write the charge, either directly or via the table cursor.
     if (exit >= 0) {
-      if (exit < 4 || exit > 6 || exit >= table_begin || decode_base >= static_cast<int>(code.items.size()) ||
+      if (exit < 4 || exit > 6 || exit >= table_begin || decode_base > static_cast<int>(code.items.size()) ||
           code.items.at(branch).opcode != 0x70 + exit ||
           code.items.at(branch).indirect_flow_targets != std::vector<IrTarget>{decode_base} ||
           charges.at(exit) != std::to_string(decode_base - 1))
         return false;
+    }
+    return !ms || join >= 3;
+  }
+
+  // Solve the read-only register constraints together. A table word may
+  // also be a numeric literal and/or the stable branch selector. Neither
+  // the mutating cursor nor the incrementing terminal selector can alias.
+  bool bind(const Encoding& encoding, int width, int selected, bool share) {
+    anchor = selected;
+    if (anchor >= 0 && (anchor < 7 || anchor < table_begin || join == 0 || join > 99))
+      return false;
+    std::map<std::string, int> pool;
+    for (int reg = table_top; reg >= table_begin; --reg) {
+      const auto index = table_top - reg;
+      const auto& row = encoding.rows.at(static_cast<std::size_t>(index / stride));
+      const int bits = index % stride ? row.flip : row.keep;
+      const int address = reg == anchor ? static_cast<int>(join) : 0;
+      auto word = mask_word(bits, encoding.plane, width, address);
+      if (share) {
+        for (const auto& use : literals) {
+          if (pool.contains(use.value) ||
+              !delivers_mask(use.value, bits, encoding.plane, width, address)) continue;
+          word = use.value;
+          pool.emplace(word, reg);
+          ++shared_literals;
+          break;
+        }
+      }
+      if (!delivers_mask(word, bits, encoding.plane, width, address)) return false;
+      charges[reg] = std::move(word);
+    }
+    if (share && !shared_literals) return false;
+    for (const auto& use : literals) {
+      if (!pool.contains(use.value)) {
+        const int home = reserve(0, last_register);
+        if (home < 0) return false;
+        charges[home] = use.value;
+        pool.emplace(use.value, home);
+      }
+      const int reg = pool.at(use.value);
+      if (charges.at(reg) != use.value) return false;
+      for (auto site : use.sites) {
+        const int op = 0x60 + reg;
+        auto& item = code.items.at(site);
+        item = MachineItem::op(op, opcode_by_code(op).name);
+        item.comment = "constant " + use.value;
+      }
+    }
+    if (anchor >= 0) {
+      if (!delivers_address(charges.at(anchor), static_cast<int>(join))) return false;
+      emit(code, 0x80 + anchor, "preloaded R" + reg_name(anchor) + "=" +
+          charges.at(anchor) + " indirect-target=" + std::to_string(join));
+      code.items.back().indirect_flow_targets = std::vector<IrTarget>{static_cast<int>(join)};
+    } else {
+      code.emit_jump(0x51, opcode_by_code(0x51).name, static_cast<int>(join), "shared display");
     }
     for (auto& item : code.items) item.compiler_scheduled = true;
     return true;
@@ -482,28 +610,23 @@ void validate_inputs(MachineEmitter& m, const Observations& trace, bool preserve
   m.emit_jump(loop_op, opcode_by_code(loop_op).name, std::string("check"));
 }
 
-std::optional<SetupProgramReport> setup(const Observations& trace, const Affine& form,
+std::optional<SetupProgramReport> setup(const Observations& trace,
                                          const Layout& layout, const CompileOptions& options) {
   MachineEmitter m;
-  validate_inputs(m, trace, layout.ms != nullptr);
+  validate_inputs(m, trace, layout.ms.has_value());
   // Capture storage and the constant pool have disjoint lifetimes. If
   // a live input overlaps a constant, reload it just before filling that
   // register. Account for the extra stack lift caused by the constant.
-  Slots wanted{-1, -1, -1, -1};
+  const auto& wanted = layout.wanted;
   std::map<int, int> homes;
   std::set<int> occupied;
-  if (layout.ms) {
-    occupied.insert(MsAffine::marker);
-    wanted[0] = layout.ms->addend;
-    wanted[2] = layout.ms->variable;
-  }
+  if (layout.ms) occupied.insert(MsConstant::marker);
   for (const auto& [reg, value] : layout.charges) {
     if (value.empty()) return std::nullopt;
     occupied.insert(reg);
   }
-  for (const auto& term : form.terms) {
-    const int slot = term.second;
-    if (!layout.ms) wanted.at(static_cast<std::size_t>(slot)) = slot;
+  for (const int slot : wanted) {
+    if (slot < 0) continue;
     homes[slot] = 4 + slot;
     occupied.insert(4 + slot);
   }
@@ -564,25 +687,39 @@ std::optional<CompileResult> synthesize(const Observations& trace, const Compile
       trace.openings.size() != (1U << trace.inputs.size()) || trace.stages.empty() ||
       trace.stages.size() > 15U)
     return std::nullopt;
-  const auto form = affine_opening(trace);
-  if (!form) return std::nullopt;
-  std::optional<MsAffine> displaced;
-  if (options.allow_ms && options.feature_profile == FeatureProfile::Standard) {
-    Slots weights{};
-    for (const auto& [weight, slot] : form->terms)
-      weights.at(static_cast<std::size_t>(slot)) = weight;
-    displaced = plan_ms_affine(form->offset, weights);
+  std::vector<Seed> ordinary;
+  std::vector<Seed> timed;
+  const bool allow_ms = options.allow_ms && options.feature_profile == FeatureProfile::Standard;
+  if (const auto form = affine_opening(trace)) {
+    ordinary.emplace_back(*form);
+    if (allow_ms) {
+      Slots weights{};
+      for (const auto& [weight, slot] : form->terms)
+        weights.at(static_cast<std::size_t>(slot)) = weight;
+      if (auto bias = plan_ms_affine(form->offset, weights)) timed.emplace_back(*bias);
+    }
   }
+  for (auto projection : literal_openings(trace)) {
+    ordinary.emplace_back(projection);
+    if (allow_ms) {
+      projection.in_ms = true;
+      timed.emplace_back(projection);
+    }
+  }
+  if (ordinary.empty()) return std::nullopt;
 
   std::optional<CompileResult> best;
   const auto alternatives = encodings(trace);
-  const auto consider = [&](const Encoding& encoding, const MsAffine* ms) {
-    Layout layout;
-    layout.ms = ms;
-    if (!layout.build(*form, encoding, trace.width)) return;
+  const auto consider = [&](Layout layout, const Encoding& encoding, const Seed& seed) {
+    const auto& ms = layout.ms;
+    // A timed startup must buy a strict saving over the best ordinary
+    // image, including any independently synthesized literal plan.
+    if (best && (layout.code.items.size() > best->steps.size() ||
+        (ms && !best->manual_startup_sequence && layout.code.items.size() == best->steps.size())))
+      return;
     auto resolved = resolve_machine_items(layout.code.items, options);
     if (!resolved.diagnostics.empty() || resolved.steps.size() > 105U) return;
-    auto init = setup(trace, *form, layout, options);
+    auto init = setup(trace, layout, options);
     if (!init) return;
     CompileResult result;
     result.implemented = true;
@@ -599,7 +736,6 @@ std::optional<CompileResult> synthesize(const Observations& trace, const Compile
       if (reg != layout.exit) charge.lowered_data_value = word;
       result.preloads.push_back(std::move(charge));
     }
-    // Require a strict cell saving to introduce a timed startup.
     if (ms && best && !best->manual_startup_sequence &&
         best->steps.size() <= result.steps.size()) return;
     result.runtime_cost = estimate_runtime_cost(result.items);
@@ -624,19 +760,30 @@ std::optional<CompileResult> synthesize(const Observations& trace, const Compile
              " and proved every stage against its reachable input relation."},
         {"parametric-block-folding", "Shared one transition across " +
              std::to_string(trace.stages.size()) + " stages using a descending table cursor."}};
-    if (layout.join > 0 && layout.join < 10)
+    if (layout.anchor >= 0)
       result.optimizations.push_back({"joint-data-address-allocation",
           "Bound a mask's unobserved high digit to the shared continuation at " +
               std::to_string(layout.join) + "."});
+    if (layout.shared_literals) {
+      result.optimizations.push_back({"joint-literal-mask-allocation",
+          "Bound " + std::to_string(layout.shared_literals) +
+          " scalar literal(s) to exact words in the mask table."});
+    }
     if (ms) {
       auto& startup = result.manual_startup_sequence.emplace();
       startup.reason = "Experimental Ms: fresh MK-61, setup loaded, phase 1. Before stack input, "
                        "press each key for one frame and release for two; @N waits N extra frames.";
       startup.steps = ms->startup_keys();
-      result.optimizations.push_back({"ms-affine-origin",
-          "Bound U=" + ms->u + " to the entry subtraction at 00..02; multiplier " +
-          std::to_string(ms->multiplier) + ", outer scale " + std::to_string(ms->scale) +
-          ". R1 holds the timed marker through checked setup."});
+      if (const auto* bias = std::get_if<MsAffine>(&seed)) {
+        result.optimizations.push_back({"ms-affine-origin",
+            "Bound U=" + ms->u + " to the entry subtraction at 00..02; multiplier " +
+            std::to_string(bias->multiplier) + ", outer scale " + std::to_string(bias->scale) +
+            ". R1 holds the timed marker through checked setup."});
+      } else {
+        result.optimizations.push_back({"ms-entry-literal",
+            "Loaded U=" + ms->u + " above the checked input at 00..02; "
+            "only X and Y survive the timed read."});
+      }
     }
     result.optimizer.automatic = true;
     result.optimizer.active = static_cast<int>(result.optimizations.size());
@@ -648,9 +795,29 @@ std::optional<CompileResult> synthesize(const Observations& trace, const Compile
                                                        result.setup_program->steps);
     best = std::move(result);
   };
-  for (const auto& encoding : alternatives) consider(encoding, nullptr);
-  if (displaced)
-    for (const auto& encoding : alternatives) consider(encoding, &*displaced);
+  const auto search = [&](const std::vector<Seed>& seeds) {
+    for (const auto& seed : seeds) {
+      for (const auto& encoding : alternatives) {
+        Layout base;
+        if (!base.build(seed, encoding, trace.width)) continue;
+        // The direct form does not need a compatible projected address.
+        // Keep it when all shorter placements fail, including setup capacity.
+        for (bool share : {false, true}) {
+          for (int reg = base.table_top; reg >= std::max(7, base.table_begin); --reg) {
+            auto layout = base;
+            if (layout.bind(encoding, trace.width, reg, share))
+              consider(std::move(layout), encoding, seed);
+          }
+          if (best && best->steps.size() < base.code.items.size() + 2U) continue;
+          auto direct = base;
+          if (direct.bind(encoding, trace.width, -1, share))
+            consider(std::move(direct), encoding, seed);
+        }
+      }
+    }
+  };
+  search(ordinary);
+  if (best && !timed.empty()) search(timed);
   return best;
 }
 

@@ -79,15 +79,17 @@ std::optional<MsAffine> plan_ms_affine(int origin, const std::array<int, 4>& wei
   return plan;
 }
 
-std::vector<std::string> MsAffine::startup_keys() const {
+std::vector<std::string> MsConstant::startup_keys() const {
   // At phase 1 each key occupies three frames. The pause is additional.
   // Only the marker lives past setup; the transfer scratch is reusable.
   const auto tag = std::to_string(marker);
   const auto tmp = std::to_string(scratch);
   std::vector<std::string> keys{"Сx", "K", "-", "@12", "ВП", "K", "0", "X→П", tag, "Сx"};
-  for (char digit : u.substr(1))
+  const bool negative = u.starts_with('-');
+  for (char digit : u.substr(negative ? 1U : 0U))
     keys.emplace_back(1, digit == '.' ? ',' : digit);
-  keys.insert(keys.end(), {"/-/", "X→П", tmp, "П→X", tag, "0", "П→X", tmp,
+  if (negative) keys.emplace_back("/-/");
+  keys.insert(keys.end(), {"X→П", tmp, "П→X", tag, "0", "П→X", tmp,
                            "В↑", "В↑", "В↑", "В↑", "В↑", "Сx"});
   return keys;
 }

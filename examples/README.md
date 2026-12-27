@@ -1206,7 +1206,7 @@ compiled size minus reference size. A dash means no measured reference.
 | [99-bottles.mkpro](99-bottles.mkpro) | 9 | 53 | -44 |
 | [alaram.mkpro](alaram.mkpro) | 66 | - | - |
 | [basic.mkpro](basic.mkpro) | 7 | - | - |
-| [bochonok.mkpro](bochonok.mkpro) | 29 | 67 | -38 |
+| [bochonok.mkpro](bochonok.mkpro) | 28 | 67 | -39 |
 | [cave-highlevel-baseline.mkpro](cave-highlevel-baseline.mkpro) | 103 | 105 | -2 |
 | [cave-sketch.mkpro](cave-sketch.mkpro) | 38 | 105 | -67 |
 | [cave-treasure.mkpro](cave-treasure.mkpro) | 105 | 105 | 0 |
