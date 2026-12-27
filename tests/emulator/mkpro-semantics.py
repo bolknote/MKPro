@@ -24,6 +24,10 @@ def main():
     replay = gen.add_mutually_exclusive_group()
     replay.add_argument('--index', type=int, action='append')
     replay.add_argument('--replay', type=Path, help='saved cases.jsonl or failures.json')
+    replay.add_argument('--vary-inputs', type=Path,
+                        help='rerun generated boundary cases with different inputs')
+    replay.add_argument('--exclude', type=Path, action='append',
+                        help='skip structures from a previous corpus (repeatable)')
     gen.add_argument('--jobs', type=int, default=4)
     gen.add_argument('--runner', default='build/release/native/mkpro_semantic_runner')
     gen.add_argument('--out', default='build/semantics-fuzz')
@@ -31,7 +35,8 @@ def main():
     if args.mode == 'fuzz':
         if args.jobs < 1 or args.count < 1:
             parser.error('jobs and count must be positive')
-        if args.replay and args.replay.resolve().parent == Path(args.out).resolve():
+        sources = [args.replay, args.vary_inputs, *(args.exclude or [])]
+        if any(p and p.resolve().parent == Path(args.out).resolve() for p in sources):
             parser.error('choose a new output directory to keep the original corpus')
         return fuzz(args)
     machine = Interpreter(args.source.read_text(), args.inputs, draws=args.draws,

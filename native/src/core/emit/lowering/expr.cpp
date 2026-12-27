@@ -1086,12 +1086,14 @@ bool lower_binary_call_with_current_x(
       !expression_contains_current_x_name(api, right) &&
       lower_current_x_derivation_or_shared_helper(
           api, context, left, unary_opcodes)) {
+    normalize_max_operand(api.emitter, opcode.first == 0x36);
     if (!lower_current_x_preserving_operand_to_x(api, context, right))
       return false;
     // F x^y takes its base in X and its exponent in Y. When the base
     // came from the keyboard we evaluated it first to preserve the input.
     if (opcode.first == 0x24)
       api.emitter.emit_op(0x14, "<->", "place power base in X");
+    normalize_max_operand(api.emitter, opcode.first == 0x36);
     api.emitter.emit_op(opcode.first, opcode.second, lower_ascii(expression.callee) + "()");
     api.emitter.current_x_variable.reset();
     api.emitter.current_x_aliases.clear();
@@ -1106,8 +1108,10 @@ bool lower_binary_call_with_current_x(
       !expression_contains_current_x_name(api, left) &&
       lower_current_x_derivation_or_shared_helper(
           api, context, right, unary_opcodes)) {
+    normalize_max_operand(api.emitter, opcode.first == 0x36);
     if (!lower_current_x_preserving_operand_to_x(api, context, left))
       return false;
+    normalize_max_operand(api.emitter, opcode.first == 0x36);
     api.emitter.emit_op(opcode.first, opcode.second, lower_ascii(expression.callee) + "()");
     api.emitter.current_x_variable.reset();
     api.emitter.current_x_aliases.clear();
@@ -1235,7 +1239,7 @@ std::optional<Expression> packed_grid_expression_macro_impl(const std::string& n
     return positive_grid_norm_expression(add_expression(args.at(0), args.at(1)));
   if (name == "diag_right_index") {
     return positive_grid_norm_expression(
-        subtract_expression(subtract_expression(args.at(0), args.at(1)), number_expression("4")));
+        add_expression(subtract_expression(args.at(0), args.at(1)), number_expression("4")));
   }
   if (name == "cell_mask")
     return cell_mask_expression(args.at(0), args.at(1));
@@ -2383,9 +2387,11 @@ std::optional<bool> lower_calculator_builtin_call_to_x(ExpressionEmitApi& api,
       return true;
     if (!api.lower_expression_to_x(first))
       return false;
+    normalize_max_operand(api.emitter, callee == "max0");
     const auto lower_right = [&] { return lower_binary_operand_above_x(api, context, second); };
     if (!lower_preserving_x_before_random(api.emitter, lower_right))
       return false;
+    normalize_max_operand(api.emitter, callee == "max0");
     api.emitter.emit_op(binary_it->second.first, binary_it->second.second, callee + "()");
     api.emitter.current_x_variable.reset();
     api.emitter.current_x_aliases.clear();

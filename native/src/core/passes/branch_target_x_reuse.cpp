@@ -290,7 +290,11 @@ PassResult branch_target_x_reuse(const std::vector<IrOp>& ops, const PassContext
           if (has_fallthrough_into_index(ops, *target_index))
             continue;
 
-          const std::optional<std::string> held = immediately_held_register(ops, index);
+          // A jump can enter the test directly, bypassing the preceding
+          // recall. At a join use only facts proved by the CFG analysis.
+          const std::optional<std::string> held =
+              references.contains(static_cast<int>(index)) ? std::nullopt
+                                                           : immediately_held_register(ops, index);
           X2RegisterEdgeState edge_state;
           if (held.has_value())
             edge_state.x = RegisterValueSet{*held};

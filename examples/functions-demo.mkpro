@@ -12,6 +12,7 @@ program FunctionsDemo {
   }
 
   // n * n, n ^ 2 and n ** 2 all use one square instruction in X.
+  // With inputs 10.3125 and 0, the MK-61 keeps 106.34765.
   // Try n ^ 3 instead. Inputs -3 and 4 then give -27 + 64 = 37.
   // For the same cube, add powers: packed[1..2] = [3, 2] to state
   // and return n ^ powers[1 + 0]. The fixed exponent works for -3 too.

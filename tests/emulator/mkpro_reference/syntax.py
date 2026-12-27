@@ -9,7 +9,7 @@ class SourceError(ValueError):
 
 
 TOKEN = re.compile(
-    r'//[^\n]*|"(?:[^"\\]|\\.)*"|[ \t\r]+|\n|'
+    r'(?://|#)[^\n]*|"(?:[^"\\]|\\.)*"|[ \t\r]+|\n|'
     r'(?:\d+(?:\.(?!\.)\d*)?|\.\d+)(?:[Ee][+-]?\d+)?|'
     r'[^\W\d]\w*|\*\*=?|\.\.|=>|->|==|!=|>=|<=|&&|\|\||\+\+|--|[-+*/%^]=|.'
 )
@@ -43,7 +43,7 @@ class Parser:
                         *PRIORITY, '=', '+=', '-=', '*=', '/=', '%=', '^=', '**=', ',', '=>'):
                     self.tokens.append(('\n', line))
                 line += 1
-            elif not t.isspace() and not t.startswith('//'):
+            elif not t.isspace() and not t.startswith(('//', '#')):
                 depth += int(t in ('(', '[')) - int(t in (')', ']'))
                 self.tokens.append((t, line))
         self.tokens.append(('', line))
@@ -92,6 +92,7 @@ class Parser:
         return expr
 
     def expr(self, minimum=1):
+        first = self.i
         atom = self.take()
         if atom in ('!', '-', '+'):
             left = ('unary', atom, self.expr(7))
@@ -121,7 +122,16 @@ class Parser:
         while PRIORITY.get(self.token, 0) >= minimum:
             op = self.take()
             right = self.expr(PRIORITY[op] + (op not in ('^', '**')))
+            # !x in cells negates membership. Parentheses in (!x) in cells
+            # deliberately end the prefix before the membership operator.
+            negations = 0
+            if op == 'in':
+                while self.tokens[first + negations][0] == '!' and left[:2] == ('unary', '!'):
+                    left = left[2]
+                    negations += 1
             left = ('binary', op, left, right)
+            for _ in range(negations):
+                left = ('unary', '!', left)
         return left
 
     def block(self):
@@ -169,7 +179,10 @@ class Parser:
 
     def command(self):
         parts = []
-        while self.token not in ('\n', '}'):
+        # A raw arithmetic opcode ends its own physical line even when
+        # expression tokenization treated the newline as a continuation.
+        line = self.tokens[self.i][1]
+        while self.token not in ('\n', '}') and self.tokens[self.i][1] == line:
             parts.append(self.take())
         return ''.join(parts)
 

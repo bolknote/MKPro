@@ -341,6 +341,50 @@ To see how selecting a value differs from testing a rounded difference,
 use `pause(max(x, y))` and `halt(min(x, y))` with `y: packed = 10` in
 the same state block. The two screens show 10 and 9.9999995.
 
+### A computed label at the rounding boundary
+
+Enter 9.9999995 and 10. The first screen shows 1 because the subtraction
+used by `==` rounds to zero. The second shows 2 because `match` checks
+the actual values. Use 10 for both inputs to get 1 on both screens.
+
+```mkpro
+program ExactLabel {
+  state {
+    value: packed
+    label: packed
+  }
+  value = read()
+  label = read()
+  pause(value == label)
+  match value {
+    label => halt(1)
+    otherwise => halt(2)
+  }
+}
+```
+
+### Keeping both marks
+
+Enter 1 and 2. The line contains two different marks. Enter 2 twice
+on a fresh run and the count stays at one. Replace `line_count` with
+`neighbor_count` for the counts 1 and 0 respectively.
+
+```mkpro
+program TwoMarks {
+  board row(1..4, 0..0)
+  state {
+    marks: cells(row) = 0
+    first: coord(row)
+    second: coord(row)
+  }
+  first = read()
+  second = read()
+  marks += first
+  marks += second
+  halt(line_count(marks, second))
+}
+```
+
 ### A corner and its neighbors
 
 Enter 0 to count neighbors of the only marked cell. The result is 0.
@@ -588,6 +632,22 @@ program TwoAnswers {
   a = answer()
   pause(43)
   halt(10 * a + answer())
+}
+```
+
+### Conditional input after a pause
+
+Enter 3 at the first prompt. When 3 appears, press `С/П` without entering
+a number. The calculator stops again to request the second operand.
+Enter 4 and resume to see 1. With 0 at the first prompt the final result
+is 0 and there is no second request.
+
+```mkpro
+program AskIfNeeded {
+  state { x: packed }
+  x = READ() # Builtin names are case insensitive.
+  pause(x)
+  halt(x && read())
 }
 ```
 

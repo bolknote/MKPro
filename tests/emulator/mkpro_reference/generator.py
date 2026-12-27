@@ -1,5 +1,6 @@
 """Generate bounded, well-typed programs without asking the compiler for coverage."""
 from dataclasses import dataclass
+from decimal import Decimal
 from random import Random
 import re
 
@@ -172,7 +173,91 @@ class Builder:
         else:
             self.body.append(self.assign(2))
 
+    def boundary_case(self):
+        """Exercise values outside the positive digit grammar, within each field's domain."""
+        kind = self.pick(['shared-input', 'fraction', 'match-word', 'cell', 'marks',
+                          'conditional-input', 'screen-width', 'draw-path', 'raw-stack',
+                          'remainder', 'hex-mask'])
+        self.use(kind)
+        small = [-9, -4, -1, '-0.25', 0, '0.125', '0.5', 1, 3, 5, 9]
+        self.fields.update(x='packed', y='packed', r=f'packed = {self.digit()}')
+        self.inputs = [self.pick(small), self.pick(small)]
+        self.body = ['x = read()', 'y = read()']
+        if kind == 'shared-input':
+            a, b = self.pick([('x', 'y'), ('y', 'x')])
+            self.body.append(f'r = {a} {self.pick(["+", "-", "*"])} {self.atom()}')
+            self.body.append(f'r {self.pick(["+=", "-=", "*="])} ' +
+                             self.pick([a, f'abs({a})', f'({a} < {b})', f'({a} + {b})']))
+        elif kind == 'fraction':
+            self.inputs[0] = self.pick([-4, 0, 4, '10.3125', '9.9999995', '0.99999999'])
+            value = self.pick(['frac(-x)', 'frac(x)', 'x % 1', 'sqr(x)', 'x * y'])
+            self.body.append(f'r = {self.pick(["max", "min"])}({value}, {self.pick(["y","-2","0"])})')
+        elif kind == 'match-word':
+            x = self.pick(['0.99999999', '9.9999995', '9.9999999', '-9.9999999', 10, 0])
+            y = self.pick([x, 1, -10, 10, 0])
+            self.inputs = [x, y]
+            label = self.pick(['y', 'y + 0', 'abs(y)', '10', '1'])
+            self.body.append(f'match x {{\n  {label} => r = {self.atom()}\n'
+                             f'  otherwise => r = {self.expr(1)}\n}}')
+        elif kind in ('cell', 'marks'):
+            self.inputs = [self.r.randint(1, 4), self.r.randint(1, 4)]
+            self.fields.update(x='counter 1..4', y='counter 1..4')
+            if kind == 'marks':
+                self.boards.append('board f(1..4, 0..0)')
+                self.fields['m'] = 'cells(f) = 0'
+                self.body += [f'm += {self.pick(["1", "x", "y"])}',
+                              f'm {self.pick(["+=", "-="])} {self.pick(["x", "y"])}']
+                op = self.pick(['line_count', 'neighbor_count', 'in'])
+                self.use(op)
+                q = self.pick(['x', 'y', '2'])
+                result = f'!{q} in m' if op == 'in' else f'{op}(m, {q})'
+                self.body.append(f'halt({result})')
+                return
+            self.fields['m'] = 'packed = 8.44'
+            value = self.pick(['cell_mask(x,y)', 'cell_has(m,x,y)', 'diag_left_index(x,y)',
+                               'diag_right_index(x,y)', 'cell_has(cell_set(m,x,y),y,x)'])
+            self.use(value.split('(')[0])
+            self.body.append(f'r = {self.atom()} {self.pick(["+", "-", "<", "=="])} {value}')
+        elif kind == 'conditional-input':
+            op = self.pick(['&&', '||'])
+            self.use(op)
+            self.body += [f'pause({self.atom()})', f'r = x {op} read()']
+            if bool(Decimal(self.inputs[0])) == (op == '&&'):
+                self.inputs.append(self.pick(small))
+        elif kind == 'screen-width':
+            self.fields.update(x='counter 0..99', y='counter 0..9')
+            self.inputs = [self.pick([0, 4, 9, 10, 98, 99]), self.r.randint(0, 9)]
+            field = self.pick(['x % 1000', 'min(x,98)', 'digit_add(x,2,7)', 'ABS(x)'])
+            self.body.append(f'pause(1, {field})')
+        elif kind == 'draw-path':
+            n = self.digit()
+            draw = self.pick([f'random({n}..{n})', f'int(random({n},{n+1},y))'])
+            self.body.append(f'if x {{ r += {draw} }}')
+            if Decimal(self.inputs[0]):
+                self.draws.append('0.4')
+            self.body += ['pause(r)', f'r -= random({n}..{n})']
+            self.draws.append('0.4')
+        elif kind == 'raw-stack':
+            self.body[0] = 'x = READ() # first operand'
+            ops = '\n    '.join(self.pick(['+', '-', '*']) for _ in range(3))
+            self.body.append('raw {\n  takes T = x, Z = y, Y = r, X = 2\n'
+                             '  returns X -> r\n  clobbers X, Y, Z, T, X1\n'
+                             f'  code {{\n    {ops}\n  }}\n}}')
+        elif kind == 'remainder':
+            x, y = self.pick([(10, '9.9999995'), (12345678, '1.25'), (99999999, '0.5'),
+                              (9468, '99.999999'), (-7, 3), (0, 2)])
+            self.inputs = [x, y]
+            self.body += [f'pause({x} % {y})', 'r = x % y']
+        else:
+            bit = self.r.randrange(0, 28, 4)
+            self.body += [f'pause(bit_or(bit_mask({bit+3}),bit_mask({bit+2})))', self.assign(1)]
+        self.body.append('pause(r)')
+        self.body.append(f'halt(r {self.pick(["+", "-", "=="])} ({self.expr(1)}))')
+
     def build(self):
+        if self.r.randrange(3) == 0:
+            self.boundary_case()
+            return self.finish()
         self.fields.update(x='counter 1..5', y='counter 1..5', r=f'packed = {self.digit()}')
         self.body += ['x = read()', 'y = read()']
         self.inputs += [self.digit(), self.digit()]
@@ -206,6 +291,9 @@ class Builder:
         if 'r' not in re.findall(r'\w+', tail):
             tail = f'r {self.pick(["+", "-", "=="])} ({tail})'
         self.body.append(f'halt({tail})')
+        return self.finish()
+
+    def finish(self):
         lines = ['program Trial {', *self.boards, 'state {']
         lines += [f'  {k}: {v}' for k, v in self.fields.items()]
         lines += ['}', *self.functions.values(), *self.body, '}']
@@ -216,14 +304,47 @@ def generate(seed, index):
     return Builder(seed, index).build()
 
 
-def corpus(seed, count):
-    seen = set()
+def alternate_inputs(case):
+    """Revisit a generated boundary program with another legal keyboard path."""
+    tags = set(case.features)
+    if len(case.inputs) < 2:
+        return None
+    x, y = case.inputs[:2]
+    draws = case.draws
+    if 'match-word' in tags:
+        # Cross the exponent boundary, in both comparison directions.
+        inputs = [10, '9.9999999'] if Decimal(x) != 10 else ['9.9999999', 10]
+    elif 'conditional-input' in tags:
+        inputs = [0 if Decimal(x) else -1, y]
+        if len(case.inputs) == 2:
+            inputs.append('0.5')
+    elif 'draw-path' in tags:
+        inputs = [0 if Decimal(x) else 1, y]
+        draws = ['0.4'] * (1 if Decimal(x) else 2)
+    elif tags & {'cell', 'marks'}:
+        inputs = [4, 4] if x != y else [1, 4]
+    elif 'screen-width' in tags:
+        inputs = [0 if x else 99, 9]
+    elif 'fraction' in tags:
+        inputs = [-4, 0] if Decimal(x) != -4 else ['10.3125', -1]
+    elif 'remainder' in tags:
+        inputs = [10, '9.9999995'] if x != 10 else [12345678, '1.25']
+    elif tags & {'shared-input', 'raw-stack', 'hex-mask'}:
+        inputs = ['-0.25', 0] if Decimal(x) >= 0 else [0, -4]
+    else:
+        return None
+    return Case(case.index, case.source, inputs, draws, case.features)
+
+
+def corpus(seed, count, exclude=()):
+    seen = set(exclude)
     index = 0
-    while len(seen) < count:
+    while count:
         case = generate(seed, index)
         index += 1
         key = shape(case.source)
         if key in seen:
             continue
         seen.add(key)
+        count -= 1
         yield case

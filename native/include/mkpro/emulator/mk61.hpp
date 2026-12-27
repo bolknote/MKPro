@@ -57,6 +57,8 @@ class MK61 {
   std::vector<DisplayCell> display_cells() const;
   std::string display_text(bool raw = false) const;
   std::string program_counter() const;
+  int program_counter_value() const;
+  int random_draws() const;
   int memory_phase() const;
   int command_limit() const;
 

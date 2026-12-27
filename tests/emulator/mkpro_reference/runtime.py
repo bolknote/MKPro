@@ -1,7 +1,7 @@
 """Small-step observables for MK-Pro source. State is lexical, not register based."""
 from dataclasses import dataclass
 from decimal import Decimal as D, localcontext
-from .decimal61 import Unsupported, number, binary, builtin, add
+from .decimal61 import Unsupported, number, binary, builtin, add, mask_display
 from .syntax import parse
 
 
@@ -15,11 +15,21 @@ class Stop:
     kind: str
     display: D | str | None
     answer: D | None = None
+    draws: int = 0
 
     def key(self):
         if self.answer is None:
             return '_'
-        return format(abs(self.answer), 'f') + ('-' if self.answer < 0 else '')
+        value = abs(self.answer)
+        sign = '-' if self.answer < 0 else ''
+        digits = format(value, 'f')
+        # A leading zero takes one of the eight entry positions. Enter
+        # longer decimals via ВП, changing each sign after its digits.
+        if len(digits.replace('.', '')) > 8:
+            exponent = value.adjusted()
+            return (format(value.scaleb(-exponent), 'f') + sign + 'E' +
+                    str(abs(exponent)) + ('-' if exponent < 0 else ''))
+        return digits + sign
 
 
 @dataclass
@@ -175,10 +185,13 @@ class Interpreter:
         if kind == 'binary':
             op, lhs, rhs = node[1:]
             left = self.value(lhs)
-            if op == '&&':
-                return D(int(bool(left) and bool(self.value(rhs))))
-            if op == '||':
-                return D(int(bool(left) or bool(self.value(rhs))))
+            if op in ('&&', '||'):
+                if bool(left) == (op == '||'):
+                    return D(int(bool(left)))
+                # The answer to a conditional request is not available on
+                # a preceding pause. First decide whether to ask at all.
+                self.pending = False
+                return D(int(bool(self.value(rhs))))
             right = self.value(rhs)
             if op == '..':
                 return left, right
@@ -206,9 +219,13 @@ class Interpreter:
         value = self.draw()
         if not args:
             return value
-        if len(args) == 2:
-            lo, hi = args
+        if len(args) in (2, 3):
+            # The third argument seeds the hardware draw. Here the sample
+            # is supplied explicitly, and its scaling is unchanged.
+            lo, hi = args[:2]
             return add(lo, binary('*', value, add(hi, -lo)))
+        if len(args) != 1:
+            raise ValueError('random expects at most three arguments')
         span = args[0]
         if isinstance(span, tuple):
             lo, hi = span
@@ -225,7 +242,7 @@ class Interpreter:
             if name == 'preview':
                 self.previews.append(display)
                 return
-            self.stops.append(Stop(name, display))
+            self.stops.append(Stop(name, display, draws=self.draw_count))
             self.pending = name == 'pause'
             if name == 'halt':
                 raise Transfer('halt')
@@ -246,11 +263,12 @@ class Interpreter:
             finally:
                 self.locals = previous
             return
+        name = name.lower()
         if name in ('read', 'entered'):
             if not self.pending:
                 if name == 'entered':
                     raise Unsupported('manual single-step input without a prompt')
-                self.stops.append(Stop('read', None))
+                self.stops.append(Stop('read', None, draws=self.draw_count))
             self.pending = False
             try:
                 answer = number(next(self.inputs))
@@ -281,7 +299,7 @@ class Interpreter:
                 return (0, 1)
             a, b = self.bounds_of(e[2], env), self.bounds_of(e[3], env)
             if e[1] == '%' and a and min(a) >= 0 and b and min(b) > 0:
-                return 0, max(b) - 1
+                return 0, min(max(a), max(b) - 1)
             if a and b and (e[1] in ('+', '-', '*') or
                             (e[1] == '/' and not (b[0] <= 0 <= b[1])) or
                             (e[1] in ('^', '**') and b[0] == b[1] and 0 <= b[0] <= 8)):
@@ -295,6 +313,18 @@ class Interpreter:
                 if len(body) == 1 and body[0][0] == 'return':
                     scope = {k: self.bounds_of(v, env) for k, v in zip(params, e[2])}
                     return self.bounds_of(body[0][1], {**self.bounds, **scope})
+                return None
+            e = ('call', e[1].lower(), e[2])
+            if e[1] in ('min', 'max'):
+                a, b = (self.bounds_of(node, env) for node in e[2])
+                if a and b:
+                    choose = min if e[1] == 'min' else max
+                    return choose(a[0], b[0]), choose(a[1], b[1])
+            if e[1] == 'digit_add':
+                a, pos, delta = (self.bounds_of(node, env) for node in e[2])
+                if a and pos and delta and 1 <= pos[0] <= pos[1] <= 8:
+                    offsets = [d * 10 ** (int(i) - 1) for d in delta for i in pos]
+                    return a[0] + min(offsets), a[1] + max(offsets)
             if e[1] in ('digit_at', 'bit_has'):
                 return 0, 9
             if e[1] in ('abs', 'int', 'sqr'):
@@ -326,7 +356,10 @@ class Interpreter:
         if not fields:
             return None
         if len(fields) == 1 and fields[0][0] != 'width':
-            return self.value(fields[0])
+            value = self.value(fields[0])
+            if isinstance(value, tuple) and len(value) == 7:
+                return mask_display(value)
+            return value
         parts = []
         for field in fields:
             spec = None
@@ -419,7 +452,7 @@ class Interpreter:
     def matches(value, label):
         if isinstance(label, tuple):
             return value == int(value) and label[0] <= value <= label[1]
-        return bool(binary('==', value, label))
+        return value == label
 
     def loop(self, s):
         if s[0] == 'for':

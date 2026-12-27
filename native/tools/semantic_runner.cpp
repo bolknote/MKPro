@@ -2,6 +2,7 @@
 // The reference interpreter neither links to this executable nor sees the
 // listing when deriving expected values and deciding when input is due.
 #include "mkpro/compiler.hpp"
+#include "mkpro/core/formal_address.hpp"
 #include "mkpro/emulator/mk61.hpp"
 
 #include <algorithm>
@@ -48,12 +49,27 @@ std::string run(const std::string& source, bool no_search,
       calc.set_register(preload.register_name, preload.value);
   }
   load(compiled.steps);
+  // The stopped PC points past С/П. Retain the disposition of that
+  // physical instruction, including branches into earlier terminal stops.
+  std::vector<mkpro::StopDisposition> stops;
+  for (const auto& item : compiled.items)
+    if (item.kind != mkpro::MachineItemKind::Label)
+      stops.push_back(item.stop_disposition);
   std::ostringstream result;
   result << "ok\t" << compiled.steps.size() << '\t'
          << (compiled.setup_program ? compiled.setup_program->steps.size() : 0U);
   for (const auto& token : keyboard) {
     resume();
-    result << '\t' << calc.display_text();
+    const int pc = calc.program_counter_value();
+    // Indirect flow can leave the counter on a side branch (e.g. C4
+    // executes physical cell 12). Project the *previous* formal address.
+    const int prior = (pc + 159) % 160;
+    const int code = (prior / 10) * 16 + prior % 10;
+    const auto site = static_cast<std::size_t>(mkpro::formal_address_info(code).actual);
+    const auto stop = site < stops.size() ? stops[site] : mkpro::StopDisposition::Unknown;
+    const char kind = stop == mkpro::StopDisposition::Terminal ? 'H'
+                      : stop == mkpro::StopDisposition::Resumable ? 'P' : '?';
+    result << '\t' << kind << ':' << calc.random_draws() << ':' << calc.display_text();
     if (token != "_")
       calc.input_number(token, true);
   }

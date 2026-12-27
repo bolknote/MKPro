@@ -69,13 +69,17 @@ def binary(op, a, b):
     if op == '-':
         return add(a, -b)
     if op == '*':
-        return round_word(a * b)
+        # IK1306 rounds the last digit on a right normalization shift.
+        # With no shift the eighth place is simply truncated.
+        product = a * b
+        shifted = product.adjusted() > a.adjusted() + b.adjusted()
+        return round_word(product, ROUND_HALF_UP if shifted else ROUND_DOWN)
     if op == '/':
         return round_word(a / b, ROUND_DOWN)
     if op == '%':
         if not b:
             raise ZeroDivisionError('remainder by zero')
-        return add(a, -round_word(D(int(binary('/', a, b))) * b))
+        return add(a, -binary('*', D(int(binary('/', a, b))), b))
     if op in ('^', '**'):
         if abs(b) <= 64 and b == int(b):
             if b < 0:
@@ -83,8 +87,8 @@ def binary(op, a, b):
             if b == 0:
                 return D(1)
             half = binary('^', a, D(int(b) // 2))
-            power = round_word(half * half)
-            return round_word(power * a) if int(b) % 2 else power
+            power = binary('*', half, half)
+            return binary('*', power, a) if int(b) % 2 else power
         if a == 10 and b == int(b) and abs(b) <= 99:
             return D(1).scaleb(int(b))
         raise Unsupported('general F x^y requires a hardware oracle')
@@ -106,6 +110,12 @@ def bitwise(op, a, b=None):
     if max(result) > 9:
         return result  # Preserve A..F in a chain of logical operations.
     return D('8.' + ''.join(map(str, result)))
+
+
+def mask_display(digits):
+    # BCD values A..F occupy ordinary mantissa positions on this display.
+    symbols = '0123456789-LСГЕ '
+    return '8,' + ''.join(symbols[d] for d in digits).rstrip('0').rstrip()
 
 
 def mask(index):

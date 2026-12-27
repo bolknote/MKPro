@@ -271,11 +271,19 @@ void emulator_rom_tables_match_typescript_contract() {
     };
 
     const std::vector<std::string> first = draw_randoms(8);
+    require(calc.random_draws() == 8, "one draw per execution of К СЧ");
     require(std::ranges::find(first, "1,") == first.end(),
             "К СЧ first sample should not contain ordinary 1");
     require(std::ranges::find(first, "0,") == first.end(),
             "К СЧ first sample should not contain ordinary 0");
     draw_randoms(8);
+    require(calc.random_draws() == 16, "draw count survives stops and program reloads");
+
+    // Skip the first К СЧ and execute the remaining two without a pause.
+    calc.load_program({0x51, 0x03, 0x3b, 0x3b, 0x3b, 0x50});
+    calc.press_sequence({"В/О", "С/П"});
+    require(calc.run_until_stable(100, 3).stopped && calc.random_draws() == 18,
+            "count executed draws, including adjacent commands");
 
     calc.load_program({0x36, 0x50});
     calc.set_register("y", "0");

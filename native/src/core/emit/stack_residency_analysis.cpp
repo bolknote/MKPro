@@ -476,11 +476,8 @@ int count_identifier_reads(const Expression& expression, const std::string& name
 // cannot simultaneously serve as the caller's slot and as a fresh input.
 static bool shares_pending_input(const std::set<std::string>& dependencies,
                                  const V2Statement& consumer) {
-  // For a plain compound update the old target is consumed before
-  // evaluating the RHS. Only an explicit second use can overlap it.
-  if (consumer.kind == "v2_update" && consumer.target && consumer.expr &&
-      !expression_text_references_identifier(consumer.expr, *consumer.target, consumer.line))
-    return false;
+  // In r = y + 1 followed by r -= y the second read is of y, not r.
+  // Expanding the deferred r can consume that same pending y in X.
   const auto access = statement_access(consumer);
   return std::ranges::any_of(access.reads, [&](const auto& name) {
     return dependencies.contains(name);

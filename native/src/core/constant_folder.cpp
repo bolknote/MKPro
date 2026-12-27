@@ -1073,6 +1073,46 @@ std::optional<DecimalValue> fractional_decimal(DecimalValue value) {
   return integer.has_value() ? subtract_decimal(value, *integer) : std::nullopt;
 }
 
+// Keep the same intermediate words as a - int(a / b) * b. An exact
+// common-scale remainder skips both the product and signed alignment.
+std::optional<DecimalValue> calculator_remainder(DecimalValue a, DecimalValue b) {
+  const auto digits = [](DecimalValue x) {
+    return static_cast<int>(int128_to_string(abs_int128(x.num)).size());
+  };
+  const auto word = [&](DecimalValue x, bool round) -> std::optional<DecimalValue> {
+    const int extra = digits(x) - kMaxFoldedSignificantDigits;
+    if (extra <= 0)
+      return x;
+    const auto divisor = pow10_int(extra);
+    if (!divisor)
+      return std::nullopt;
+    const auto last = abs_int128(x.num % *divisor);
+    x.num = x.num / *divisor + (round && last >= *divisor / 2 ? decimal_sign(x) : 0);
+    x.scale -= extra;
+    if (x.scale < 0) {
+      const auto factor = pow10_int(-x.scale);
+      if (!factor || !checked_mul(x.num, *factor, x.num))
+        return std::nullopt;
+      x.scale = 0;
+    }
+    return normalize_decimal(x);
+  };
+  const auto division = divide_decimal(a, b, true);
+  const auto result = division ? word(*division, false) : std::nullopt;
+  const auto quotient = result ? truncate_decimal(*result) : std::nullopt;
+  if (!quotient)
+    return std::nullopt;
+  const auto product = multiply_decimal(*quotient, b);
+  if (!product)
+    return std::nullopt;
+  // The ROM rounds the discarded digit only when the multiplication
+  // shifts the mantissa one place to the right.
+  const bool shifted = digits(*product) - product->scale ==
+                       digits(*quotient) + digits(b) - b.scale;
+  const auto scaled = word(*product, shifted);
+  return scaled ? calculator_sum(a, negate_decimal(*scaled)) : std::nullopt;
+}
+
 std::optional<DecimalValue> pow10_decimal(DecimalValue exponent) {
   exponent = normalize_decimal(exponent);
   if (exponent.scale != 0 || exponent.num < -kMaxLiteralExponent ||
@@ -1329,10 +1369,19 @@ class ConstantFolder {
       }
       collect_bank_exponents(program);
       for (const auto& rule : program.rules) {
-        if (!rule.params.empty() || rule.body.size() != 1 ||
+        if (rule.body.size() != 1 ||
             rule.body.front().kind != "v2_return" || !rule.body.front().expr)
           continue;
         const auto value = parse_expression(*rule.body.front().expr, rule.line);
+        const auto scalar = [&](const Expression& e) {
+          return scalar_read(e) || (e.kind == "identifier" &&
+                 std::find(rule.params.begin(), rule.params.end(), e.name) != rule.params.end());
+        };
+        if (is_comparison_operator(value.op) && value.left && value.right &&
+            scalar(*value.left) && scalar(*value.right))
+          scalar_predicates_.insert(rule.name);
+        if (!rule.params.empty())
+          continue;
         if (const auto exponent = immutable_exponent(value))
           returned_exponents_.emplace(rule.name, *exponent);
       }
@@ -1366,6 +1415,7 @@ class ConstantFolder {
   bool evaluating_constant_ = false;
   bool validating_ = false;
   std::set<std::string> functions_;
+  std::set<std::string> scalar_predicates_;
   std::map<std::string, Expression> literal_returns_;
   std::set<std::string> written_;
   std::set<std::string> indirect_writes_;
@@ -1594,6 +1644,13 @@ class ConstantFolder {
     }
     if (args[0].kind == "identifier" && args[1].kind == "identifier" &&
         args[0].name == args[1].name && scalar_read(args[0]))
+      return args[0];
+    // Repeated comparisons of scalar reads are deterministic. Keep one
+    // evaluation, and never coalesce calls with effectful arguments.
+    if (args[0].kind == "call" && scalar_predicates_.contains(args[0].callee) &&
+        expression_key(args[0]) == expression_key(args[1]) &&
+        std::all_of(args[0].args.begin(), args[0].args.end(),
+                    [&](const auto& arg) { return scalar_read(arg); }))
       return args[0];
     const auto a = scalar_bounds(args[0]), b = scalar_bounds(args[1]);
     if (!a || !b)
@@ -2043,6 +2100,16 @@ class ConstantFolder {
           return folded(number_expression("1"));
       }
       Expression right = fold_expression(*expression.right);
+      // Spatial counts use the entire stack. A fixed digit can be loaded
+      // afterwards in one cell without preserving a register across the call.
+      if (left.kind == "identifier" && right.kind == "call" &&
+          !functions_.contains(right.callee) &&
+          (lower_ascii(right.callee) == "line_count" ||
+           lower_ascii(right.callee) == "neighbor_count")) {
+        const auto fixed = fixed_values_.find(left.name);
+        if (fixed != fixed_values_.end() && estimate_expression_cost(fixed->second) == 1)
+          left = folded(fixed->second);
+      }
       if (mode_ == ConstantFoldMode::Full && is_comparison_operator(expression.op)) {
         if (auto result = fold_comparison(expression.op, left, right))
           return folded(*result);
@@ -2235,7 +2302,7 @@ class ConstantFolder {
     else if (op == "/")
       result = divide_decimal(*lhs, *rhs, validating_);
     else if (op == "%" && rhs->num != 0)
-      result = combine_decimal(*lhs, *rhs, [](Int128 a, Int128 b) { return a % b; });
+      result = calculator_remainder(*lhs, *rhs);
     return result.has_value() ? decimal_number_expression(*result) : std::nullopt;
   }
 

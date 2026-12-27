@@ -2376,8 +2376,11 @@ program RuleStackInputSubUpdateEntryProbe {
             "subtract update stack-input entry should use the direct subtract pipeline");
   }
 
-  {
-    const std::string source = R"mkpro(
+  // The repeated input must survive x + 1. Dropping its last store
+  // used to add the stale Y value 6 instead of x = 5, yielding 17.
+  // With an independent second operand the store is still redundant.
+  for (const bool reuse_x : {false, true}) {
+    const std::string source = std::string{R"mkpro(
 program RuleStackInputDelayedAssignmentEntryProbe {
   state {
     x: packed = 0
@@ -2400,7 +2403,7 @@ program RuleStackInputDelayedAssignmentEntryProbe {
 
   fn use_x() {
     scratch = x + 1
-    scratch += x
+    scratch += )mkpro"} + (reuse_x ? "x" : "seed") + R"mkpro(
   }
 
   loop {
@@ -2424,8 +2427,11 @@ program RuleStackInputDelayedAssignmentEntryProbe {
     baseline_options.disable_candidate_search = true;
     const CompileResult baseline = compile_source(source, baseline_options);
     require_clean_compile(baseline, "rule delayed stack-input assignment baseline");
-    require(count_steps_with_comment(baseline, "set x") == 2,
-            "generic lifetime forwarding should eliminate the final inline use_x store");
+    const int stores = count_steps_with_comment(baseline, "set x");
+    require(stores == 2 || (reuse_x && stores == 3),
+            "only a shared operand may need the final inline use_x store");
+    control_flow::check_display(baseline, {}, reuse_x ? 16 : 13,
+                                "baseline must add the original second operand");
     require(count_steps_with_comment(baseline, "recall x") >= 1,
             "baseline should retain the ordinary hot helper recall");
 
@@ -2443,8 +2449,10 @@ program RuleStackInputDelayedAssignmentEntryProbe {
     require(count_steps_with_comment_prefix_and_opcode(
                 stack_input, "proc call hot stack-input entry", 0x53) == 2,
             "both delayed hot calls should use the stack-input entry");
-    require(count_steps_with_comment(stack_input, "set x") == 0,
-            "stack-input calls and generic inline forwarding should eliminate every x store");
+    require(count_steps_with_comment(stack_input, "set x") == stores - 2,
+            "stack-input calls should eliminate both delayed stores");
+    control_flow::check_display(stack_input, {}, reuse_x ? 16 : 13,
+                                "stack-input entry must add the original second operand");
     require(count_steps_with_comment(stack_input, "recall x") + 1 ==
                 count_steps_with_comment(baseline, "recall x"),
             "hot should no longer recall x inside its helper body");

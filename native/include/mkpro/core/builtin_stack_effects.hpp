@@ -59,6 +59,14 @@ public:
       std::string callee = expression.callee;
       std::transform(callee.begin(), callee.end(), callee.begin(),
                      [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
+      // These macros hide temporaries and, for membership and updates,
+      // a bit operation which leaves its own operand in Y. Count the
+      // expanded expression with the caller's existing stack depth.
+      if (callee.starts_with("cell_") || callee == "diag_left_index" ||
+          callee == "diag_right_index") {
+        if (const auto expanded = emit::packed_grid_expression_macro(callee, expression.args))
+          return clobbers_pending_operands(*expanded, held);
+      }
       // Converting a dense draw into a decimal coordinate, or dividing a
       // small roll by subtraction, uses X, Y and Z. Only T remains free.
       if (held && context_ && expression.args.size() == 1) {

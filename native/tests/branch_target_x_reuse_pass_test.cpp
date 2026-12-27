@@ -71,6 +71,14 @@ void branch_target_x_reuse_matches_typescript_contract() {
   };
 
   {
+    const std::vector<IrOp> program = {recall("5"), cjump("test"), recall("6"),
+                                       label("test"), cjump("target"), halt(),
+                                       label("target"), recall("6"), halt()};
+    check(count_recall(run(program).ops, "6") == 2,
+          "the fallthrough recall can be bypassed at a shared test");
+  }
+
+  {
     const std::vector<IrOp> program = {recall("6"),    cjump("target"), jump("end"),
                                        label("target"), recall("6"),     plain(0x32, "\u041a \u0417\u041d"),
                                        label("end"),   halt()};

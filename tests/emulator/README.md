@@ -60,11 +60,15 @@ a failure, supply its generator index or the saved source corpus.
 
 ```sh
 python3 tests/emulator/mkpro-semantics.py fuzz --runner "$runner" \
-  --seed 26122762 --index 9736 --out build/one-case
+  --seed 26122917 --index 1599 --out build/one-case
 python3 tests/emulator/mkpro-semantics.py fuzz --runner "$runner" \
   --replay build/check-semantics/cases.jsonl --out build/recheck
 python3 tests/emulator/mkpro-semantics.py fuzz --runner "$runner" \
   --replay tests/emulator/fixtures/mkpro-semantics.json --out build/regressions
+python3 tests/emulator/mkpro-semantics.py fuzz --runner "$runner" \
+  --vary-inputs build/check-semantics/cases.jsonl --out build/other-inputs
+python3 tests/emulator/mkpro-semantics.py fuzz --runner "$runner" \
+  --exclude build/check-semantics/cases.jsonl --seed 26122917 --count 20000 --out build/fresh
 ```
 
 The [regression corpus](fixtures/mkpro-semantics.json) stores exact sources
@@ -83,7 +87,12 @@ and compiled sizes. A mismatch makes the process exit with a nonzero status.
 The generated subset has deterministic visible results, including programs
 with a random draw. The driver models the actual keyboard sequence, including
 `Сх` before an answer. It checks each requested screen through the final
-halt. The ROM cannot distinguish a pause and a halt by opcode alone.
+halt. The stopped program counter identifies the executed stop in the
+compiler's listing, including its resumable or terminal disposition. A ROM
+counter checks the cumulative number of random draws at each stop.
+`--vary-inputs` reuses generated boundary programs with alternate keyboard
+answers and matching draw streams. Each rerun keeps its original index.
+Repeat `--exclude` to skip structures from several earlier corpora.
 See the [semantic checks](../../docs/mkpro-semantics.md) for boundaries.
 
 ## MK-Pro language fuzzer

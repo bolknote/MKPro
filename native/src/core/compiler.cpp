@@ -6447,6 +6447,11 @@ void lower_small_case_matches(V2Program& program) {
     if (s.cases.size() == 1 && s.cases.front().ranges.empty() &&
         s.cases.front().values.size() == 1) {
       const auto& branch = s.cases.front();
+      // Ordinary == compares the aligned difference. Keep a dynamic label
+      // as a match until we can test the original words, including ties
+      // across a power of ten. This also keeps evaluation single-shot.
+      if (!label_number(branch.values.front(), s.line))
+        return;
       guard.predicate = predicate("==", branch.values.front());
       guard.then_body = actions(branch.action);
     } else if (const auto interval = integer_interval_case(s, program)) {
@@ -33462,6 +33467,34 @@ bool lower_synthesized_dispatch(LoweringContext& context, const V2Statement& sta
   return true;
 }
 
+// A zero difference can mean that the smaller mantissa rounded up to
+// the next power of ten. In that case the two half-values have the same
+// exponent and still differ in the last place. Test both differences.
+// Keep the label in Y and recover the selector from X1 after the first
+// subtraction. No label is evaluated twice and no extra register is needed.
+bool lower_dynamic_label(LoweringContext& context, const std::string& selector,
+                         const Expression& label, const std::string& mismatch, int line) {
+  if (!lower_expression_to_x(context, label))
+    return false;
+  auto& out = context.emitter;
+  out.emit_op(0x0e, "В↑", "retain match label", line);
+  push_register(context, selector);
+  out.emit_op(0x11, "-", "compare match words", line);
+  out.emit_jump(0x5e, "F x=0", mismatch, "case mismatch", line);
+  out.emit_op(0x0f, "F Вx", "recover selector", line);
+  out.emit_op(0x10, "+", "drop zero difference", line);
+  out.emit_op(0x02, "2", "halve selector", line);
+  out.emit_op(0x13, "/", "halve selector", line);
+  out.emit_op(0x14, "<->", "retained match label", line);
+  out.emit_op(0x02, "2", "halve label", line);
+  out.emit_op(0x13, "/", "halve label", line);
+  out.emit_op(0x11, "-", "compare aligned halves", line);
+  out.emit_jump(0x5e, "F x=0", mismatch, "case boundary mismatch", line);
+  clear_current_x_facts(context);
+  context.current_y_variable.reset();
+  return true;
+}
+
 bool lower_match_statement(LoweringContext& context, const V2Statement& statement) {
   if (statement.kind != "v2_match" || !statement.expr.has_value())
     return false;
@@ -33530,12 +33563,17 @@ bool lower_match_statement(LoweringContext& context, const V2Statement& statemen
       predicate.left = selector_name;
       predicate.op = "==";
       predicate.right = value;
-      if (const auto label = numeric_match_value(context, value, match_case.line))
+      const auto label = numeric_match_value(context, value, match_case.line);
+      if (label)
         shift_match_predicate(predicate, *label,
                               minmax_integer_bounds(context, match_expr).has_value() ||
                               core::integral_steps_only(context, match_expr));
-      if (!lower_condition_false_branch(context, predicate, false, next_label, match_case.line,
-                                        "case mismatch"))
+      if (!label) {
+        if (!lower_dynamic_label(context, selector_name, parse_expression(value, match_case.line),
+                                 next_label, match_case.line))
+          return false;
+      } else if (!lower_condition_false_branch(context, predicate, false, next_label, match_case.line,
+                                               "case mismatch"))
         return false;
       if (match_case.action != nullptr && !lower_match_action(context, *match_case.action))
         return false;
@@ -34568,13 +34606,29 @@ bool lower_update_statement(LoweringContext& context, const V2Statement& stateme
       // К СЧ overwrites X and the shared bit-mask routine can consume
       // the entire stack. Both updates commute after complementing the
       // removal mask, so recall the set after constructing the mask.
-      const bool shared_mask = context.shared_bit_mask_helper_calls &&
-                               (!mask || (mask->kind == "call" && mask->callee == "bit_mask"));
-      const bool mask_first = (shared_mask || expression_contains_random_call(item)) &&
+      // The inline bit_mask expansion also uses F x^y, which leaves
+      // the exponent in Y instead of the previous collection.
+      const bool destructive_mask = !mask ||
+          core::BuiltinStackEffects(&context).clobbers_pending_operands(*mask);
+      const bool mask_first = (destructive_mask || expression_contains_random_call(item)) &&
                               !context.stack_only_state_fields.contains(target_expression.name);
       if (!mask_first && !lower_expression_to_x(context, target_expression))
         return false;
       const auto lower_mask = [&] {
+        // A short counted line fits in one mantissa digit. 11, 12, 14
+        // and 18 have the same mask bits as 8.1, 8.2, 8.4 and 8.8.
+        // There is no second digit to locate, and we only need the
+        // coordinate once. Keep folded literal masks as single loads.
+        if (mask && mask->kind == "call" && mask->callee == "bit_mask" &&
+            !numeric_value_of_expression(context, mask->args.front())) {
+          const auto* board = board_for_cells_mask(context, target_expression);
+          if (board && std::max(board->width, board->height) <= 4) {
+            const auto bit = call_expression("pow", {number_expression("2"), mask->args.front()});
+            return lower_expression_to_x(context, add_expression(
+                int_expression(add_expression(bit, number_expression("0.5"))),
+                number_expression("10")));
+          }
+        }
         if (mask)
           return lower_expression_to_x(context, *mask);
         const auto* board = board_for_cells_mask(context, target_expression);

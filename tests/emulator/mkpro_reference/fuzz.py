@@ -12,7 +12,7 @@ import threading
 import time
 
 from .decimal61 import from_display
-from .generator import Case, corpus, generate, shape
+from .generator import Case, alternate_inputs, corpus, generate, shape
 
 
 class Worker:
@@ -43,7 +43,12 @@ class Worker:
         fields = line.rstrip('\n').split('\t')
         if fields[0] != 'ok':
             return {'error': ' '.join(fields[1:])}
-        return {'size': int(fields[1]), 'setup': int(fields[2]), 'screens': fields[3:]}
+        stops = [item.split(':', 2) for item in fields[3:]]
+        if any(len(s) != 3 or s[0] not in ('P', 'H', '?') or not s[1].isdigit() for s in stops):
+            return {'error': 'missing ROM stop metadata, rebuild mkpro_semantic_runner'}
+        return {'size': int(fields[1]), 'setup': int(fields[2]),
+                'screens': [s[2] for s in stops], 'kinds': [s[0] for s in stops],
+                'draws': [int(s[1]) for s in stops]}
 
 
 def check(events, result):
@@ -53,7 +58,13 @@ def check(events, result):
         return 'size limit'
     if len(events) != len(result['screens']):
         return 'stop count'
+    if any(len(result.get(key, ())) != len(events) for key in ('kinds', 'draws')):
+        return 'missing ROM stop metadata'
     for i, (stop, actual) in enumerate(zip(events, result['screens'])):
+        if result['kinds'][i] != ('H' if stop.kind == 'halt' else 'P'):
+            return f"stop {i+1}: wanted {stop.kind}, got {result['kinds'][i]}"
+        if result['draws'][i] != stop.draws:
+            return f"stop {i+1}: wanted {stop.draws} draws, got {result['draws'][i]}"
         expected = stop.display
         if expected is None:
             continue
@@ -63,7 +74,8 @@ def check(events, result):
                     continue
             except ValueError:
                 pass
-        elif actual == expected or (',' not in expected and actual == expected + ','):
+        elif isinstance(expected, str) and (
+                actual == expected or (',' not in expected and actual == expected + ',')):
             continue
         return f'stop {i+1}: wanted {expected}, got {actual}'
     return None
@@ -108,14 +120,18 @@ def fuzz(args):
     jobs = queue.Queue()
     if args.replay:
         cases = read_cases(args.replay)
+    elif args.vary_inputs:
+        cases = [alt for case in read_cases(args.vary_inputs)
+                 if (alt := alternate_inputs(case)) is not None]
     elif args.index:
         cases = [generate(args.seed, i) for i in args.index]
     else:
-        cases = list(corpus(args.seed, args.count))
+        excluded = {shape(c.source) for path in args.exclude or () for c in read_cases(path)}
+        cases = list(corpus(args.seed, args.count, excluded))
     shapes = len({shape(c.source) for c in cases})
     if not cases or len({c.index for c in cases}) != len(cases):
         raise ValueError('expected a nonempty corpus with distinct case indices')
-    if not args.replay and not args.index and shapes != args.count:
+    if not args.replay and not args.vary_inputs and not args.index and shapes != args.count:
         raise ValueError('insufficient distinct program shapes')
     for c in cases:
         jobs.put(c)
@@ -146,11 +162,17 @@ def fuzz(args):
         raise RuntimeError('missing results from worker')
     results.sort(key=lambda row: row['index'])
     failed = [r for r in results if r['errors']]
-    stats = {'seed': None if args.replay else args.seed, 'total': len(results), 'failed': len(failed),
+    stats = {'seed': None if args.replay or args.vary_inputs else args.seed,
+             'total': len(results), 'failed': len(failed),
              'passed': len(results) - len(failed),
              'features': Counter(x for c in cases for x in c.features),
              'shapes': shapes,
              'stops': sum(len(r.get('expected', [])) for r in results)}
+    inputs = [Decimal(x) for c in cases for x in c.inputs]
+    stats['inputs'] = {'total': len(inputs), 'zero': inputs.count(0),
+                       'negative': sum(x < 0 for x in inputs),
+                       'fractional': sum(x != int(x) for x in inputs)}
+    stats['draws'] = sum(len(c.draws) for c in cases)
     for mode in ('normal', 'noSearch'):
         sizes = [r[mode]['size'] for r in results if 'size' in r.get(mode, {})]
         stats[mode] = {'compiled': len(sizes), 'max': max(sizes, default=0), 'total': sum(sizes),

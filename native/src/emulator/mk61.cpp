@@ -656,6 +656,7 @@ struct MK61::Impl {
   IK13 ik1306{rom_chip(RomChip::Ik1306)};
   std::array<int, 12> display_digits{};
   std::array<bool, 12> display_commas{};
+  int random_draws = 0;
   bool powered = false;
 
   explicit Impl(MK61Options options)
@@ -671,6 +672,7 @@ struct MK61::Impl {
     ik1306.reset();
     display_digits.fill(0);
     display_commas.fill(false);
+    random_draws = 0;
   }
 
   void power_on() {
@@ -713,6 +715,11 @@ struct MK61::Impl {
     }
 
     for (int i = 0; i < 560; ++i) {
+      // One entry into IK1306 ROM routine 94h per executed К СЧ.
+      // Sample at the 42-tick instruction boundary, including the frames
+      // inside press(). Counting code bytes would include skipped draws.
+      if (extended && ik1306.r[39] == 9 && ik1306.r[36] == 4)
+        ++random_draws;
       for (int j = 0; j < 42; ++j)
         tick();
     }
@@ -987,6 +994,12 @@ std::string MK61::program_counter() const {
       low >= 0 && low < static_cast<int>(kDigitSymbols.size()) ? std::string(kDigitSymbols[idx(low)]) : "?";
   return high_text + low_text;
 }
+
+int MK61::program_counter_value() const {
+  return impl_->ik1302.r[34] * 10 + impl_->ik1302.r[31];
+}
+
+int MK61::random_draws() const { return impl_->random_draws; }
 
 int MK61::memory_phase() const { return impl_->memory_phase(); }
 

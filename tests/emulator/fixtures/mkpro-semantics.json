@@ -124,5 +124,243 @@
     "inputs": [5],
     "draws": [],
     "features": ["read", "format"]
+  },
+  {
+    "index": 9646,
+    "source": "program Trial {\nstate {\n  x: counter 1..5\n  y: counter 1..5\n  r: packed = 4\n}\nx = read()\ny = read()\nr = (y * x)\nr -= abs(digit_at(y, 1))\npause(r)\npause(x, y:02)\nhalt(r == ((max(y, x) == grid_norm(x, 4))))\n}\n",
+    "inputs": [1, 4],
+    "draws": [],
+    "features": ["shared-input", "digit_at"]
+  },
+  {
+    "index": 18148,
+    "source": "program Trial {\nstate {\n  x: counter 1..5\n  y: counter 1..5\n  r: packed = 4\n}\nfn f(t) { return t * t }\nx = read()\ny = read()\nr = (x - 0.25)\nr -= f((r - f(r)))\nhalt(min(min(x, y), r))\n}\n",
+    "inputs": [4, 5],
+    "draws": [],
+    "features": ["sqr", "min"]
+  },
+  {
+    "index": 2,
+    "source": "program Probe {\nstate {\ny: packed\nr: packed\n}\ny=read()\nr=y+1\nr-=y\nhalt(r)\n}\n",
+    "inputs": [4],
+    "draws": [],
+    "features": ["shared-input"]
+  },
+  {
+    "index": 3,
+    "source": "program Probe {\nboard f(1..4,0..0)\nstate {\na: coord(f)\nb: coord(f)\nm: cells(f) = 0\n}\na=read()\nb=read()\nm+=a\nm+=b\nhalt(line_count(m,b))\n}\n",
+    "inputs": [1, 2],
+    "draws": [],
+    "features": ["marks", "line_count"]
+  },
+  {
+    "index": 4,
+    "source": "program Probe {\nboard f(1..4,0..0)\nstate {\na: coord(f)\nb: coord(f)\nm: cells(f) = 0\n}\na=read()\nb=read()\nm+=a\nm+=b\nhalt(neighbor_count(m,b))\n}\n",
+    "inputs": [1, 2],
+    "draws": [],
+    "features": ["marks", "neighbor_count"]
+  },
+  {
+    "index": 5,
+    "source": "program Probe {\nboard f(1..4,0..0)\nstate {\na: coord(f)\nb: coord(f)\nm: cells(f) = 0\n}\na=read()\nb=read()\nm+=a\nm-=b\nhalt(line_count(m,1))\n}\n",
+    "inputs": [1, 2],
+    "draws": [],
+    "features": ["marks", "line_count", "-="]
+  },
+  {
+    "index": 6,
+    "source": "program Probe {\nstate {\ni: counter 1..4\nj: counter 1..4\nm: packed = 8.44\n}\ni=read()\nj=read()\nhalt(8-(cell_has(m,i,j)))\n}\n",
+    "inputs": [1, 2],
+    "draws": [],
+    "features": ["cell_has", "-"]
+  },
+  {
+    "index": 7,
+    "source": "program Probe {\nstate {\ni: counter 1..4\nj: counter 1..4\n}\ni=read()\nj=read()\nhalt(9<cell_mask(i,j))\n}\n",
+    "inputs": [2, 3],
+    "draws": [],
+    "features": ["cell_mask", "<"]
+  },
+  {
+    "index": 8,
+    "source": "program Probe {\nstate {\ni: counter 1..4\nj: counter 1..4\n}\ni=read()\nj=read()\nhalt(1+(7-cell_mask(i,j)))\n}\n",
+    "inputs": [2, 3],
+    "draws": [],
+    "features": ["cell_mask", "+", "-"]
+  },
+  {
+    "index": 9,
+    "source": "program Probe {\nstate {\ni: counter 1..4\nj: counter 1..4\n}\ni=read()\nj=read()\nhalt(7-diag_left_index(i,j))\n}\n",
+    "inputs": [2, 3],
+    "draws": [],
+    "features": ["diag_left_index", "-"]
+  },
+  {
+    "index": 10,
+    "source": "program Probe {\nstate {\ni: counter 1..4\nj: counter 1..4\n}\ni=read()\nj=read()\nhalt(diag_right_index(i,j))\n}\n",
+    "inputs": [2, 3],
+    "draws": [],
+    "features": ["diag_right_index"]
+  },
+  {
+    "index": 11,
+    "source": "program Probe {\nstate {\nx: packed\n}\nx=read()\nhalt(max(frac(-x),-2)==0)\n}\n",
+    "inputs": [4],
+    "draws": [],
+    "features": ["frac", "max", "=="]
+  },
+  {
+    "index": 12,
+    "source": "program Probe {\nstate {\nx: packed\ny: packed\n}\nx=read()\ny=read()\nhalt(max(-2,frac(-x)))\n}\n",
+    "inputs": [4, 5],
+    "draws": [],
+    "features": ["frac", "max"]
+  },
+  {
+    "index": 13,
+    "source": "program Probe {\nstate {\nx: packed\n}\npause(10%9.9999995)\nhalt(10-int(10/9.9999995)*9.9999995)\n}\n",
+    "inputs": [],
+    "draws": [],
+    "features": ["remainder", "int"]
+  },
+  {
+    "index": 14,
+    "source": "program Probe {\nstate {\nx: packed\ny: packed\nr: packed\n}\nx=read()\ny=read()\npause(12345678%1.25)\nhalt(x%y)\n}\n",
+    "inputs": ["12345678", "1.25"],
+    "draws": [],
+    "features": ["remainder"]
+  },
+  {
+    "index": 15,
+    "source": "program Probe {\nstate {\na: packed\nb: packed\n}\na=read()\nb=read()\nmatch a {\n 10 => pause(1)\n otherwise => pause(2)\n}\nmatch a {\n b => halt(1)\n otherwise => halt(2)\n}\n}\n",
+    "inputs": ["9.9999995", 10],
+    "draws": [],
+    "features": ["match-word"]
+  },
+  {
+    "index": 16,
+    "source": "program Probe {\nboard f(1..4,0..0)\nstate {\na: coord(f)\nb: coord(f)\nm: cells(f) = 0\nr: packed = 2\n}\na = read()\nb = read()\nm += a\nhalt(r - line_count(m,b))\n}\n",
+    "inputs": [1, 2],
+    "draws": [],
+    "features": ["line_count", "-"]
+  },
+  {
+    "index": 17,
+    "source": "program Probe {\nboard f(0..3,0..0)\nstate {\nm: cells(f) = 0\n}\nm+=1\nhalt(!2 in m)\n}\n",
+    "inputs": [],
+    "draws": [],
+    "features": ["!", "in"]
+  },
+  {
+    "index": 18,
+    "source": "program Probe {\nboard f(0..3,0..0)\nstate {\nm: cells(f) = 0\n}\nm+=1\nhalt((!2) in m)\n}\n",
+    "inputs": [],
+    "draws": [],
+    "features": ["!", "in"]
+  },
+  {
+    "index": 19,
+    "source": "program Probe {\nstate {\nx: packed\n}\nx=read()\npause(x)\nhalt(x&&read())\n}\n",
+    "inputs": [3, 4],
+    "draws": [],
+    "features": ["conditional-input", "&&"]
+  },
+  {
+    "index": 20,
+    "source": "program Probe {\nstate {\nx: packed\n}\nx=read()\npause(x)\nhalt(x&&read())\n}\n",
+    "inputs": [0],
+    "draws": [],
+    "features": ["conditional-input", "&&"]
+  },
+  {
+    "index": 21,
+    "source": "program Probe {\nstate {\nx: packed = 2\n}\nhalt(int(random(20,21,x)))\n}\n",
+    "inputs": [],
+    "draws": ["0.4"],
+    "features": ["draw-path"]
+  },
+  {
+    "index": 22,
+    "source": "program Probe {\nstate {\nx: packed\n}\nraw {\n takes T = 1, Z = 2, Y = 3, X = 4\n returns X -> x\n clobbers X, Y, Z, T, X1\n code {\n +\n +\n +\n }\n}\nhalt(x)\n}\n",
+    "inputs": [],
+    "draws": [],
+    "features": ["raw-stack"]
+  },
+  {
+    "index": 23,
+    "source": "program Probe {\nstate {\ni: counter 0..99\n}\ni=read()\npause(1, i % 1000)\npause(1, min(i,98))\nhalt(1,digit_add(i,2,7))\n}\n",
+    "inputs": [4],
+    "draws": [],
+    "features": ["screen-width"]
+  },
+  {
+    "index": 24,
+    "source": "program Probe {\nstate {\nx: packed\n}\nx=read()\nhalt(ABS(-x))\n}\n",
+    "inputs": [4],
+    "draws": [],
+    "features": ["abs"]
+  },
+  {
+    "index": 25,
+    "source": "program Probe {\nstate {\nx: packed\n}\nx=read()  # input\nhalt(x)\n}\n",
+    "inputs": [4],
+    "draws": [],
+    "features": ["read"]
+  },
+  {
+    "index": 26,
+    "source": "program Probe {\nstate {\nx: packed\n}\nhalt(bit_or(8.8,8.4))\n}\n",
+    "inputs": [],
+    "draws": [],
+    "features": ["hex-mask"]
+  },
+  {
+    "index": 595,
+    "source": "program Trial {\nstate {\n  x: packed\n  y: packed\n  r: packed = 1\n}\nx = read()\ny = read()\nmatch x {\n  y + 0 => r = y\n  otherwise => r = (y < r)\n}\npause(r)\nhalt(r == (sign(r)))\n}\n",
+    "inputs": ["0.99999999", "0.99999999"],
+    "draws": [],
+    "features": ["<", "match-word", "sign"]
+  },
+  {
+    "index": 1599,
+    "source": "program Trial {\nstate {\n  x: counter 1..5\n  y: counter 1..5\n  r: packed = 5\n}\nx = read()\ny = read()\nif ((r % 2)) || (r < r) { r += (x * x) } else { r = x }\nhalt((!(r) + x))\n}\n",
+    "inputs": [3, 1],
+    "draws": [],
+    "features": ["!", "%", "*", "+", "+=", "=", "branch", "||"]
+  },
+  {
+    "index": 6308,
+    "source": "program Trial {\nstate {\n  x: counter 1..5\n  y: counter 1..5\n  r: packed = 5\n}\nfn f(t) { return t < x }\nx = read()\ny = read()\nmatch x {\n  1, 3 => r = min(x, r)\n  otherwise => r -= r\n}\nr -= f((f(3) - y))\npause(r)\nhalt(r - ((2 > (min(f(3), f(3)) > f(3)))))\n}\n",
+    "inputs": [1, 2],
+    "draws": [],
+    "features": ["function", "min", "repeated predicate"]
+  },
+  {
+    "index": 27,
+    "source": "program StoredFraction {\n  state {\n    x: packed\n    r: packed\n  }\n  x = read()\n  r = frac(-x)\n  halt(max(-2, r))\n}\n",
+    "inputs": [4],
+    "draws": [],
+    "features": ["frac", "max", "assignment"]
+  },
+  {
+    "index": 28,
+    "source": "program KeepEffects {\n  state { n: packed = 0 }\n  fn tick(t) {\n    n++\n    return t < n\n  }\n  pause(min(tick(1), tick(1)))\n  halt(n)\n}\n",
+    "inputs": [],
+    "draws": [],
+    "features": ["min", "effect"]
+  },
+  {
+    "index": 29,
+    "source": "program KeepInputs {\n  fn f(t) { return t < 3 }\n  halt(min(f(read()), f(read())))\n}\n",
+    "inputs": [1, 4],
+    "draws": [],
+    "features": ["min", "read"]
+  },
+  {
+    "index": 30,
+    "source": "program ComputedLabel {\n  state {\n    x: packed\n    y: packed\n    n: packed = 0\n  }\n  fn label() {\n    n++\n    return y\n  }\n  x = read()\n  y = read()\n  match x {\n    label() => pause(1)\n    otherwise => pause(2)\n  }\n  halt(n)\n}\n",
+    "inputs": [10, "9.9999999"],
+    "draws": [],
+    "features": ["match-word", "effect"]
   }
 ]

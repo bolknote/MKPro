@@ -17,6 +17,28 @@ inline void emit_minmax_zero(MachineEmitter& emitter, bool minimum) {
   emitter.emit_label(keep, {.hidden = true});
 }
 
+// К {x} on a negative integer leaves a signed zero. Feeding it
+// directly to К max can corrupt the order of the other argument.
+// Normalize at the operand boundary, including the range-proven
+// max0 shortcut. Raw calculator commands retain native behaviour.
+inline void normalize_max_operand(MachineEmitter& emitter, bool maximum) {
+  if (!maximum)
+    return;
+  // An assignment may leave the fraction in X through several stores.
+  // A label or another instruction ends this local proof.
+  for (auto it = emitter.items.rbegin(); it != emitter.items.rend(); ++it) {
+    if (it->kind != MachineItemKind::Op)
+      return;
+    if (it->opcode >= 0x40 && it->opcode <= 0x4e)
+      continue;
+    if (!produces_signed_fraction(it->opcode))
+      return;
+    emitter.emit_op(0x00, "0", "normalize signed fraction");
+    emitter.emit_op(0x10, "+", "normalize signed fraction");
+    return;
+  }
+}
+
 // X holds the left operand. Compare once and select the original numbers.
 // Reconstructing a as (a-b)+b loses a for e.g. max(1, -1000000000).
 // The subtract leaves b in X1. A digit or stable register can be reloaded
@@ -37,18 +59,6 @@ bool emit_minmax_selection(MachineEmitter& emitter, bool minimum, std::size_t st
     }
   }
   if (!integral) {
-    // К {x} on a negative integer leaves a signed zero. Feeding it
-    // directly to К max can corrupt the order of the other argument
-    // (max(2, frac(-4)) can display 2e-99). Adding zero normalizes
-    // the sign without changing any of the eight significant digits.
-    const auto normalize_fraction = [&] {
-      if (!minimum && !emitter.items.empty() &&
-          emitter.items.back().kind == MachineItemKind::Op &&
-          produces_signed_fraction(emitter.items.back().opcode)) {
-        emitter.emit_op(0x00, "0", "normalize signed fraction");
-        emitter.emit_op(0x10, "+", "normalize signed fraction");
-      }
-    };
     // Decimal subtraction can round 9.9999995 - 10 to zero on the MK-61.
     // К max compares the original operands, but returns zero if either
     // operand is zero. In that case Y and X1 still hold the two inputs.
@@ -57,18 +67,18 @@ bool emit_minmax_selection(MachineEmitter& emitter, bool minimum, std::size_t st
         recall = save_left();
       if (!recall || !lower_right())
         return false;
-      normalize_fraction();
+      normalize_max_operand(emitter, !minimum);
       recall();
       if (minimum)
         emitter.emit_op(0x0b, "/-/", "negate min operand");
       emitter.emit_op(0x14, "<->", "restore min/max operand order");
     } else {
-      normalize_fraction();
+      normalize_max_operand(emitter, !minimum);
       if (minimum)
         emitter.emit_op(0x0b, "/-/", "negate min operand");
       if (!lower_preserving_x_before_random(emitter, lower_right))
         return false;
-      normalize_fraction();
+      normalize_max_operand(emitter, !minimum);
     }
     if (minimum)
       emitter.emit_op(0x0b, "/-/", "negate min operand");
