@@ -8,6 +8,7 @@
 #include "mkpro/core/detail/layout_jobs.hpp"
 #include "mkpro/core/post_layout_packed_sign.hpp"
 #include "mkpro/core/order_reduction_translation.hpp"
+#include "numeric_progress_screen.hpp"
 #include "mkpro/core/reduction_payload_guard.hpp"
 #include "mkpro/core/reduction_payload_schedule.hpp"
 
@@ -2291,10 +2292,19 @@ std::shared_ptr<const std::optional<OrderReductionTranslationProof>> prove_order
     for (std::size_t at = 0; at < input.size(); ++at)
       if (input[at].kind == MachineItemKind::Op) queries.push_back(at);
     const auto prove = [&](const std::vector<PreloadReport>& environment) {
-      const auto bounds = banked
-          ? prove_post_layout_bank_stack_numeric_values(input, flow, *lift, queries, environment, 200000, policy)
-          : prove_post_layout_bounded_stack_numeric_values(input, flow, *lift, queries, environment, 2000000, policy);
-      return prove_order_reduction_translation(input, flow, *lift, bounds, first, last);
+      if (banked) {
+        const auto bounds = prove_post_layout_bank_stack_numeric_values(
+            input, flow, *lift, queries, environment, 200000, policy);
+        return prove_order_reduction_translation(input, flow, *lift, bounds, first, last);
+      }
+      const auto bounds = detail::bounded_stack_unless_rejected(
+          input, flow, *lift, queries, environment, 2000000, policy,
+          [&](const detail::ProgressStackRows& rows) {
+            return detail::order_reduction_prefix_crosses_band(input, flow, *lift, first, last, rows);
+          });
+      if (!bounds)
+        return OrderReductionTranslationProof{.reasons = {"sum crosses an exponent boundary on a closed visit"}};
+      return prove_order_reduction_translation(input, flow, *lift, *bounds, first, last);
     };
     auto joined = prove(preloads);
     if (joined.proved) return joined;

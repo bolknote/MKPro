@@ -1,4 +1,5 @@
 #include "mkpro/core/order_reduction_translation.hpp"
+#include "numeric_progress_screen.hpp"
 
 #include "mkpro/core/opcodes.hpp"
 #include "mkpro/core/indirect_addressing.hpp"
@@ -34,6 +35,10 @@ bool equal(Relation value) { return value == Equal || value == EqualNegative; }
 constexpr std::size_t last_x = 19, entry_x = 20;
 using Values = std::array<Cell, 21>; // stack, R0..RE, X1, X2
 using Visit = std::pair<std::size_t, Values>;
+struct BandScreen {
+  const detail::ProgressStackRows& rows;
+  bool crossed = false;
+};
 bool fully_equal(const Values& values) {
   return std::all_of(values.begin(), values.end(), equal);
 }
@@ -46,7 +51,7 @@ static OrderReductionTranslationProof prove_order_reduction_translation_impl(
     const std::vector<MachineItem>& items, const AuthoritativePostLayoutControlFlow& flow,
     const std::vector<bool>& automatic_entry_lift, const PostLayoutNumericRangeProof* bounds,
     std::size_t first_digit, std::size_t last_digit, std::size_t maximum_work,
-    bool& needs_numeric_facts) {
+    bool& needs_numeric_facts, BandScreen* screen = nullptr) {
   OrderReductionTranslationProof result;
   const auto reject = [&](const std::string& reason) {
     result.reasons.push_back(reason); return result;
@@ -313,7 +318,7 @@ static OrderReductionTranslationProof prove_order_reduction_translation_impl(
         if (equal(old[0]) && equal(old[1])) output = Equal;
         else if (code == 0x10 && ((old[0] == Translated && equal(old[1])) ||
                                   (old[1] == Translated && equal(old[0])))) {
-          if (!bounds) {
+          if (!bounds && !screen) {
             // If the numeric side conditions hold, the result is still
             // translated. The placeholder interval is never exported or
             // checked in this negative-only traversal.
@@ -322,15 +327,34 @@ static OrderReductionTranslationProof prove_order_reduction_translation_impl(
             // Carry the source interval with the relational value, not with a
             // scalar join that also contains the unrelated negative sentinel.
             const auto shifted_slot = old[0] == Translated ? 0U : 1U;
-            const auto term = value_at(state, 1U - shifted_slot);
+            // Screening uses the optimistic structural traversal: no
+            // selector is pruned with partial facts and a negative sentinel
+            // is assumed possible. A missing visit proves nothing.
+            if (screen && !screen->rows[state]) continue;
+            const auto term = screen ? (*screen->rows[state])[1U - shifted_slot]
+                                     : value_at(state, 1U - shifted_slot);
             auto increment = term.enclosure;
-            if (!increment && term.range)
-              increment = OrdinaryDecimalEnclosure{term.range->lower * scale, term.range->upper * scale};
+            if (term.range) {
+              const OrdinaryDecimalEnclosure coarse{term.range->lower * scale, term.range->upper * scale};
+              if (!increment) increment = coarse;
+              else if (screen) {
+                // Later visits join (widen) each component or erase it.
+                // Use only the intersection: even switching from a tight
+                // enclosure to the integer fallback cannot undo a crossing.
+                increment->lower = std::max(increment->lower, coarse.lower);
+                increment->upper = std::min(increment->upper, coarse.upper);
+              }
+            }
+            if (screen && (!term.ordinary || !increment || increment->lower > increment->upper)) continue;
             if (!term.ordinary || !increment) return fail("addition has no independent ordinary increment bound");
             // Two outward units enclose normal addition in this exponent band.
             const OrdinaryDecimalEnclosure sum{
                 old[shifted_slot].source.lower + increment->lower - 2,
                 old[shifted_slot].source.upper + increment->upper + 2};
+            if (screen && (sum.lower < 10 * scale || sum.upper >= 100 * scale)) {
+              screen->crossed = true;
+              return defer_to_numeric();
+            }
             if (!constrain({.ordinary = true, .enclosure = sum})) {
               if (std::getenv("MKPRO_NATIVE_TRACE_ORDER_REDUCTION"))
                 std::cerr << "[order-reduction-detail] seed=" << seed
@@ -420,6 +444,20 @@ static OrderReductionTranslationProof prove_order_reduction_translation_impl(
   result.proved = true;
   result.minimum_seed = seed + minimum_delta; result.maximum_seed = seed + maximum_delta;
   return result;
+}
+
+bool detail::order_reduction_prefix_crosses_band(
+    const std::vector<MachineItem>& items, const AuthoritativePostLayoutControlFlow& flow,
+    const std::vector<bool>& lift, std::size_t first, std::size_t last,
+    const ProgressStackRows& rows) {
+  if (rows.size() != flow.execution_states.size()) return false;
+  BandScreen screen{rows};
+  bool needs_numeric_facts = false;
+  // As in structural preflight, reaching the work limit is inconclusive.
+  // Only an actual crossing along an unconditional path can reject.
+  (void)prove_order_reduction_translation_impl(
+      items, flow, lift, nullptr, first, last, 2048, needs_numeric_facts, &screen);
+  return screen.crossed;
 }
 
 OrderReductionTranslationProof prove_order_reduction_translation(

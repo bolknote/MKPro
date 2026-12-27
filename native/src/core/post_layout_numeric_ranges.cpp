@@ -4,6 +4,7 @@
 
 #include "mkpro/core/detail/dense_ordered_worklist.hpp"
 #include "numeric_proof_cache.hpp"
+#include "numeric_progress_screen.hpp"
 #include "mkpro/core/opcodes.hpp"
 #include "mkpro/core/int128.hpp"
 #include "mkpro/core/indirect_addressing.hpp"
@@ -1127,12 +1128,18 @@ GuardedRecallRanges guarded_recall_ranges(
 }
 } // namespace
 
+struct NumericProgressScreen {
+  const detail::RejectProgressPrefix& reject;
+  bool rejected = false;
+};
+
 // A progress-expanded proof exports only its original contexts. Aggregate
 // the state rows directly instead of building maps for every private copy.
 struct NumericProgressProjection {
-  std::vector<std::optional<std::array<OrdinaryStackValue, 4>>> stack;
+  detail::ProgressStackRows stack;
   std::vector<std::optional<PostLayoutMemorySelectorFact>> selectors;
   const std::vector<std::size_t>& origins;
+  NumericProgressScreen* screen = nullptr;
 
   NumericProgressProjection(std::size_t size, const std::vector<std::size_t>& original_states)
       : stack(size), selectors(size), origins(original_states) {}
@@ -1250,6 +1257,8 @@ static PostLayoutNumericRangeProof prove_numeric_ranges_on_graph(
     return result;
   PostLayoutSuccessors predecessors(count);
   std::map<std::size_t, detail::InlineProofRow<std::size_t, 2>> contexts;
+  auto* screen = projection && complete_stack && !guarded && analysis_order &&
+      analysis_order->size() == count ? projection->screen : nullptr;
   for (std::size_t i = 0; i < count; ++i) {
     if (guarded && !guarded->reachable.at(i))
       continue;
@@ -1257,6 +1266,9 @@ static PostLayoutNumericRangeProof prove_numeric_ranges_on_graph(
     for (const auto next : flow.execution_successors[i]) {
       if (next >= count)
         return result;
+      // Only a forward stratification has immutable prefixes. The
+      // ordinary fixed point remains available for any other graph.
+      if (screen && (*analysis_order)[next] < (*analysis_order)[i]) screen = nullptr;
       if (!guarded || guarded->reachable.at(next))
         predecessors[next].push_back(i);
     }
@@ -2113,6 +2125,24 @@ static PostLayoutNumericRangeProof prove_numeric_ranges_on_graph(
         if (complete_stack && precise_memory_values && (family == 0xb0 || family == 0xd0) && reg < 15)
           (void)before(state, 4 + reg);
       }
+  const auto stack_at = [&](std::size_t state) {
+    std::array<OrdinaryStackValue, 4> values;
+    for (int slot = 0; slot < 4; ++slot) {
+      const auto& value = cached_value(Key{state, slot});
+      values[static_cast<std::size_t>(slot)] = {value.range,
+          value.grounded && value.ordinary_value, value.enclosure,
+          value.range && !may_fault_pow10(*value.range, value.quantum)};
+    }
+    return values;
+  };
+  // All requested lanes are seeded before the first pop. On crossing a
+  // visit boundary their transitive predecessors have converged: later
+  // register demands cannot feed back into those lanes. Sample at doubling
+  // intervals, projecting each closed visit at most once. Never publish
+  // these rows as a completed numeric proof.
+  std::optional<NumericProgressProjection> prefix;
+  std::size_t sampled = 0;
+  std::size_t next_screen = 2;
   while (!work.empty() || !ordered_work.empty() || !dense_work.empty()) {
     if (result.work >= maximum_work) {
       result.exhausted = true;
@@ -2123,6 +2153,23 @@ static PostLayoutNumericRangeProof prove_numeric_ranges_on_graph(
     if (ordered_dense) {
       const auto rank = dense_work.pop_min();
       key = {state_by_rank[rank / stride], static_cast<int>(rank % stride)};
+      if (screen && (*analysis_order)[key.first] >= next_screen) {
+        const auto level = (*analysis_order)[key.first];
+        next_screen = level * 2U;
+        if (!prefix) prefix.emplace(projection->stack.size(), projection->origins);
+        while (sampled < state_by_rank.size()) {
+          const auto closed = state_by_rank[sampled];
+          if ((*analysis_order)[closed] >= level) break;
+          ++sampled;
+          const auto item = flow.execution_states[closed].item_index;
+          if (std::find(requested_items.begin(), requested_items.end(), item) != requested_items.end())
+            prefix->add_stack(closed, stack_at(closed));
+        }
+        if (screen->reject(prefix->stack)) {
+          screen->rejected = true;
+          return {.work = result.work};
+        }
+      }
     } else {
       key = analysis_order ? ordered_work.begin()->second : work.front();
       if (analysis_order) ordered_work.erase(ordered_work.begin());
@@ -2273,13 +2320,7 @@ static PostLayoutNumericRangeProof prove_numeric_ranges_on_graph(
           if (projection) projection->add_selector(state, fact);
           else result.memory_selector_before_state[state] = fact;
         }
-        std::array<OrdinaryStackValue, 4> values;
-        for (int slot = 0; slot < 4; ++slot) {
-          const auto& value = cached_value(Key{state, slot});
-          values[static_cast<std::size_t>(slot)] = {value.range,
-              value.grounded && value.ordinary_value, value.enclosure,
-              value.range && !may_fault_pow10(*value.range, value.quantum)};
-        }
+        auto values = stack_at(state);
         if (projection) projection->add_stack(state, values);
         else result.stack_before_state[state] = std::move(values);
       }
@@ -2422,7 +2463,7 @@ static PostLayoutNumericRangeProof prove_bounded_stack_numeric_values_uncached(
     const std::vector<MachineItem>& items, const AuthoritativePostLayoutControlFlow& flow,
     const std::vector<bool>& automatic_entry_lift, const std::vector<std::size_t>& requested_items,
     const std::vector<PreloadReport>& preloads, std::size_t maximum_work,
-    NumericRangeInputPolicy input_policy) {
+    NumericRangeInputPolicy input_policy, NumericProgressScreen* screen = nullptr) {
   const auto progress = prove_post_layout_monotone_progress(
       items, flow, automatic_entry_lift, preloads, maximum_work);
   if (progress.exhausted) return {.work = progress.work, .exhausted = true};
@@ -2455,15 +2496,34 @@ static PostLayoutNumericRangeProof prove_bounded_stack_numeric_values_uncached(
     if (const auto found = signs.signs.find(expanded->original_states[state]); found != signs.signs.end())
       imported.emplace(state, found->second);
   NumericProgressProjection projection(flow.execution_states.size(), expanded->original_states);
+  projection.screen = screen;
   auto bounded = prove_numeric_ranges_on_graph(items, expanded->control, expanded->automatic_entry_lift,
       requested_items, &preloads, maximum_work - spent, input_policy, &expanded->analysis_order,
       nullptr, nullptr, nullptr, true, &imported, true, nullptr, nullptr, &projection);
   if (bounded.exhausted) return {.work = spent + bounded.work, .exhausted = true};
+  if (screen && screen->rejected) return {.work = spent + bounded.work};
   PostLayoutNumericRangeProof result;
   result.work = spent + bounded.work;
   result.x_before = std::move(bounded.x_before);
   projection.publish(result);
   return result;
+}
+
+std::optional<PostLayoutNumericRangeProof> detail::bounded_stack_unless_rejected(
+    const std::vector<MachineItem>& items, const AuthoritativePostLayoutControlFlow& flow,
+    const std::vector<bool>& lift, const std::vector<std::size_t>& queries,
+    const std::vector<PreloadReport>& preloads, std::size_t maximum_work,
+    NumericRangeInputPolicy policy, const RejectProgressPrefix& reject) {
+  // Screening is consumer-specific. Only the enclosing relational memo can
+  // share this decision; a concurrent numeric client must never observe it.
+  NumericProgressScreen screen{reject};
+  auto proof = prove_bounded_stack_numeric_values_uncached(
+      items, flow, lift, queries, preloads, maximum_work, policy, &screen);
+  if (std::getenv("MKPRO_NATIVE_TRACE_NUMERIC_PROOF_CACHE"))
+    std::cerr << (std::string("[numeric-progress] ") + (screen.rejected ? "rejected" : "full") +
+                  " work=" + std::to_string(proof.work) + "\n");
+  if (screen.rejected) return std::nullopt;
+  return proof;
 }
 
 static thread_local std::size_t bounded_numeric_cache_hits = 0;
