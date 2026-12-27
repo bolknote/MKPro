@@ -1,3 +1,4 @@
+#include "mkpro/core/instruction_effects.hpp"
 #include "mkpro/core/passes/cfg.hpp"
 #include "ir_analysis.hpp"
 
@@ -212,9 +213,7 @@ static ControlFlowGraph compute_control_flow_graph(const std::vector<IrOp>& ops,
       fallthrough();
       break;
     case IrKind::Stop:
-      if (options.terminal_stop_fallthrough || op.opcode != 0x50 || op.meta.raw ||
-          op.meta.manual_interaction.has_value() ||
-          op.meta.stop_disposition != StopDisposition::Terminal) {
+      if (options.terminal_stop_fallthrough || !interaction(op).terminal_stop()) {
         fallthrough();
       }
       break;

@@ -1,3 +1,4 @@
+#include "mkpro/core/instruction_effects.hpp"
 #include "mkpro/core/passes/store_recall_peephole.hpp"
 
 #include "mkpro/core/passes/recall_removal.hpp"
@@ -224,14 +225,6 @@ std::vector<std::size_t> saved_in_y(const std::vector<IrOp>& ops, const Predeces
   return saves;
 }
 
-bool typed_terminal(const IrOp& op) {
-  return !op.meta.raw && op.meta.stop_disposition == StopDisposition::Terminal &&
-         ((op.kind == IrKind::Stop && op.opcode == 0x50) ||
-          (op.kind == IrKind::Plain && op.opcode == 0x29)) &&
-         std::find(op.meta.roles.begin(), op.meta.roles.end(), kTypedDisplayObservationRole) !=
-             op.meta.roles.end();
-}
-
 // Exchange instead of pushing a copy of Y preserves both X and Y. Prove
 // that the other four values converge before any observation. A fixed
 // schedule is read-only: interpret its operations, never move or edit them.
@@ -253,10 +246,10 @@ bool exchange_converges(const std::vector<IrOp>& ops, const ControlFlowGraph& gr
       continue;
     seen[i] |= bit;
     const auto& op = ops[i];
-    if (typed_terminal(op)) {
+    if (interaction(op).terminal_display()) {
       // The compiler-owned terminal contract observes X and Y. There
       // is no resume; never project an untyped stop or a resumable trap.
-      if (!state.stack_equal[0] || !state.stack_equal[1] || !state.x1_equal || !state.x2_equal)
+      if (!interaction(op).observes_equal_values(state))
         return false;
       continue;
     }
@@ -264,18 +257,12 @@ bool exchange_converges(const std::vector<IrOp>& ops, const ControlFlowGraph& gr
       if (!state.stack_equal[0])
         return false;
     } else if (op.kind != IrKind::Label && op.kind != IrKind::Jump) {
-      StackValueEqualityStepKind kind;
-      if (direct_load(op))
-        kind = StackValueEqualityStepKind::Recall;
-      else if (direct_store(op))
-        kind = StackValueEqualityStepKind::Store;
-      else if (op.kind == IrKind::Plain &&
-               ((op.opcode >= 0x10 && op.opcode <= 0x26) || op.opcode == 0x31 ||
-                op.opcode == 0x32 || op.opcode == 0x34 || op.opcode == 0x35))
-        kind = StackValueEqualityStepKind::Plain;
-      else
+      if (!direct_load(op) && !direct_store(op) &&
+          !(op.kind == IrKind::Plain &&
+            ((op.opcode >= 0x10 && op.opcode <= 0x26) || op.opcode == 0x31 ||
+             op.opcode == 0x32 || op.opcode == 0x34 || op.opcode == 0x35)))
         return false;
-      const auto transfer = transfer_stack_value_equality(state, op.opcode, kind);
+      const auto transfer = transfer_ir_stack(state, op);
       if (transfer == StackValueEqualityTransfer::Rejected)
         return false;
       if (transfer == StackValueEqualityTransfer::Converged)
@@ -301,7 +288,7 @@ int forward_guarded_operands(std::vector<IrOp>& ops) {
         op.kind == IrKind::IndirectCall || op.kind == IrKind::IndirectCondJump ||
         op.kind == IrKind::IndirectJump ||
         (op.meta.raw && !op.meta.compiler_scheduled) ||
-        ((op.opcode == 0x29 || op.kind == IrKind::Stop) && !typed_terminal(op)))
+        ((op.opcode == 0x29 || op.kind == IrKind::Stop) && !interaction(op).terminal_display()))
       return 0;
     if (direct_store(op))
       stores |= 1U << (op.opcode & 15);
@@ -315,7 +302,7 @@ int forward_guarded_operands(std::vector<IrOp>& ops) {
     return 0;
   Predecessors pred(ops.size());
   for (std::size_t i = 0; i < ops.size(); ++i) {
-    if (graph.edges[i].empty() && !typed_terminal(ops[i]))
+    if (graph.edges[i].empty() && !interaction(ops[i]).terminal_display())
       return 0; // external exit can expose the register bank
     for (const auto& e : graph.edges[i])
       pred[static_cast<std::size_t>(e.target)].push_back(i);

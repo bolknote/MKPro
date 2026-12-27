@@ -1,0 +1,161 @@
+"""Differential checks against fresh MK-61 ROM instances in both lowering modes."""
+import concurrent.futures
+from collections import Counter
+from dataclasses import asdict
+from decimal import Decimal
+import json
+import os
+from pathlib import Path
+import queue
+import subprocess
+import threading
+import time
+
+from .decimal61 import from_display
+from .generator import Case, corpus, generate, shape
+
+
+class Worker:
+    def __init__(self, path):
+        self.path = path
+        self.proc = None
+
+    def close(self):
+        if self.proc:
+            self.proc.stdin.close()
+            self.proc.stdout.close()
+            self.proc.wait()
+            self.proc = None
+
+    def run(self, source, events, no_search):
+        if not self.proc:
+            self.proc = subprocess.Popen(
+                [str(self.path)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+                env={**os.environ, 'MKPRO_NATIVE_LAYOUT_JOBS': '1'})
+        source = source.rstrip() + '\n'
+        request = f'{len(source.splitlines())} {int(no_search)} ' + ' '.join(s.key() for s in events)
+        self.proc.stdin.write(request + '\n' + source)
+        self.proc.stdin.flush()
+        line = self.proc.stdout.readline()
+        if not line:
+            self.close()
+            return {'error': 'worker exited'}
+        fields = line.rstrip('\n').split('\t')
+        if fields[0] != 'ok':
+            return {'error': ' '.join(fields[1:])}
+        return {'size': int(fields[1]), 'setup': int(fields[2]), 'screens': fields[3:]}
+
+
+def check(events, result):
+    if 'error' in result:
+        return result['error']
+    if not 0 < result['size'] <= 105 or result['setup'] > 105:
+        return 'size limit'
+    if len(events) != len(result['screens']):
+        return 'stop count'
+    for i, (stop, actual) in enumerate(zip(events, result['screens'])):
+        expected = stop.display
+        if expected is None:
+            continue
+        if isinstance(expected, Decimal):
+            try:
+                if from_display(actual) == expected:
+                    continue
+            except ValueError:
+                pass
+        elif actual == expected or (',' not in expected and actual == expected + ','):
+            continue
+        return f'stop {i+1}: wanted {expected}, got {actual}'
+    return None
+
+
+def trial(worker, case, modes=(False, True)):
+    row = asdict(case)
+    row['errors'] = []
+    try:
+        oracle = case.execute()
+        row['expected'] = [asdict(stop) for stop in oracle.stops]
+        if not oracle.stops or oracle.stops[-1].kind != 'halt':
+            raise ValueError('missing final halt')
+        if oracle.draw_count != len(case.draws):
+            raise ValueError('unused draws')
+        if next(oracle.inputs, None) is not None:
+            raise ValueError('unused inputs')
+    except Exception as exc:
+        row['errors'].append(f'reference: {exc}')
+        return row
+    for fast in modes:
+        name = 'noSearch' if fast else 'normal'
+        row[name] = worker.run(case.source, oracle.stops, fast)
+        error = check(oracle.stops, row[name])
+        if error:
+            row['errors'].append(name + ': ' + error)
+    return row
+
+
+def read_cases(path):
+    # Never trust a previous oracle, generated listing or pass/fail flag.
+    # Re-evaluate the exact sources even if the generator has changed.
+    with path.open() as stream:
+        rows = (json.loads(line) for line in stream) if path.suffix == '.jsonl' else json.load(stream)
+        return [Case(row['index'], row['source'], row['inputs'], row['draws'], row['features'])
+                for row in rows]
+
+
+def fuzz(args):
+    out = Path(args.out)
+    out.mkdir(parents=True, exist_ok=True)
+    jobs = queue.Queue()
+    if args.replay:
+        cases = read_cases(args.replay)
+    elif args.index:
+        cases = [generate(args.seed, i) for i in args.index]
+    else:
+        cases = list(corpus(args.seed, args.count))
+    shapes = len({shape(c.source) for c in cases})
+    if not cases or len({c.index for c in cases}) != len(cases):
+        raise ValueError('expected a nonempty corpus with distinct case indices')
+    if not args.replay and not args.index and shapes != args.count:
+        raise ValueError('insufficient distinct program shapes')
+    for c in cases:
+        jobs.put(c)
+    results, lock = [], threading.Lock()
+    runner = Path(args.runner).resolve(strict=True)
+    with (out / 'cases.jsonl').open('w') as stream:
+        def work():
+            worker = Worker(runner)
+            try:
+                while True:
+                    try:
+                        case = jobs.get_nowait()
+                    except queue.Empty:
+                        break
+                    row = trial(worker, case)
+                    with lock:
+                        results.append(row)
+                        print(json.dumps(row, default=str), file=stream, flush=True)
+                        if row['errors']:
+                            print(case.index, row['errors'][0][:110], flush=True)
+                        if len(results) % 500 == 0:
+                            print(time.strftime('%H:%M:%S'), len(results), '/', len(cases), flush=True)
+            finally:
+                worker.close()
+        with concurrent.futures.ThreadPoolExecutor(args.jobs) as pool:
+            list(pool.map(lambda _: work(), range(args.jobs)))
+    if len(results) != len(cases):
+        raise RuntimeError('missing results from worker')
+    results.sort(key=lambda row: row['index'])
+    failed = [r for r in results if r['errors']]
+    stats = {'seed': None if args.replay else args.seed, 'total': len(results), 'failed': len(failed),
+             'passed': len(results) - len(failed),
+             'features': Counter(x for c in cases for x in c.features),
+             'shapes': shapes,
+             'stops': sum(len(r.get('expected', [])) for r in results)}
+    for mode in ('normal', 'noSearch'):
+        sizes = [r[mode]['size'] for r in results if 'size' in r.get(mode, {})]
+        stats[mode] = {'compiled': len(sizes), 'max': max(sizes, default=0), 'total': sum(sizes),
+                       'screens': sum(len(r.get(mode, {}).get('screens', [])) for r in results)}
+    (out / 'statistics.json').write_text(json.dumps(stats, indent=2) + '\n')
+    (out / 'failures.json').write_text(json.dumps(failed, default=str, indent=2) + '\n')
+    print(json.dumps(stats))
+    return bool(failed)

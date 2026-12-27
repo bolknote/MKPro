@@ -1,0 +1,128 @@
+[
+  {
+    "index": 0,
+    "source": "program IndexedMinimum {\n  state {\n    x: counter 1..5\n    y: counter 1..5\n    a: packed[1..2] = [3, 4]\n    i: counter 1..2\n  }\n  x = read()\n  y = read()\n  i = read()\n  a[i] += min(y, x)\n  pause(a[i])\n  halt(a[1] + a[2])\n}",
+    "inputs": [5, 3, 2],
+    "draws": [],
+    "features": ["bank", "min"]
+  },
+  {
+    "index": 408,
+    "source": "program Trial {\nstate {\n  x: counter 1..5\n  y: counter 1..5\n  r: packed = 5\n}\nx = read()\ny = read()\nunless (sqr(r)) || (r < 5) { r += grid_norm(x, 4) } else { r = 3 }\npause(r)\nhalt(max(1, min(r, x)))\n}\n",
+    "inputs": [3, 1],
+    "draws": [],
+    "features": ["+=", "=", "branch", "grid_norm", "max", "min", "sqr", "||"]
+  },
+  {
+    "index": 599,
+    "source": "program Trial {\nstate {\n  x: counter 1..5\n  y: counter 1..5\n  r: packed = 5\n  a: packed[1..2] = [3, 4]\n  i: counter 1..2\n}\nx = read()\ny = read()\ni = read()\na[i] += min(y, x)\nr = a[i]\npause(a[i])\nhalt(r - (int((frac((4) / 2)) / 2)))\n}\n",
+    "inputs": [5, 3, 2],
+    "draws": [],
+    "features": ["bank", "frac", "int", "min"]
+  },
+  {
+    "index": 222,
+    "source": "program Trial {\nstate {\n  x: counter 1..5\n  y: counter 1..5\n  r: packed = 2\n}\nx = read()\ny = read()\nr -= abs(y)\nif r { pause(x) } else { pause(x) }\nr = read() + x\npause(r)\nhalt(r == (max(4, 4)))\n}\n",
+    "inputs": [1, 5, 2],
+    "draws": [],
+    "features": ["-=", "abs", "max", "prompt"]
+  },
+  {
+    "index": 243,
+    "source": "program Trial {\nstate {\n  x: counter 1..5\n  y: counter 1..5\n  r: packed = 4\n}\nx = read()\ny = read()\nr = abs(y)\nraw {\n  takes Y = 1, X = y\n  returns X -> r\n  clobbers X, Y, X1\n  code {\n    +\n  }\n}\nr = (r + 0.5)\nhalt(((x * sqr(x)) + r))\n}\n",
+    "inputs": [2, 5],
+    "draws": [],
+    "features": ["*", "+", "=", "abs", "decimal", "raw", "sqr"]
+  },
+  {
+    "index": 630,
+    "source": "program Trial {\nstate {\n  x: counter 1..5\n  y: counter 1..5\n  r: packed = 2\n  a: packed[1..2] = [5, 1]\n  i: counter 1..2\n}\nx = read()\ny = read()\ni = read()\na[i] = max(y, a[i])\nr = a[i]\nr = (a[i] + 0.25)\npause(a[i])\npause(r)\nhalt(r + ((x - (a[i] + x))))\n}\n",
+    "inputs": [4, 4, 2],
+    "draws": [],
+    "features": ["+", "-", "bank", "decimal", "max"]
+  },
+  {
+    "index": 1539,
+    "source": "program Trial {\nstate {\n  x: counter 1..5\n  y: counter 1..5\n  r: packed = 1\n}\nx = read()\ny = read()\nraw {\n  takes Y = 4, X = x\n  returns X -> r\n  clobbers X, Y, X1\n  code {\n    +\n  }\n}\nr += (r - (x == 5))\npause(r)\nhalt((y + r))\n}\n",
+    "inputs": [4, 2],
+    "draws": [],
+    "features": ["+", "+=", "-", "==", "arithmetic", "raw"]
+  },
+  {
+    "index": 2059,
+    "source": "program Trial {\nstate {\n  x: counter 1..5\n  y: counter 1..5\n  r: packed = 1\n  m: packed = bit_or(bit_mask(0), bit_mask(4))\n}\nx = read()\ny = read()\nr = frac((y) / 4)\nr = r + bit_has(m, x)\npause(r)\nhalt(r == ((y + y)))\n}\n",
+    "inputs": [5, 2],
+    "draws": [],
+    "features": ["+", "=", "bits", "frac"]
+  },
+  {
+    "index": 3136,
+    "source": "program Trial {\nstate {\n  x: counter 1..5\n  y: counter 1..5\n  r: packed = 5\n}\nx = read()\ny = read()\nif x { pause(x) } else { pause(1) }\nr = read() - y\nr += ((x % 4) > 1)\nhalt((r + frac((r) / 4)))\n}\n",
+    "inputs": [5, 1, 2],
+    "draws": [],
+    "features": ["%", "+", "+=", ">", "arithmetic", "frac", "prompt"]
+  },
+  {
+    "index": 3573,
+    "source": "program Trial {\nstate {\n  x: counter 1..5\n  y: counter 1..5\n  r: packed = 4\n}\nx = read()\ny = read()\nr = int((1) / 2)\nr -= (3 > abs(x))\npause(r)\nhalt(r - (frac((max(y, x)) / 4)))\n}\n",
+    "inputs": [5, 5],
+    "draws": [],
+    "features": ["-=", "=", ">", "abs", "arithmetic", "frac", "int", "max"]
+  },
+  {
+    "index": 3690,
+    "source": "program Trial {\nstate {\n  x: counter 1..5\n  y: counter 1..5\n  r: packed = 4\n}\nx = read()\ny = read()\nr = (3 * x)\nr += !(grid_norm(y, 4))\npause(r)\npause(x, y:02)\nhalt(r - (sum(2, !(sign(3)))))\n}\n",
+    "inputs": [4, 2],
+    "draws": [],
+    "features": ["!", "*", "+=", "=", "arithmetic", "format", "grid_norm", "sign", "sum"]
+  },
+  {
+    "index": 6057,
+    "source": "program Trial {\nstate {\n  x: counter 1..5\n  y: counter 1..5\n  r: packed = 3\n}\nx = read()\ny = read()\nraw {\n  takes Y = x, X = x\n  returns X -> r\n  clobbers X, Y, X1\n  code {\n    *\n  }\n}\nr -= frac((sum(2, x)) / 2)\nhalt(abs(min(2, r)))\n}\n",
+    "inputs": [4, 3],
+    "draws": [],
+    "features": ["-=", "abs", "arithmetic", "frac", "min", "raw", "sum"]
+  },
+  {
+    "index": 9736,
+    "source": "program Trial {\nstate {\n  x: counter 1..5\n  y: counter 1..5\n  r: packed = 1\n}\nx = read()\ny = read()\nr = (x + 0.5)\nr += abs((x + r))\nhalt(r - (((y > y) - y)))\n}\n",
+    "inputs": [5, 4],
+    "draws": [],
+    "features": ["+", "+=", "-", ">", "abs", "arithmetic", "decimal"]
+  },
+  {
+    "index": 10422,
+    "source": "program Trial {\nstate {\n  x: counter 1..5\n  y: counter 1..5\n  r: packed = 2\n}\nx = read()\ny = read()\nr = (y - 0.5)\nr = (y + (r % 2))\npause(r)\npause(x, y:02)\nhalt(r - ((frac((x) / 2) - x)))\n}\n",
+    "inputs": [2, 3],
+    "draws": [],
+    "features": ["%", "+", "-", "=", "arithmetic", "decimal", "format", "frac"]
+  },
+  {
+    "index": 15375,
+    "source": "program Trial {\nstate {\n  x: counter 1..5\n  y: counter 1..5\n  r: packed = 2\n  p: packed[1..2] = [2,3]\n}\nx = read()\ny = read()\nr -= (x < y)\nr = (-x) ^ p[2]\nhalt(max(x, frac((r) / 2)))\n}\n",
+    "inputs": [2, 1],
+    "draws": [],
+    "features": ["-=", "<", "frac", "max", "power"]
+  },
+  {
+    "index": 16633,
+    "source": "program Trial {\nstate {\n  x: counter 1..5\n  y: counter 1..5\n  r: packed = 4\n}\nx = read()\ny = read()\nr = digit_at(x, 1)\nr = !((y + y))\npause(r)\nhalt((x * (r == frac((x) / 4))))\n}\n",
+    "inputs": [3, 2],
+    "draws": [],
+    "features": ["!", "*", "+", "=", "==", "arithmetic", "digit_at", "frac"]
+  },
+  {
+    "index": 4573,
+    "source": "program Trial {\nstate {\n  x: counter 1..5\n  y: counter 1..5\n  r: packed = 1\n}\nx = read()\ny = read()\nr -= (1 * 4)\nr += (3 < (y * r))\npause(frac((r) / 4))\npause(r)\npause(x, y:02)\nhalt(r + (min((int((4) / 4) - 2), y)))\n}\n",
+    "inputs": [5, 4],
+    "draws": [],
+    "features": ["arithmetic", "format", "frac", "int", "min", "pause"]
+  },
+  {
+    "index": 1,
+    "source": "program Spaced {\n  state {\n    b: counter 0..59\n  }\n  b = read()\n  halt(1, b:2)\n}\n",
+    "inputs": [5],
+    "draws": [],
+    "features": ["read", "format"]
+  }
+]

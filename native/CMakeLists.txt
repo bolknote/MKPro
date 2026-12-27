@@ -110,6 +110,7 @@ add_library(mkpro_core STATIC
   src/core/passes/helper_entry_store_factoring.cpp
   src/core/passes/selector_data_literal_coalescing.cpp
   src/core/passes/index.cpp
+  src/core/passes/verify_rewrite.cpp
   src/core/passes/jump_thread.cpp
   src/core/passes/jump_to_next.cpp
   src/core/passes/last_x_reuse.cpp
@@ -145,6 +146,7 @@ add_library(mkpro_core STATIC
   src/core/register_allocator.cpp
   src/core/return_stack_script.cpp
   src/core/rule_cfg.cpp
+  src/core/source_effects.cpp
   src/core/rules.cpp
   src/core/shared_helper_continuation.cpp
   src/core/shared_helper_dual_mode_layout.cpp
@@ -184,6 +186,9 @@ target_compile_features(mkpro_debug PUBLIC cxx_std_23)
 
 add_executable(mkpro-native src/main.cpp)
 target_link_libraries(mkpro-native PRIVATE mkpro_debug)
+
+add_executable(mkpro_semantic_runner EXCLUDE_FROM_ALL tools/semantic_runner.cpp)
+target_link_libraries(mkpro_semantic_runner PRIVATE mkpro_debug)
 add_custom_target(mkpro_cli DEPENDS mkpro-native)
 
 add_executable(mkpro_tests
@@ -206,6 +211,7 @@ add_executable(mkpro_tests
   tests/loop_control_test.cpp
   tests/expression_operators_test.cpp
   tests/language_semantics_test.cpp
+  tests/semantic_contract_test.cpp
   tests/random_ranges_test.cpp
   tests/counted_loop_unroll_test.cpp
   tests/example_sizes_test.cpp
@@ -530,6 +536,7 @@ set(MKPRO_NATIVE_TEST_NAMES
   expression_helper_size_report_tracks_selected_stack_carried_pow10_index
   expression_lowering_helpers_match_typescript_contract
   language_expression_regressions_match_rom
+  semantic_contract
   compiler_enforces_final_cell_budget
   flow_structure_passes_match_typescript_contract
   flow_x_reuse_matches_typescript_contract
@@ -824,6 +831,7 @@ add_test(NAME int128_selftest COMMAND mkpro_int128_selftest)
 mkpro_configure_target(mkpro_core)
 mkpro_configure_target(mkpro_debug)
 mkpro_configure_target(mkpro-native)
+mkpro_configure_target(mkpro_semantic_runner)
 mkpro_configure_target(mkpro_tests)
 mkpro_configure_target(mkpro_validate_trig)
 mkpro_configure_target(mkpro_int128_selftest)

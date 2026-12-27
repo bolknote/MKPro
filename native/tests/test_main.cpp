@@ -211,6 +211,7 @@ void emulator_scalar_returns_and_numeric_labels();
 void emulator_initial_values_and_alignment();
 void emulator_expression_and_board_composition();
 void emulator_operand_preservation();
+void semantic_contract();
 void emulator_indexed_setup_and_display_interactions();
 void emulator_decimal_operands_and_neighbors();
 void parser_random_ranges();
@@ -555,6 +556,7 @@ int main(int argc, char** argv) {
       MKPRO_TEST(emulator_initial_values_and_alignment),
       MKPRO_TEST(emulator_expression_and_board_composition),
       MKPRO_TEST(emulator_operand_preservation),
+      MKPRO_TEST(semantic_contract),
       MKPRO_TEST(emulator_indexed_setup_and_display_interactions),
       MKPRO_TEST(emulator_decimal_operands_and_neighbors),
       MKPRO_TEST(parser_random_ranges),

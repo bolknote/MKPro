@@ -1,3 +1,4 @@
+#include "mkpro/core/instruction_effects.hpp"
 #include "mkpro/core/passes/branch_target_x_reuse.hpp"
 
 #include "mkpro/core/indirect_addressing.hpp"
@@ -34,17 +35,9 @@ std::optional<int> previous_executable(const std::vector<IrOp>& ops, int start) 
   return std::nullopt;
 }
 
-bool is_no_fallthrough(const IrOp& op) {
-  // A pause resumes at the following instruction, possibly with new input in X.
-  return op.kind == IrKind::Jump || op.kind == IrKind::IndirectJump ||
-         op.kind == IrKind::Return ||
-         (op.kind == IrKind::Stop && op.opcode == 0x50 && !op.meta.raw &&
-          !op.meta.manual_interaction && op.meta.stop_disposition == StopDisposition::Terminal);
-}
-
 bool has_fallthrough_into_index(const std::vector<IrOp>& ops, int target_index) {
   const std::optional<int> previous = previous_executable(ops, target_index - 1);
-  return previous.has_value() && !is_no_fallthrough(ops.at(static_cast<std::size_t>(*previous)));
+  return previous.has_value() && !cuts_fallthrough(ops.at(static_cast<std::size_t>(*previous)));
 }
 
 std::optional<int> flow_target_entry_index(const std::vector<IrOp>& ops, const IrOp& op,

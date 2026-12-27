@@ -1,3 +1,4 @@
+#include "mkpro/core/source_effects.hpp"
 #include "mkpro/core/unit_selector_layout.hpp"
 #include "finite_display.hpp"
 #include "mkpro/core/callee_hole_boundary_normalization.hpp"
@@ -604,113 +605,45 @@ bool display_item_reads_identifier(const DisplayItem& item, const std::string& n
 }
 
 bool predicate_reads_identifier(const V2Predicate& predicate, const std::string& name) {
-  if (predicate.kind == "v2_compare") {
-    return expression_text_contains_identifier(predicate.left, name, 0) ||
-           expression_text_contains_identifier(predicate.right, name, 0);
-  }
-  if (predicate.kind == "v2_contains") {
-    return predicate.collection == name ||
-           expression_text_contains_identifier(predicate.collection, name, 0) ||
-           expression_text_contains_identifier(predicate.item, name, 0);
-  }
-  return text_mentions_identifier(predicate.left, name) ||
-         text_mentions_identifier(predicate.right, name) ||
-         text_mentions_identifier(predicate.collection, name) ||
-         text_mentions_identifier(predicate.item, name);
+  return core::predicate_access(predicate, 0).read_count(name) != 0;
 }
 
-bool statements_read_identifier(const std::vector<V2Statement>& statements, const std::string& name,
-                                bool allow_simple_show);
+// Single-use, loop-prompt and stack-carried value proofs differ only in the
+// observations they exclude. All use the same local reads as CFG liveness.
+int read_occurrences(const V2Statement& s, const std::string& name, bool skip_simple = false,
+                     const V2Statement* prompt = nullptr) {
+  if ((skip_simple && is_simple_show_of_target(s, name)) ||
+      (prompt && (prompt == &s || (s.kind == "v2_show" && s.line == prompt->line))))
+    return 0;
+  const auto access = core::statement_access(s);
+  int count = access.read_count(name);
+  if (s.kind == "v2_raw") {
+    // Opaque raw atoms can reference a register by name.
+    for (const auto& input : s.inputs)
+      count += text_mentions_identifier(input.slot, name);
+    for (const auto& output : s.outputs)
+      count += text_mentions_identifier(output.slot, name) || text_mentions_identifier(output.target, name);
+    count += std::ranges::count(s.clobbers, name);
+    for (const auto& line : s.lines)
+      count += text_mentions_identifier(line.text, name);
+  } else if (access.barrier) {
+    // Never justify removing a materialization using an unparsed operand.
+    count += 2;
+  }
+  for (const auto* block : {&s.body, &s.then_body, &s.else_body})
+    for (const auto& child : *block)
+      count += read_occurrences(child, name, skip_simple, prompt);
+  for (const auto& branch : s.cases)
+    if (branch.action)
+      count += read_occurrences(*branch.action, name, skip_simple, prompt);
+  if (s.otherwise)
+    count += read_occurrences(*s.otherwise, name, skip_simple, prompt);
+  return count;
+}
 
 bool statement_reads_identifier(const V2Statement& statement, const std::string& name,
                                 bool allow_simple_show) {
-  if (statement.kind == "v2_assign") {
-    if (statement.expr.has_value() &&
-        expression_text_contains_identifier(*statement.expr, name, statement.line))
-      return true;
-    if (statement.target.has_value() && *statement.target != name &&
-        expression_text_contains_identifier(*statement.target, name, statement.line))
-      return true;
-  } else if (statement.kind == "v2_update") {
-    if (statement.target.has_value()) {
-      if (*statement.target == name)
-        return true;
-      if (expression_text_contains_identifier(*statement.target, name, statement.line))
-        return true;
-    }
-    if (statement.expr.has_value() &&
-        expression_text_contains_identifier(*statement.expr, name, statement.line))
-      return true;
-  } else if (statement.kind == "v2_show" || statement.items) {
-    if (allow_simple_show && is_simple_show_of_target(statement, name))
-      return false;
-    if (statement.target.has_value() &&
-        expression_text_contains_identifier(*statement.target, name, statement.line))
-      return true;
-    if (statement.items.has_value()) {
-      for (const DisplayItem& item : *statement.items) {
-        if (display_item_reads_identifier(item, name))
-          return true;
-      }
-    }
-  } else if (statement.kind == "v2_stop" || statement.kind == "v2_preview" ||
-             statement.kind == "v2_return") {
-    if (statement.target.has_value() &&
-        expression_text_contains_identifier(*statement.target, name, statement.line))
-      return true;
-    if (statement.expr.has_value() &&
-        expression_text_contains_identifier(*statement.expr, name, statement.line))
-      return true;
-  } else if (statement.predicate.has_value()) {
-    if (predicate_reads_identifier(*statement.predicate, name))
-      return true;
-  } else if (statement.kind == "v2_match") {
-    if (statement.expr.has_value() &&
-        expression_text_contains_identifier(*statement.expr, name, statement.line))
-      return true;
-    for (const V2MatchCase& match_case : statement.cases) {
-      for (const std::string& value : match_case.values) {
-        if (expression_text_contains_identifier(value, name, match_case.line))
-          return true;
-      }
-    }
-  } else if (statement.kind == "v2_invoke") {
-    for (const std::string& arg : statement.args) {
-      if (expression_text_contains_identifier(arg, name, statement.line))
-        return true;
-    }
-  } else if (statement.kind == "v2_raw") {
-    for (const V2RawInput& input : statement.inputs) {
-      if (text_mentions_identifier(input.slot, name) ||
-          expression_text_contains_identifier(input.expr, name, input.line))
-        return true;
-    }
-    for (const V2RawOutput& output : statement.outputs) {
-      if (text_mentions_identifier(output.slot, name) ||
-          text_mentions_identifier(output.target, name))
-        return true;
-    }
-    for (const std::string& clobber : statement.clobbers) {
-      if (clobber == name)
-        return true;
-    }
-    for (const RawBlockLine& line : statement.lines) {
-      if (text_mentions_identifier(line.text, name))
-        return true;
-    }
-  }
-
-  if (statements_read_identifier(statement.body, name, allow_simple_show) ||
-      statements_read_identifier(statement.then_body, name, allow_simple_show) ||
-      statements_read_identifier(statement.else_body, name, allow_simple_show))
-    return true;
-  for (const V2MatchCase& match_case : statement.cases) {
-    if (match_case.action != nullptr &&
-        statement_reads_identifier(*match_case.action, name, allow_simple_show))
-      return true;
-  }
-  return statement.otherwise != nullptr &&
-         statement_reads_identifier(*statement.otherwise, name, allow_simple_show);
+  return read_occurrences(statement, name, allow_simple_show) != 0;
 }
 
 bool statements_read_identifier(const std::vector<V2Statement>& statements, const std::string& name,
@@ -799,21 +732,7 @@ std::optional<std::pair<int, std::string>> binary_opcode(const std::string& op) 
 }
 
 bool expression_pure_for_substitution(const Expression& expression) {
-  if (expression.kind == "call") {
-    const std::string callee = lower_ascii(expression.callee);
-    if (callee == "random" || callee == "entered" || callee == "read")
-      return false;
-  }
-  if (expression.index != nullptr && !expression_pure_for_substitution(*expression.index))
-    return false;
-  if (expression.expr != nullptr && !expression_pure_for_substitution(*expression.expr))
-    return false;
-  if (expression.left != nullptr && !expression_pure_for_substitution(*expression.left))
-    return false;
-  if (expression.right != nullptr && !expression_pure_for_substitution(*expression.right))
-    return false;
-  return std::all_of(expression.args.begin(), expression.args.end(),
-                     [](const Expression& arg) { return expression_pure_for_substitution(arg); });
+  return core::expression_effects(expression).repeatable();
 }
 
 constexpr std::string_view kPackedDigitPermutationCounter =
@@ -1031,18 +950,7 @@ bool expression_can_consume_identifier_from_x(const Expression& expression,
 }
 
 int count_identifier_reads(const Expression& expression, const std::string& name) {
-  int count = expression.kind == "identifier" && expression.name == name ? 1 : 0;
-  if (expression.index != nullptr)
-    count += count_identifier_reads(*expression.index, name);
-  if (expression.expr != nullptr)
-    count += count_identifier_reads(*expression.expr, name);
-  if (expression.left != nullptr)
-    count += count_identifier_reads(*expression.left, name);
-  if (expression.right != nullptr)
-    count += count_identifier_reads(*expression.right, name);
-  for (const Expression& arg : expression.args)
-    count += count_identifier_reads(arg, name);
-  return count;
+  return core::expression_access(expression).read_count(name);
 }
 
 int count_identifier_reads_in_text(const std::string& text, const std::string& name, int line) {
@@ -1053,63 +961,14 @@ int count_identifier_reads_in_text(const std::string& text, const std::string& n
 
 int count_identifier_reads_in_predicate(const V2Predicate& predicate, const std::string& name,
                                         int line) {
-  if (predicate.kind == "v2_compare") {
-    return count_identifier_reads_in_text(predicate.left, name, line) +
-           count_identifier_reads_in_text(predicate.right, name, line);
-  }
-  if (predicate.kind == "v2_contains") {
-    return count_identifier_reads_in_text(predicate.collection, name, line) +
-           count_identifier_reads_in_text(predicate.item, name, line);
-  }
-  return (text_mentions_identifier(predicate.left, name) ? 1 : 0) +
-         (text_mentions_identifier(predicate.right, name) ? 1 : 0) +
-         (text_mentions_identifier(predicate.collection, name) ? 1 : 0) +
-         (text_mentions_identifier(predicate.item, name) ? 1 : 0);
+  return core::predicate_access(predicate, line).read_count(name);
 }
 
 int count_identifier_reads_in_statements(const std::vector<V2Statement>& statements,
                                          const std::string& name);
 
 int count_identifier_reads_in_statement(const V2Statement& statement, const std::string& name) {
-  int count = 0;
-  if (statement.target.has_value() &&
-      (statement.kind == "v2_update" || statement.kind == "v2_stop" ||
-       statement.kind == "v2_show" || statement.kind == "v2_preview" ||
-       statement.kind == "v2_return")) {
-    count += count_identifier_reads_in_text(*statement.target, name, statement.line);
-  }
-  if (statement.kind == "v2_assign" && statement.target.has_value() &&
-      expression_text_contains_identifier(*statement.target, name, statement.line)) {
-    const Expression target = parse_expression(*statement.target, statement.line);
-    if (target.kind == "indexed" && target.index != nullptr)
-      count += count_identifier_reads(*target.index, name);
-  }
-  if (statement.expr.has_value())
-    count += count_identifier_reads_in_text(*statement.expr, name, statement.line);
-  if (statement.predicate.has_value())
-    count += count_identifier_reads_in_predicate(*statement.predicate, name, statement.line);
-  for (const std::string& arg : statement.args)
-    count += count_identifier_reads_in_text(arg, name, statement.line);
-  if (statement.items.has_value()) {
-    for (const DisplayItem& item : *statement.items) {
-      if (item.expr.has_value())
-        count += count_identifier_reads(*item.expr, name);
-      else if (item.name == name)
-        count += 1;
-    }
-  }
-  count += count_identifier_reads_in_statements(statement.body, name);
-  count += count_identifier_reads_in_statements(statement.then_body, name);
-  count += count_identifier_reads_in_statements(statement.else_body, name);
-  for (const V2MatchCase& match_case : statement.cases) {
-    for (const std::string& value : match_case.values)
-      count += count_identifier_reads_in_text(value, name, match_case.line);
-    if (match_case.action != nullptr)
-      count += count_identifier_reads_in_statement(*match_case.action, name);
-  }
-  if (statement.otherwise != nullptr)
-    count += count_identifier_reads_in_statement(*statement.otherwise, name);
-  return count;
+  return read_occurrences(statement, name);
 }
 
 int count_identifier_reads_in_statements(const std::vector<V2Statement>& statements,
@@ -1650,7 +1509,7 @@ bool can_bind_centered_packed_scores(const V2Program& program, const std::string
   });
 }
 
-bool expression_preserves_previous_x_as_y_for_stack_analysis(const Expression& expression);
+using core::emit::preserves_pending_x;
 bool expression_preserves_previous_x_as_y_for_packed_line(const Expression& expression);
 bool expression_equals(const Expression& left, const Expression& right);
 bool analysis_simple_stack_load(const Expression& expression);
@@ -1676,7 +1535,7 @@ bool expression_contains_packed_score_call_for_accumulator(const Expression& exp
 }
 
 bool packed_score_accumulator_arg_syntax_safe(const Expression& expression) {
-  if (expression_preserves_previous_x_as_y_for_stack_analysis(expression))
+  if (preserves_pending_x(expression))
     return true;
   return expression.kind == "indexed" && expression.index != nullptr &&
          core::numeric_index_value(*expression.index).has_value();
@@ -1752,7 +1611,7 @@ bool collect_stack_accumulator_target_sum_terms_with_initial_syntax(
         expression_contains_packed_score_call_for_accumulator(*expression.right)) {
       return false;
     }
-    if (!expression_preserves_previous_x_as_y_for_stack_analysis(*expression.right) &&
+    if (!preserves_pending_x(*expression.right) &&
         !stack_accumulator_initial_addend_can_start(*expression.right)) {
       return false;
     }
@@ -1767,7 +1626,7 @@ bool collect_stack_accumulator_target_sum_terms_with_initial_syntax(
       expression_contains_packed_score_call_for_accumulator(expression)) {
     return false;
   }
-  if (!expression_preserves_previous_x_as_y_for_stack_analysis(expression) &&
+  if (!preserves_pending_x(expression) &&
       !stack_accumulator_initial_addend_can_start(expression)) {
     return false;
   }
@@ -1891,7 +1750,7 @@ bool collect_stack_accumulator_sum_terms_with_initial_syntax(
       expression.right != nullptr) {
     if (expression_contains_packed_score_call_for_accumulator(*expression.right))
       return false;
-    if (!expression_preserves_previous_x_as_y_for_stack_analysis(*expression.right) &&
+    if (!preserves_pending_x(*expression.right) &&
         !stack_accumulator_initial_addend_can_start(*expression.right)) {
       return false;
     }
@@ -1905,7 +1764,7 @@ bool collect_stack_accumulator_sum_terms_with_initial_syntax(
   if (expression_contains_packed_score_call_for_accumulator(expression)) {
     return false;
   }
-  if (!expression_preserves_previous_x_as_y_for_stack_analysis(expression) &&
+  if (!preserves_pending_x(expression) &&
       !stack_accumulator_initial_addend_can_start(expression)) {
     return false;
   }
@@ -1950,7 +1809,7 @@ bool collect_packed_score_signed_sum_terms_with_initial_syntax(
   }
   if (expression_contains_packed_score_call_for_accumulator(expression))
     return false;
-  if (!expression_preserves_previous_x_as_y_for_stack_analysis(expression) &&
+  if (!preserves_pending_x(expression) &&
       !stack_accumulator_initial_addend_can_start(expression)) {
     return false;
   }
@@ -2042,7 +1901,7 @@ std::optional<int> packed_score_sequence_accumulator_syntax_count(
       return std::nullopt;
     }
     if (signed_count.terms() <= 0 &&
-        !expression_preserves_previous_x_as_y_for_stack_analysis(expression))
+        !preserves_pending_x(expression))
       return std::nullopt;
     return signed_count.terms();
   }
@@ -2058,7 +1917,7 @@ std::optional<int> packed_score_sequence_accumulator_syntax_count(
     }
     if (expression_contains_packed_score_call_for_accumulator(expression))
       return std::nullopt;
-    if (!expression_preserves_previous_x_as_y_for_stack_analysis(expression)) {
+    if (!preserves_pending_x(expression)) {
       return std::nullopt;
     }
     return 0;
@@ -2069,7 +1928,7 @@ std::optional<int> packed_score_sequence_accumulator_syntax_count(
     if (!count.has_value() || (count->terms <= 0 && !count->has_initial))
       return std::nullopt;
     if (count->terms <= 0 &&
-        !expression_preserves_previous_x_as_y_for_stack_analysis(expression)) {
+        !preserves_pending_x(expression)) {
       return std::nullopt;
     }
     return count->terms;
@@ -2218,7 +2077,7 @@ bool collect_x_param_packed_score_accumulator_syntax_items(
       expression_contains_packed_score_call_for_accumulator(expression)) {
     return false;
   }
-  if (!expression_preserves_previous_x_as_y_for_stack_analysis(expression) &&
+  if (!preserves_pending_x(expression) &&
       items.term_count() > 0) {
     return false;
   }
@@ -2362,7 +2221,7 @@ statement_x_param_packed_score_accumulator_syntax(const V2Statement& statement,
     const std::optional<XParamPackedScoreAccumulatorSyntaxAnalysis> analysis =
         x_param_packed_score_accumulator_syntax_analysis(statement, target.name, return_x);
     if (!analysis.has_value() ||
-        !expression_preserves_previous_x_as_y_for_stack_analysis(analysis->line) ||
+        !preserves_pending_x(analysis->line) ||
         expression_contains_identifier(analysis->line, target.name)) {
       return std::nullopt;
     }
@@ -3140,86 +2999,11 @@ std::optional<Expression> loop_carried_prompt_initial_expression(const V2Program
   return std::nullopt;
 }
 
-bool statement_reads_loop_prompt(const V2Statement& statement, const std::string& name,
-                                 const V2Statement* header_show);
-
 bool statements_read_loop_prompt(const std::vector<V2Statement>& statements,
                                  const std::string& name, const V2Statement* header_show) {
   return std::any_of(statements.begin(), statements.end(), [&](const V2Statement& statement) {
-    return statement_reads_loop_prompt(statement, name, header_show);
+    return read_occurrences(statement, name, false, header_show) != 0;
   });
-}
-
-bool statement_reads_loop_prompt(const V2Statement& statement, const std::string& name,
-                                 const V2Statement* header_show) {
-  if (&statement == header_show || (header_show != nullptr && statement.kind == "v2_show" &&
-                                    statement.line == header_show->line))
-    return false;
-  if (statement.kind == "v2_assign") {
-    if (statement.expr.has_value() &&
-        expression_text_contains_identifier(*statement.expr, name, statement.line))
-      return true;
-    if (statement.target.has_value() && *statement.target != name &&
-        expression_text_contains_identifier(*statement.target, name, statement.line))
-      return true;
-  } else if (statement.kind == "v2_update") {
-    if (statement.target.has_value()) {
-      if (*statement.target == name ||
-          expression_text_contains_identifier(*statement.target, name, statement.line))
-        return true;
-    }
-    if (statement.expr.has_value() &&
-        expression_text_contains_identifier(*statement.expr, name, statement.line))
-      return true;
-  } else if (statement.kind == "v2_show") {
-    if (statement.target.has_value() &&
-        expression_text_contains_identifier(*statement.target, name, statement.line))
-      return true;
-    if (statement.items.has_value()) {
-      for (const DisplayItem& item : *statement.items) {
-        if (display_item_reads_identifier(item, name))
-          return true;
-      }
-    }
-  } else if (statement.kind == "v2_stop" || statement.kind == "v2_preview" ||
-             statement.kind == "v2_return") {
-    if (statement.target.has_value() &&
-        expression_text_contains_identifier(*statement.target, name, statement.line))
-      return true;
-    if (statement.expr.has_value() &&
-        expression_text_contains_identifier(*statement.expr, name, statement.line))
-      return true;
-  } else if (statement.predicate.has_value()) {
-    if (predicate_reads_identifier(*statement.predicate, name))
-      return true;
-  } else if (statement.kind == "v2_match") {
-    if (statement.expr.has_value() &&
-        expression_text_contains_identifier(*statement.expr, name, statement.line))
-      return true;
-    for (const V2MatchCase& match_case : statement.cases) {
-      for (const std::string& value : match_case.values) {
-        if (expression_text_contains_identifier(value, name, match_case.line))
-          return true;
-      }
-    }
-  } else if (statement.kind == "v2_raw") {
-    for (const V2RawInput& input : statement.inputs) {
-      if (expression_text_contains_identifier(input.expr, name, input.line))
-        return true;
-    }
-  }
-
-  if (statements_read_loop_prompt(statement.body, name, header_show) ||
-      statements_read_loop_prompt(statement.then_body, name, header_show) ||
-      statements_read_loop_prompt(statement.else_body, name, header_show))
-    return true;
-  for (const V2MatchCase& match_case : statement.cases) {
-    if (match_case.action != nullptr &&
-        statement_reads_loop_prompt(*match_case.action, name, header_show))
-      return true;
-  }
-  return statement.otherwise != nullptr &&
-         statement_reads_loop_prompt(*statement.otherwise, name, header_show);
 }
 
 bool loop_prompt_has_reads_outside_header(const V2Program& program, const std::string& name,
@@ -4158,48 +3942,9 @@ void fuse_tail_copy_assignments(V2Program& program,
   });
 }
 
-std::vector<std::string> storage_names_for_state_field(const V2StateField& field) {
-  if (!field.bank.has_value())
-    return {field.name};
-  std::vector<std::string> names;
-  for (int index = field.bank->min; index <= field.bank->max; ++index)
-    names.push_back(core::state_bank_element_name(field, index));
-  return names;
-}
-
-std::set<std::string> state_storage_names(const V2Program& program) {
-  std::set<std::string> names;
-  for (const V2StateField& field : program.state) {
-    for (const std::string& name : storage_names_for_state_field(field))
-      names.insert(name);
-  }
-  return names;
-}
-
-const V2StateField* state_bank_field_for_expression(const V2Program& program,
-                                                    const Expression& expression) {
-  if (expression.kind != "indexed")
-    return nullptr;
-  const std::string key = core::bank_member_key(expression.base, expression.field);
-  const auto field_it =
-      std::find_if(program.state.begin(), program.state.end(), [&](const V2StateField& field) {
-        return field.bank.has_value() && core::state_bank_key(field) == key;
-      });
-  return field_it == program.state.end() ? nullptr : &*field_it;
-}
-
-std::vector<std::string> indexed_state_storage_names(const V2Program& program,
-                                                     const Expression& expression) {
-  const V2StateField* field = state_bank_field_for_expression(program, expression);
-  if (field == nullptr || expression.index == nullptr)
-    return {};
-  if (const std::optional<int> index = core::numeric_index_value(*expression.index)) {
-    if (*index < field->bank->min || *index > field->bank->max)
-      return {};
-    return {core::state_bank_element_name(*field, *index)};
-  }
-  return storage_names_for_state_field(*field);
-}
+using core::indexed_state_storage_names;
+using core::storage_names_for_state_field;
+using core::program_state_fields;
 
 bool state_initial_is_pure(const V2StateField& field) {
   if (!field.initial.has_value())
@@ -4222,32 +3967,9 @@ void visit_dead_state_expression(const V2Program& program, const Expression& exp
                                  const std::set<std::string>& ephemeral_inputs,
                                  std::set<std::string>& reads,
                                  const std::optional<std::string>& ignored = std::nullopt) {
-  if (expression.kind == "identifier") {
-    if (expression.name != ignored && !ephemeral_inputs.contains(expression.name))
-      add_dead_state_read(state_names, reads, expression.name);
-    return;
-  }
-  if (expression.kind == "indexed") {
-    if (expression.index != nullptr)
-      visit_dead_state_expression(program, *expression.index, state_names, ephemeral_inputs, reads,
-                                  ignored);
-    for (const std::string& name : indexed_state_storage_names(program, expression)) {
-      if (name != ignored)
-        add_dead_state_read(state_names, reads, name);
-    }
-    return;
-  }
-  if (expression.expr != nullptr)
-    visit_dead_state_expression(program, *expression.expr, state_names, ephemeral_inputs, reads,
-                                ignored);
-  if (expression.left != nullptr)
-    visit_dead_state_expression(program, *expression.left, state_names, ephemeral_inputs, reads,
-                                ignored);
-  if (expression.right != nullptr)
-    visit_dead_state_expression(program, *expression.right, state_names, ephemeral_inputs, reads,
-                                ignored);
-  for (const Expression& arg : expression.args)
-    visit_dead_state_expression(program, arg, state_names, ephemeral_inputs, reads, ignored);
+  for (const auto& name : core::expression_access(expression, &program).reads)
+    if (name != ignored && !ephemeral_inputs.contains(name))
+      add_dead_state_read(state_names, reads, name);
 }
 
 void visit_dead_state_expression_text(const V2Program& program, const std::string& text, int line,
@@ -4473,7 +4195,7 @@ void eliminate_unobserved_state(V2Program& program,
     }
     std::cerr << "\n";
   };
-  const std::set<std::string> state_names = state_storage_names(program);
+  const std::set<std::string> state_names = program_state_fields(program);
   if (state_names.empty())
     return;
 
@@ -6213,27 +5935,7 @@ struct CommonBranchTailContext {
 };
 
 bool common_branch_expression_is_deterministic(const Expression& expression) {
-  if (expression.kind == "number" || expression.kind == "string" || expression.kind == "identifier")
-    return true;
-  if (expression.kind == "indexed")
-    return expression.index != nullptr &&
-           common_branch_expression_is_deterministic(*expression.index);
-  if (expression.kind == "unary")
-    return expression.expr != nullptr &&
-           common_branch_expression_is_deterministic(*expression.expr);
-  if (expression.kind == "binary") {
-    return expression.left != nullptr && expression.right != nullptr &&
-           common_branch_expression_is_deterministic(*expression.left) &&
-           common_branch_expression_is_deterministic(*expression.right);
-  }
-  if (expression.kind == "call") {
-    const std::string callee = lower_ascii(expression.callee);
-    if (callee == "random" || callee == "entered" || callee == "read")
-      return false;
-    return std::all_of(expression.args.begin(), expression.args.end(),
-                       common_branch_expression_is_deterministic);
-  }
-  return false;
+  return core::expression_effects(expression).repeatable();
 }
 
 bool common_branch_expression_text_is_deterministic(const std::optional<std::string>& text,
@@ -7819,7 +7521,9 @@ void elide_x_param_return_state_fields(V2Program& program,
 }
 
 void compile_stack_stop_risk_tail(LoweringContext& context, const StackStopRiskMatch& match,
-                                  int input_line, int consumer_line) {
+                                  int input_line, int consumer_line,
+                                  const std::function<void()>& reload = {},
+                                  bool exact_distance = false) {
   for (const auto& [code, mnemonic] : match.input_unary)
     context.emitter.emit_op(code, mnemonic, "risk input read()", input_line);
   if (match.additive.has_value()) {
@@ -7828,6 +7532,11 @@ void compile_stack_stop_risk_tail(LoweringContext& context, const StackStopRiskM
     const std::optional<std::pair<int, std::string>> op = binary_opcode(match.additive->second);
     if (op.has_value())
       context.emitter.emit_op(op->first, op->second, "risk multiplier", consumer_line);
+  }
+  if (reload) {
+    reload();
+    if ((match.y_op == "-" && !exact_distance) || match.y_op == "/")
+      context.emitter.emit_op(0x14, "<->", "restore displayed operand order", consumer_line);
   }
   const std::optional<std::pair<int, std::string>> combine = binary_opcode(match.y_op);
   if (combine.has_value())
@@ -10607,98 +10316,20 @@ bool condition_compares_expression_with_identifier(const V2Predicate& predicate,
 
 bool predicate_reads_identifier_for_stack_analysis(const V2Predicate& predicate,
                                                    const std::string& name, int line) {
-  if (predicate.kind == "v2_compare") {
-    return expression_contains_identifier(parse_expression(predicate.left, line), name) ||
-           expression_contains_identifier(parse_expression(predicate.right, line), name);
-  }
-  if (predicate.kind == "v2_contains") {
-    return expression_contains_identifier(parse_expression(predicate.collection, line), name) ||
-           expression_contains_identifier(parse_expression(predicate.item, line), name);
-  }
-  return false;
+  return core::predicate_access(predicate, line).read_count(name) != 0;
 }
 
-bool statements_read_identifier_for_stack_analysis(const V2Program& program,
-                                                   const std::vector<V2Statement>& statements,
-                                                   const std::string& name,
-                                                   std::set<std::string>& seen_rules);
-
-bool statement_reads_identifier_for_stack_analysis(const V2Program& program,
-                                                   const V2Statement& statement,
-                                                   const std::string& name,
-                                                   std::set<std::string>& seen_rules) {
-  if (statement.target.has_value()) {
-    const Expression target = parse_expression(*statement.target, statement.line);
-    if (statement.kind == "v2_assign" || statement.kind == "v2_update" ||
-        statement.kind == "v2_read") {
-      if (target.kind != "identifier" && expression_contains_identifier(target, name))
-        return true;
-    } else if (expression_contains_identifier(target, name)) {
-      return true;
-    }
-  }
-  if (statement.expr.has_value() &&
-      expression_contains_identifier(parse_expression(*statement.expr, statement.line), name))
-    return true;
-  if (statement.predicate.has_value() &&
-      predicate_reads_identifier_for_stack_analysis(*statement.predicate, name, statement.line))
-    return true;
-  for (const std::string& arg : statement.args) {
-    if (expression_contains_identifier(parse_expression(arg, statement.line), name))
-      return true;
-  }
-  if (statement.items.has_value()) {
-    for (const DisplayItem& item : *statement.items) {
-      if (item.expr.has_value() && expression_contains_identifier(*item.expr, name))
-        return true;
-      if (item.name == name)
-        return true;
-    }
-  }
-  for (const std::vector<V2Statement>* block :
-       {&statement.body, &statement.then_body, &statement.else_body}) {
-    if (statements_read_identifier_for_stack_analysis(program, *block, name, seen_rules))
-      return true;
-  }
-  for (const V2MatchCase& match_case : statement.cases) {
-    if (match_case.action != nullptr && statement_reads_identifier_for_stack_analysis(
-                                            program, *match_case.action, name, seen_rules))
-      return true;
-  }
-  return statement.otherwise != nullptr && statement_reads_identifier_for_stack_analysis(
-                                               program, *statement.otherwise, name, seen_rules);
-}
-
-bool statements_read_identifier_for_stack_analysis(const V2Program& program,
-                                                   const std::vector<V2Statement>& statements,
-                                                   const std::string& name,
-                                                   std::set<std::string>& seen_rules) {
-  return std::any_of(statements.begin(), statements.end(), [&](const V2Statement& statement) {
-    return statement_reads_identifier_for_stack_analysis(program, statement, name, seen_rules);
-  });
-}
-
-bool statements_read_identifier_for_stack_analysis(const V2Program& program,
+bool statements_read_identifier_for_stack_analysis(const V2Program&,
                                                    const std::vector<V2Statement>& statements,
                                                    const std::string& name) {
-  std::set<std::string> seen_rules;
-  return statements_read_identifier_for_stack_analysis(program, statements, name, seen_rules);
-}
-
-bool statement_writes_identifier_for_stack_analysis(const V2Statement& statement,
-                                                    const std::string& name) {
-  const std::optional<std::string> target = scalar_statement_target_name(statement);
-  return target.has_value() && *target == name &&
-         (statement.kind == "v2_assign" || statement.kind == "v2_update" ||
-          statement.kind == "v2_read");
+  return statements_read_identifier(statements, name, false);
 }
 
 bool statement_reads_or_writes_identifier_for_stack_analysis(const V2Program& program,
                                                              const V2Statement& statement,
                                                              const std::string& name) {
-  std::set<std::string> seen_rules;
-  return statement_writes_identifier_for_stack_analysis(statement, name) ||
-         statement_reads_identifier_for_stack_analysis(program, statement, name, seen_rules);
+  const auto defs = core::statement_access(statement, &program).definitions();
+  return std::ranges::find(defs, name) != defs.end() || statement_reads_identifier(statement, name, false);
 }
 
 bool analysis_simple_stack_load(const Expression& expression) {
@@ -11318,36 +10949,7 @@ std::optional<Expression> stack_analysis_packed_score_accumulator_by_index(
   return analysis->line;
 }
 
-bool expression_preserves_previous_x_as_y_for_stack_analysis(const Expression& expression) {
-  if (analysis_simple_stack_load(expression))
-    return true;
-  if (expression.kind == "call" && expression.args.empty() &&
-      lower_ascii(expression.callee) == "pi") {
-    return true;
-  }
-  if (expression.kind == "unary")
-    return expression.op == "-" && expression.expr != nullptr &&
-           expression_preserves_previous_x_as_y_for_stack_analysis(*expression.expr);
-  if (expression.kind == "binary") {
-    return (expression.op == "+" || expression.op == "-" || expression.op == "*" ||
-            expression.op == "/") &&
-           expression.left != nullptr && expression.right != nullptr &&
-           expression_preserves_previous_x_as_y_for_stack_analysis(*expression.left) &&
-           expression_preserves_previous_x_as_y_for_stack_analysis(*expression.right);
-  }
-  if (const std::optional<StackUnaryTransformCall> transform =
-          stack_unary_transform_call(expression)) {
-    return transform->arg != nullptr &&
-           expression_preserves_previous_x_as_y_for_stack_analysis(*transform->arg);
-  }
-  if (expression.kind == "call") {
-    if (const std::optional<Expression> expanded =
-            packed_grid_expression_macro(lower_ascii(expression.callee), expression.args)) {
-      return expression_preserves_previous_x_as_y_for_stack_analysis(*expanded);
-    }
-  }
-  return false;
-}
+
 
 bool x_param_expression_preserves_caller_y_for_stack_analysis(const Expression& expression,
                                                              const std::string& param) {
@@ -11457,12 +11059,12 @@ int stack_only_x_param_packed_score_accumulator_run(
             const Expression argument = parse_expression(call.args.front(), call.line);
             const std::optional<XParamPackedScoreAccumulatorSyntaxAnalysis> analysis =
                 x_param_packed_score_accumulator_syntax_analysis(accumulator, name, *return_x);
-            if (expression_preserves_previous_x_as_y_for_stack_analysis(argument) &&
+            if (preserves_pending_x(argument) &&
                 x_param_lowering_preserves_caller_y_for_stack_analysis(lowering_it->second) &&
                 analysis.has_value() &&
                 x_param_packed_score_accumulator_available_for_stack_analysis(context,
                                                                               *analysis) &&
-                expression_preserves_previous_x_as_y_for_stack_analysis(analysis->line) &&
+                preserves_pending_x(analysis->line) &&
                 !expression_contains_identifier(analysis->line, name))
               return 2;
           }
@@ -11495,11 +11097,11 @@ int stack_only_x_param_packed_score_accumulator_run(
   const Expression expression = parse_expression(*statement.expr, statement.line);
   if (*statement.target != lowering_it->second.param ||
       !expression_pure_for_substitution(expression) ||
-      !expression_preserves_previous_x_as_y_for_stack_analysis(expression) ||
+      !preserves_pending_x(expression) ||
       !x_param_lowering_preserves_caller_y_for_stack_analysis(lowering_it->second) ||
       !analysis.has_value() ||
       !x_param_packed_score_accumulator_available_for_stack_analysis(context, *analysis) ||
-      !expression_preserves_previous_x_as_y_for_stack_analysis(analysis->line) ||
+      !preserves_pending_x(analysis->line) ||
       expression_contains_identifier(analysis->line, name))
     return 0;
   return 3;
@@ -11781,7 +11383,7 @@ int stack_only_covered_run(
       const std::optional<Expression> score_line =
           stack_analysis_packed_score_accumulator_by_index(context, *third, name);
       if (score_line.has_value() &&
-          expression_preserves_previous_x_as_y_for_stack_analysis(*score_line) &&
+          preserves_pending_x(*score_line) &&
           !expression_contains_identifier(*score_line, name))
         return 3;
     }
@@ -11797,11 +11399,11 @@ int stack_only_covered_run(
       const std::optional<Expression> score_line =
           stack_analysis_packed_score_accumulator_by_index(context, *next, name);
       if (expression_pure_for_substitution(return_argument) &&
-          expression_preserves_previous_x_as_y_for_stack_analysis(return_argument) &&
+          preserves_pending_x(return_argument) &&
           !expression_contains_identifier(return_argument, name) &&
           x_param_lowering_preserves_caller_y_for_stack_analysis(return_lowering_it->second) &&
           score_line.has_value() &&
-          expression_preserves_previous_x_as_y_for_stack_analysis(*score_line) &&
+          preserves_pending_x(*score_line) &&
           !expression_contains_identifier(*score_line, name))
         return 2;
     }
@@ -11818,7 +11420,7 @@ int stack_only_covered_run(
       const Expression return_argument = parse_expression(statement.args.front(), statement.line);
       const Expression next_argument = parse_expression(next->args.front(), next->line);
       if (expression_pure_for_substitution(return_argument) &&
-          expression_preserves_previous_x_as_y_for_stack_analysis(return_argument) &&
+          preserves_pending_x(return_argument) &&
           !expression_contains_identifier(return_argument, name) &&
           x_param_lowering_preserves_caller_y_for_stack_analysis(return_lowering_it->second) &&
           analysis_simple_stack_load(next_argument))
@@ -20191,7 +19793,7 @@ bool current_x_value_function_transform_expression(const Expression& expression,
       return current_x_value_function_transform_expression(transformed, param) &&
              !expression_contains_identifier(independent, param) &&
              expression_pure_for_substitution(independent) &&
-             expression_preserves_previous_x_as_y_for_stack_analysis(independent);
+             preserves_pending_x(independent);
     }
   }
   return false;
@@ -20423,11 +20025,11 @@ bool stack_entry_packed_score_stack_term_shape_safe(const Expression& expression
     return temps.size() == 2U && *line_temp != *index_temp;
   if (line_temp.has_value()) {
     return !stack_entry_expression_references_any_temp_name(index, temps) &&
-           expression_preserves_previous_x_as_y_for_stack_analysis(index);
+           preserves_pending_x(index);
   }
   if (index_temp.has_value()) {
     return !stack_entry_expression_references_any_temp_name(line_value, temps) &&
-           expression_preserves_previous_x_as_y_for_stack_analysis(line_value);
+           preserves_pending_x(line_value);
   }
   return false;
 }
@@ -20439,8 +20041,8 @@ bool stack_entry_packed_score_non_stack_term_shape_safe(const Expression& expres
       stack_entry_expression_references_any_temp_name(expression, temps)) {
     return false;
   }
-  return expression_preserves_previous_x_as_y_for_stack_analysis(expression.args.at(0)) &&
-         expression_preserves_previous_x_as_y_for_stack_analysis(expression.args.at(1));
+  return preserves_pending_x(expression.args.at(0)) &&
+         preserves_pending_x(expression.args.at(1));
 }
 
 bool collect_stack_entry_packed_score_accumulator_shape(const Expression& expression,
@@ -20602,7 +20204,7 @@ std::optional<StackThroughFunctionShape> stack_through_function_shape(
   if (target.kind != "identifier" || target.name == param ||
       expression_contains_identifier(value, param) ||
       !expression_pure_for_substitution(value) ||
-      !expression_preserves_previous_x_as_y_for_stack_analysis(value) ||
+      !preserves_pending_x(value) ||
       !stack_through_binary_return_shape(returned, param, target.name) ||
       !can_lower_stack_entry_value_expression(context, returned, {param, target.name})) {
     return std::nullopt;
@@ -21244,7 +20846,7 @@ bool stack_input_entry_if_predicate_supported(const V2Statement& statement,
   if (left_current == right_current)
     return false;
   const Expression& other = left_current ? right : left;
-  return expression_preserves_previous_x_as_y_for_stack_analysis(other) &&
+  return preserves_pending_x(other) &&
          !expression_contains_identifier(other, input);
 }
 
@@ -21715,7 +21317,7 @@ std::optional<PackedScoreTerm> packed_score_term(const Expression& expression, i
 
 bool packed_score_accumulator_stack_load_safe(const LoweringContext& context,
                                               const Expression& expression) {
-  if (expression_preserves_previous_x_as_y_for_stack_analysis(expression))
+  if (preserves_pending_x(expression))
     return true;
   return expression.kind == "indexed" && expression.index != nullptr &&
          numeric_index_value(*expression.index).has_value() &&
@@ -21781,7 +21383,7 @@ bool collect_stack_accumulator_target_sum_terms_with_initial(
         expression_contains_packed_score_call_for_accumulator(*expression.right)) {
       return false;
     }
-    if (!expression_preserves_previous_x_as_y_for_stack_analysis(*expression.right) &&
+    if (!preserves_pending_x(*expression.right) &&
         !stack_accumulator_initial_addend_can_start(*expression.right)) {
       return false;
     }
@@ -21796,7 +21398,7 @@ bool collect_stack_accumulator_target_sum_terms_with_initial(
       expression_contains_packed_score_call_for_accumulator(expression)) {
     return false;
   }
-  if (!expression_preserves_previous_x_as_y_for_stack_analysis(expression) &&
+  if (!preserves_pending_x(expression) &&
       !stack_accumulator_initial_addend_can_start(expression)) {
     return false;
   }
@@ -21847,7 +21449,7 @@ bool collect_stack_accumulator_sum_terms_with_initial(const Expression& expressi
       expression.right != nullptr) {
     if (expression_contains_packed_score_call_for_accumulator(*expression.right))
       return false;
-    if (!expression_preserves_previous_x_as_y_for_stack_analysis(*expression.right) &&
+    if (!preserves_pending_x(*expression.right) &&
         !stack_accumulator_initial_addend_can_start(*expression.right)) {
       return false;
     }
@@ -21861,7 +21463,7 @@ bool collect_stack_accumulator_sum_terms_with_initial(const Expression& expressi
   if (expression_contains_packed_score_call_for_accumulator(expression)) {
     return false;
   }
-  if (!expression_preserves_previous_x_as_y_for_stack_analysis(expression) &&
+  if (!preserves_pending_x(expression) &&
       !stack_accumulator_initial_addend_can_start(expression)) {
     return false;
   }
@@ -21930,7 +21532,7 @@ bool collect_packed_score_signed_sum_steps_with_initial(
   }
   if (expression_contains_packed_score_call_for_accumulator(expression))
     return false;
-  if (!expression_preserves_previous_x_as_y_for_stack_analysis(expression) &&
+  if (!preserves_pending_x(expression) &&
       !stack_accumulator_initial_addend_can_start(expression)) {
     return false;
   }
@@ -22319,7 +21921,7 @@ bool collect_packed_score_sequence_accumulator_steps(
       if (collected_term_count == 0U && !collected_initial.has_value())
         return false;
       if (collected_term_count == 0U) {
-        if (!expression_preserves_previous_x_as_y_for_stack_analysis(*collected_initial))
+        if (!preserves_pending_x(*collected_initial))
           return false;
         steps.push_back(packed_score_accumulator_addend_step(*collected_initial, statement.line));
         return true;
@@ -22338,7 +21940,7 @@ bool collect_packed_score_sequence_accumulator_steps(
       return false;
     }
     if (collected.empty()) {
-      if (!expression_preserves_previous_x_as_y_for_stack_analysis(*collected_initial))
+      if (!preserves_pending_x(*collected_initial))
         return false;
       steps.push_back(packed_score_accumulator_addend_step(*collected_initial, statement.line));
       return true;
@@ -22376,7 +21978,7 @@ bool collect_packed_score_sequence_accumulator_steps(
     } else if (expression_contains_packed_score_call_for_accumulator(expression)) {
       return false;
     }
-    if (!expression_preserves_previous_x_as_y_for_stack_analysis(expression)) {
+    if (!preserves_pending_x(expression)) {
       return false;
     }
     steps.push_back(packed_score_accumulator_subtrahend_step(expression, statement.line));
@@ -22400,7 +22002,7 @@ bool collect_packed_score_sequence_accumulator_steps(
     if (!ok || !saw_target || (collected.empty() && !collected_initial.has_value()))
       return false;
     if (collected.empty()) {
-      if (!expression_preserves_previous_x_as_y_for_stack_analysis(*collected_initial))
+      if (!preserves_pending_x(*collected_initial))
         return false;
       steps.push_back(packed_score_accumulator_addend_step(*collected_initial, statement.line));
       return true;
@@ -22545,7 +22147,7 @@ bool collect_x_param_packed_score_accumulator_items(
       expression_contains_packed_score_call_for_accumulator(expression)) {
     return false;
   }
-  if (!expression_preserves_previous_x_as_y_for_stack_analysis(expression) &&
+  if (!preserves_pending_x(expression) &&
       !items.prefix_steps.empty()) {
     return false;
   }
@@ -22642,7 +22244,7 @@ bool packed_score_term_current_x_argument_safe(const PackedScoreTerm& term,
   if (line_current == index_current)
     return false;
   const Expression& other = line_current ? term.index : term.line_value;
-  return expression_preserves_previous_x_as_y_for_stack_analysis(other) &&
+  return preserves_pending_x(other) &&
          !expression_contains_identifier(other, target);
 }
 
@@ -22675,7 +22277,7 @@ current_x_packed_score_accumulator_plan_from_steps(
 
   if (initial.has_value() &&
       (expression_contains_identifier(*initial, target) ||
-       !expression_preserves_previous_x_as_y_for_stack_analysis(*initial))) {
+       !preserves_pending_x(*initial))) {
     return std::nullopt;
   }
 
@@ -22697,7 +22299,7 @@ current_x_packed_score_accumulator_plan_from_steps(
       continue;
     }
     if (packed_score_step_contains_identifier(step, target) ||
-        !expression_preserves_previous_x_as_y_for_stack_analysis(step.expression)) {
+        !preserves_pending_x(step.expression)) {
       return std::nullopt;
     }
   }
@@ -22743,7 +22345,7 @@ bool expression_is_packed_score_current_x_consumer(LoweringContext& context,
   if (line_current == index_current)
     return false;
   const Expression& other = line_current ? expression.args.at(1) : expression.args.at(0);
-  return expression_preserves_previous_x_as_y_for_stack_analysis(other) &&
+  return preserves_pending_x(other) &&
          !expression_contains_identifier(other, target);
 }
 
@@ -22866,12 +22468,36 @@ bool expression_consumes_current_x_identifier(const LoweringContext& context,
     return false;
   if (left_uses) {
     return expression_consumes_current_x_identifier(context, *expression.left, target) &&
-           expression_preserves_previous_x_as_y_for_stack_analysis(*expression.right) &&
+           preserves_pending_x(*expression.right) &&
            !expression_contains_identifier(*expression.right, target);
   }
   return expression_derives_current_x_identifier(*expression.right, target) &&
-         expression_preserves_previous_x_as_y_for_stack_analysis(*expression.left) &&
+         preserves_pending_x(*expression.left) &&
          !expression_contains_identifier(*expression.left, target);
+}
+
+// A source-level reference is not sufficient proof that the emitted
+// consumer can take its input from X. Check its actual register reads
+// before omitting the store. A later reload after a real store is safe.
+template <typename Lower>
+bool consumes_unstored_x(const LoweringContext& context, const std::string& name, Lower lower) {
+  LoweringContext probe = context;
+  const auto start = probe.emitter.items.size();
+  mark_current_x(probe, name);
+  probe.emitter.current_x_known_zero = false;
+  probe.current_y_variable.reset();
+  if (!lower(probe) || has_errors(probe.diagnostics))
+    return false;
+  for (auto i = start; i < probe.emitter.items.size(); ++i) {
+    const auto& item = probe.emitter.items[i];
+    if (item.kind != MachineItemKind::Op || item.logical_register_name != name)
+      continue;
+    if (item.opcode >= 0x40 && item.opcode <= 0x4e)
+      return true;
+    if (item.opcode >= 0x60 && item.opcode <= 0x6e)
+      return false;
+  }
+  return true;
 }
 
 bool statement_directly_consumes_current_x_identifier(LoweringContext& context,
@@ -22901,12 +22527,12 @@ bool statement_directly_consumes_current_x_identifier(LoweringContext& context,
       if (left_current == right_current)
         return false;
       if (left_current)
-        return expression_preserves_previous_x_as_y_for_stack_analysis(right) &&
+        return preserves_pending_x(right) &&
                !expression_contains_identifier(right, target);
       // The right operand can be kept in X if the left pushes it to Y.
       // The comparison restores source order before subtracting.
       return right.kind == "identifier" &&
-             expression_preserves_previous_x_as_y_for_stack_analysis(left) &&
+             preserves_pending_x(left) &&
              !expression_contains_identifier(left, target);
     };
 
@@ -22922,8 +22548,14 @@ bool statement_directly_consumes_current_x_identifier(LoweringContext& context,
         else
           ++other_sources;
       }
-      if (target_sources == 1 && other_sources == 0)
-        return true;
+      if (target_sources == 1 && other_sources == 0) {
+        // A literal prefix or a spacing mask can use X before its only
+        // dynamic field. The compact numeric strategy may still reuse X.
+        return statement.items->size() == 1 ||
+               consumes_unstored_x(context, target, [&](LoweringContext& probe) {
+                 return lower_display_statement(probe, statement);
+               });
+      }
     }
 
     if ((statement.kind == "v2_stop" || statement.kind == "v2_show") &&
@@ -25529,8 +25161,8 @@ std::set<std::string> single_x_candidates_before_statement(
     const Expression later_value = parse_expression(*later.expr, later.line);
     if (!expression_contains_identifier(earlier_value, *later_target) &&
         !expression_contains_identifier(later_value, *earlier_target) &&
-        expression_preserves_previous_x_as_y_for_stack_analysis(earlier_value) &&
-        expression_preserves_previous_x_as_y_for_stack_analysis(later_value)) {
+        preserves_pending_x(earlier_value) &&
+        preserves_pending_x(later_value)) {
       candidates.insert(*earlier_target);
     }
   } catch (const std::exception&) {
@@ -26604,7 +26236,7 @@ bool lower_expression_to_x(LoweringContext& context, const Expression& expressio
         x_holds_identifier(context, expression.args.at(1).name);
     if (line_current != index_current) {
       const Expression& other = line_current ? expression.args.at(1) : expression.args.at(0);
-      if (expression_preserves_previous_x_as_y_for_stack_analysis(other)) {
+      if (preserves_pending_x(other)) {
         if (!lower_expression_to_x(context, other))
           return false;
         if (index_current)
@@ -27234,7 +26866,7 @@ bool lower_remainder_zero_false_branch(LoweringContext& context, const V2Predica
 
 bool lower_current_x_preserving_operand_to_x(LoweringContext& context,
                                              const Expression& expression) {
-  if (!expression_preserves_previous_x_as_y_for_stack_analysis(expression))
+  if (!preserves_pending_x(expression))
     return false;
   if (is_simple_stack_load(expression))
     return lower_expression_to_x(context, expression);
@@ -27254,14 +26886,14 @@ bool lower_equality_with_current_x(LoweringContext& context, const V2Predicate& 
   const Expression right = parse_expression(predicate.right, source_line);
   if (right.kind == "identifier" && x_holds_identifier(context, right.name) &&
       !expression_contains_identifier(left, right.name) &&
-      expression_preserves_previous_x_as_y_for_stack_analysis(left)) {
+      preserves_pending_x(left)) {
     if (!lower_current_x_preserving_operand_to_x(context, left))
       return false;
     if (!reversible_condition_difference(context, left, right))
       context.emitter.emit_op(0x14, "X↔Y", "restore comparison order", source_line);
   } else if (left.kind == "identifier" && x_holds_identifier(context, left.name) &&
              !expression_contains_identifier(right, left.name) &&
-             expression_preserves_previous_x_as_y_for_stack_analysis(right)) {
+             preserves_pending_x(right)) {
     if (!lower_current_x_preserving_operand_to_x(context, right))
       return false;
   } else {
@@ -27949,7 +27581,7 @@ bool lower_condition_difference(LoweringContext& context, const Expression& left
     return lower_expression_to_x(context, left);
   if (right.kind == "identifier" && x_holds_identifier(context, right.name) &&
       !expression_contains_identifier(left, right.name) &&
-      expression_preserves_previous_x_as_y_for_stack_analysis(left)) {
+      preserves_pending_x(left)) {
     if (!lower_current_x_preserving_operand_to_x(context, left))
       return false;
     context.emitter.emit_op(0x14, "X↔Y", "restore comparison order", source_line);
@@ -29531,6 +29163,10 @@ bool lower_deferred_value_materialization_run(
     }
   }
   for (const core::emit::ForwardableValueDefinition& definition : region->definitions) {
+    // At a later use the caller may already have a pending operand in X.
+    // A deferred expression must fit under the same ABI as a scalar recall.
+    if (core::BuiltinStackEffects(&context).clobbers_pending_operands(definition.value))
+      return false;
     if (definition.statement.kind == "v2_update" &&
         (is_cells_state_name(context, definition.target) ||
          is_coord_list_state_name(context, definition.target))) {
@@ -29556,6 +29192,10 @@ bool lower_deferred_value_materialization_run(
     }
   }
   for (const core::emit::ForwardableValueDefinition& definition : region->definitions) {
+    // A deferred assignment still changes the binding immediately.
+    // The old X must not satisfy the first read of this new definition.
+    if (x_holds_identifier(context, definition.target))
+      clear_current_x_facts(context);
     context.deferred_values.emplace(
         definition.target,
         DeferredValueMaterialization{
@@ -31903,6 +31543,19 @@ bool lower_arithmetic_if_branch_removal(LoweringContext& context, const V2Statem
   if (selected_cost >= ordinary_cost && !force_comparison_mask && !allow_sign_toggle_tie)
     return false;
 
+  // The condition may own the only copy of a keyboard value in X.
+  // Arithmetic masks such as 1 - sign(abs(2 * y)) start with a digit
+  // and can turn that use into a recall from an uninitialized register.
+  if (const auto& current = context.emitter.current_x_variable;
+      current && !context.current_x_memory_aliases.contains(*current) &&
+      (context.ephemeral_input_targets.contains(*current) ||
+       context.stack_only_state_fields.contains(*current)) &&
+      expression_contains_identifier(candidate->expression, *current)) {
+    if (!consumes_unstored_x(context, *current, [&](LoweringContext& probe) {
+          return lower_expression_to_x(probe, candidate->expression);
+        }))
+      return false;
+  }
   if (!lower_expression_to_x(context, candidate->expression))
     return false;
   emit_store(context, candidate->target, candidate->name + " " + candidate->target);
@@ -34808,6 +34461,10 @@ void report_indexed_subtract_indirect_y_reuse(LoweringContext& context,
 std::optional<V2Statement> smaller_guarded_value(const LoweringContext& context,
                                                  const V2Statement& statement,
                                                  const Expression& expression, bool keep_in_x) {
+  // The false edge bypasses the update. The previous definition has to
+  // be in memory on *both* edges, even when it has just been forwarded.
+  if (statement.target && context.deferred_values.contains(*statement.target))
+    return std::nullopt;
   const bool stop = statement.kind == "v2_stop";
   if (!stop && (!expression.right || (statement.op != "+=" && statement.op != "-=")))
     return std::nullopt;
@@ -34965,20 +34622,48 @@ bool lower_update_statement(LoweringContext& context, const V2Statement& stateme
     const Expression expression = parse_expression(*statement.expr, statement.line);
     const std::optional<PreparedIndexedSelector> prepared_selector =
         prepare_indirect_index_selector(context, target_expression, statement.line);
-    const bool reuse_indirect_y =
-        statement.op == "-=" &&
+    const bool isolate = core::BuiltinStackEffects(&context).clobbers_pending_operands(expression) ||
+                         core::emit::pure_numeric_stack_peak(expression).value_or(0) >= 4U;
+    const bool reuse_indirect_y = !isolate && statement.op == "-=" &&
         can_reuse_indirect_y_for_indexed_subtract(context, target_expression, expression);
-    if (!reuse_indirect_y) {
-      if (prepared_selector.has_value()) {
-        emit_prepared_indirect_indexed_recall(context, target_expression, *prepared_selector,
-                                              statement.line);
-      } else if (!emit_indexed_recall(context, target_expression, statement.line)) {
-        return false;
+    const auto load_old = [&] {
+      if (!prepared_selector)
+        return emit_indexed_recall(context, target_expression, statement.line);
+      emit_prepared_indirect_indexed_recall(context, target_expression, *prepared_selector,
+                                            statement.line);
+      return true;
+    };
+    if (isolate) {
+      // The RHS may use all four slots or leave an extra operand in Y.
+      // Keep the prepared selector. Only defer a read through a stable
+      // address if the RHS has no effects on storage.
+      const bool late = prepared_selector && core::expression_effects(expression).reorderable();
+      std::string saved;
+      if (!late) {
+        saved = context.emitter.fresh_label("indexed_operand");
+        if (!ensure_hidden_register(context, saved) || !load_old())
+          return false;
+        emit_store(context, saved, "preserve indexed operand");
       }
+      if (!lower_expression_to_x(context, expression))
+        return false;
+      if (late) {
+        if (!load_old())
+          return false;
+      } else {
+        emit_recall(context, saved);
+      }
+      if (opcode == 0x11 || opcode == 0x13)
+        context.emitter.emit_op(0x14, "<->", "restore indexed operand order", statement.line);
+    } else {
+      if (!reuse_indirect_y && !load_old())
+        return false;
+      // The anonymous indexed value now belongs to the left operand.
+      context.emitter.current_x_expression.reset();
+      if (!core::emit::lower_preserving_x_before_random(
+              context.emitter, [&] { return lower_expression_to_x(context, expression); }))
+        return false;
     }
-    if (!core::emit::lower_preserving_x_before_random(
-            context.emitter, [&] { return lower_expression_to_x(context, expression); }))
-      return false;
     context.emitter.emit_op(opcode, mnemonic, "expr " + mnemonic, statement.line);
     context.emitter.current_x_variable.reset();
     context.emitter.current_x_aliases.clear();
@@ -35032,30 +34717,8 @@ bool lower_update_statement(LoweringContext& context, const V2Statement& stateme
     emit_store(context, *statement.target, "set " + *statement.target);
     return true;
   }
-  // This shortcut holds the accumulator under the left operand, then
-  // holds their sum under the right. If either operand can evict T, keep
-  // the original expression and use normal full-stack operand scheduling.
-  if (statement.op == "+=" && delta.kind == "binary" && delta.op == "-" && delta.left != nullptr &&
-      delta.right != nullptr && core::emit::pure_numeric_stack_peak(*delta.left).value_or(4U) < 4U &&
-      core::emit::pure_numeric_stack_peak(*delta.right).value_or(4U) < 4U &&
-      common_branch_expression_is_deterministic(*delta.left) &&
-      common_branch_expression_is_deterministic(*delta.right)) {
-    const bool numeric_left = delta.left->kind == "number";
-    if (!lower_expression_to_x(context, numeric_left ? *delta.left : target))
-      return false;
-    if (!lower_expression_to_x(context, numeric_left ? target : *delta.left))
-      return false;
-    context.emitter.emit_op(0x10, "+", "expr +", statement.line);
-    context.emitter.current_x_variable.reset();
-    context.emitter.current_x_aliases.clear();
-    if (!lower_expression_to_x(context, *delta.right))
-      return false;
-    context.emitter.emit_op(0x11, "-", "expr -", statement.line);
-    context.emitter.current_x_variable.reset();
-    context.emitter.current_x_aliases.clear();
-    emit_store(context, *statement.target, "set " + *statement.target);
-    return true;
-  }
+  // Keep the grouping in a += b - c. The generic binary scheduler
+  // accounts for a shared operand and for rounding after each operation.
   Expression update = binary_expression(std::move(target), *arithmetic_operator, std::move(delta));
   if (const auto guard = smaller_guarded_value(context, statement, update, false))
     return lower_if_statement(context, *guard);
@@ -39616,14 +39279,44 @@ bool lower_show_read_stack_stop_risk_result(LoweringContext& context, const V2St
   if (!match.has_value())
     return false;
 
+  // Clearing X before typing an answer can change Y. A register-resident
+  // field can be recalled after the prompt for the same cost as В↑.
+  const bool in_memory = context.registers.contains(*parked) &&
+                         !context.stack_only_state_fields.contains(*parked) &&
+                         !context.deferred_values.contains(*parked) &&
+                         (!x_holds_identifier(context, *parked) ||
+                          context.current_x_memory_aliases.contains(*parked));
+  // abs(a - input) is symmetric for an exact counter distance. Bounding
+  // both a and the distance bounds the integral input too. Do not reverse
+  // arbitrary decimal subtraction, whose last digit can depend on order.
+  const auto small_counter = [&](const std::string& name) {
+    const auto it = context.state_fields.find(name);
+    if (it == context.state_fields.end() || !it->second)
+      return false;
+    const auto& field = *it->second;
+    return field.type == "counter" && field.min && field.max &&
+           *field.min >= -9999999 && *field.max <= 9999999;
+  };
+  const bool exact_distance =
+      match->y_op == "-" && match->wraps.size() == 1 && match->wraps.front().first == 0x31 &&
+      match->input_unary.empty() && !match->additive && consumer.target &&
+      small_counter(*parked) && small_counter(*consumer.target);
   emit_recall(context, *parked);
   if (!context.emitter.items.empty())
     context.emitter.items.back().comment = "display " + show_display_name(show) + " source";
-  context.emitter.emit_op(0x0e, "В↑", "keep displayed value in Y", show.line);
+  std::function<void()> reload;
+  if (in_memory) {
+    reload = [&] {
+      clear_current_x_facts(context);
+      emit_recall(context, *parked);
+    };
+  } else {
+    context.emitter.emit_op(0x0e, "В↑", "keep displayed value in Y", show.line);
+    context.current_y_variable = *parked;
+  }
   context.emitter.emit_stop(StopDisposition::Resumable, "С/П", "show " + show_display_name(show), show.line);
-  context.current_y_variable = *parked;
   compile_stack_stop_risk_tail(context, *match, input == nullptr ? consumer.line : input->line,
-                               consumer.line);
+                               consumer.line, reload, exact_distance);
   context.current_y_variable.reset();
 
   if (consumer.kind == "v2_return") {
@@ -41210,144 +40903,14 @@ void warn_show_halt_style_rule(const V2Program& program, std::vector<std::string
 }
 
 bool expression_is_deterministic_for_test_and_set(const Expression& expression) {
-  if (expression.kind == "call") {
-    const std::string callee = lower_ascii(expression.callee);
-    if (callee == "read" || callee == "entered" || callee == "random")
-      return false;
-  }
-  if (expression.index != nullptr &&
-      !expression_is_deterministic_for_test_and_set(*expression.index))
-    return false;
-  if (expression.expr != nullptr && !expression_is_deterministic_for_test_and_set(*expression.expr))
-    return false;
-  if (expression.left != nullptr && !expression_is_deterministic_for_test_and_set(*expression.left))
-    return false;
-  if (expression.right != nullptr &&
-      !expression_is_deterministic_for_test_and_set(*expression.right))
-    return false;
-  return std::all_of(expression.args.begin(), expression.args.end(),
-                     expression_is_deterministic_for_test_and_set);
-}
-
-enum class IdentifierAccess { None, Read, Write };
-
-IdentifierAccess first_identifier_access(LoweringContext& context,
-                                         const std::vector<V2Statement>& statements,
-                                         const std::string& name,
-                                         std::set<std::string>& seen_rules);
-
-IdentifierAccess statement_first_identifier_access(LoweringContext& context,
-                                                   const V2Statement& statement,
-                                                   const std::string& name,
-                                                   std::set<std::string>& seen_rules) {
-  // A constant index has already become a storage name. A later dynamic
-  // access can still select that register, even if the spelling never recurs.
-  if (context.program && name.contains('_')) {
-    bool may_alias = false;
-    core::visit_statement_expressions(statement, [&](const std::string& text, int line) {
-      if (may_alias || !text.contains('['))
-        return;
-      core::visit_expression_nodes(parse_expression(text, line), [&](const Expression& node) {
-        if (node.kind == "indexed") {
-          const auto names = indexed_state_storage_names(*context.program, node);
-          if (std::find(names.begin(), names.end(), name) != names.end())
-            may_alias = true;
-        }
-      });
-    });
-    if (may_alias)
-      return IdentifierAccess::Read;
-  }
-  if (statement.kind == "v2_assign" || statement.kind == "v2_update" ||
-      statement.kind == "v2_read") {
-    if (statement.target.has_value()) {
-      const Expression target = parse_expression(*statement.target, statement.line);
-      const bool writes_identifier = target.kind == "identifier" && target.name == name;
-      if (!writes_identifier && expression_contains_identifier(target, name))
-        return IdentifierAccess::Read;
-      if (statement.kind == "v2_update" && writes_identifier)
-        return IdentifierAccess::Read;
-      if (statement.expr.has_value() &&
-          expression_contains_identifier(parse_expression(*statement.expr, statement.line), name))
-        return IdentifierAccess::Read;
-      if (writes_identifier)
-        return IdentifierAccess::Write;
-    }
-  }
-  if (statement.target.has_value() && statement.kind != "v2_assign" &&
-      statement.kind != "v2_update" && statement.kind != "v2_read") {
-    if (expression_contains_identifier(parse_expression(*statement.target, statement.line), name))
-      return IdentifierAccess::Read;
-  }
-  if (statement.expr.has_value() &&
-      expression_contains_identifier(parse_expression(*statement.expr, statement.line), name))
-    return IdentifierAccess::Read;
-  if (statement.predicate.has_value()) {
-    if (predicate_reads_identifier_for_stack_analysis(*statement.predicate, name, statement.line))
-      return IdentifierAccess::Read;
-  }
-  for (const std::string& arg : statement.args) {
-    if (expression_contains_identifier(parse_expression(arg, statement.line), name))
-      return IdentifierAccess::Read;
-  }
-  if (statement.items.has_value()) {
-    for (const DisplayItem& item : *statement.items) {
-      if (item.expr.has_value() && expression_contains_identifier(*item.expr, name))
-        return IdentifierAccess::Read;
-      if (!item.name.empty() && item.name == name)
-        return IdentifierAccess::Read;
-    }
-  }
-  if (statement.kind == "v2_invoke" && statement.name.has_value()) {
-    const auto rule_it = context.rules.find(*statement.name);
-    if (rule_it != context.rules.end() && rule_it->second != nullptr &&
-        !seen_rules.contains(*statement.name)) {
-      seen_rules.insert(*statement.name);
-      const IdentifierAccess access =
-          first_identifier_access(context, rule_it->second->body, name, seen_rules);
-      seen_rules.erase(*statement.name);
-      if (access != IdentifierAccess::None)
-        return access;
-    }
-  }
-
-  for (const std::vector<V2Statement>* block :
-       {&statement.body, &statement.then_body, &statement.else_body}) {
-    const IdentifierAccess access = first_identifier_access(context, *block, name, seen_rules);
-    if (access != IdentifierAccess::None)
-      return access;
-  }
-  for (const V2MatchCase& match_case : statement.cases) {
-    if (match_case.action != nullptr) {
-      const IdentifierAccess access =
-          statement_first_identifier_access(context, *match_case.action, name, seen_rules);
-      if (access != IdentifierAccess::None)
-        return access;
-    }
-  }
-  if (statement.otherwise != nullptr)
-    return statement_first_identifier_access(context, *statement.otherwise, name, seen_rules);
-  return IdentifierAccess::None;
-}
-
-IdentifierAccess first_identifier_access(LoweringContext& context,
-                                         const std::vector<V2Statement>& statements,
-                                         const std::string& name,
-                                         std::set<std::string>& seen_rules) {
-  for (const V2Statement& statement : statements) {
-    const IdentifierAccess access =
-        statement_first_identifier_access(context, statement, name, seen_rules);
-    if (access != IdentifierAccess::None)
-      return access;
-  }
-  return IdentifierAccess::None;
+  return core::expression_effects(expression).repeatable();
 }
 
 bool statements_read_identifier_before_write(LoweringContext& context,
                                              const std::vector<V2Statement>& statements,
                                              const std::string& name) {
-  std::set<std::string> seen_rules;
-  return first_identifier_access(context, statements, name, seen_rules) == IdentifierAccess::Read;
+  return core::AccessQuery{name, context.program, &context.rules, {}}.first(statements) ==
+         core::FirstAccess::Read;
 }
 
 int proved_expression_sign_for_unit_forwarding(const LoweringContext& context,
@@ -41686,9 +41249,8 @@ std::optional<std::string> unit_decrement_counted_while_target(LoweringContext& 
 bool intervening_statement_is_safe_for_counted_loop(LoweringContext& context,
                                                     const V2Statement& statement,
                                                     const std::string& target) {
-  std::set<std::string> seen_rules;
-  return statement_first_identifier_access(context, statement, target, seen_rules) ==
-         IdentifierAccess::None;
+  return core::AccessQuery{target, context.program, &context.rules, {}}.first(statement) ==
+         core::FirstAccess::None;
 }
 
 bool counted_exit_is_observable(LoweringContext& context, const V2Statement& loop,
@@ -43091,11 +42653,11 @@ bool packed_score_stack_argument_shape_safe(const Expression& expression,
     return temps.size() == 2U && *line_temp != *index_temp;
   if (line_temp.has_value()) {
     return !stack_expression_references_any_temp(index, temps) &&
-           expression_preserves_previous_x_as_y_for_stack_analysis(index);
+           preserves_pending_x(index);
   }
   if (index_temp.has_value()) {
     return !stack_expression_references_any_temp(line_value, temps) &&
-           expression_preserves_previous_x_as_y_for_stack_analysis(line_value);
+           preserves_pending_x(line_value);
   }
   return false;
 }
@@ -43121,14 +42683,14 @@ bool lower_stack_argument_packed_score_helper_call(LoweringContext& context,
     context.emitter.emit_jump(0x53, "ПП", packed_score_helper_label(context),
                               "packed_score helper", line);
   } else if (line_temp.has_value() && !stack_expression_references_any_temp(index, temps) &&
-             expression_preserves_previous_x_as_y_for_stack_analysis(index)) {
+             preserves_pending_x(index)) {
     emit_stack_resident_restore(context, *line_temp, temps.size(), line);
     if (!lower_expression_to_x(context, index))
       return false;
     context.emitter.emit_jump(0x53, "ПП", packed_score_helper_label(context),
                               "packed_score helper", line);
   } else if (index_temp.has_value() && !stack_expression_references_any_temp(line_value, temps) &&
-             expression_preserves_previous_x_as_y_for_stack_analysis(line_value)) {
+             preserves_pending_x(line_value)) {
     emit_stack_resident_restore(context, *index_temp, temps.size(), line);
     if (!lower_expression_to_x(context, line_value))
       return false;
@@ -43757,8 +43319,9 @@ bool can_compile_indexed_stack_temp_expression(const LoweringContext& context,
     const int right_reads = core::emit::count_identifier_reads(*expression.right, temp);
     // The accumulator is already in X. A full-stack operand would push it
     // past T before the binary instruction can consume it.
-    const auto safe_operand = [](const Expression& operand) {
+    const auto safe_operand = [&](const Expression& operand) {
       return expression_pure_for_substitution(operand) &&
+             !core::BuiltinStackEffects(&context).clobbers_pending_operands(operand) &&
              core::emit::pure_numeric_stack_peak(operand).value_or(0U) < 4U;
     };
     if (left_reads == 1 && right_reads == 0) {
@@ -44189,9 +43752,8 @@ bool can_compile_y_stack_producer_after_param_store(LoweringContext& context,
                                                     const V2Statement& producer,
                                                     const std::string& y_name,
                                                     const std::string& stored_target) {
-  std::set<std::string> seen_rules;
-  if (statement_first_identifier_access(context, producer, stored_target, seen_rules) !=
-      IdentifierAccess::None)
+  if (core::AccessQuery{stored_target, context.program, &context.rules, {}}.first(producer) !=
+      core::FirstAccess::None)
     return false;
   if (producer.kind == "v2_assign" && producer.target.has_value() && producer.expr.has_value()) {
     const Expression target = parse_expression(*producer.target, producer.line);
@@ -44813,7 +44375,7 @@ bool stack_entry_call_supports_caller_x_to_y_recall_elision(
     const LoweringContext& context, const Expression& expression) {
   if (context.program == nullptr || expression.kind != "call" ||
       expression.args.size() != 1U ||
-      !expression_preserves_previous_x_as_y_for_stack_analysis(expression.args.front())) {
+      !preserves_pending_x(expression.args.front())) {
     return false;
   }
 
@@ -44841,21 +44403,8 @@ bool stack_entry_call_may_access_identifier(LoweringContext& context,
   if (rule_it == context.rules.end() || rule_it->second == nullptr)
     return false;
 
-  std::set<std::string> seen_rules{expression.callee};
-  if (first_identifier_access(context, rule_it->second->body, name, seen_rules) !=
-      IdentifierAccess::None) {
-    return true;
-  }
-
-  // first_identifier_access follows statement-style invokes. Expression calls
-  // need an explicit call-graph edge; until a nested callee has its own effect
-  // summary, reject it rather than assuming that it preserves the carried SSA
-  // value.
-  return std::any_of(context.program->rules.begin(), context.program->rules.end(),
-                     [&](const V2Rule& nested) {
-                       return count_expression_calls_in_statements(rule_it->second->body,
-                                                                   nested.name) > 0;
-                     });
+  return core::AccessQuery{name, context.program, &context.rules, {expression.callee}}.first(
+             rule_it->second->body) != core::FirstAccess::None;
 }
 
 struct IndexedPayloadPlan {
@@ -45129,7 +44678,7 @@ bool lower_branch_carried_payload_run(LoweringContext& context,
                                                              payload_value);
   const bool local_guard_carry =
       !payload_accesses_guard &&
-      expression_preserves_previous_x_as_y_for_stack_analysis(payload_value);
+      preserves_pending_x(payload_value);
 
   if (!lower_expression_to_x(context, guard_value))
     return false;
@@ -45298,7 +44847,7 @@ bool lower_stored_assignment_helper_entry(LoweringContext& context,
                  expression_pure_for_substitution(later_value) &&
                  !expression_contains_identifier(earlier_value, *later) &&
                  !expression_contains_identifier(later_value, *earlier) &&
-                 expression_preserves_previous_x_as_y_for_stack_analysis(
+                 preserves_pending_x(
                      later_value);
         };
     const std::function<bool(const Expression&)> contains_shared_expression =
@@ -45413,7 +44962,7 @@ bool lower_stored_assignment_helper_entry(LoweringContext& context,
       parse_expression(*ordered_first->expr, ordered_first->line);
   const Expression ordered_second_value =
       parse_expression(*ordered_second->expr, ordered_second->line);
-  if (!expression_preserves_previous_x_as_y_for_stack_analysis(ordered_second_value))
+  if (!preserves_pending_x(ordered_second_value))
     return false;
 
   std::vector<std::string> values_after_consumer = temps;
@@ -53487,15 +53036,15 @@ comparison_guarded_update_correction_run(const std::map<std::string, std::string
   if (prefix.empty() || branch_index >= statements.size())
     return std::nullopt;
   const V2Statement& branch = statements.at(branch_index);
-  if (branch.kind != "v2_if" || !branch.predicate.has_value() ||
-      branch.predicate->kind != "v2_compare") {
+  const auto predicate = arithmetic_if_comparison_predicate(branch);
+  if (!predicate) {
     return std::nullopt;
   }
 
   Expression selector;
   std::vector<GuardedUpdate> updates;
   try {
-    selector = comparison_selector_expression(*branch.predicate, branch.line);
+    selector = comparison_selector_expression(*predicate, branch.line);
     const std::optional<std::vector<GuardedUpdate>> matched_updates =
         guarded_updates(state_types, branch);
     if (!matched_updates.has_value() || matched_updates->empty())

@@ -1758,10 +1758,18 @@ void pass_pipeline_matches_initial_typescript_contract() {
   }
 
   {
-    const core::passes::PassResult result =
-        run_branch_target_x_reuse({recall("6"), cjump_to("x=0", 0x57, "target"), stop("halt"),
-                                   label("target"), recall("6"), plain(0x32), stop("halt")});
-    require(result.applied == 1, "branch-target-x-reuse did not treat stop as target separator");
+    const auto reuse_across = [&](StopDisposition disposition) {
+      IrOp separator = stop("halt");
+      separator.meta.stop_disposition = disposition;
+      return run_branch_target_x_reuse(
+          {recall("6"), cjump_to("x=0", 0x57, "target"), separator,
+           label("target"), recall("6"), plain(0x32), stop("halt")}).applied;
+    };
+    require(reuse_across(StopDisposition::Terminal) == 1,
+            "branch-target-x-reuse did not treat terminal stop as target separator");
+    require(reuse_across(StopDisposition::Resumable) == 0 &&
+                reuse_across(StopDisposition::Unknown) == 0,
+            "branch-target-x-reuse ignored a possible fallthrough with fresh X");
   }
 
   {

@@ -1,3 +1,4 @@
+#include "mkpro/core/instruction_effects.hpp"
 #include "mkpro/core/passes/liveness_analysis.hpp"
 #include "ir_analysis.hpp"
 
@@ -683,10 +684,7 @@ GuardedLifetimeProof guarded_register_lifetimes(
                    (!observed_context || id == *observed_context))
                 : (effect.uses.contains(name) ||
                    (observe_terminal_bank && successors.at(id).empty() &&
-                    !(op_at(id).kind == IrKind::Stop &&
-                      op_at(id).meta.stop_disposition == StopDisposition::Terminal &&
-                      std::find(op_at(id).meta.roles.begin(), op_at(id).meta.roles.end(),
-                                kTypedDisplayObservationRole) != op_at(id).meta.roles.end())))) {
+                    !(interaction(op_at(id)).terminal_stop() && interaction(op_at(id)).display_xy)))) {
           if (trace_details) {
             std::cerr << "[guarded-register-lifetime] old read " << name << " at "
                       << instructions.at(id) << " facts:";
@@ -890,10 +888,7 @@ GuardedLifetimeProof guarded_register_lifetimes(
     std::deque<Id> terminal;
     for (Id id = 0; id < instructions.size(); ++id)
       if (successors[id].empty() &&
-          !(op_at(id).kind == IrKind::Stop &&
-            op_at(id).meta.stop_disposition == StopDisposition::Terminal &&
-            std::find(op_at(id).meta.roles.begin(), op_at(id).meta.roles.end(),
-                      kTypedDisplayObservationRole) != op_at(id).meta.roles.end())) {
+          !(interaction(op_at(id)).terminal_stop() && interaction(op_at(id)).display_xy)) {
         relevant[id] = true; terminal.push_back(id);
       }
     while (!terminal.empty()) {

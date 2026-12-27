@@ -1,3 +1,4 @@
+#include "mkpro/core/instruction_effects.hpp"
 #include "mkpro/core/passes/register_coalesce.hpp"
 #include "mkpro/core/opcodes.hpp"
 #include "mkpro/core/detail/cell_provenance.hpp"
@@ -531,10 +532,8 @@ static PassResult process_register_webs(
     // terminal observation exposes the physical bank, even when the program
     // itself never recalls the final value. Preserve every reaching epoch.
     const auto& exit = ops[site];
-    const bool private_terminal = closed_artifact_precision && exit.kind == IrKind::Stop && !exit.meta.raw &&
-        exit.meta.stop_disposition == StopDisposition::Terminal &&
-        std::find(exit.meta.roles.begin(), exit.meta.roles.end(), kTypedDisplayObservationRole) !=
-            exit.meta.roles.end();
+    const auto obs = interaction(exit);
+    const bool private_terminal = closed_artifact_precision && obs.terminal_stop() && obs.display_xy;
     observes_final_bank[state] = encoded_origins && flow.execution_successors[state].empty() && !private_terminal;
     if (observes_final_bank[state])
       for (int reg = 0; reg < kRegisters; ++reg)

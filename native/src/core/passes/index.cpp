@@ -1,3 +1,4 @@
+#include "mkpro/core/passes/verify_rewrite.hpp"
 #include "mkpro/core/passes/index.hpp"
 #include "ir_analysis.hpp"
 
@@ -52,7 +53,9 @@
 #include "mkpro/core/passes/x2_noop_restore.hpp"
 
 #include <algorithm>
+#include <cstdlib>
 #include <exception>
+#include <iostream>
 #include <set>
 #include <string>
 #include <utility>
@@ -178,41 +181,6 @@ std::vector<MachineItem> attach_finalization_flow_identity_labels(
   return result;
 }
 
-bool direct_flow_labels_resolve(const std::vector<IrOp>& ops) {
-  std::set<std::string> labels;
-  for (const IrOp& op : ops) {
-    if (op.kind == IrKind::Label)
-      labels.insert(op.name);
-  }
-
-  for (const IrOp& op : ops) {
-    switch (op.kind) {
-      case IrKind::Jump:
-      case IrKind::CondJump:
-      case IrKind::Loop:
-      case IrKind::Call:
-        break;
-      case IrKind::Label:
-      case IrKind::Store:
-      case IrKind::Recall:
-      case IrKind::IndirectStore:
-      case IrKind::IndirectRecall:
-      case IrKind::Plain:
-      case IrKind::IndirectJump:
-      case IrKind::IndirectCall:
-      case IrKind::IndirectCondJump:
-      case IrKind::Return:
-      case IrKind::Stop:
-      case IrKind::OrphanAddress:
-        continue;
-    }
-    const std::string* target = std::get_if<std::string>(&op.target);
-    if (target != nullptr && !labels.contains(*target))
-      return false;
-  }
-  return true;
-}
-
 RunOnIrResult run_passes_on_ir(std::vector<IrOp> initial, const CompileOptions& options,
                                bool layout_only) {
   IrAnalysisScope revision(std::move(initial));
@@ -232,8 +200,14 @@ RunOnIrResult run_passes_on_ir(std::vector<IrOp> initial, const CompileOptions& 
 
         const PassContext context{.options = options};
         PassResult result = pass.run(current, context);
-        if (result.applied <= 0 || !direct_flow_labels_resolve(result.ops))
+        if (result.applied <= 0)
           continue;
+        if (const auto error = verify_rewrite(current, result.ops); error != RewriteViolation::None) {
+          if (std::getenv("MKPRO_TRACE_IR_VERIFICATION"))
+            std::cerr << "IR verification rejected " << pass.name << " ("
+                      << static_cast<int>(error) << ")\n";
+          continue;
+        }
 
         aggregate.pass_counts[std::string(pass.name)] += result.applied;
         changed_in_iteration = true;
@@ -446,7 +420,7 @@ RunPassesResult run_finalization_cell_erasure(
   RunPassesResult aggregate;
   for (int iteration = 0; iteration < kMaxFixpointIterations; ++iteration) {
     const PassResult result = pass(current, PassContext{.options = options});
-    if (result.applied <= 0)
+    if (result.applied <= 0 || verify_rewrite(current, result.ops) != RewriteViolation::None)
       break;
     aggregate.applied += result.applied;
     aggregate.optimizations.insert(aggregate.optimizations.end(),

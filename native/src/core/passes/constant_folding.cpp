@@ -1,4 +1,5 @@
 #include "mkpro/core/passes/constant_folding.hpp"
+#include "mkpro/core/instruction_effects.hpp"
 
 #include "mkpro/core/opcodes.hpp"
 
@@ -50,7 +51,9 @@ bool standalone_operand(const std::vector<IrOp>& prefix) {
     return true;
   // 00..0C include decimal entry, sign and exponent; Cx and B-up
   // also inhibit the stack lift required by an arithmetic identity.
-  return before.kind == IrKind::Plain && before.opcode > 0x0e;
+  // The normalization of a signed zero before К max is observable.
+  return before.kind == IrKind::Plain && before.opcode > 0x0e &&
+         !produces_signed_fraction(before.opcode);
 }
 
 bool is_identity_plus(const IrOp& op, const IrOp* previous) {

@@ -1,3 +1,4 @@
+#include "mkpro/core/source_effects.hpp"
 #include "mkpro/core/emit/lowering/expr.hpp"
 
 #include "mkpro/core/builtin_stack_effects.hpp"
@@ -226,56 +227,11 @@ bool is_pure_expression(const Expression& expression) {
 }
 
 bool expression_is_deterministic(const Expression& expression) {
-  if (expression.kind == "number" || expression.kind == "string" || expression.kind == "identifier")
-    return true;
-  if (expression.kind == "indexed")
-    return expression.index == nullptr || expression_is_deterministic(*expression.index);
-  if (expression.kind == "unary")
-    return expression.expr != nullptr && expression_is_deterministic(*expression.expr);
-  if (expression.kind == "binary")
-    return expression.left != nullptr && expression.right != nullptr &&
-           expression_is_deterministic(*expression.left) &&
-           expression_is_deterministic(*expression.right);
-  if (expression.kind == "call") {
-    const std::string callee = lower_ascii(expression.callee);
-    if (callee == "random" || callee == "entered")
-      return false;
-    return std::all_of(expression.args.begin(), expression.args.end(),
-                       [](const Expression& arg) { return expression_is_deterministic(arg); });
-  }
-  return false;
+  return expression_effects(expression).repeatable();
 }
 
 bool expression_is_reorder_safe(const Expression& expression) {
-  if (expression.kind == "number" || expression.kind == "string" ||
-      expression.kind == "identifier") {
-    return true;
-  }
-  if (expression.kind == "indexed")
-    return expression.index == nullptr || expression_is_reorder_safe(*expression.index);
-  if (expression.kind == "unary")
-    return expression.expr != nullptr && expression_is_reorder_safe(*expression.expr);
-  if (expression.kind == "binary") {
-    return expression.left != nullptr && expression.right != nullptr &&
-           expression_is_reorder_safe(*expression.left) &&
-           expression_is_reorder_safe(*expression.right);
-  }
-  if (expression.kind != "call")
-    return false;
-
-  static const std::set<std::string> pure_builtins = {
-      "abs",        "acos",       "asin",      "atg",        "bit_and",
-      "bit_not",    "bit_or",     "bit_xor",   "cos",        "digit_at",
-      "e",          "eq_any",     "exp",        "frac",       "int",
-      "inv",        "lg",         "ln",         "max",        "min",
-      "near_any",   "packed_digit", "pi",       "pow",        "pow10",
-      "max0",       "min0",       "sign",       "sin",        "sqr",
-      "sqrt",       "sum",        "tg",
-  };
-  if (!pure_builtins.contains(lower_ascii(expression.callee)))
-    return false;
-  return std::all_of(expression.args.begin(), expression.args.end(),
-                     [](const Expression& arg) { return expression_is_reorder_safe(arg); });
+  return expression_effects(expression).reorderable();
 }
 
 bool expression_equals(const Expression& left, const Expression& right) {
@@ -629,7 +585,10 @@ void preserve_dependent_operand(ExpressionEmitApi& api, LoweringContext& context
       !context.stack_only_state_fields.contains(name) && !context.deferred_values.contains(name)) {
     emitter.current_x_variable.reset();
     emitter.current_x_aliases.clear();
-    api.emit_recall(name);
+    // The value is already in its own stack slot. The dependent
+    // expression will recall it when needed, even inside a later child.
+    emitter.current_x_expression.reset();
+    return;
   } else {
     emitter.emit_op(0x0e, "В↑", "preserve current-X operand");
     emitter.machine_entry_open = true;
@@ -643,6 +602,9 @@ void preserve_dependent_operand(ExpressionEmitApi& api, LoweringContext& context
 // operand can reuse X just like a unary chain, e.g. max(a, a - 1).
 bool lower_binary_operand_above_x(ExpressionEmitApi& api, LoweringContext& context,
                                   const Expression& expression) {
+  // A repeated anonymous expression (including a bank recall) must
+  // produce a new stack value, even if it matches all of X.
+  api.emitter.current_x_expression.reset();
   const auto chain = peel_current_x_unary_chain(expression);
   if (chain && chain->terminal && chain->terminal->kind == "identifier" &&
       current_x_holds_name(api, chain->terminal->name)) {
@@ -808,23 +770,30 @@ const Expression* current_x_unary_argument(const Expression& expression, std::st
   return nullptr;
 }
 
-bool expression_preserves_previous_x_as_y_for_current_x_operand(const Expression& expression) {
+bool scalar_stack_push(const Expression& expression) {
   if (is_simple_stack_load(expression))
     return true;
   if (expression.kind == "unary")
     return expression.op == "-" && expression.expr != nullptr &&
-           expression_preserves_previous_x_as_y_for_current_x_operand(*expression.expr);
+           scalar_stack_push(*expression.expr);
   if (expression.kind == "binary") {
     return (expression.op == "+" || expression.op == "-" || expression.op == "*" ||
             expression.op == "/") &&
            expression.left != nullptr && expression.right != nullptr &&
-           expression_preserves_previous_x_as_y_for_current_x_operand(*expression.left) &&
-           expression_preserves_previous_x_as_y_for_current_x_operand(*expression.right);
+           scalar_stack_push(*expression.left) &&
+           scalar_stack_push(*expression.right);
+  }
+  if (expression.kind == "call") {
+    const auto callee = lower_ascii(expression.callee);
+    if (callee == "pi" && expression.args.empty())
+      return true;
+    if (const auto expanded = packed_grid_expression_macro(callee, expression.args))
+      return scalar_stack_push(*expanded);
   }
   std::string name;
   const Expression* arg = current_x_unary_argument(expression, name);
   return arg && current_x_unary_opcodes().contains(name) &&
-         expression_preserves_previous_x_as_y_for_current_x_operand(*arg);
+         scalar_stack_push(*arg);
 }
 
 bool expression_contains_current_x_name(ExpressionEmitApi& api, const Expression& expression) {
@@ -850,12 +819,18 @@ bool expression_contains_current_x_name(ExpressionEmitApi& api, const Expression
 
 bool lower_current_x_preserving_operand_to_x(ExpressionEmitApi& api, LoweringContext& context,
                                              const Expression& expression) {
-  if (!expression_preserves_previous_x_as_y_for_current_x_operand(expression) ||
+  if (!preserves_pending_x(expression) ||
       expression_contains_current_x_name(api, expression)) {
     return false;
   }
-  if (is_simple_stack_load(expression))
-    return api.lower_expression_to_x(expression);
+  if (is_simple_stack_load(expression)) {
+    const auto start = api.emitter.items.size();
+    if (!api.lower_expression_to_x(expression))
+      return false;
+    if (api.emitter.items.size() == start)
+      api.emitter.emit_op(0x0e, "В↑", "duplicate forwarded operand");
+    return true;
+  }
 
   const bool previous_expression_helper = context.emitting_expression_helper;
   context.emitting_expression_helper = true;
@@ -932,7 +907,7 @@ bool lower_commutative_with_current_x(ExpressionEmitApi& api, LoweringContext& c
   }
 
   const auto& unary_opcodes = current_x_unary_opcodes();
-  if (expression_preserves_previous_x_as_y_for_current_x_operand(*expression.right) &&
+  if (preserves_pending_x(*expression.right) &&
       !expression_contains_current_x_name(api, *expression.right) &&
       lower_current_x_derivation_or_shared_helper(
           api, context, *expression.left, unary_opcodes)) {
@@ -948,7 +923,7 @@ bool lower_commutative_with_current_x(ExpressionEmitApi& api, LoweringContext& c
     return true;
   }
 
-  if (expression_preserves_previous_x_as_y_for_current_x_operand(*expression.left) &&
+  if (preserves_pending_x(*expression.left) &&
       !expression_contains_current_x_name(api, *expression.left) &&
       lower_current_x_derivation_or_shared_helper(
           api, context, *expression.right, unary_opcodes)) {
@@ -975,7 +950,7 @@ bool lower_noncommutative_with_current_x(ExpressionEmitApi& api, LoweringContext
   }
 
   const auto& unary_opcodes = current_x_unary_opcodes();
-  if (expression_preserves_previous_x_as_y_for_current_x_operand(*expression.right) &&
+  if (preserves_pending_x(*expression.right) &&
       !expression_contains_current_x_name(api, *expression.right) &&
       compile_current_x_derivation(api, context, *expression.left, unary_opcodes)) {
     if (!lower_current_x_preserving_operand_to_x(api, context, *expression.right))
@@ -990,7 +965,7 @@ bool lower_noncommutative_with_current_x(ExpressionEmitApi& api, LoweringContext
     return true;
   }
 
-  if (expression_preserves_previous_x_as_y_for_current_x_operand(*expression.left) &&
+  if (preserves_pending_x(*expression.left) &&
       !expression_contains_current_x_name(api, *expression.left) &&
       compile_current_x_derivation(api, context, *expression.right, unary_opcodes)) {
     if (!lower_current_x_preserving_operand_to_x(api, context, *expression.left))
@@ -1107,7 +1082,7 @@ bool lower_binary_call_with_current_x(
     const std::map<std::string, std::pair<int, std::string>>& unary_opcodes) {
   const Expression& left = expression.args.at(0);
   const Expression& right = expression.args.at(1);
-  if (expression_preserves_previous_x_as_y_for_current_x_operand(right) &&
+  if (preserves_pending_x(right) &&
       !expression_contains_current_x_name(api, right) &&
       lower_current_x_derivation_or_shared_helper(
           api, context, left, unary_opcodes)) {
@@ -1127,7 +1102,7 @@ bool lower_binary_call_with_current_x(
     });
     return true;
   }
-  if (expression_preserves_previous_x_as_y_for_current_x_operand(left) &&
+  if (preserves_pending_x(left) &&
       !expression_contains_current_x_name(api, left) &&
       lower_current_x_derivation_or_shared_helper(
           api, context, right, unary_opcodes)) {
@@ -1305,6 +1280,13 @@ std::optional<Expression> packed_grid_expression_macro_impl(const std::string& n
 
 } // namespace
 
+bool preserves_pending_x(const Expression& expression) {
+  // Planner and emitter must agree on both the shape of the result
+  // (old X in Y) and the peak stack use during its evaluation.
+  return scalar_stack_push(expression) &&
+         !BuiltinStackEffects().clobbers_pending_operands(expression);
+}
+
 std::optional<bool> lower_current_xy_leading_packed_digit_rmw_to_x(
     ExpressionEmitApi& api, LoweringContext& context, const Expression& expression,
     const std::string& current_y_name) {
@@ -1343,7 +1325,7 @@ bool setup_expression_contains_any_random(const Expression& expression) {
 }
 
 bool can_stack_above_current_x(const Expression& expression) {
-  return expression_preserves_previous_x_as_y_for_current_x_operand(expression);
+  return preserves_pending_x(expression);
 }
 
 bool expression_leads_with_read(const Expression& expression) {

@@ -1,3 +1,4 @@
+#include "mkpro/core/instruction_effects.hpp"
 #include "mkpro/core/passes/helpers.hpp"
 #include "mkpro/core/detail/post_layout_proof_cache.hpp"
 #include <array>
@@ -944,16 +945,9 @@ bool plain_preserves_x_value(const IrOp& op) {
 }
 
 X2StackEffectAnalysis analyze_x2_stack_effect(const IrOp* op) {
-  X2Effect x2_effect = X2Effect::Preserves;
-  StackEffect stack_effect = StackEffect::Preserves;
-  if (op == nullptr || has_rewrite_barrier(*op)) {
-    x2_effect = X2Effect::Unknown;
-    stack_effect = StackEffect::Unknown;
-  } else if (has_opcode(*op)) {
-    const OpcodeInfo& info = opcode_by_code(op->opcode);
-    x2_effect = info.x2_effect;
-    stack_effect = info.stack_effect;
-  }
+  const auto effects = op ? instruction_effects(*op) : InstructionEffects{};
+  const auto x2_effect = effects.x2;
+  const auto stack_effect = effects.stack;
 
   const bool stack_consumes =
       stack_effect == StackEffect::ConsumeYDrop || stack_effect == StackEffect::ConsumeYKeep;
@@ -962,11 +956,8 @@ X2StackEffectAnalysis analyze_x2_stack_effect(const IrOp* op) {
   // Only nullary X producers may make a preceding X/X2 restore irrelevant.
   // Unary transforms such as К ЗН also affect X2, but consume the current X
   // value and therefore cannot terminate a removable restore run.
-  const bool plain_overwrites_x_without_input =
-      op != nullptr && op->kind == IrKind::Plain &&
-      (op->opcode == 0x0d || op->opcode == 0x3b);  // Cx, К СЧ
   const bool hard_x2_overwrite_without_stack_use =
-      plain_overwrites_x_without_input && x2_effect == X2Effect::Affects &&
+      effects.replaces_x_without_operand && x2_effect == X2Effect::Affects &&
       stack_effect == StackEffect::Preserves;
 
   return X2StackEffectAnalysis{
@@ -14166,6 +14157,39 @@ struct NrAdjacentSignPairPlan {
   NrDotReplacementPlan sourcePlan;
 };
 
+// Entering a digit after a closed value pushes the old X to Y. An X2
+// proof for that digit alone cannot justify deleting the old X's sign.
+bool preserves_lifted_value(const std::vector<IrOp>& ops, const NrRestoreRunBeforeTerminalScan& scan) {
+  const auto& removed = scan.removableIndexes;
+  const auto signs = std::ranges::count_if(removed, [&](int i) {
+    return ops[static_cast<std::size_t>(i)].opcode == 0x0b;
+  });
+  if (signs % 2 == 0)
+    return true;
+  auto i = static_cast<std::size_t>(*scan.terminalIndex);
+  if (i >= ops.size() || ops[i].kind != IrKind::Plain || ops[i].opcode < 0 || ops[i].opcode > 9)
+    return false;
+  StackValueEqualityState state{.stack_equal = {true, false, true, true}, .x2_equal = true};
+  bool entering = true;
+  for (++i; i < ops.size(); ++i) {
+    const auto& op = ops[i];
+    if (entering && op.kind == IrKind::Plain && op.opcode >= 0 && op.opcode <= 9 &&
+        !has_rewrite_barrier(op))
+      continue;
+    entering = false;
+    // A numeric-only terminal can discard Y. A typed X/Y preview, an
+    // ambiguous stop (even one commented "halt") or a resumable prompt
+    // does not give that permission.
+    const auto observation = interaction(op);
+    if (i + 1 == ops.size() && observation.terminal_stop() && !observation.display_xy)
+      return state.stack_equal.front();
+    const auto step = transfer_ir_stack(state, op);
+    if (step != StackValueEqualityTransfer::Continue)
+      return step == StackValueEqualityTransfer::Converged;
+  }
+  return state.stack_equal.front();
+}
+
 // --- x2PlanRestoreRunBeforeTerminal ---------------------------------------
 NrTerminalRestoreRunPlan x2_plan_restore_run_before_terminal(
     const std::vector<IrOp>& ops, int start_index, const X2ValueDataflowState* state,
@@ -14198,6 +14222,8 @@ NrTerminalRestoreRunPlan x2_plan_restore_run_before_terminal(
       x2_restore_run_before_terminal(ops, start_index, context, is_terminal);
   if (!scan.terminalIndex.has_value())
     return {{}, "terminal-missing"};
+  if (operation == "fresh-digit" && !preserves_lifted_value(ops, scan))
+    return {{}, "lifted-value-live"};
   return {scan.removableIndexes, reason};
 }
 

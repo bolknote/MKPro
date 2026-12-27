@@ -35,6 +35,9 @@ std::vector<MachineItem> machine_items(const std::vector<int>& program) {
   items.reserve(program.size());
   for (const int opcode : program)
     items.push_back(op(opcode));
+  // These fixtures only observe the last numeric display and never resume.
+  if (!items.empty() && items.back().opcode == kStop)
+    items.back().stop_disposition = StopDisposition::Terminal;
   return items;
 }
 

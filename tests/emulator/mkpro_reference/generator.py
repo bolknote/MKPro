@@ -1,0 +1,229 @@
+"""Generate bounded, well-typed programs without asking the compiler for coverage."""
+from dataclasses import dataclass
+from random import Random
+import re
+
+from .runtime import Interpreter
+
+
+@dataclass
+class Case:
+    index: int
+    source: str
+    inputs: list
+    draws: list
+    features: list
+
+    def execute(self):
+        return Interpreter(self.source, self.inputs, draws=self.draws, steps=500).run()
+
+
+def shape(source):
+    # Constants alone do not buy a second slot. This includes range bounds,
+    # comparisons, subscripts, exponents and formatting widths.
+    return re.sub(r'(?<!\w)\d+(?:\.(?!\.)\d*)?(?:[Ee][+-]?\d+)?', '#', source)
+
+
+class Builder:
+    def __init__(self, seed, index):
+        self.r = Random((seed << 32) + index)
+        self.index = index
+        self.pick = self.r.choice
+        self.features = set()
+        self.fields = {}
+        self.functions = {}
+        self.boards = []
+        self.inputs = []
+        self.draws = []
+        self.body = []
+        self.leaves = ['x', 'y', 'r']
+
+    def digit(self):
+        return self.r.randint(1, 5)
+
+    def use(self, name):
+        self.features.add(name)
+
+    def atom(self):
+        return self.pick(self.leaves + [str(self.digit())])
+
+    def expr(self, nodes):
+        # Split a node budget between siblings. The same grammar is used
+        # inside updates, function calls, conditions and final observations.
+        if nodes <= 0:
+            return self.atom()
+        op = self.pick(['+', '-', '*', 'sum', 'abs', 'sign', '!', '==', '<', '>',
+                        'min', 'max', '%', 'int', 'frac', 'digit_at', 'grid_norm', 'sqr'])
+        if op in ('sqr', 'grid_norm', 'digit_at') and nodes > 1:
+            op = self.pick(['+', '-', 'abs', 'sign'])
+        self.use(op)
+        if op in ('abs', 'sign', 'sqr'):
+            return f'{op}({self.expr(nodes-1)})'
+        if op == '!':
+            return f'!({self.expr(nodes-1)})'
+        if op in ('int', 'frac'):
+            return f'{op}(({self.expr(nodes-1)}) / {self.pick([2,4])})'
+        if op == '%':
+            return f'({self.expr(nodes-1)} % {self.pick([2,4])})'
+        if op == 'grid_norm':
+            return f'grid_norm({self.pick(["x","y"])}, {self.pick([2,4])})'
+        if op == 'digit_at':
+            return f'digit_at({self.pick(["x","y"])}, 1)'
+        n = self.r.randrange(nodes)
+        left = self.expr(n)
+        right = self.expr(nodes - 1 - n)
+        if op in ('min', 'max', 'sum'):
+            return f'{op}({left}, {right})'
+        return f'({left} {op} {right})'
+
+    def predicate(self):
+        test = self.expr(1)
+        if self.r.randrange(2):
+            op = self.pick(['&&', '||'])
+            self.use(op)
+            test = f'({test}) {op} ({self.atom()} {self.pick(["!=", "<", "=="])} {self.atom()})'
+        return test
+
+    def assign(self, depth=1):
+        op = self.pick(['+=', '-=', '='])
+        self.use(op)
+        return f'r {op} {self.expr(depth)}'
+
+    def step(self, kind):
+        self.use(kind)
+        if kind == 'branch':
+            keyword = self.pick(['if', 'unless'])
+            self.body.append(f'{keyword} {self.predicate()} {{ {self.assign()} }} else {{ {self.assign(0)} }}')
+        elif kind == 'match':
+            self.body.append(f'match {self.atom()} {{\n  1, 3 => {self.assign()}\n'
+                             f'  otherwise => {self.assign(0)}\n}}')
+        elif kind == 'loop':
+            self.fields['i'] = 'counter 0..5'
+            guard = self.pick(['break', 'continue'])
+            self.use(guard)
+            self.leaves.append('i')
+            update = self.assign()
+            self.leaves.pop()
+            self.body.append(f'for i in 1..{self.digit() % 3 + 1} {{\n'
+                             f'  if i == {self.pick(["x", "y"])} {{ {guard} }}\n  {update}\n}}')
+        elif kind == 'while':
+            self.fields['i'] = 'counter 0..5'
+            self.body += [f'i = {self.digit()}', f'while i > 0 {{\n  {self.assign()}\n  i--\n}}']
+        elif kind == 'prompt':
+            self.body += [f'if {self.atom()} {{ pause({self.atom()}) }} else {{ pause({self.atom()}) }}',
+                          f'r = {self.pick(["read()", "!read()", "read() + x", "read() - y"])}']
+            self.inputs.append(self.digit())
+        elif kind in ('bank', 'indexed-input'):
+            self.fields['a'] = f'packed[1..2] = [{self.digit()}, {self.digit()}]'
+            if kind == 'indexed-input':
+                self.body.append(f'a[read()] {self.pick(["+=", "-=", "="])} {self.expr(1)}')
+                self.inputs.append(self.pick([1, 2]))
+                self.body += ['pause(a[1])', 'pause(a[2])', f'r += a[{self.pick([1, 2])}]']
+                return
+            self.fields['i'] = 'counter 1..2'
+            self.body += ['i = read()']
+            self.inputs.append(self.pick([1, 2]))
+            self.leaves += ['a[i]', 'i']
+            self.body += [f'a[i] {self.pick(["+=", "-=", "="])} {self.expr(1)}',
+                          f'r {self.pick(["+=", "-=", "="])} a[i]']
+        elif kind == 'function':
+            arg = self.atom()
+            op = self.pick(['+', '-', '*', '<'])
+            self.functions['f'] = f'fn f(t) {{ return t {op} {self.pick(["x", "y", "t"])} }}'
+            self.leaves.append(f'f({arg})')
+            self.body.append(f'r {self.pick(["+=", "-=", "="])} f({self.expr(1)})')
+        elif kind == 'effect':
+            self.fields['n'] = 'packed = 0'
+            self.functions['tick'] = 'fn tick(t) {\n  n++\n  return t + n\n}'
+            test = f'{self.atom()} {self.pick(["<", "==", ">"])} {self.atom()}'
+            self.body.append(f'if {test} {self.pick(["&&", "||"])} tick({self.atom()}) {{ {self.assign(0)} }}')
+        elif kind == 'decimal':
+            self.body.append(f'r = ({self.atom()} {self.pick(["+", "-"])} {self.pick(["0.5","0.25","0.125"])})')
+        elif kind == 'power':
+            self.fields['p'] = 'packed[1..2] = [2,3]'
+            self.body.append(f'r = (-{self.pick(["x","y"])}) {self.pick(["^","**"])} p[{self.pick(["1+0","2"])}]')
+        elif kind == 'raw':
+            self.body.append('raw {\n  takes Y = ' + self.atom() + ', X = ' + self.atom() +
+                             '\n  returns X -> r\n  clobbers X, Y, X1\n  code {\n    ' +
+                             self.pick(['+', '-', '*']) + '\n  }\n}')
+        elif kind == 'draw':
+            n = self.digit()
+            self.draws.append('0.4')
+            # The output is independent of the random bits, the draw is observable.
+            e = self.pick([f'random({n}..{n})', f'int(random({n}, {n+1}))'])
+            self.body.append(f'r = {self.atom()} {self.pick(["+", "-"])} {e}')
+        elif kind == 'board':
+            self.boards.append('board field(1..4, 0..0)')
+            self.fields.update(x='counter 1..4', y='counter 1..4', marks='cells(field) = 0')
+            self.inputs[:2] = [self.r.randint(1, 4), self.r.randint(1, 4)]
+            self.body.append(f'marks += {self.r.randint(1, 4)}')
+            op = self.pick(['in', 'line_count', 'neighbor_count'])
+            self.use(op)
+            if op == 'in':
+                self.body.append(f'if y in marks {{ {self.assign(0)} }}')
+            else:
+                self.body.append(f'r = {op}(marks, y)')
+        elif kind == 'bits':
+            bit = self.r.randrange(4)
+            self.fields['m'] = f'packed = bit_or(bit_mask({bit}), bit_mask({bit+4}))'
+            self.body.append(f'r = {self.atom()} {self.pick(["+", "-"])} bit_has(m, {self.pick(["x","y"])})')
+        elif kind == 'pause':
+            self.body.append(f'pause({self.expr(1)})')
+        else:
+            self.body.append(self.assign(2))
+
+    def build(self):
+        self.fields.update(x='counter 1..5', y='counter 1..5', r=f'packed = {self.digit()}')
+        self.body += ['x = read()', 'y = read()']
+        self.inputs += [self.digit(), self.digit()]
+        options = ['branch', 'match', 'loop', 'while', 'prompt', 'bank', 'function',
+                   'effect', 'decimal', 'power', 'raw', 'draw', 'bits', 'pause', 'arithmetic']
+        kind = self.pick(options)
+        if kind == 'bits' and self.r.randrange(5) == 0:
+            kind = 'board'
+        if kind == 'bank' and self.r.randrange(3) == 0:
+            kind = 'indexed-input'
+        if self.r.randrange(3) == 0:
+            self.body.append(self.assign(1))
+        self.step(kind)
+        if kind != 'board' and self.r.randrange(3) == 0:
+            second = self.pick(['pause', 'decimal', 'arithmetic', 'function'])
+            if second != kind:
+                self.step(second)
+        if 'n' in self.fields:
+            self.body.append('pause(n)')
+        if kind == 'bank':
+            self.body.append('pause(a[i])')
+        if self.r.randrange(2):
+            self.body.append('pause(r)')
+        if kind in ('pause', 'decimal', 'function', 'arithmetic') and self.r.randrange(4) == 0:
+            self.use('format')
+            self.body.append(f'pause(x, y:0{self.pick([2, 3])})')
+        depth = self.r.randint(1, 2 if kind in ('bits', 'bank', 'indexed-input', 'effect', 'while', 'loop') else 3)
+        if kind == 'board':
+            depth = 0
+        tail = self.expr(depth)
+        if 'r' not in re.findall(r'\w+', tail):
+            tail = f'r {self.pick(["+", "-", "=="])} ({tail})'
+        self.body.append(f'halt({tail})')
+        lines = ['program Trial {', *self.boards, 'state {']
+        lines += [f'  {k}: {v}' for k, v in self.fields.items()]
+        lines += ['}', *self.functions.values(), *self.body, '}']
+        return Case(self.index, '\n'.join(lines) + '\n', self.inputs, self.draws, sorted(self.features))
+
+
+def generate(seed, index):
+    return Builder(seed, index).build()
+
+
+def corpus(seed, count):
+    seen = set()
+    index = 0
+    while len(seen) < count:
+        case = generate(seed, index)
+        index += 1
+        key = shape(case.source)
+        if key in seen:
+            continue
+        seen.add(key)
+        yield case

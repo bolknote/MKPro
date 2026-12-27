@@ -39,6 +39,53 @@ The wrapper exposes calculator-style operations:
 - `runFrames(n)` / `runUntilStable()` - advance the microcode clock.
 - `displayText()` / `displayCells()` - inspect the display without any DOM.
 
+## MK-Pro source interpreter and differential fuzzer
+
+The [source interpreter](mkpro_reference/) parses MK-Pro independently. The
+native runner compiles the same source twice and runs each listing on a fresh
+calculator. Use Python 3.10 or later. No third-party Python packages are needed.
+
+```sh
+cmake --preset release
+cmake --build --preset release --target mkpro_semantic_runner
+runner="$PWD/build/release/native/mkpro_semantic_runner"
+MKPRO_SEMANTIC_RUNNER="$runner" python3 -B tests/emulator/test_mkpro_semantics.py
+python3 tests/emulator/mkpro-semantics.py fuzz --runner "$runner" \
+  --count 20000 --seed 26122762 --jobs 8 --out build/check-semantics
+```
+
+For a custom build directory, pass the corresponding runner path. Omit
+`MKPRO_SEMANTIC_RUNNER` to test only the interpreter and generator. To replay
+a failure, supply its generator index or the saved source corpus.
+
+```sh
+python3 tests/emulator/mkpro-semantics.py fuzz --runner "$runner" \
+  --seed 26122762 --index 9736 --out build/one-case
+python3 tests/emulator/mkpro-semantics.py fuzz --runner "$runner" \
+  --replay build/check-semantics/cases.jsonl --out build/recheck
+python3 tests/emulator/mkpro-semantics.py fuzz --runner "$runner" \
+  --replay tests/emulator/fixtures/mkpro-semantics.json --out build/regressions
+```
+
+The [regression corpus](fixtures/mkpro-semantics.json) stores exact sources
+and inputs across generator changes. The unit tests check their expected
+answers even when the ROM runner is unavailable. Replay always derives
+expectations from the source again.
+
+Each row of `cases.jsonl` contains source, keyboard inputs, draws, the
+independently calculated observations and both ROM results. The index is
+stable across worker counts. It can exceed the requested count because
+literal-only variations of earlier programs are skipped before testing.
+`failures.json` contains every failed row, including reference exceptions,
+build errors, timeouts and size overflows. `statistics.json` records coverage
+and compiled sizes. A mismatch makes the process exit with a nonzero status.
+
+The generated subset has deterministic visible results, including programs
+with a random draw. The driver models the actual keyboard sequence, including
+`Сх` before an answer. It checks each requested screen through the final
+halt. The ROM cannot distinguish a pause and a halt by opcode alone.
+See the [semantic checks](../../docs/mkpro-semantics.md) for boundaries.
+
 ## MK-Pro language fuzzer
 
 Run this optional check from the repository root with Node.js.

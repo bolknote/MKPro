@@ -1,3 +1,4 @@
+#include "mkpro/core/source_effects.hpp"
 #include "mkpro/core/rule_cfg.hpp"
 
 #include "mkpro/core/parser.hpp"
@@ -37,141 +38,13 @@ std::optional<Expression> parse_expression_safe(const std::string& text, int lin
   }
 }
 
-const V2StateField* state_bank_field_for_expression(const V2Program& program,
-                                                    const Expression& expression) {
-  if (expression.kind != "indexed")
-    return nullptr;
-  const std::string key = bank_member_key(expression.base, expression.field);
-  const auto field_it =
-      std::find_if(program.state.begin(), program.state.end(), [&](const V2StateField& field) {
-        return field.bank.has_value() && state_bank_key(field) == key;
-      });
-  return field_it == program.state.end() ? nullptr : &*field_it;
-}
-
-std::vector<std::string> storage_names_for_state_field(const V2StateField& field) {
-  if (!field.bank.has_value())
-    return {field.name};
-  std::vector<std::string> names;
-  for (int index = field.bank->min; index <= field.bank->max; ++index)
-    names.push_back(state_bank_element_name(field, index));
-  return names;
-}
-
-std::vector<std::string> indexed_state_storage_names(const V2Program& program,
-                                                     const Expression& expression) {
-  const V2StateField* field = state_bank_field_for_expression(program, expression);
-  if (field == nullptr || expression.index == nullptr)
-    return {};
-  if (const std::optional<int> index = numeric_index_value(*expression.index)) {
-    if (*index < field->bank->min || *index > field->bank->max)
-      return {};
-    return {state_bank_element_name(*field, *index)};
-  }
-  return storage_names_for_state_field(*field);
-}
-
-void collect_indexed_reads(const V2Program& program, const Expression& expression,
-                           std::set<std::string>& out) {
-  if (expression.kind == "indexed") {
-    if (expression.index != nullptr)
-      collect_indexed_reads(program, *expression.index, out);
-    add_all(out, indexed_state_storage_names(program, expression));
-    return;
-  }
-  if (expression.kind == "unary" && expression.expr != nullptr) {
-    collect_indexed_reads(program, *expression.expr, out);
-    return;
-  }
-  if (expression.kind == "binary") {
-    if (expression.left != nullptr)
-      collect_indexed_reads(program, *expression.left, out);
-    if (expression.right != nullptr)
-      collect_indexed_reads(program, *expression.right, out);
-    return;
-  }
-  if (expression.kind == "call") {
-    for (const Expression& arg : expression.args)
-      collect_indexed_reads(program, arg, out);
-  }
-}
-
 std::vector<std::string> expression_uses(const V2Program& program, const Expression& expression) {
-  std::set<std::string> uses;
-  collect_expression_vars(expression, uses);
-  collect_indexed_reads(program, expression, uses);
-  return sorted_vector(uses);
-}
-
-std::vector<std::string> expression_text_uses(const V2Program& program, const std::string& text,
-                                              int line) {
-  const std::optional<Expression> expression = parse_expression_safe(text, line);
-  return expression.has_value() ? expression_uses(program, *expression)
-                                : std::vector<std::string>{};
-}
-
-void collect_expression_call_names(const Expression& expression, std::vector<std::string>& out) {
-  if (expression.kind == "indexed") {
-    if (expression.index != nullptr)
-      collect_expression_call_names(*expression.index, out);
-    return;
-  }
-  if (expression.kind == "unary" && expression.expr != nullptr) {
-    collect_expression_call_names(*expression.expr, out);
-    return;
-  }
-  if (expression.kind == "binary") {
-    if (expression.left != nullptr)
-      collect_expression_call_names(*expression.left, out);
-    if (expression.right != nullptr)
-      collect_expression_call_names(*expression.right, out);
-    return;
-  }
-  if (expression.kind == "call") {
-    for (const Expression& arg : expression.args)
-      collect_expression_call_names(arg, out);
-    out.push_back(expression.callee);
-  }
-}
-
-std::vector<std::string> expression_call_names(const Expression& expression) {
-  std::vector<std::string> out;
-  collect_expression_call_names(expression, out);
-  return out;
-}
-
-std::vector<std::string> display_item_uses(const V2Program& program, const DisplayItem& item) {
-  if (item.expr.has_value())
-    return expression_uses(program, *item.expr);
-  if (item.kind == "source" && !item.name.empty())
-    return {item.name};
-  return {};
-}
-
-std::vector<std::string> display_uses(const V2Program& program, const V2Statement& statement) {
-  std::set<std::string> uses;
-  if (statement.target.has_value())
-    add_all(uses, expression_text_uses(program, *statement.target, statement.line));
-  if (statement.expr.has_value())
-    add_all(uses, expression_text_uses(program, *statement.expr, statement.line));
-  if (statement.items.has_value()) {
-    for (const DisplayItem& item : *statement.items)
-      add_all(uses, display_item_uses(program, item));
-  }
-  return sorted_vector(uses);
+  return expression_access(expression, &program).live_uses();
 }
 
 std::vector<std::string> predicate_uses(const V2Program& program, const V2Predicate& predicate,
                                         int line) {
-  std::set<std::string> uses;
-  if (predicate.kind == "v2_compare") {
-    add_all(uses, expression_text_uses(program, predicate.left, line));
-    add_all(uses, expression_text_uses(program, predicate.right, line));
-  } else if (predicate.kind == "v2_contains") {
-    add_all(uses, expression_text_uses(program, predicate.collection, line));
-    add_all(uses, expression_text_uses(program, predicate.item, line));
-  }
-  return sorted_vector(uses);
+  return predicate_access(predicate, line, &program).live_uses();
 }
 
 struct Fragment {
@@ -268,21 +141,22 @@ private:
     if (statement.kind == "v2_assign" || statement.kind == "v2_update")
       return build_assign(statement);
     if (statement.kind == "v2_read" && statement.target.has_value()) {
-      const int node = add(RuleCfgNode{.defs = {*statement.target}});
+      const auto facts = statement_access(statement, &program_);
+      const int node = add(RuleCfgNode{.defs = facts.definitions(), .uses = facts.live_uses(),
+                                       .barrier = facts.barrier});
       return Fragment{.entry = node, .exits = {node}};
     }
     if (statement.kind == "v2_show" || statement.kind == "v2_stop" ||
         statement.kind == "v2_preview" || statement.kind == "v2_return") {
       return build_expression_call_statement(
-          statement, RuleCfgNode{.uses = display_uses(program_, statement)});
+          statement, RuleCfgNode{.uses = statement_access(statement, &program_).live_uses()});
     }
     if (statement.kind == "v2_invoke")
       return build_invoke(statement);
     if (statement.kind == "v2_raw") {
-      auto defs = statement.clobbers;
-      for (const auto& output : statement.outputs)
-        defs.push_back(output.target);
-      return add_plain(RuleCfgNode{.defs = std::move(defs), .barrier = true});
+      const auto facts = statement_access(statement, &program_);
+      return add_plain(RuleCfgNode{.defs = facts.definitions(), .uses = facts.live_uses(),
+                                   .barrier = true});
     }
     if (statement.has_logical_condition()) {
       Fragment yes = build_sequence(statement.then_body);
@@ -324,29 +198,13 @@ private:
       const int node = add(RuleCfgNode{.barrier = true});
       return Fragment{.entry = node, .exits = {node}};
     }
-    std::set<std::string> uses;
-    add_all(uses, expression_uses(program_, *expr));
-    std::vector<std::string> defs;
-    if (target->kind == "identifier") {
-      defs = {target->name};
-    } else if (target->kind == "indexed") {
-      defs = indexed_state_storage_names(program_, *target);
-      // The store kills only the selected cell. Any other possible
-      // destination, including one just set by an RHS call, survives.
-      if (defs.size() > 1)
-        uses.insert(defs.begin(), defs.end());
-      if (target->index != nullptr)
-        add_all(uses, expression_uses(program_, *target->index));
-    } else {
-      const int node = add(RuleCfgNode{.barrier = true});
-      return Fragment{.entry = node, .exits = {node}};
-    }
-    if (statement.kind == "v2_update")
-      uses.insert(defs.begin(), defs.end());
+    const auto facts = statement_access(statement, &program_);
+    if (facts.barrier)
+      return add_plain(RuleCfgNode{.barrier = true});
     auto write = build_expression_call_fragment(
         *expr, RuleCfgNode{
-                   .defs = defs,
-                   .uses = sorted_vector(uses),
+                   .defs = facts.definitions(),
+                   .uses = facts.live_uses(),
                    .assign = target->kind == "identifier" ? &statement : nullptr,
                });
     if (target->index)
@@ -370,7 +228,7 @@ private:
   }
 
   Fragment build_expression_call_fragment(const Expression& expression, RuleCfgNode final_node) {
-    const std::vector<std::string> calls = expression_call_names(expression);
+    const std::vector<std::string> calls = expression_access(expression).calls;
     if (calls.empty())
       return add_plain(std::move(final_node));
 
@@ -508,14 +366,8 @@ private:
   }
 
   Fragment build_match(V2Statement& statement) {
-    std::set<std::string> uses;
-    if (statement.expr.has_value())
-      add_all(uses, expression_text_uses(program_, *statement.expr, statement.line));
-    for (const V2MatchCase& match_case : statement.cases) {
-      for (const std::string& value : match_case.values)
-        add_all(uses, expression_text_uses(program_, value, match_case.line));
-    }
-    const int test = add(RuleCfgNode{.uses = sorted_vector(uses)});
+    const auto facts = statement_access(statement, &program_);
+    const int test = add(RuleCfgNode{.uses = facts.live_uses(), .barrier = facts.barrier});
     std::vector<int> exits;
     for (const V2MatchCase& match_case : statement.cases) {
       std::vector<V2Statement> empty;
@@ -570,30 +422,8 @@ private:
 } // namespace
 
 void collect_expression_vars(const Expression& expression, std::set<std::string>& out) {
-  if (expression.kind == "identifier") {
-    out.insert(expression.name);
-    return;
-  }
-  if (expression.kind == "indexed") {
-    if (expression.index != nullptr)
-      collect_expression_vars(*expression.index, out);
-    return;
-  }
-  if (expression.kind == "unary" && expression.expr != nullptr) {
-    collect_expression_vars(*expression.expr, out);
-    return;
-  }
-  if (expression.kind == "binary") {
-    if (expression.left != nullptr)
-      collect_expression_vars(*expression.left, out);
-    if (expression.right != nullptr)
-      collect_expression_vars(*expression.right, out);
-    return;
-  }
-  if (expression.kind == "call") {
-    for (const Expression& arg : expression.args)
-      collect_expression_vars(arg, out);
-  }
+  for (const auto& name : expression_access(expression).reads)
+    out.insert(name);
 }
 
 std::vector<std::string> expression_vars(const Expression& expression) {

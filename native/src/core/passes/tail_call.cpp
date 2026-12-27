@@ -1,3 +1,4 @@
+#include "mkpro/core/instruction_effects.hpp"
 #include "mkpro/core/passes/tail_call.hpp"
 
 #include "mkpro/core/opcodes.hpp"
@@ -119,7 +120,7 @@ std::optional<std::set<int>> frame_returns(
       returns.insert(index);
       continue;
     }
-    if (op.meta.stop_disposition == StopDisposition::Terminal)
+    if (interaction(op).terminal)
       continue;
     if (op.kind == IrKind::Stop &&
         op.meta.stop_disposition != StopDisposition::Resumable)

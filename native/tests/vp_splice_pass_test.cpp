@@ -32,6 +32,13 @@ namespace mkpro::tests {
 
 void vp_splice_matches_typescript_contract() {
   using namespace mkpro::tests::irbuild;
+  // The VP fixtures finish on a numeric X display. A bare 50 cannot carry
+  // this guarantee, including when its descriptive text says "halt".
+  const auto halt = [] {
+    auto op = irbuild::halt();
+    op.meta.stop_disposition = StopDisposition::Terminal;
+    return op;
+  };
   const mkpro::CompileOptions options = noop_options();
   const core::passes::PassContext ctx{.options = options};
 

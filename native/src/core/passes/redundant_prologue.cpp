@@ -1,3 +1,4 @@
+#include "mkpro/core/instruction_effects.hpp"
 #include "mkpro/core/passes/redundant_prologue.hpp"
 
 #include "mkpro/core/passes/cfg.hpp"
@@ -50,9 +51,7 @@ bool is_show_stop(const IrOp& op) {
   // A resumable stop is an observable interaction, even when both displays
   // are identical. Moving the backedge before it would skip one user resume
   // on every iteration. Only source-terminal displays may be shared here.
-  return op.kind == IrKind::Stop && op.opcode == 0x50 &&
-         op.meta.stop_disposition == StopDisposition::Terminal &&
-         op.semantic == "halt";
+  return interaction(op).terminal_stop() && op.semantic == "halt";
 }
 
 bool has_display_rewrite_barrier(const IrOp& op) {
@@ -194,10 +193,7 @@ bool virtual_head_preserves_display_state(const std::vector<IrOp>& head) {
       transfer = transfer_decimal_digit_equality(equality, number_entry_active);
       number_entry_active = true;
     } else {
-      transfer = transfer_stack_value_equality(
-          equality, op.opcode,
-          op.kind == IrKind::Recall ? StackValueEqualityStepKind::Recall
-                                   : StackValueEqualityStepKind::Plain);
+      transfer = transfer_ir_stack(equality, op);
       number_entry_active = false;
     }
     if (transfer == StackValueEqualityTransfer::Rejected)

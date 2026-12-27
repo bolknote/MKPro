@@ -1,3 +1,4 @@
+#include "mkpro/core/instruction_effects.hpp"
 #include "mkpro/core/stable_register_value_flow.hpp"
 #include "mkpro/core/detail/cell_provenance.hpp"
 #include "mkpro/core/joint_constraint_origins.hpp"
@@ -249,12 +250,6 @@ bool relaxed_region_order_may_fit(const std::vector<Component>& parts,
   return result;
 }
 
-bool ends_chain(const IrOp& op) {
-  return op.kind == IrKind::Return || op.kind == IrKind::Jump ||
-         op.kind == IrKind::IndirectJump ||
-         (op.kind == IrKind::Stop && op.meta.stop_disposition == StopDisposition::Terminal);
-}
-
 struct PaddedPacking {
   std::vector<std::size_t> order;
   std::vector<int> padding_before;
@@ -280,7 +275,7 @@ std::optional<PaddedPacking> pack_padded_regions(const std::vector<Component>& p
     mix(static_cast<std::size_t>(starts[part].value_or(-1)));
     mix(static_cast<std::size_t>(bounds[part].first));
     mix(static_cast<std::size_t>(bounds[part].second));
-    if (parts[part].cells != 0 && ends_chain(ops[parts[part].end - 1U]))
+    if (parts[part].cells != 0 && cuts_fallthrough(ops[parts[part].end - 1U]))
       key.closed_after |= std::uint32_t{1} << part;
   }
   mix(key.closed_after);
@@ -393,7 +388,7 @@ std::vector<Component> components(const std::vector<IrOp>& ops) {
   Component current;
   for (std::size_t i = 0; i < ops.size(); ++i) {
     current.cells += cells_per_op(ops[i]);
-    if (ends_chain(ops[i])) {
+    if (cuts_fallthrough(ops[i])) {
       current.end = i + 1U;
       result.push_back(current);
       current = Component{i + 1U, i + 1U, 0};
@@ -1585,7 +1580,7 @@ static PassResult semantic_region_folding_impl(
           return unchanged();
         successors[i].push_back(labels.at(label));
       }
-    if (!ends_chain(op) && next[i + 1U] != none)
+    if (!cuts_fallthrough(op) && next[i + 1U] != none)
       successors[i].push_back(next[i + 1U]);
   }
   // Greatest fixed point of effect-labelled, ordered successor equivalence.
@@ -1871,7 +1866,7 @@ PassResult distribute_constant_call_prefix(const std::vector<IrOp>& ops,
 
     auto prefix_label=first;
     while(prefix_label>0 && ops[prefix_label-1U].kind==IrKind::Label) --prefix_label;
-    if(prefix_label==0 || !ends_chain(ops[prefix_label-1U])) {continue;}
+    if(prefix_label==0 || !cuts_fallthrough(ops[prefix_label-1U])) {continue;}
     auto end=first;
     for(;end<ops.size() && end-first<8U;++end) {
       const auto& digit=ops[end];

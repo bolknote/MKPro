@@ -31,6 +31,19 @@ public:
     // 1 in an equality. One additional value belongs to the caller.
     if (held >= 3)
       return true;
+    // A postponed definition is an expression at its first use, not a
+    // one-slot recall. For r -= 4 followed by r += (3 < y*r), computing
+    // the comparison can otherwise push its leading 1 out of T. Within
+    // its own definition r still denotes the previous, stored value.
+    if (context_ && expression.kind == "identifier" && !context_->deferred_values.empty()) {
+      const auto pending = context_->deferred_values.find(expression.name);
+      if (pending != context_->deferred_values.end() && !pending->second.evaluated &&
+          expanding_.insert(expression.name).second) {
+        const bool clobbers = clobbers_pending_operands(pending->second.value, held);
+        expanding_.erase(expression.name);
+        return clobbers;
+      }
+    }
     if (expression.kind == "binary" && is_comparison_operator(expression.op))
       return clobbers_pending_operands(emit::comparison_value_expression(expression), held);
     // Logical negation pushes a 1 above the normalized value before subtraction.
@@ -202,6 +215,7 @@ private:
 
   const LoweringContext* context_;
   std::set<std::string> visited_;
+  std::set<std::string> expanding_;
 };
 
 } // namespace mkpro::core

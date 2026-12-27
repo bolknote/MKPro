@@ -1,3 +1,4 @@
+#include "mkpro/core/source_effects.hpp"
 #include "mkpro/core/emit/stack_residency_analysis.hpp"
 
 #include "mkpro/core/emit/lowering/expr.hpp"
@@ -24,21 +25,7 @@ std::string lower_ascii(std::string value) {
 }
 
 bool expression_pure_for_substitution(const Expression& expression) {
-  if (expression.kind == "call") {
-    const std::string callee = lower_ascii(expression.callee);
-    if (callee == "random" || callee == "entered" || callee == "read")
-      return false;
-  }
-  if (expression.index != nullptr && !expression_pure_for_substitution(*expression.index))
-    return false;
-  if (expression.expr != nullptr && !expression_pure_for_substitution(*expression.expr))
-    return false;
-  if (expression.left != nullptr && !expression_pure_for_substitution(*expression.left))
-    return false;
-  if (expression.right != nullptr && !expression_pure_for_substitution(*expression.right))
-    return false;
-  return std::all_of(expression.args.begin(), expression.args.end(),
-                     [](const Expression& arg) { return expression_pure_for_substitution(arg); });
+  return expression_effects(expression).repeatable();
 }
 
 bool stack_temp_source_is_safe(const Expression& expression) {
@@ -101,23 +88,10 @@ bool expression_text_references_identifier(const std::optional<std::string>& tex
   return expression_text_references_identifier(*text, name, line);
 }
 
-bool target_text_reads_identifier(const std::optional<std::string>& text,
-                                  const std::string& name, int line) {
-  if (!text.has_value())
-    return false;
-  const std::optional<Expression> expression = parse_expression_or_none(*text, line);
-  if (!expression.has_value() || expression->kind == "identifier")
-    return false;
-  return expression_references_identifier(*expression, name);
-}
-
 bool statement_writes_identifier(const V2Statement& statement, const std::string& name) {
-  if ((statement.kind != "v2_assign" && statement.kind != "v2_update") ||
-      !statement.target.has_value())
-    return false;
-  const std::optional<Expression> target = parse_expression_or_none(*statement.target,
-                                                                    statement.line);
-  return target.has_value() && target->kind == "identifier" && target->name == name;
+  const auto access = statement_access(statement);
+  return std::ranges::find(access.writes, name) != access.writes.end() ||
+         std::ranges::find(access.may_write, name) != access.may_write.end();
 }
 
 bool statements_read_identifier(const std::vector<V2Statement>& statements,
@@ -127,44 +101,9 @@ bool statements_read_identifier_before_write(const std::vector<V2Statement>& sta
                                              const std::string& name);
 
 bool statement_reads_identifier(const V2Statement& statement, const std::string& name) {
-  if (statement.kind == "v2_update" && statement.target.has_value()) {
-    const std::optional<Expression> target =
-        parse_expression_or_none(*statement.target, statement.line);
-    if (target.has_value() && target->kind == "identifier" && target->name == name)
-      return true;
-  }
-  if (target_text_reads_identifier(statement.target, name, statement.line) ||
-      expression_text_references_identifier(statement.expr, name, statement.line)) {
+  if (statement_access(statement).read_count(name))
     return true;
-  }
-  if (statement.predicate.has_value()) {
-    const V2Predicate& predicate = *statement.predicate;
-    if (expression_text_references_identifier(predicate.left, name, statement.line) ||
-        expression_text_references_identifier(predicate.right, name, statement.line) ||
-        expression_text_references_identifier(predicate.collection, name, statement.line) ||
-        expression_text_references_identifier(predicate.item, name, statement.line)) {
-      return true;
-    }
-  }
-  for (const std::string& arg : statement.args) {
-    if (expression_text_references_identifier(arg, name, statement.line))
-      return true;
-  }
-  if (statement.items.has_value()) {
-    for (const DisplayItem& item : *statement.items) {
-      if (item.expr.has_value() && expression_references_identifier(*item.expr, name))
-        return true;
-    }
-  }
-  for (const V2RawInput& input : statement.inputs) {
-    if (expression_text_references_identifier(input.expr, name, input.line))
-      return true;
-  }
   for (const V2MatchCase& match_case : statement.cases) {
-    for (const std::string& value : match_case.values) {
-      if (expression_text_references_identifier(value, name, match_case.line))
-        return true;
-    }
     if (match_case.action != nullptr && statement_reads_identifier(*match_case.action, name))
       return true;
   }
@@ -184,15 +123,10 @@ bool statements_read_identifier(const std::vector<V2Statement>& statements,
 
 bool condition_references_protected(const V2Predicate& predicate,
                                     const std::set<std::string>& protected_temps, int line) {
-  for (const std::string& temp : protected_temps) {
-    if (expression_text_references_identifier(predicate.left, temp, line) ||
-        expression_text_references_identifier(predicate.right, temp, line) ||
-        expression_text_references_identifier(predicate.collection, temp, line) ||
-        expression_text_references_identifier(predicate.item, temp, line)) {
-      return true;
-    }
-  }
-  return false;
+  const auto access = predicate_access(predicate, line);
+  return std::ranges::any_of(protected_temps, [&](const auto& temp) {
+    return access.read_count(temp) != 0;
+  });
 }
 
 bool statements_preserve_stack_residency_block(const std::vector<V2Statement>& statements,
@@ -227,13 +161,7 @@ bool stack_temp_value_dead_after_consumer(const std::string& temp,
 
 bool statements_read_identifier_before_write(const std::vector<V2Statement>& statements,
                                              const std::string& name) {
-  for (const V2Statement& statement : statements) {
-    if (statement_reads_identifier(statement, name))
-      return true;
-    if (statement_writes_identifier(statement, name))
-      return false;
-  }
-  return false;
+  return AccessQuery{name, nullptr, nullptr, {}}.first(statements) == FirstAccess::Read;
 }
 
 bool stack_temp_other_operand_is_safe(const Expression& expression) {
@@ -543,6 +471,22 @@ int count_identifier_reads(const Expression& expression, const std::string& name
   return count;
 }
 
+// A deferred definition may be materialized with another operand already
+// in X. If both expressions refer to that operand, its current-X alias
+// cannot simultaneously serve as the caller's slot and as a fresh input.
+static bool shares_pending_input(const std::set<std::string>& dependencies,
+                                 const V2Statement& consumer) {
+  // For a plain compound update the old target is consumed before
+  // evaluating the RHS. Only an explicit second use can overlap it.
+  if (consumer.kind == "v2_update" && consumer.target && consumer.expr &&
+      !expression_text_references_identifier(consumer.expr, *consumer.target, consumer.line))
+    return false;
+  const auto access = statement_access(consumer);
+  return std::ranges::any_of(access.reads, [&](const auto& name) {
+    return dependencies.contains(name);
+  });
+}
+
 std::optional<ForwardableValueRegion> analyze_forwardable_value_region(
     const std::vector<V2Statement>& statements, std::size_t definition_begin,
     std::size_t consumer_begin, std::size_t consumer_end) {
@@ -600,6 +544,10 @@ std::optional<ForwardableValueRegion> analyze_forwardable_value_region(
     std::set<std::string> source_identifiers;
     collect_expression_identifiers(definition.value, source_identifiers);
     source_identifiers.erase(definition.target);
+    for (std::size_t index = consumer_begin; index <= *first_overwrite; ++index)
+      if (statement_reads_identifier(statements[index], definition.target) &&
+          shares_pending_input(source_identifiers, statements[index]))
+        return std::nullopt;
     for (const std::string& source : source_identifiers) {
       for (std::size_t index = consumer_begin; index <= *first_overwrite; ++index) {
         if (statement_writes_identifier(statements.at(index), source))
@@ -697,8 +645,11 @@ std::optional<ForwardableValueRegion> find_forwardable_value_region(
       // every pure reader until the first overwrite: lowering may fuse several
       // source reads into one actual recall, so the store decision belongs to
       // the emitted def-use stream rather than the source read count.
-      if (!found_read && statement_reads_identifier(statement, definition.target))
+      if (statement_reads_identifier(statement, definition.target)) {
+        if (shares_pending_input(dependencies, statement))
+          return std::nullopt;
         found_read = true;
+      }
       if (statement_writes_identifier(statement, definition.target)) {
         if (!found_read)
           return std::nullopt;

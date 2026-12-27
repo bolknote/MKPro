@@ -1,0 +1,211 @@
+"""Independent expected answers for the reference semantics and generator."""
+from decimal import Decimal as D
+import os
+from pathlib import Path
+import tempfile
+import unittest
+
+from mkpro_reference import Interpreter
+from mkpro_reference.decimal61 import Unsupported, binary, from_display, number
+from mkpro_reference.fuzz import check, read_cases, trial, Worker
+from mkpro_reference.generator import corpus, generate, shape
+from mkpro_reference.syntax import SourceError, parse
+
+
+REGRESSIONS = Path(__file__).parent / 'fixtures' / 'mkpro-semantics.json'
+
+
+def run(body, *inputs, draws=(), fields='', **kwargs):
+    source = f'program Probe {{\nstate {{\n{fields}\n}}\n{body}\n}}'
+    return Interpreter(source, inputs, draws=draws, **kwargs).run()
+
+
+class SemanticsTest(unittest.TestCase):
+    def test_examples_are_source_parseable(self):
+        files = sorted((Path(__file__).resolve().parents[2] / 'examples').glob('*.mkpro'))
+        self.assertTrue(files)
+        for file in files:
+            with self.subTest(file=file.name):
+                self.assertTrue(parse(file.read_text()).name)
+        with self.assertRaises(SourceError):
+            parse('program Error { halt(1 + ) }')
+
+    def test_decimal_alignment_and_display(self):
+        self.assertEqual(binary('-', D(10), D('9.9999995')), D('0.000001'))
+        self.assertEqual(binary('-', D('9.9999995'), D(10)), D(0))
+        self.assertEqual(binary('/', D(2), D(3)), D('0.66666666'))
+        self.assertEqual(binary('%', D(-7), D(3)), D(-1))
+        self.assertEqual(binary('%', D(7), D(-3)), D(1))
+        self.assertEqual(from_display('-9,1      -04'), D('-.00091'))
+        self.assertEqual(from_display('7,5      13'), D('7.5e13'))
+        with self.assertRaises(ArithmeticError):
+            number('123456789')
+        with self.assertRaises(ValueError):
+            from_display('ЕГГОГ')
+
+    def test_game_dialogues(self):
+        examples = Path(__file__).resolve().parents[2] / 'examples'
+        for name, inputs, outputs in [
+                ('functions-demo', [-3, 4], [None, None, 25]),
+                ('tic-tac-toe', [1, 2, 7], [5, 8, 9, 1000000]),
+                ('tic-tac-toe', [2, 4, 9, 2], [5, 6, 1, 8, 0])]:
+            with self.subTest(source=name, inputs=inputs):
+                vm = Interpreter((examples / (name + '.mkpro')).read_text(), inputs).run()
+                self.assertEqual([s.display for s in vm.stops], outputs)
+                self.assertEqual([s.answer for s in vm.stops if s.answer is not None], inputs)
+                self.assertEqual(vm.stops[-1].kind, 'halt')
+
+    def test_precedence_and_false_branches(self):
+        vm = run('''x = 0 && read()
+x += 1 || random()
+pause(-2^2)
+pause(2**3**2)
+halt(x + (read() == 5))''', 5, fields='x: packed')
+        self.assertEqual([s.display for s in vm.stops], [-4, 512, 2])
+        self.assertEqual(vm.trace, [('input', D(5))])
+
+    def test_effects_and_scopes(self):
+        vm = run('''fn bump(x) {
+ n++
+ return x + n
+}
+if read() && bump(x) { x = bump(read()) }
+halt(x, n:02)''', 1, 4, fields='x: packed = 2\nn: packed = 0')
+        self.assertEqual([s.kind for s in vm.stops], ['read', 'read', 'halt'])
+        self.assertEqual(vm.stops[-1].display, 602)
+        self.assertEqual(vm.state['x'], 6)
+
+    def test_keyboard_and_mutable_storage(self):
+        vm = run('''if 1 { pause(1) } else { pause(2) }
+a[read()] += read()
+pause(a[1])
+halt(a[2])''', 2, 5, fields='a: packed[1..2] = [3,4]')
+        self.assertEqual([(s.display, s.answer) for s in vm.stops],
+                         [(1, 2), (None, 5), (3, None), (9, None)])
+        with self.assertRaisesRegex(ValueError, 'missing keyboard'):
+            run('halt(read() - read())', 1)
+        self.assertEqual(run('halt(read() - read())', 3, 2).stops[-1].display, 1)
+
+    def test_loop_edges_and_short_circuit(self):
+        vm = run('''for i in 5..0 step -1 {
+ if i == 4 { continue }
+ if i < 2 { break }
+ unless i == 3 { x += i }
+}
+halt(x + 10 * i)''', fields='i: counter 0..5\nx: packed = 0')
+        self.assertEqual(vm.stops[-1].display, 17)
+        with self.assertRaises(TimeoutError):
+            run('loop { continue }', steps=8)
+
+    def test_draw_stream_and_board(self):
+        vm = Interpreter('''program Game {
+ board field(1..4, 0..0)
+ state {
+   keys: cells(field) = 0
+ }
+ keys += random(1..4)
+ keys += 4
+ pause(2 in keys)
+ halt(neighbor_count(keys, 3))
+}''', draws=['0.4']).run()
+        self.assertEqual([s.display for s in vm.stops], [1, 2])
+        self.assertEqual(vm.draw_count, 1)
+        self.assertEqual(run('halt(random(3..3))', draws=[0]).draw_count, 1)
+        with self.assertRaises(Unsupported):
+            run('halt(random())')
+
+    def test_raw_and_masks(self):
+        vm = run('''raw {
+ takes Y = 4, X = 7
+ returns X -> result
+ clobbers X, Y, X1
+ code {
+   -
+ }
+}
+preview(result)
+halt(cell_has(cell_set(8, 3, 2), 3, 2))''', fields='result: packed')
+        self.assertEqual(vm.previews, [-3])
+        self.assertEqual(vm.stops[-1].display, 1)
+
+    def test_display_preserves_leading_zeroes(self):
+        vm = run('pause(9:02, 5:02)\nhalt(1, next(42))\nfn next(t) { return t + 1 }')
+        self.assertEqual(vm.stops[0].display, '0905')
+        result = {'size': 20, 'setup': 0, 'screens': ['0905,', '143,']}
+        self.assertIsNone(check(vm.stops, result))
+        result['screens'][0] = '905,'
+        self.assertIn('stop 1', check(vm.stops, result))
+
+    def test_composed_displays(self):
+        vm = run('''pause(a, b:02)
+pause(a:02, b:02)
+pause(a, b:2)
+pause(a, ".", b:02)
+pause(1, sum(b, b))
+pause(1, sqr(b))
+a = 0
+pause(a, b:2)
+halt(a, ".", b)''', fields='a: counter 0..23 = 9\nb: counter 0..99 = 5')
+        self.assertEqual([s.display for s in vm.stops],
+                         [905, '0905', '9 5', '9,05', 1010, 10025, 5, D('.05')])
+        result = {'size': 30, 'setup': 0,
+                  'screens': ['905,', '0905,', '9 5,', '9,05', '1010,', '10025,', '5,', '5,  -02']}
+        self.assertIsNone(check(vm.stops, result))
+
+    def test_replay_and_structure(self):
+        cases = list(corpus(26122762, 250))
+        self.assertEqual(len({shape(c.source) for c in cases}), len(cases))
+        self.assertEqual(shape('r -= 15.8 * 2'), shape('r -= 3 * 5'))
+        for case in cases:
+            self.assertEqual(generate(26122762, case.index), case)
+            self.assertEqual(case.execute().stops[-1].kind, 'halt')
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'cases.jsonl'
+            path.write_text('{"index":1,"source":"program P { halt(3) }","inputs":[],'
+                            '"draws":[],"features":[],"expected":[999]}\n')
+            self.assertEqual(read_cases(path)[0].execute().stops[-1].display, 3)
+
+    def test_pinned_oracle_answers(self):
+        # Keep the actual programs stable across changes to the generator.
+        # These expectations are independent of the ROM and both compiler modes.
+        expected = {
+            0: [7, 10],                   # reduced indexed update
+            1: ['1 5'],                   # display prefix clobbers unstored keyboard input
+            408: [3, 3],                  # nested min/max after a pause
+            599: [7, 7],                  # original indirect minimum
+            222: [1, 3, 0],               # clear before keyboard entry
+            243: [D('14.5')],             # raw input after a carried read
+            630: [4, D('4.25'), D('.25')],
+            1539: [16, 18],               # update with a repeated operand
+            2059: [D('.5'), 0],           # bit helper uses all stack slots
+            3136: [5, D('1.25')],         # false edge and a delayed definition
+            3573: [0, D('-.25')],
+            3690: [12, 402, 10],          # inverted comparison mask
+            4573: [D('-.75'), -3, 504, -4],  # a deferred update needs another stack level
+            6057: [2],                    # signed literal after stack lift
+            9736: [20],                   # shared pending input
+            10422: [D('3.5'), 203, D('5.5')],
+            15375: [2],                   # fractional part of a negative integer
+            16633: [0, 0],                # branchless mask over a keyboard value
+        }
+        cases = read_cases(REGRESSIONS)
+        self.assertCountEqual([c.index for c in cases], expected.keys())
+        for case in cases:
+            with self.subTest(index=case.index):
+                visible = [s.display for s in case.execute().stops if s.display is not None]
+                self.assertEqual(visible, expected[case.index])
+
+
+@unittest.skipUnless(os.environ.get('MKPRO_SEMANTIC_RUNNER'), 'needs the native ROM runner')
+class ROMTest(unittest.TestCase):
+    def test_pinned_counterexamples(self):
+        worker = Worker(Path(os.environ['MKPRO_SEMANTIC_RUNNER']).resolve())
+        self.addCleanup(worker.close)
+        for case in read_cases(REGRESSIONS):
+            with self.subTest(index=case.index):
+                row = trial(worker, case)
+                self.assertEqual(row['errors'], [], case.source + str(row['errors']))
+
+
+if __name__ == '__main__':
+    unittest.main()

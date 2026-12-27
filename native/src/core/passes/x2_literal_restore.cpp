@@ -38,8 +38,17 @@ PassResult x2_literal_restore(const std::vector<IrOp>& ops, const PassContext& c
     return PassResult{.ops = ops, .applied = 0, .optimizations = {}};
 
   std::map<int, const X2LiteralReplacement*> replacement_by_start;
-  for (const X2LiteralReplacement& replacement : replacements)
+  for (const X2LiteralReplacement& replacement : replacements) {
+    // After changing a computed sign and lifting the result, dot can
+    // retrieve that result instead of a prior signed literal. The old
+    // decimal-entry fact alone does not establish equality here.
+    const auto start = static_cast<std::size_t>(replacement.start);
+    if (start >= 2 && ops[start - 1].opcode == 0x0e && ops[start - 2].opcode == 0x0b)
+      continue;
     replacement_by_start.emplace(replacement.start, &replacement);
+  }
+  if (replacement_by_start.empty())
+    return PassResult{.ops = ops, .applied = 0, .optimizations = {}};
 
   std::vector<IrOp> result;
   result.reserve(ops.size());

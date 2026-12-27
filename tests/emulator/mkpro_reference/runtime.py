@@ -1,0 +1,491 @@
+"""Small-step observables for MK-Pro source. State is lexical, not register based."""
+from dataclasses import dataclass
+from decimal import Decimal as D, localcontext
+from .decimal61 import Unsupported, number, binary, builtin, add
+from .syntax import parse
+
+
+class Transfer(Exception):
+    def __init__(self, kind, value=None):
+        self.kind, self.value = kind, value
+
+
+@dataclass
+class Stop:
+    kind: str
+    display: D | str | None
+    answer: D | None = None
+
+    def key(self):
+        if self.answer is None:
+            return '_'
+        return format(abs(self.answer), 'f') + ('-' if self.answer < 0 else '')
+
+
+@dataclass
+class Board:
+    xs: range
+    ys: range
+
+    def xy(self, cell):
+        if len(self.xs) == 1:
+            return self.xs.start, int(cell)
+        if len(self.ys) == 1:
+            return int(cell), self.ys.start
+        return int(cell) % 10, int(cell) // 10
+
+    def positions(self):
+        for y in self.ys:
+            for x in self.xs:
+                yield D(y if len(self.xs) == 1 else x if len(self.ys) == 1 else y * 10 + x)
+
+
+@dataclass
+class Cells:
+    domain: Board
+    marked: set
+
+    def count(self, kind, cell):
+        x, y = self.domain.xy(cell)
+        offsets = [(u - x, v - y) for u, v in map(self.domain.xy, self.marked)]
+        if kind == 'neighbor_count':
+            return D(sum(max(abs(dx), abs(dy)) == 1 for dx, dy in offsets))
+        if min(len(self.domain.xs), len(self.domain.ys)) == 1:
+            return D(len(offsets))
+        if max(len(self.domain.xs), len(self.domain.ys)) <= 4:
+            return D(max(sum(dx * a == dy * b for dx, dy in offsets)
+                         for a, b in ((1, 0), (0, 1), (1, 1), (1, -1))))
+        return D(sum(not dx or not dy or abs(dx) == abs(dy) for dx, dy in offsets))
+
+
+class Interpreter:
+    def __init__(self, source, inputs=(), *, draws=(), stack=None, steps=10000, max_stops=None):
+        self.p = parse(source)
+        if self.p.precision is not None and self.p.precision != 8:
+            raise Unsupported('extended precision needs a multiword reference')
+        self.inputs = iter(inputs)
+        self.draws = iter(draws)
+        self.stack = {k: number(v) for k, v in (stack or {}).items()}
+        self.remaining = steps
+        self.limit = max_stops
+        self.stops = []
+        self.previews = []
+        self.trace = []
+        self.state, self.locals, self.constants, self.bounds = {}, {}, {}, {}
+        self.pending = False
+        self.draw_count = 0
+
+    def tick(self):
+        self.remaining -= 1
+        if self.remaining < 0:
+            raise TimeoutError('reference step limit')
+
+    def name(self, key):
+        if key in self.locals:
+            return self.locals[key]
+        if key in self.state:
+            return self.state[key]
+        if key not in self.constants:
+            if key not in self.p.constants:
+                raise ValueError(f'unknown variable {key}')
+            self.constants[key] = self.value(self.p.constants[key])
+        return self.constants[key]
+
+    def initialize(self, decl, index=None):
+        kind, bank, params, limits, init = decl
+        if kind == 'group':
+            return {i: {k: self.initialize(member) for k, member in init.items()}
+                    for i in self.indices(params[0])}
+        if bank is not None and index is None:
+            return {i: self.initialize(decl, j) for j, i in enumerate(self.indices(bank))}
+        if kind in ('cells', 'coord_list'):
+            domain = self.name(params[0][1])
+            if not isinstance(domain, Board):
+                return self.value(init) if init else D(0)
+            cells = Cells(domain, set())
+            if init and init[:2] == ('call', 'random_unique'):
+                count = int(self.value(init[2][0] if init[2] else params[1]))
+                available = list(domain.positions())
+                if not 0 <= count <= len(available):
+                    raise ValueError('population outside board')
+                if kind == 'coord_list':
+                    while len(cells.marked) < count:
+                        cells.marked.add(self.random([domain]))
+                else:
+                    for n, pos in enumerate(available):
+                        left = len(available) - n
+                        if self.random([D(left)]) < count - len(cells.marked):
+                            cells.marked.add(pos)
+            elif kind == 'coord_list' and init and init[:2] == ('call', 'random'):
+                cells.marked.update(self.random([domain]) for _ in range(int(self.value(params[1]))))
+            elif init and self.value(init) != 0:
+                raise Unsupported('packed random board population')
+            return cells
+        if init is None:
+            return D(0)
+        if init[0] == 'list':
+            init = init[1][index]
+        return self.value(init)
+
+    def indices(self, node):
+        a, b = self.value(node)
+        return range(int(a), int(b) + 1)
+
+    def address(self, node):
+        if node[0] == 'name':
+            return (self.locals if node[1] in self.locals else self.state), node[1]
+        if node[0] == 'index':
+            bank, i = self.value(node[1]), self.value(node[2])
+            if i != int(i) or int(i) not in bank:
+                raise IndexError(i)
+            return bank, int(i)
+        if node[0] == 'member':
+            return self.value(node[1]), node[2]
+        raise ValueError(f'not a location {node}')
+
+    def value(self, node):
+        kind = node[0]
+        if kind == 'number':
+            return number(node[1])
+        if kind == 'string':
+            return node[1]
+        if kind == 'name':
+            return self.name(node[1])
+        if kind == 'domain':
+            value = self.value(node[1])
+            if value not in self.value(node[2]):
+                raise ValueError('stack input outside declared domain')
+            return value
+        if kind == 'list':
+            return [self.value(x) for x in node[1]]
+        if kind == 'member' and node[1] == ('name', 'stack'):
+            return self.stack[node[2]]
+        if kind == 'member' and node[2] == 'floor' and node[1][0] == 'name':
+            field = self.p.fields[node[1][1]]
+            encoding = self.name(field[2][0][1])
+            return D(int(self.value(node[1]) / (1 if encoding == 'packed_decimal_zero_run' else 100)))
+        if kind in ('index', 'member'):
+            store, key = self.address(node)
+            return store[key]
+        if kind == 'unary':
+            value = self.value(node[2])
+            if node[1] == '!':
+                return D(int(not value))
+            return -value if node[1] == '-' else value
+        if kind == 'binary':
+            op, lhs, rhs = node[1:]
+            left = self.value(lhs)
+            if op == '&&':
+                return D(int(bool(left) and bool(self.value(rhs))))
+            if op == '||':
+                return D(int(bool(left) or bool(self.value(rhs))))
+            right = self.value(rhs)
+            if op == '..':
+                return left, right
+            if op == 'in':
+                if not isinstance(right, Cells):
+                    raise Unsupported('encoded board membership')
+                return D(int(left in right.marked))
+            return binary(op, left, right)
+        if kind == 'call':
+            return self.call(node[1], node[2])
+        raise Unsupported(kind)
+
+    def draw(self):
+        try:
+            v = number(next(self.draws))
+        except StopIteration:
+            raise Unsupported('supply the random draw stream explicitly') from None
+        if not 0 <= v < 1:
+            raise ValueError('draw must be in [0,1)')
+        self.draw_count += 1
+        self.trace.append(('draw', v))
+        return v
+
+    def random(self, args):
+        value = self.draw()
+        if not args:
+            return value
+        if len(args) == 2:
+            lo, hi = args
+            return add(lo, binary('*', value, add(hi, -lo)))
+        span = args[0]
+        if isinstance(span, tuple):
+            lo, hi = span
+            return lo + int(value * (hi + 1 - lo))
+        if isinstance(span, Board):
+            choices = list(span.positions())
+            return choices[int(value * len(choices))]
+        return binary('*', span, value)
+
+    def call(self, name, nodes):
+        self.tick()
+        if name in ('pause', 'halt', 'preview'):
+            display = self.display(nodes)
+            if name == 'preview':
+                self.previews.append(display)
+                return
+            self.stops.append(Stop(name, display))
+            self.pending = name == 'pause'
+            if name == 'halt':
+                raise Transfer('halt')
+            if self.limit and len(self.stops) >= self.limit:
+                raise Transfer('limit')
+            return
+        args = [self.value(e) for e in nodes]
+        if name in self.p.functions:
+            params, body = self.p.functions[name]
+            previous = self.locals
+            self.locals = dict(zip(params, args, strict=True))
+            try:
+                self.block(body)
+            except Transfer as t:
+                if t.kind != 'return':
+                    raise
+                return t.value
+            finally:
+                self.locals = previous
+            return
+        if name in ('read', 'entered'):
+            if not self.pending:
+                if name == 'entered':
+                    raise Unsupported('manual single-step input without a prompt')
+                self.stops.append(Stop('read', None))
+            self.pending = False
+            try:
+                answer = number(next(self.inputs))
+            except StopIteration:
+                raise ValueError('missing keyboard input') from None
+            self.stops[-1].answer = answer
+            self.trace.append(('input', answer))
+            return answer
+        if name == 'random':
+            return self.random(args)
+        if name in ('line_count', 'neighbor_count'):
+            return args[0].count(name, args[1])
+        if name == 'cell_at' and args[0] == 'corridor_plan':
+            return builtin('digit_at', [self.name('plan'), args[1]])
+        return builtin(name, args)
+
+    def bounds_of(self, e, env=None):
+        env = self.bounds if env is None else env
+        if e[0] == 'number' or (e[0] == 'name' and e[1] in self.p.constants):
+            x = self.value(e)
+            if not isinstance(x, D):
+                return None
+            return x, x
+        if e[0] == 'name':
+            return env.get(e[1])
+        if e[0] == 'binary':
+            if e[1] in ('==', '!=', '>', '>=', '<', '<=', 'in', '&&', '||'):
+                return (0, 1)
+            a, b = self.bounds_of(e[2], env), self.bounds_of(e[3], env)
+            if e[1] == '%' and a and min(a) >= 0 and b and min(b) > 0:
+                return 0, max(b) - 1
+            if a and b and (e[1] in ('+', '-', '*') or
+                            (e[1] == '/' and not (b[0] <= 0 <= b[1])) or
+                            (e[1] in ('^', '**') and b[0] == b[1] and 0 <= b[0] <= 8)):
+                corners = [binary(e[1], D(x), D(y)) for x in a for y in b]
+                if e[1] in ('^', '**') and a[0] < 0 < a[1]:
+                    corners.append(D(0))
+                return min(corners), max(corners)
+        if e[0] == 'call':
+            if e[1] in self.p.functions:
+                params, body = self.p.functions[e[1]]
+                if len(body) == 1 and body[0][0] == 'return':
+                    scope = {k: self.bounds_of(v, env) for k, v in zip(params, e[2])}
+                    return self.bounds_of(body[0][1], {**self.bounds, **scope})
+            if e[1] in ('digit_at', 'bit_has'):
+                return 0, 9
+            if e[1] in ('abs', 'int', 'sqr'):
+                arg = self.bounds_of(e[2][0], env)
+                if arg:
+                    endpoints = [builtin(e[1], [D(x)]) for x in arg]
+                    if arg[0] < 0 < arg[1]:
+                        endpoints.append(D(0))
+                    return min(endpoints), max(endpoints)
+            if e[1] == 'sum':
+                args = [self.bounds_of(node, env) for node in e[2]]
+                if args and all(args):
+                    return tuple(builtin('sum', list(map(D, side))) for side in zip(*args))
+            if e[1] == 'random' and e[2] and e[2][0][:2] == ('binary', '..'):
+                lo, hi = (self.bounds_of(node, env) for node in e[2][0][2:])
+                if lo and hi:
+                    return lo[0], hi[1]
+            if e[1] == 'digit_set':
+                a, b = (self.bounds_of(node, env) for node in e[2][:2])
+                if a and b:
+                    return 0, 10 ** max(len(str(int(a[1]))), int(b[1])) - 1
+            if e[1] in ('grid_norm', 'grid_wrap'):
+                width = self.bounds_of(e[2][1], env) if len(e[2]) == 2 else (4, 4)
+                if width:
+                    return 1, width[1]
+        return None
+
+    def display(self, fields):
+        if not fields:
+            return None
+        if len(fields) == 1 and fields[0][0] != 'width':
+            return self.value(fields[0])
+        parts = []
+        for field in fields:
+            spec = None
+            if field[0] == 'width':
+                _, field, spec = field
+            x = self.value(field)
+            if isinstance(x, str):
+                parts.append(x.replace('.', ','))
+                continue
+            bounds = self.bounds_of(field)
+            # Only explicit zero padding preserves a leading integer zero.
+            # An inferred width reserves columns after a preceding field.
+            if spec:
+                width = int(spec)
+            elif parts and bounds:
+                width = len(str(int(max(map(abs, bounds)))))
+            else:
+                width = 1
+            parts.append(str(int(x)).rjust(width, ' ' if spec and not spec.startswith('0') else '0'))
+        line = ''.join(parts).strip()
+        first = fields[0]
+        if first[0] != 'string' and not (first[0] == 'width' and first[2].startswith('0')):
+            line = line.lstrip('0 ') or '0'
+            if line.startswith(','):
+                line = '0' + line
+        if line.count(',') == 1 and line.replace(',', '').isdigit() and not any(
+                field[0] == 'width' for field in fields):
+            return number(line.replace(',', '.'))
+        # Leading zeros, text, spaces and an explicit radix point are
+        # part of a composed screen. Decimal equality would discard them.
+        return D(line) if line.isdigit() and (len(line) == 1 or line[0] != '0') else line
+
+    def ends_in_prompt(self, body, seen=()):
+        if not body:
+            return False
+        s = body[-1]
+        if s[0] == 'if':
+            return all(self.ends_in_prompt(branch, seen) for branch in s[3:])
+        if s[0] == 'match':
+            return any(not labels for labels, _ in s[2]) and all(
+                self.ends_in_prompt(branch, seen) for _, branch in s[2])
+        if s[0] != 'call':
+            return False
+        if s[1] == 'pause':
+            return True
+        if s[1] in self.p.functions and s[1] not in seen:
+            return self.ends_in_prompt(self.p.functions[s[1]][1], seen + (s[1],))
+        return False
+
+    def block(self, body):
+        for s in body:
+            self.tick()
+            kind = s[0]
+            old_stops = len(self.stops)
+            if kind == 'call':
+                self.call(s[1], s[2])
+            elif kind == 'set':
+                _, op, target, rhs = s
+                store, key = self.address(target)
+                old = store.get(key)
+                value = self.value(rhs)
+                if op != '=' and isinstance(old, Cells):
+                    if op not in ('+=', '-='):
+                        raise ValueError('invalid set operation')
+                    (old.marked.add if op == '+=' else old.marked.discard)(value)
+                else:
+                    store[key] = value if op == '=' else binary(op[:-1], old, value)
+            elif kind == 'if':
+                condition = bool(self.value(s[1])) != s[2]
+                self.pending = False
+                self.block(s[3] if condition else s[4])
+            elif kind == 'match':
+                selector = self.value(s[1])
+                self.pending = False
+                for labels, branch in s[2]:
+                    if not labels or any(self.matches(selector, self.value(x)) for x in labels):
+                        self.block(branch)
+                        break
+            elif kind in ('for', 'while'):
+                self.loop(s)
+            elif kind in ('break', 'continue', 'return'):
+                raise Transfer(kind, self.value(s[1]) if kind == 'return' else None)
+            elif kind == 'raw':
+                self.raw(s)
+            else:
+                raise Unsupported(kind)
+            self.pending = self.pending and len(self.stops) > old_stops and self.ends_in_prompt([s])
+
+    @staticmethod
+    def matches(value, label):
+        if isinstance(label, tuple):
+            return value == int(value) and label[0] <= value <= label[1]
+        return bool(binary('==', value, label))
+
+    def loop(self, s):
+        if s[0] == 'for':
+            _, name, start, end, stride, body = s
+            store = self.locals if name in self.locals else self.state
+            store[name] = self.value(start)
+            step = self.value(stride)
+            if not step:
+                raise ValueError('zero loop step')
+        while True:
+            self.tick()
+            self.pending = False
+            if s[0] == 'for':
+                if not binary('<=' if step > 0 else '>=', store[name], self.value(end)):
+                    break
+            elif not self.value(s[1]):
+                break
+            try:
+                self.block(s[-1])
+            except Transfer as t:
+                if t.kind == 'break':
+                    break
+                if t.kind != 'continue':
+                    raise
+            if s[0] == 'for':
+                store[name] = add(store[name], step)
+
+    def raw(self, stmt):
+        _, sources, outputs, commands = stmt
+        slots = {slot: self.value(node) for slot, node in sources}
+        values = [slots.get(k) for k in ('X', 'Y', 'Z', 'T')]
+        for command in commands:
+            x, y, z, t = values
+            if command in ('+', '-', '*', '/'):
+                values = [binary(command, y, x), z, t, t]
+            elif command in ('<->', '↔'):
+                values = [y, x, z, t]
+            elif command in ('В↑', 'B↑'):
+                values = [x, x, y, z]
+            elif command in ('Freverse', 'F⟳'):
+                values = [y, z, t, x]
+            elif command in ('КИНВ', 'KИНВ'):
+                values[0] = builtin('bit_not', [x])
+            elif command in ('Fx^2', 'Fx²'):
+                values[0] = binary('*', x, x)
+            else:
+                raise Unsupported(f'raw command {command}')
+        for slot, target in outputs:
+            store, key = self.address(target)
+            store[key] = values['XYZT'.index(slot)]
+
+    def run(self):
+        with localcontext() as ctx:
+            ctx.prec = 48
+            for key, params in self.p.boards.items():
+                self.state[key] = (Board(*map(self.indices, params)) if len(params) == 2
+                                   else params[0][1])
+            for name, decl in self.p.fields.items():
+                self.state[name] = self.initialize(decl)
+                if decl[3]:
+                    self.bounds[name] = tuple(map(int, self.value(decl[3])))
+                elif decl[0] == 'flag':
+                    self.bounds[name] = (0, 1)
+            try:
+                self.block(self.p.body)
+            except Transfer as t:
+                if t.kind not in ('halt', 'limit'):
+                    raise ValueError(f'unexpected {t.kind}') from None
+            return self
