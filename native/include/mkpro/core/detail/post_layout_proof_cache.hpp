@@ -14,6 +14,8 @@ struct PostLayoutProofCacheStats {
   std::size_t selector_builds = 0;
   std::size_t selector_hits = 0;
   std::size_t shared_in_flight = 0;
+  std::size_t numeric_builds = 0;
+  std::size_t numeric_hits = 0;
 };
 
 std::shared_ptr<PostLayoutProofCache> make_post_layout_proof_cache();

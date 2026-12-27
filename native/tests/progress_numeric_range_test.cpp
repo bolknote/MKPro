@@ -1,6 +1,8 @@
 #include "mkpro/core/callee_hole_boundary_normalization.hpp"
 #include "mkpro/core/detail/dense_ordered_worklist.hpp"
+#include "mkpro/core/detail/post_layout_proof_cache.hpp"
 #include "mkpro/core/emit/machine_emitter.hpp"
+#include "mkpro/core/layout_search_artifact.hpp"
 #include "mkpro/core/joint_representation_search.hpp"
 #include "mkpro/core/passes/finite_mode_representation.hpp"
 #include "mkpro/core/post_layout_numeric_ranges.hpp"
@@ -14,6 +16,7 @@
 #include <array>
 #include <cmath>
 #include <exception>
+#include <future>
 #include <iostream>
 #include <sstream>
 #include <string>
@@ -118,6 +121,65 @@ MonotoneProgressProof progress(const Fixture& f, std::size_t budget=100000) {
   const auto lift=analyze_post_layout_automatic_entry_lift(f.items,control,100000);
   require(lift.has_value(),"progress fixture needs lift facts");
   return prove_post_layout_monotone_progress(f.items,control,*lift,f.preloads,budget);
+}
+
+void shared_progress_numeric_proofs() {
+  const auto f = fixture(false);
+  const auto flow = build_post_layout_control_flow(f.items);
+  const auto lift = analyze_post_layout_automatic_entry_lift(f.items, flow, 100000);
+  require(flow.proved && lift.has_value(), "numeric sharing needs a complete input graph");
+  const std::vector<std::size_t> queries{f.query};
+  const auto policy = NumericRangeInputPolicy::ValidatedRegisterTransport;
+  const auto reference = bounded_numeric_uncached_for_testing(
+      f.items, flow, *lift, queries, f.preloads, 2000000, policy);
+  const auto owner = detail::make_post_layout_proof_cache();
+  const detail::PostLayoutProofCacheScope scope(owner);
+  const auto run = [&] {
+    return prove_post_layout_bounded_stack_numeric_values(
+        f.items, flow, *lift, queries, f.preloads, 2000000, policy);
+  };
+  auto worker = std::async(std::launch::async, [&] {
+    const detail::PostLayoutProofCacheScope inherited(owner);
+    return run();
+  });
+  const auto local = run();
+  const auto other = worker.get();
+  const auto stats = [&] { return detail::post_layout_proof_cache_stats(*owner); };
+  require(!reference.exhausted && reference.work > 0 && local.work == reference.work &&
+              other.work == reference.work && local.x_before_state == reference.x_before_state &&
+              other.x_before_state == reference.x_before_state &&
+              stats().numeric_builds == 1 && stats().numeric_hits == 1,
+          "independent workers must share a complete proof without changing logical work");
+  auto changed = f.preloads;
+  changed.front().value = "4";
+  const auto expected = bounded_numeric_uncached_for_testing(
+      f.items, flow, *lift, queries, changed, 2000000, policy);
+  const auto actual = prove_post_layout_bounded_stack_numeric_values(
+      f.items, flow, *lift, queries, changed, 2000000, policy);
+  require(stats().numeric_builds == 2 && actual.x_before == expected.x_before &&
+              actual.work == expected.work, "a changed initial register requires a new proof");
+  auto scheduled = f.items;
+  scheduled.front().compiler_scheduled = true;
+  require(!same_layout_search_items(scheduled, f.items),
+          "compiler-owned schedules are distinct layout inputs");
+  (void)prove_post_layout_bounded_stack_numeric_values(
+      scheduled, flow, *lift, queries, f.preloads, 2000000, policy);
+  auto different = flow;
+  ++different.explored_states;
+  (void)prove_post_layout_bounded_stack_numeric_values(
+      f.items, different, *lift, queries, f.preloads, 2000000, policy);
+  require(stats().numeric_builds == 4, "typed schedule and exact graph must both participate");
+  for (int repeat = 0; repeat < 2; ++repeat) {
+    const auto limited = prove_post_layout_bounded_stack_numeric_values(
+        f.items, flow, *lift, queries, f.preloads, 1, policy);
+    require(limited.exhausted && limited.x_before.empty(), "no budget may be borrowed on replay");
+  }
+  require(stats().numeric_builds == 6, "exhausted proofs must not be retained");
+  const auto fresh = detail::make_post_layout_proof_cache();
+  const detail::PostLayoutProofCacheScope nested(fresh);
+  (void)run();
+  require(detail::post_layout_proof_cache_stats(*fresh).numeric_builds == 1,
+          "independent compilations must not inherit another owner's numeric proof");
 }
 
 void dense_progress_numeric_equivalence() {
@@ -590,6 +652,7 @@ void expansion_limit_preserves_direct_facts() {
 }
 int main() {
   try {
+    shared_progress_numeric_proofs();
     dense_progress_numeric_equivalence();
     expansion_limit_preserves_direct_facts();
     native_rank_facts();

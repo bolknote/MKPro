@@ -300,6 +300,10 @@ void indirect_addressing_matches_typescript_contract() {
               !core::evaluate_indirect_address("4", "9.9999999E-1",
                                               core::IndirectOperationKind::Memory),
           "unproved mantissa boundary carry/borrow must fail closed");
+  for (const std::string value : {"-", ".5", "1.", "12.a", "1.2.3", "-0x", "0x1.2F", "1 g"}) {
+    require(!core::evaluate_indirect_address("7", value, core::IndirectOperationKind::Flow),
+            "selector syntax must reject empty fields and nondecimal fractions: " + value);
+  }
   const auto raw_ambiguous = core::evaluate_indirect_address(
       "7", "0x1E3", core::IndirectOperationKind::Flow);
   require(raw_ambiguous.has_value() && raw_ambiguous->formal_address.has_value() &&

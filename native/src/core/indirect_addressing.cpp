@@ -143,9 +143,17 @@ struct SelectorProjection {
 };
 
 bool selector_value_text_is_valid(std::string_view normalized) {
-  static const std::regex pattern(R"(^-?[0-9a-f]+(?:\.\d+)?$)",
-                                  std::regex_constants::icase);
-  return std::regex_match(std::string(normalized), pattern);
+  // Already lowercased. Hex nibbles are permitted only before the point.
+  if (normalized.starts_with('-')) normalized.remove_prefix(1);
+  const auto point = normalized.find('.');
+  const auto integral = normalized.substr(0, point);
+  if (integral.empty() || !std::all_of(integral.begin(), integral.end(), [](char ch) {
+        return (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f');
+      })) return false;
+  if (point == std::string_view::npos) return true;
+  const auto fraction = normalized.substr(point + 1U);
+  return !fraction.empty() && std::all_of(fraction.begin(), fraction.end(),
+      [](char ch) { return ch >= '0' && ch <= '9'; });
 }
 
 bool contains_hex_alpha(std::string_view value) {
@@ -184,7 +192,8 @@ std::optional<SelectorProjection> transform_selector_value(
   static const std::regex scientific(
       R"(^(-?)([0-9]+)(?:\.([0-9]*))?e([+-]?[0-9]+)$)");
   std::smatch match;
-  if (!explicit_hex && std::regex_match(normalized, match, scientific)) {
+  if (!explicit_hex && normalized.find('e') != std::string::npos &&
+      std::regex_match(normalized, match, scientific)) {
     const std::string exponent_text = match[4].str();
     const std::size_t exponent_digits =
         exponent_text.size() - (exponent_text.front() == '-' ? 1U : 0U);

@@ -3,6 +3,7 @@
 #include "mkpro/core/post_layout_progress_bounds.hpp"
 
 #include "mkpro/core/detail/dense_ordered_worklist.hpp"
+#include "numeric_proof_cache.hpp"
 #include "mkpro/core/opcodes.hpp"
 #include "mkpro/core/int128.hpp"
 #include "mkpro/core/indirect_addressing.hpp"
@@ -2484,7 +2485,7 @@ PostLayoutNumericRangeProof bounded_numeric_sparse_for_testing(
       items, flow, automatic_entry_lift, requested_items, preloads, maximum_work, input_policy);
 }
 
-enum class NumericDemand { Scalar, Stack, Bank, Bounded };
+using detail::NumericDemand;
 
 static thread_local std::size_t scalar_numeric_cache_hits = 0;
 
@@ -2515,6 +2516,31 @@ static PostLayoutNumericRangeProof memoized_numeric_proof(
       !flow.proved || items.size() > 512U || flow.execution_states.size() > 20000U)
     return compute();
 
+  if (const auto& owner = detail::active_post_layout_proof_cache) {
+    // Never wait on another numeric job from inside a proof. Dependencies
+    // may run nested analyses; only independent outer calls can coalesce.
+    static thread_local bool computing = false;
+    if (computing) return compute();
+    bool replay = true;
+    const auto proof = detail::shared_numeric_proof(*owner,
+        {demand, items, flow, automatic_entry_lift, requested_items, preloads, maximum_work, input_policy},
+        [&] {
+          replay = false;
+          struct Guard {
+            Guard() { computing = true; }
+            ~Guard() { computing = false; }
+          } guard;
+          return compute();
+        });
+    if (replay && demand == NumericDemand::Bounded) ++bounded_numeric_cache_hits;
+    if (replay && demand == NumericDemand::Scalar) ++scalar_numeric_cache_hits;
+    if (std::getenv("MKPRO_NATIVE_TRACE_NUMERIC_PROOF_CACHE"))
+      std::cerr << "[numeric-proof-cache] " << (replay ? "hit" : "miss")
+                << " work=" << proof->work << " exhausted=" << proof->exhausted << '\n';
+    return *proof;
+  }
+
+  // Direct API users outside a compilation retain a bounded local memo.
   struct Entry {
     LayoutSearchArtifact artifact;
     bool has_preloads;

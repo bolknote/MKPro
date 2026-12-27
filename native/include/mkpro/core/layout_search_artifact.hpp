@@ -38,7 +38,7 @@ inline bool same_layout_search_item(const MachineItem& a, const MachineItem& b) 
   const auto item_fields = [](const MachineItem& item) {
     return std::tie(item.kind, item.name, item.procedure_boundary,
                     item.procedure_name, item.hidden, item.opcode,
-                    item.mnemonic, item.comment, item.source_line, item.raw,
+                    item.mnemonic, item.comment, item.source_line, item.raw, item.compiler_scheduled,
                     item.roles, item.stop_disposition, item.manual_interaction,
                     item.indirect_flow_targets, item.indirect_flow_formal_targets,
                     item.indirect_memory_targets, item.logical_register_name,

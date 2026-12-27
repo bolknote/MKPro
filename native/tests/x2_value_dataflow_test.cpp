@@ -1,4 +1,5 @@
 #include "mkpro/core/passes/helpers.hpp"
+#include "mkpro/core/detail/post_layout_proof_cache.hpp"
 
 #include "ir_pass_test_support.hpp"
 #include "test_support.hpp"
@@ -425,6 +426,27 @@ void x2_value_dataflow_matches_typescript_contract() {
 
   // ---- transfer_x2_value_state_for_edge cases (hand-built before-states) ----
   using P::X2DataflowEdgeKind;
+  {
+    X2ValueDataflowState input;
+    input.y = Set{"decimal:2:normalized"};
+    auto other = input;
+    other.entry.after_clear = true;
+    const auto digit = plain(1, "1");
+    const auto transfer = [&](const X2ValueDataflowState& state, const IrOp& op, int origin) {
+      return P::transfer_x2_value_state_for_edge(state, op, X2DataflowEdgeKind::Normal, {}, origin);
+    };
+    const auto ordinary = transfer(input, digit, 1);
+    const auto after_clear = transfer(other, digit, 1);
+    const auto another_digit = transfer(input, plain(2, "2"), 1);
+    const auto shifted = transfer(input, digit, 257);
+    const auto owner = core::detail::make_post_layout_proof_cache();
+    const core::detail::PostLayoutProofCacheScope scope(owner);
+    require(ordinary != after_clear && transfer(input, digit, 1) == ordinary &&
+                transfer(input, digit, 1) == ordinary && transfer(other, digit, 1) == after_clear &&
+                transfer(input, plain(2, "2"), 1) == another_digit &&
+                transfer(input, digit, 257) == shifted && transfer(input, digit, 1) == ordinary,
+            "X2 replay must preserve entry state, producer and opcode across slot collisions");
+  }
   const auto edge_transfer = [](const std::optional<X2ValueDataflowState>& input, const IrOp& op,
                                 X2DataflowEdgeKind edge, bool track_memory,
                                 int producer_index) -> std::optional<X2ValueDataflowState> {

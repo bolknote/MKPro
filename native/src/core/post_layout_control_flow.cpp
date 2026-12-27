@@ -8,6 +8,7 @@
 #include "mkpro/core/layout_search_artifact.hpp"
 #include "mkpro/core/opcodes.hpp"
 #include "mkpro/core/register_allocator.hpp"
+#include "numeric_proof_cache.hpp"
 
 #include <algorithm>
 #include <array>
@@ -1345,7 +1346,7 @@ struct ProofSnapshotCache {
     std::vector<std::shared_ptr<Job>> retired;
     {
       const std::lock_guard lock(shard.mutex);
-      job->states = state_count(*result);
+      job->states = state_count(job->input, *result);
       if (job->states <= max_states_) {
         shard.states += job->states;
         shard.completed.emplace_back(hash, job);
@@ -1367,8 +1368,10 @@ struct ProofSnapshotCache {
   std::atomic<std::size_t> builds{0}, hits{0}, shared_in_flight{0};
 
  private:
-  static std::size_t state_count(const Output& result) {
-    if constexpr (requires { result.original_states; }) return result.original_states.size();
+  std::size_t state_count(const Input& input, const Output& result) const {
+    if constexpr (requires { input.retained_weight(result); })
+      return input.retained_weight(result).value_or(max_states_ + 1U);
+    else if constexpr (requires { result.original_states; }) return result.original_states.size();
     else return result.execution_states.size();
   }
 
@@ -1456,6 +1459,38 @@ struct ProjectedFlowInput {
   std::shared_ptr<const SelectorConsistentExecutionGraph> selection;
 };
 
+struct NumericProofInput {
+  detail::NumericDemand demand;
+  LayoutSearchArtifact artifact;
+  bool has_preloads;
+  AuthoritativePostLayoutControlFlow flow;
+  std::vector<bool> lift;
+  std::vector<std::size_t> queries;
+  std::size_t maximum_work;
+  NumericRangeInputPolicy policy;
+
+  bool matches(const detail::NumericProofQuery& q) const {
+    // CFG-equivalent opcodes need not have the same numeric transfer. Retain
+    // typed metadata and distinguish a missing environment from an empty one.
+    return demand == q.demand && maximum_work == q.maximum_work && policy == q.policy &&
+           has_preloads == (q.preloads != nullptr) && queries == q.queries && lift == q.lift &&
+           (!q.preloads || same_layout_search_preloads(artifact.preloads, *q.preloads)) &&
+           same_layout_search_items(artifact.items, q.items) && flow == q.flow;
+  }
+
+  std::optional<std::size_t> retained_weight(const PostLayoutNumericRangeProof& proof) const {
+    if (proof.exhausted) return std::nullopt;
+    std::size_t weight = artifact.items.size() + queries.size() + flow.execution_states.size() +
+        proof.x_before.size() + proof.x_before_state.size() + proof.stack_before_state.size() +
+        proof.canonical_small_integer_states.size() + proof.canonical_memory_load_states.size() +
+        proof.memory_selector_before_state.size() + proof.unreachable_states.size() +
+        proof.nonnegative_words_before.size() + proof.nonnegative_words_before_state.size();
+    for (const auto& edges : flow.execution_edges) weight += edges.size();
+    for (const auto& successors : flow.execution_successors) weight += successors.size();
+    return weight;
+  }
+};
+
 } // namespace
 
 namespace detail {
@@ -1464,6 +1499,9 @@ struct PostLayoutProofCache {
   ProofSnapshotCache<CfgProofInput, AuthoritativePostLayoutControlFlow> cfg{64, 32768};
   ProofSnapshotCache<SelectorGraphInput, SelectorConsistentExecutionGraph> selectors{32, 16384};
   ProofSnapshotCache<ProjectedFlowInput, AuthoritativePostLayoutControlFlow> projections{16, 8192};
+  // Keep the larger finite-product proofs out of the scalar query churn.
+  ProofSnapshotCache<NumericProofInput, PostLayoutNumericRangeProof> numeric{24, 16384};
+  ProofSnapshotCache<NumericProofInput, PostLayoutNumericRangeProof> bounded{24, 32768};
 };
 
 std::shared_ptr<PostLayoutProofCache> make_post_layout_proof_cache() {
@@ -1475,7 +1513,33 @@ PostLayoutProofCacheStats post_layout_proof_cache_stats(const PostLayoutProofCac
       cache.cfg.builds.load(std::memory_order_relaxed), cache.cfg.hits.load(std::memory_order_relaxed),
       cache.selectors.builds.load(std::memory_order_relaxed), cache.selectors.hits.load(std::memory_order_relaxed),
       cache.cfg.shared_in_flight.load(std::memory_order_relaxed) +
-          cache.selectors.shared_in_flight.load(std::memory_order_relaxed)};
+          cache.selectors.shared_in_flight.load(std::memory_order_relaxed) +
+          cache.numeric.shared_in_flight.load(std::memory_order_relaxed) +
+          cache.bounded.shared_in_flight.load(std::memory_order_relaxed),
+      cache.numeric.builds.load(std::memory_order_relaxed) + cache.bounded.builds.load(std::memory_order_relaxed),
+      cache.numeric.hits.load(std::memory_order_relaxed) + cache.bounded.hits.load(std::memory_order_relaxed)};
+}
+
+std::shared_ptr<const PostLayoutNumericRangeProof> shared_numeric_proof(
+    PostLayoutProofCache& owner, const NumericProofQuery& q,
+    const std::function<PostLayoutNumericRangeProof()>& compute) {
+  auto signature = cfg_item_signature(q.items, ProofOpcodeProjection::Exact);
+  mix_proof_hash(signature, static_cast<std::size_t>(q.demand));
+  mix_proof_hash(signature, static_cast<std::size_t>(q.policy));
+  mix_proof_hash(signature, q.maximum_work);
+  mix_proof_hash(signature, q.flow.execution_states.size());
+  for (const auto item : q.queries) mix_proof_hash(signature, item);
+  if (q.preloads)
+    for (const auto& word : *q.preloads)
+      mix_proof_hash(signature, std::hash<std::string_view>{}(word.value));
+
+  auto& cache = q.demand == NumericDemand::Bounded ? owner.bounded : owner.numeric;
+  return cache.get(signature, [&](const NumericProofInput& old) { return old.matches(q); },
+      [&] {
+        return NumericProofInput{q.demand, {q.items, q.preloads ? *q.preloads :
+            std::vector<PreloadReport>{}, {}}, q.preloads != nullptr, q.flow, q.lift, q.queries,
+            q.maximum_work, q.policy};
+      }, [&] { return std::make_shared<const PostLayoutNumericRangeProof>(compute()); });
 }
 
 } // namespace detail
