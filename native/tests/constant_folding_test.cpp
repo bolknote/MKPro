@@ -273,6 +273,38 @@ void finite_domain_contract() {
                                       op(0x34), op(0x0c), op(1)});
   smaller(partial, 1);
 
+  // A nonzero fallthrough removes an interior point of the integer hull.
+  // No register holds a scale factor here and no copy of X is retained.
+  // Reciprocal rows for +/-3 cannot be represented by an exact decimal.
+  std::vector<MachineItem> guarded{
+      op(9), op(0x40), label("iteration"), op(0x60), op(5), op(0x11),
+      op(0x57), target("next_count"), op(2), op(0x13), op(0x34), op(0x32),
+      op(0x0e), op(0x34), label("next_count"), op(0x5d), target("iteration"), op(0x50)};
+  guarded.back().stop_disposition = StopDisposition::Terminal;
+  const auto reduced = smaller(guarded, 1);
+  const std::vector<int> projection{2, 0x13, 0x34, 0x32};
+  std::vector<int> synthesized;
+  for (std::size_t i = 8; i < 11; ++i) synthesized.push_back(reduced.at(i).opcode);
+  for (int x = -4; x <= 4; ++x) {
+    if (!x) continue;
+    const auto word = std::to_string(x);
+    require(measure(projection, word) == measure(synthesized, word),
+            "every nonzero row agrees on ROM including resumed X2: " + word);
+  }
+  require(measure(projection, "0") != measure(synthesized, "0"),
+          "the guard excludes a real zero-divisor fault");
+  auto unguarded = guarded;
+  unguarded.erase(unguarded.begin() + 6, unguarded.begin() + 8);
+  unchanged(unguarded, "integer hull including zero cannot license a reciprocal");
+  auto bypass = guarded;
+  bypass.insert(bypass.begin() + 8, label("shared"));
+  bypass.insert(bypass.begin() + 6, {op(0x57), target("shared")});
+  unchanged(bypass, "a second incoming edge can carry zero past the nonzero guard");
+
+  // On nonintegral columns, retaining the fractional part is an identity.
+  // This domain includes zero and has no guard or reciprocal.
+  positive({0x35, 0x32}, {0x32});
+
   const auto limited = finite_domain_superoptimizer(fixture(quarter, keep), preloads, 1);
   require(!limited.saved && limited.items.empty() && limited.reason.find("budget") != std::string::npos,
           "an exhausted search cannot publish a partial witness");

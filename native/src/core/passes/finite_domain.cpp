@@ -19,6 +19,7 @@
 #include <string>
 #include <tuple>
 #include <utility>
+#include <variant>
 #include <vector>
 
 namespace mkpro::core::passes {
@@ -28,7 +29,7 @@ using Rows = std::vector<std::string>;
 using Constants = std::map<int, std::string>;
 constexpr std::size_t max_rows = 16;
 constexpr std::size_t max_window = 4;
-constexpr std::array arithmetic{0x10, 0x11, 0x12, 0x13, 0x22, 0x31, 0x32};
+constexpr std::array arithmetic{0x10, 0x11, 0x12, 0x13, 0x22, 0x31, 0x32, 0x23, 0x34, 0x35};
 
 bool alu(int op) {
   return std::find(arithmetic.begin(), arithmetic.end(), op) != arithmetic.end();
@@ -53,7 +54,40 @@ std::optional<std::string> exact(int op, const std::string& y, const std::string
   // Do not admit division on the strength of a rounded quotient.
   if (op == 0x13 && (x == "0" || concrete_decimal_binary_value(0x12, *value, x) != y))
     return std::nullopt;
+  if (op == 0x23 && (x == "0" || concrete_decimal_binary_value(0x12, *value, x) != "1"))
+    return std::nullopt;
   return value;
+}
+
+// Two open intervals, not numeric representatives. A reciprocal of a small
+// integer of magnitude >= 2 is between 1/9999 and 1/2 in magnitude. Even
+// rounding the last BCD digit cannot cross 0 or 1. Only operations constant
+// on the interval, or those mapping it into another such interval, are safe.
+enum class UnitFraction { Negative, Positive };
+using Scalar = std::variant<std::string, UnitFraction>;
+using Column = std::vector<Scalar>;
+
+std::optional<Scalar> evaluate_scalar(int op, const Scalar& y, const Scalar& x) {
+  if (const auto* unit = std::get_if<UnitFraction>(&x)) {
+    switch (op) {
+      case 0x31: return UnitFraction::Positive;
+      case 0x32: return std::string(*unit == UnitFraction::Negative ? "-1" : "1");
+      case 0x34: return std::string("0");
+      case 0x35: return *unit;
+      default: return std::nullopt;
+    }
+  }
+  const auto* lhs = std::get_if<std::string>(&y);
+  if (!lhs) return std::nullopt;
+  const auto& rhs = std::get<std::string>(x);
+  if (auto result = exact(op, *lhs, rhs)) return std::move(*result);
+  if (op != 0x23 || !small_decimal(rhs) || rhs.find('.') != std::string::npos)
+    return std::nullopt;
+  const auto magnitude = rhs.substr(rhs.starts_with('-') ? 1U : 0U);
+  const auto first = magnitude.find_first_not_of('0');
+  if (first == std::string::npos || (first + 1 == magnitude.size() && magnitude[first] == '1'))
+    return std::nullopt;
+  return rhs.starts_with('-') ? UnitFraction::Negative : UnitFraction::Positive;
 }
 
 enum class Entry { Unknown, Lift, Replace, Digit };
@@ -101,15 +135,35 @@ struct Work {
 // equivalence alone cannot merge states with different stack/entry effects.
 class Search {
   Work& work;
-  std::vector<Rows> columns;
-  std::map<Rows, int> ids;
+  std::vector<Column> columns;
+  std::map<Column, int> ids;
+  std::vector<bool> has_interval;
   std::map<int, int> operands;
   std::map<std::tuple<int, int, int>, std::optional<int>> memo;
 
-  int intern(Rows values) {
+  int intern(Column values) {
     const auto [it, fresh] = ids.try_emplace(values, static_cast<int>(columns.size()));
-    if (fresh) columns.push_back(std::move(values));
+    if (fresh) {
+      has_interval.push_back(std::any_of(values.begin(), values.end(), [](const Scalar& value) {
+        return std::holds_alternative<UnitFraction>(value);
+      }));
+      columns.push_back(std::move(values));
+    }
     return it->second;
+  }
+
+  int intern(const Rows& values) { return intern(Column(values.begin(), values.end())); }
+
+  // Sharing an abstract column is useful for search, never a proof that
+  // two concrete words agree. A live interval must first become a point.
+  Live changed_lanes(const State& goal, const State& candidate) const {
+    Live mask = differences(goal, candidate);
+    for (std::size_t i = 0; i < goal.stack.size(); ++i) {
+      const auto id = goal.stack[i];
+      if (id >= 0 && has_interval[static_cast<std::size_t>(id)])
+        mask |= i == 4 ? x1_bit : 1U << i;
+    }
+    return mask;
   }
 
   std::optional<int> evaluate(int op, int y, int x) {
@@ -117,10 +171,10 @@ class Search {
     if (op > 0x13) y = x;
     auto [it, fresh] = memo.try_emplace({op, y, x});
     if (fresh && work.charge(columns.front().size())) {
-      Rows out;
+      Column out;
       for (std::size_t i = 0; i < columns.front().size(); ++i) {
-        auto result = exact(op, columns.at(static_cast<std::size_t>(y))[i],
-                            columns.at(static_cast<std::size_t>(x))[i]);
+        auto result = evaluate_scalar(op, columns.at(static_cast<std::size_t>(y))[i],
+                                      columns.at(static_cast<std::size_t>(x))[i]);
         if (!result) return std::nullopt;
         out.push_back(std::move(*result));
       }
@@ -179,27 +233,36 @@ public:
       goal = *next;
     }
     if ((live & x2_bit) && goal.touches_x2) return {};
-    std::vector<int> alphabet(arithmetic.begin(), arithmetic.end());
+    // Wider input windows get a bounded search of unary compositions.
+    // No operand fanout: even a long expression can depend on X alone,
+    // possibly retaining an intermediate in Y for its continuation.
+    const bool wide = program.size() > max_window;
+    std::vector<int> alphabet;
+    for (const int op : arithmetic)
+      if (!wide || op > 0x13) alphabet.push_back(op);
     alphabet.push_back(0x0e);
-    for (const auto& operand : operands) alphabet.push_back(operand.first);
+    if (!wide)
+      for (const auto& operand : operands) alphabet.push_back(operand.first);
 
     using Prefix = std::pair<State, std::vector<int>>;
     std::vector<Prefix> layer{{initial, {}}};
     std::set<State> seen{initial};
-    for (std::size_t length = 1; length < program.size(); ++length) {
+    const auto limit = std::min(max_window, program.size() - 1U);
+    for (std::size_t length = 1; length <= limit; ++length) {
       std::vector<Prefix> next;
       for (const auto& [before, code] : layer) {
         for (int op : alphabet) {
-          if (length + 1 == program.size() && !alu(op)) break;
+          if (length == limit && !alu(op)) break;
           const auto after = step(before, op);
           if (work.exhausted) return {};
           if (!after) continue;
-          if (alu(op) && !(differences(goal, *after) & live)) {
+          const auto changed = changed_lanes(goal, *after);
+          if (alu(op) && !(changed & live)) {
             auto winner = code;
             winner.push_back(op);
-            return {std::move(winner), differences(goal, *after)};
+            return {std::move(winner), changed};
           }
-          if (length + 1 < program.size() && seen.insert(*after).second) {
+          if (length < limit && seen.insert(*after).second) {
             next.emplace_back(*after, code);
             next.back().second.push_back(op);
           }
@@ -298,7 +361,7 @@ Live live_on_edge(int op, bool lifted, PostLayoutExecutionEdgeKind edge, Live ne
     kind = StackValueEqualityStepKind::Store;
   else if (!(op >= 0 && op <= 9 && lifted) && op != 0x0d && op != 0x0e &&
            op != 0x0f && op != 0x14 && op != 0x20 && op != 0x25 &&
-           op != 0x34 && op != 0x35 && !(alu(op) && op != 0x13))
+           !(alu(op) && op != 0x13 && op != 0x23))
     return all_live;
 
   Live result = x_bit;
@@ -480,7 +543,26 @@ Rows integers(const PostLayoutNumericRangeProof& proof, std::size_t index) {
 Rows inputs_at(const std::vector<MachineItem>& image, const std::vector<Inputs>& inputs,
                const PostLayoutNumericRangeProof& proof,
                const std::vector<std::optional<std::size_t>>& previous, std::size_t at) {
-  if (auto rows = integers(proof, at); !rows.empty()) return rows;
+  if (auto rows = integers(proof, at); !rows.empty()) {
+    // previous exists only for a unique fallthrough across ALL contexts,
+    // never a target, resume or other external entry. Refine the joined
+    // integer hull by the actual test; physical adjacency proves nothing.
+    if (previous[at]) {
+      const auto& test = image[*previous[at]];
+      if (test.kind == MachineItemKind::Op && !test.raw) {
+        std::erase_if(rows, [&](const std::string& value) {
+          switch (test.opcode) {
+            case 0x57: return value == "0";        // F x != 0
+            case 0x59: return value.starts_with('-'); // F x >= 0
+            case 0x5c: return !value.starts_with('-'); // F x < 0
+            case 0x5e: return value != "0";        // F x = 0
+            default: return false;
+          }
+        });
+      }
+    }
+    return rows;
+  }
   std::vector<std::pair<int, int>> path;
   for (std::size_t i = 0; i < max_window && previous[at]; ++i) {
     const auto source = *previous[at];
@@ -542,7 +624,7 @@ struct Window {
 
 std::vector<Window> windows(const std::vector<MachineItem>& items) {
   std::vector<Window> result;
-  for (std::size_t length = max_window; length >= 2; --length) {
+  for (std::size_t length = 2 * max_window; length >= 2; --length) {
     for (std::size_t end = length; end < items.size(); ++end) {
       if (!alu(items[end - 1].opcode)) continue;
       const auto& first = items[end - length];

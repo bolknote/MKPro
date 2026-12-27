@@ -3903,7 +3903,7 @@ A fixed-point loop repeats while transformations continue, up to internal iterat
 ### Finite-domain arithmetic after layout
 
 `finite-domain-arithmetic` runs once on the completed stock MK-61 listing.
-It searches straight-line windows of two to four cells. It does not infer a
+It searches straight-line windows of two to eight cells. It does not infer a
 domain from a variable name, example, sampled run or the endpoints of a
 fractional interval. The return-context range proof supplies a complete
 enclosure of at most 16 integers. An uninterrupted exact image of such a set
@@ -3912,8 +3912,19 @@ proves the same ordinary point value in that physical register.
 
 Breadth-first enumeration tries shorter sequences of single digits, enter,
 proved recalls, addition, subtraction, multiplication, division, square,
-absolute value and sign. It uses exact decimal helpers and rejects inexact
-or unsupported intermediates. Distinct incoming stack words stay symbolic;
+absolute value, sign, reciprocal, integer and fractional parts. For windows
+longer than four cells it tries only unary operations and enter, at most
+four instructions in total. A unique conditional fallthrough can filter an
+integer domain, even when the excluded value is inside its interval. A
+second incoming edge or external entry prevents this refinement.
+
+The scalar evaluator uses exact decimal helpers. If the reciprocal of an
+integer with magnitude 2 through 9999 is inexact, its sign and strict unit
+bound still hold after BCD rounding. Track that open interval through
+absolute value and fractional part; sign and integer part give exact points.
+Never equate two live intervals, including in last-X, or evaluate an
+unsupported operation on them. A possible zero divisor rejects the sequence.
+Distinct incoming stack words stay symbolic;
 the memo is local to the domain and register environment. The stack, previous
 X, entry mode and X2 must agree or be overwritten before observation.
 For example, doubling and sign coincide on {-0.5, 0, 0.5}, not on 0.25.

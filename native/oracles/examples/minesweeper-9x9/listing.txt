@@ -88,7 +88,7 @@
    01 | 50    | С/П                     | show __inline_show_26_0
    02 | 46    | X→П 6                   | read probe
    03 | 53    | ПП                      | segmented bitplane hit mines
-   04 | 43    | 43                      | segmented bitplane hit mines
+   04 | 42    | 42                      | segmented bitplane hit mines
    05 | 57    | F x≠0                   | false branch for cells in
    06 | 08    | 08                      | false branch for cells in
    07 | 29    | К ÷                     | halt literal ЕГГ0Г
@@ -100,55 +100,54 @@
    13 | 05    | 5                       | neighbor_count constant
    14 | 11    | −                       | neighbor_count coordinate
    15 | 57    | F x≠0                   | skip center
-   16 | 38    | 38                      | skip center
+   16 | 37    | 37                      | skip center
    17 | 0E    | В↑                      | finite-domain arithmetic
-   18 | 69    | П→X 9                   | finite-domain arithmetic
-   19 | 12    | ×                       | finite-domain arithmetic
-   20 | 34    | К [x]                   | neighbor_count coordinate
-   21 | 32    | К ЗН                    | neighbor_count coordinate
-   22 | 07    | 7                       | neighbor_count constant
-   23 | 12    | ×                       | neighbor_count coordinate
-   24 | 10    | +                       | neighbor_count coordinate
-   25 | 66    | П→X 6                   | recall probe
-   26 | 10    | +                       | neighbor_count coordinate
-   27 | 45    | X→П 5                   | neighbor_count candidate
-   28 | 6A    | П→X a                   | neighbor_count constant
-   29 | 11    | −                       | neighbor_count coordinate
-   30 | 5C    | F x<0                   | skip neighbor above 99
-   31 | 38    | 38                      | skip neighbor above 99
-   32 | 65    | П→X 5                   | recall __seg_bitplane_index
-   33 | 53    | ПП                      | segmented bitplane hit mines
-   34 | 43    | 43                      | segmented bitplane hit mines
-   35 | 6D    | П→X d                   | recall __spatial_count_total
-   36 | 10    | +                       | neighbor_count add hit
-   37 | 4D    | X→П d                   | neighbor_count total
-   38 | 5D    | F L0                    | neighbor_count loop
-   39 | 12    | 12                      | neighbor_count loop
-   40 | 6D    | П→X d                   | recall __spatial_count_total
-   41 | 51    | БП                      | loop-carried prompt back
-   42 | 01    | 01                      | loop-carried prompt back
-   43 | 67    | П→X 7                   | board mask constant
-   44 | 13    | ÷                       | board register offset
-   45 | 01    | 1                       | board mask constant
-   46 | 10    | +                       | board register base
-   47 | 4E    | X→П e                   | board register selector
-   48 | 35    | К {x}                   | board local coordinate
-   49 | 6B    | П→X b                   | board mask constant
-   50 | 12    | ×                       | board digit and bit
-   51 | 0E    | В↑                      | keep board bit
-   52 | 34    | К [x]                   | board mask integer part
-   53 | 01    | 1                       | board mask constant
-   54 | 10    | +                       | board digit
-   55 | 15    | F 10ˣ                   | board digit anchor
-   56 | 14    | ↔                       | board bit
-   57 | 35    | К {x}                   | board bit fraction
-   58 | 01 06 | 16                      | board mask constant
-   60 | 24    | F xʸ                    | board bit value
-   61 | 10    | +                       | round board bit with retained exponent
-   62 | 34    | К [x]                   | board mask integer part
-   63 | 10    | +                       | board cell mask
-   64 | DE    | К П→X e                 | segmented bitplane selected plane
-   65 | 37    | К ∧                     | segmented bitplane hit test
-   66 | 35    | К {x}                   | segmented bitplane hit fraction
-   67 | 32    | К ЗН                    | segmented bitplane hit to count
-   68 | 52    | В/О                     | segmented bitplane hit return
+   18 | 23    | F 1/x                   | finite-domain arithmetic
+   19 | 35    | К {x}                   | finite-domain arithmetic
+   20 | 32    | К ЗН                    | finite-domain arithmetic
+   21 | 07    | 7                       | neighbor_count constant
+   22 | 12    | ×                       | neighbor_count coordinate
+   23 | 10    | +                       | neighbor_count coordinate
+   24 | 66    | П→X 6                   | recall probe
+   25 | 10    | +                       | neighbor_count coordinate
+   26 | 45    | X→П 5                   | neighbor_count candidate
+   27 | 6A    | П→X a                   | neighbor_count constant
+   28 | 11    | −                       | neighbor_count coordinate
+   29 | 5C    | F x<0                   | skip neighbor above 99
+   30 | 37    | 37                      | skip neighbor above 99
+   31 | 65    | П→X 5                   | recall __seg_bitplane_index
+   32 | 53    | ПП                      | segmented bitplane hit mines
+   33 | 42    | 42                      | segmented bitplane hit mines
+   34 | 6D    | П→X d                   | recall __spatial_count_total
+   35 | 10    | +                       | neighbor_count add hit
+   36 | 4D    | X→П d                   | neighbor_count total
+   37 | 5D    | F L0                    | neighbor_count loop
+   38 | 12    | 12                      | neighbor_count loop
+   39 | 6D    | П→X d                   | recall __spatial_count_total
+   40 | 51    | БП                      | loop-carried prompt back
+   41 | 01    | 01                      | loop-carried prompt back
+   42 | 67    | П→X 7                   | board mask constant
+   43 | 13    | ÷                       | board register offset
+   44 | 01    | 1                       | board mask constant
+   45 | 10    | +                       | board register base
+   46 | 4E    | X→П e                   | board register selector
+   47 | 35    | К {x}                   | board local coordinate
+   48 | 6B    | П→X b                   | board mask constant
+   49 | 12    | ×                       | board digit and bit
+   50 | 0E    | В↑                      | keep board bit
+   51 | 34    | К [x]                   | board mask integer part
+   52 | 01    | 1                       | board mask constant
+   53 | 10    | +                       | board digit
+   54 | 15    | F 10ˣ                   | board digit anchor
+   55 | 14    | ↔                       | board bit
+   56 | 35    | К {x}                   | board bit fraction
+   57 | 01 06 | 16                      | board mask constant
+   59 | 24    | F xʸ                    | board bit value
+   60 | 10    | +                       | round board bit with retained exponent
+   61 | 34    | К [x]                   | board mask integer part
+   62 | 10    | +                       | board cell mask
+   63 | DE    | К П→X e                 | segmented bitplane selected plane
+   64 | 37    | К ∧                     | segmented bitplane hit test
+   65 | 35    | К {x}                   | segmented bitplane hit fraction
+   66 | 32    | К ЗН                    | segmented bitplane hit to count
+   67 | 52    | В/О                     | segmented bitplane hit return
