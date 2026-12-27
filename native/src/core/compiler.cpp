@@ -60,6 +60,7 @@
 #include "mkpro/core/opcodes.hpp"
 #include "mkpro/core/packed_bcd_popcount.hpp"
 #include "mkpro/core/parser.hpp"
+#include "mkpro/core/prompt.hpp"
 #include "mkpro/core/passes/index.hpp"
 #include "mkpro/core/passes/cfg.hpp"
 #include "mkpro/core/passes/dead_store_elimination.hpp"
@@ -18847,6 +18848,11 @@ bool lower_literal_display_body(LoweringContext& context, const std::string& dis
                                    "Lowered empty screen " + display_name + " as a plain pause.");
     return true;
   }
+  if (literal.size() > 2 && literal.starts_with("-0") && literal[2] != '.' && literal[2] != ',') {
+    context.diagnostics.push_back(Diagnostic{.severity = DiagnosticSeverity::Error,
+        .code = "display-width", .message = "A signed display cannot preserve a leading zero at line " + std::to_string(line)});
+    return false;
+  }
   if (literal.size() > 1 && literal.front() == '0' && is_unsigned_decimal_digits(literal)) {
     if (lower_leading_zero_hex_product_display(context, display_name, literal, line))
       return true;
@@ -36511,21 +36517,13 @@ bool lower_statement(LoweringContext& context, const V2Statement& statement,
       });
       return true;
     }
-    if (next_statement != nullptr && next_statement->kind == "v2_match") {
-      emit_keyboard_input(context, *statement.target, statement.line);
-      context.emitter.machine_entry_open = true;
-      mark_current_x(context, *statement.target);
-      if (!context.ephemeral_input_targets.contains(*statement.target)) {
-        emit_store(context, *statement.target, "read " + *statement.target);
-        report_intent_read_lowering(context, statement.line);
-      }
-      return true;
-    }
     emit_keyboard_input(context, *statement.target, statement.line);
     context.emitter.machine_entry_open = true;
     mark_current_x(context, *statement.target);
-    emit_store(context, *statement.target, "read " + *statement.target);
-    report_intent_read_lowering(context, statement.line);
+    if (!context.ephemeral_input_targets.contains(*statement.target)) {
+      emit_store(context, *statement.target, "read " + *statement.target);
+      report_intent_read_lowering(context, statement.line);
+    }
     return true;
   }
 
@@ -39401,39 +39399,11 @@ bool lower_show_read_stack_stop_risk_result(LoweringContext& context, const V2St
 
 // A return from a procedure preserves X, including digits entered at its
 // final pause. Only reuse a stop reached on every path back to the caller.
-bool ends_in_prompt(const LoweringContext& context, const V2Statement& statement,
-                    std::set<std::string>& visiting) {
-  if (statement.kind == "v2_show")
-    return true;
-  const auto ends = [&](const std::vector<V2Statement>& block) {
-    return !block.empty() && ends_in_prompt(context, block.back(), visiting);
-  };
-  if (statement.kind == "v2_block")
-    return ends(statement.body);
-  if (statement.kind == "v2_if" || statement.kind == "v2_logical_if")
-    return ends(statement.then_body) && ends(statement.else_body);
-  if (statement.kind == "v2_match") {
-    return statement.otherwise && ends_in_prompt(context, *statement.otherwise, visiting) &&
-           std::ranges::all_of(statement.cases, [&](const V2MatchCase& branch) {
-             return branch.action && ends_in_prompt(context, *branch.action, visiting);
-           });
-  }
-  if (statement.kind != "v2_invoke" || !statement.name)
-    return false;
-  const auto rule = context.rules.find(*statement.name);
-  if (rule == context.rules.end() || !visiting.insert(*statement.name).second)
-    return false;
-  const bool result = ends(rule->second->body);
-  visiting.erase(*statement.name);
-  return result;
-}
-
 bool lower_input_prompt(LoweringContext& context, const V2Statement& show,
                         const V2Statement& input) {
   if (show.kind == "v2_show")
     return show.target ? lower_pause_statement(context, show) : lower_display_statement(context, show);
-  std::set<std::string> visiting;
-  return show.kind == "v2_invoke" && ends_in_prompt(context, show, visiting) &&
+  return show.kind == "v2_invoke" && core::ends_in_prompt(context.program, show) &&
          lower_statement(context, show, &input);
 }
 
@@ -39509,8 +39479,8 @@ bool lower_read_transform_tail_from_current_x(LoweringContext& context,
                                               const Expression& expression, int source_line);
 
 bool lower_show_read_assign_fusion(LoweringContext& context, const V2Statement& show,
-                                   const V2Statement& input) {
-  if ((show.kind != "v2_show" && show.kind != "v2_invoke") ||
+                                   const V2Statement& input, bool prompt_emitted = false) {
+  if ((!prompt_emitted && show.kind != "v2_show" && show.kind != "v2_invoke") ||
       input.kind != "v2_assign" || !input.target.has_value() ||
       !input.expr.has_value()) {
     return false;
@@ -39525,7 +39495,7 @@ bool lower_show_read_assign_fusion(LoweringContext& context, const V2Statement& 
   if (!core::emit::expression_leads_with_read(input_expression))
     return false;
 
-  if (!lower_input_prompt(context, show, input))
+  if (!prompt_emitted && !lower_input_prompt(context, show, input))
     return false;
 
   clear_current_x_facts(context);
@@ -45557,16 +45527,20 @@ bool lower_statement_block(LoweringContext& context, const std::vector<V2Stateme
     const V2Statement& current_statement = statements.at(index);
     if (current_statement.is_loop_transfer())
       return lower_statement(context, current_statement, nullptr);
-    // A branch can already have been fused with its own leading read.
-    // Inspect the source join, not just the last emitted instruction.
-    if (index && current_statement.kind == "v2_read" && current_statement.target) {
-      const auto& previous = statements[index - 1];
+    // A previous run may already have emitted the prompt as part of a
+    // branch or a computed display. Check source ownership even when the
+    // normal two-statement fusion never saw the pair together.
+    if (index && current_statement.target &&
+        (current_statement.kind == "v2_read" ||
+         (current_statement.kind == "v2_assign" && current_statement.expr &&
+          current_statement.expr->find("read") != std::string::npos)) &&
+        core::ends_in_prompt(context.program, statements[index - 1])) {
       const auto& target = *current_statement.target;
-      std::set<std::string> visiting;
-      if ((previous.kind == "v2_if" || previous.kind == "v2_logical_if" ||
-           previous.kind == "v2_match" || previous.kind == "v2_block") &&
-          !context.constants.contains(target) && !context.scaled_coord_cell_names.contains(target) &&
-          ends_in_prompt(context, previous, visiting)) {
+      if (current_statement.kind == "v2_assign") {
+        if (lower_show_read_assign_fusion(context, statements[index - 1], current_statement, true))
+          continue;
+      } else if (!context.constants.contains(target) &&
+                 !context.scaled_coord_cell_names.contains(target)) {
         clear_current_x_facts(context);
         context.emitter.machine_entry_open = true;
         mark_current_x(context, target);
@@ -54508,7 +54482,12 @@ void close_keyboard_exponent_entry(std::vector<MachineItem>& items) {
         keyboard = true;
         continue;
       }
-      if ((item.opcode >= 0x40 && item.opcode <= 0x4e) || item.opcode == 0x54)
+      // Unary transforms can change the displayed X without ending ВП.
+      // /-/ would edit the original keyboard exponent, undoing the transform.
+      if ((item.opcode >= 0x40 && item.opcode <= 0x4e) || item.opcode == 0x54 ||
+          (item.opcode >= 0x21 && item.opcode <= 0x23) ||
+          item.opcode == 0x31 || item.opcode == 0x32 || item.opcode == 0x34 ||
+          item.opcode == 0x35)
         continue;
       if (keyboard && item.opcode == 0x0b) {
         auto lift = MachineItem::op(0x0e, "В↑");

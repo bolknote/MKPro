@@ -15226,8 +15226,11 @@ bool htr_is_stable_stored_source_fact(const std::vector<IrOp>& ops, int store_in
   if (fact.rfind("expr:", 0) == 0)
     return true;
   if (fact.rfind("expr-key:", 0) == 0) {
+    // The fact describes X on entry to the store. A self-update such as
+    // r = x + r invalidates that key in the store itself, even when the
+    // next expression uses the very same register names.
     for (const std::string& reg : htr_register_dependencies_in_value_fact(fact)) {
-      if (htr_register_may_be_overwritten_between(ops, store_index + 1, recall_index, reg, context))
+      if (htr_register_may_be_overwritten_between(ops, store_index, recall_index, reg, context))
         return false;
     }
     return true;

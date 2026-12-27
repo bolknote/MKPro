@@ -124,6 +124,11 @@ Strict mode checks function names and argument counts before removing
 unreachable branches. Both `if 0 { halt(typo(1)) }` and
 `if 0 { halt(abs(1, 2)) }` report errors on the line of the call.
 
+A field can have the spelling of a keyword. Both `board=7` and `board = 7`
+assign 7 to an existing field. This also applies to `const` and `fn`. In
+`fn f(a) { return a }` the parameter is local even if a bank is named `a`
+and `f` has no callers. The function name `read` is reserved.
+
 Field names must be unique across all `state` blocks in a program. Duplicate
 boards, functions and repeated parameters in one signature are errors.
 Different functions may use the same parameter name.
@@ -228,6 +233,12 @@ pause(room, " ", clue)
 and still lower it as the display template `pause(room, " -")`, without storing
 `"-"` in a numeric register.
 
+Quoted `"1E2"` and `"1Е2"` both display the three glyphs `1Е2`. Unquoted
+`1E2` is the number 100. Both `O` and `О` become zero before format checks.
+`"O1"` preserves both digits. Edge spaces in `" 1 "` are invisible.
+The compiler reports `display-width` for `"O 1"`, `"-01"` and `"-0 1"`
+because those forms cannot preserve the leading zero. `"-12"` is valid.
+
 The lowering keeps short special cases first (`ЕГГОГ`, prebuilt literal video
 strings, sign/exponent tricks, and other known compact forms). If no special
 case applies, a generic display-cell builder handles fixed-width mixed screens
@@ -291,6 +302,17 @@ This also works directly after an `if` with an `else` or an exhaustive
 `match`. When every branch ends in `pause`, enter the answer at that
 prompt. If any path skips the pause, the following `read()` issues its
 own stop.
+
+The rule applies to the source even when the branch is constant. With
+`x: packed = 1`, `if x { pause(8) }` lacks an `else`. Press `С/П` without
+typing at 8, then answer the separate stop for `halt(read())`. With a
+prompt on both arms, even `y = int(read())` accepts the answer immediately.
+
+With `x = 2`, enter `3` at `pause(7)`. Both `halt(x ^ 2 + read())` and
+`halt(x * x + read())` go straight to `7`. With
+`fn ask(p) { return read() + p }`, `halt(ask(2))` gives `5` at the same
+prompt. A second `x = read()` requests a new answer even if the first
+value only selected a branch.
 
 An input stays in its variable until the next write. With `x = read()`
 and input 7, `pause(!x)` displays 0 and a subsequent `halt(x)` displays 7.
@@ -405,6 +427,12 @@ as an inline digit sequence or a shared preloaded register. Use `const` for name
 scalars in expressions (`halt(...)`, `int(x * CAP)`, conditions). Use an indexed
 initializer list (see below) when the value is the **initial content of a state
 bank cell** at setup time.
+
+Index, range, display width and `match` checks use known values before
+instruction selection. For example, `packed_score(0, 1, 0)` gives `0`,
+outside a bank indexed by `1..2`. The field in `halt(1, 12 + sin(0):1)`
+needs two digits. Using `:02` gives `112`. The labels `0`, `0 ^ 2`,
+`sqrt(0)` and `ln(1)` coincide. Only one can appear in the same `match`.
 
 ## State Configuration
 
@@ -1471,6 +1499,12 @@ and `int(n / 2)` displays `2, 3, 4, 0, 4, 4, 2, 3`. For small nonnegative
 rolls, the compiler can use `(n - n % 2) / 2`, retaining the original
 roll without drawing a second time.
 
+In this loop `!(n % 2)` gives the same sequence as `n % 2 == 0`.
+For these rolls `int(0.5 * n)`, `int(n * 0.5)` and `int(n / 2)` are
+equivalent. After `a[2] = random(1..9)`, displaying `int(a[2])` or `a[2]`
+preserves the next draw. The compiler tracks the integral value in the
+bank slot because an extra truncation can disturb the MK-61 generator.
+
 In this range `n % 2 > 0` and `n % 2 != 0` are equivalent. If you copy
 the draw with `a = random(1..9)` followed by `n = a`, the compiler still
 avoids a second fractional part extraction and extra `К ЗН` instructions
@@ -1558,6 +1592,12 @@ Indices `0`, `1`, `2`, `3` and `4` yield `8.1`, `8.2`, `8.4`, `8.8`
 and `8.01` respectively. The leading `8` anchors the digits. The last valid
 index is `27`. The call `bit_has(bit_mask(4), 4)` returns `1` and
 `bit_has(bit_mask(4), 0)` returns `0`. For board cells use `in`, `+=` and `-=`.
+
+Equality, inequality and an exact `match` label compare all 28 bits of
+two masks. The first fractional digits of `bit_set(8.02, 7)` are `0A`,
+while `bit_mask(0)` starts with `10`. These differ even though MK-61
+decimal subtraction gives zero. `bit_xor(a, b) == 8` compares the digits
+without a carry.
 
 The compiler can evaluate masks with constant indices at compile time.
 In an initializer or in the main program, `bit_or(bit_mask(0), bit_mask(1))`
@@ -1695,6 +1735,19 @@ both prompts remain even when the second digit overwrites the first one.
 | `digit_set(digit_set(12, 1, i), 1, j)` | `10 + j` |
 | `eq_any(i, 1, 2, 3) == 0` | `i <= 3` |
 | `i > j \|\| i < j` | `i != j` |
+
+### Intermediate values and the display
+
+Enter `1E-50` in `x`. The screen at `pause(x ^ 2)` shows zero, yet
+`sign(x ^ 2)` gives `1` and `(x ^ 2) * 1E50` recovers `1E-50`. An
+intermediate result can retain an order outside the range of the display.
+Keep the original input and recompute the square after the pause. Storing
+the square in a register and recalling it after the stop yields zero.
+Entering `1E-8` with `ВП` and evaluating `-sqr(x)` gives `-1E-16`.
+
+Rounding also matters for `digit_set`. The calculator clears the old digit
+before adding the new one. For example, `digit_set(-99999999, 8, 2)` gives
+`10000001`. Combining the two operations changes how the digits align.
 
 ## Raw Blocks
 

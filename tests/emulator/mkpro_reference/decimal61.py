@@ -13,8 +13,11 @@ def round_word(x, mode=ROUND_HALF_UP):
         return D(0)
     if x.adjusted() > 99:
         raise ArithmeticError('MK-61 overflow')
-    if x.adjusted() < -99:
-        return D(0)
+    # The display blanks tiny orders, but the ALU retains the word. Even
+    # (1E-99)^2 * 1E99 recovers 1E-99 on the ROM. Do not extrapolate past
+    # the product of two smallest representable inputs.
+    if x.adjusted() < -198:
+        raise Unsupported('order below the verified internal MK-61 range')
     word = x.quantize(D(1).scaleb(x.adjusted() - 7), rounding=mode).normalize()
     if word.adjusted() > 99:
         raise ArithmeticError('MK-61 overflow')
@@ -136,6 +139,8 @@ def mask(index):
 
 def builtin(name, args):
     a = args[0] if args else None
+    if a == 0 and name in ('sin', 'cos', 'tan'):
+        return D(int(name == 'cos'))  # independent of the angle mode
     if name == 'abs':
         return abs(a)
     if name == 'sign':
@@ -178,8 +183,11 @@ def builtin(name, args):
         digit = D(int(a / unit)) % 10
         if name == 'digit_at':
             return digit
-        delta = args[2] - digit if name == 'digit_set' else args[2]
-        return add(a, binary('*', unit, delta))
+        # Clearing the old digit and adding the new one are two separately
+        # aligned operations. Computing a combined delta changes rounding.
+        if name == 'digit_set':
+            a = add(a, -binary('*', unit, digit))
+        return add(a, binary('*', unit, args[2]))
     if name in ('packed_digit', 'packed_add', 'packed_score'):
         unit = D(10) ** int(args[1])
         if name == 'packed_add':

@@ -297,6 +297,18 @@ class Interpreter:
             return choices[int(value * len(choices))]
         return binary('*', span, value)
 
+    def persist_across_stop(self):
+        # A tiny intermediate can still be used by the next ALU operation.
+        # Spilling it to a register and recalling it after a stop yields 0.
+        def spill(fields):
+            for key, word in fields.items():
+                if isinstance(word, dict):
+                    spill(word)
+                elif isinstance(word, D) and word and word.adjusted() < -99:
+                    fields[key] = D(0)
+        spill(self.state)
+        spill(self.locals)
+
     def call(self, name, nodes):
         self.tick()
         if name in ('pause', 'halt', 'preview'):
@@ -308,6 +320,7 @@ class Interpreter:
             self.pending = name == 'pause'
             if name == 'halt':
                 raise Transfer('halt')
+            self.persist_across_stop()
             if self.limit and len(self.stops) >= self.limit:
                 raise Transfer('limit')
             return
@@ -330,6 +343,7 @@ class Interpreter:
             if not self.pending:
                 if name == 'entered':
                     raise Unsupported('manual single-step input without a prompt')
+                self.persist_across_stop()
                 self.stops.append(Stop('read', None, draws=self.draw_count))
             self.pending = False
             try:
@@ -423,7 +437,11 @@ class Interpreter:
             value = self.value(fields[0])
             if isinstance(value, tuple) and len(value) == 7:
                 return mask_display(value)
-            return value.translate(DISPLAY_CHARACTERS) if isinstance(value, str) else value
+            if isinstance(value, str):
+                return value.translate(DISPLAY_CHARACTERS).strip()
+            if isinstance(value, D) and value and value.adjusted() < -99:
+                return D(0)  # Only the screen loses the hidden order.
+            return value
         parts = []
         for field in fields:
             spec = None

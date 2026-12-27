@@ -1,6 +1,9 @@
 """Independent expected answers for the reference semantics and generator."""
+from dataclasses import asdict
 from decimal import Decimal as D
+import json
 import os
+import re
 from pathlib import Path
 import tempfile
 import unittest
@@ -9,7 +12,7 @@ from mkpro_reference import Interpreter
 from mkpro_reference.runtime import Stop
 from mkpro_reference.decimal61 import Unsupported, binary, from_display, number
 from mkpro_reference.fuzz import check, read_cases, trial, Worker
-from mkpro_reference.generator import alternate_inputs, corpus, generate, shape
+from mkpro_reference.generator import Case, alternate_inputs, corpus, generate, shape
 from mkpro_reference.syntax import SourceError, parse
 
 
@@ -213,6 +216,54 @@ halt(a, ".", b)''', fields='a: counter 0..23 = 9\nb: counter 0..99 = 5')
                           'joined-prompt', 'input-value', 'first-label', 'literal-screen',
                           'fraction-screen', 'mask-equality', 'loop-input', 'roll-sequence'} - tags)
 
+    def test_internal_word_and_display_are_distinct(self):
+        for power in (50, 70, 99):
+            tiny = D(1).scaleb(-power)
+            self.assertEqual(binary('*', tiny, tiny), tiny * tiny)
+            trace = run('x = read()\npause(sqr(x))\nhalt((x * x) / x)',
+                        tiny, fields='x: packed').stops
+            self.assertEqual([s.display for s in trace], [None, 0, tiny])
+        trace = run('x = read()\nx = sqr(x)\npause(x)\nhalt(x * 1E50)',
+                    '1E-50', fields='x: packed').stops
+        self.assertEqual([s.display for s in trace], [None, 0, 0])
+        self.assertEqual(run('halt(" 1 ")').stops[-1].display, '1')
+        self.assertEqual(run('halt(digit_set(-99999999, 8, 2))').stops[-1].display, 10000001)
+        with self.assertRaisesRegex(SourceError, 'reserved'):
+            run('fn read() { return 7 }\nhalt(read())')
+
+    def test_metamorphic_corpus_and_replay(self):
+        cases = [c for c in corpus(26123123, 1000) if c.variants]
+        names = {name for case in cases for name in case.variants}
+        self.assertFalse({'mask-carry', 'mask-match', 'power-entry', 'square-input',
+                          'argument-input', 'reused-input', 'partial-prompt', 'text-alias',
+                          'renamed-formal', 'bank-roll', 'bank-absolute', 'even-roll', 'half-roll',
+                          'tiny-square', 'digit-position'} - names)
+        for case in cases:
+            row = trial(None, case, modes=())
+            self.assertFalse(row['errors'], row)
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'cases.jsonl'
+            path.write_text(json.dumps(asdict(cases[0])) + '\n')
+            self.assertEqual(read_cases(path), cases[:1])
+        # Each program is valid in isolation. The relation is deliberately
+        # false despite identical numeric results at the last stop.
+        case = Case(0, 'program P { halt(1) }', [], [], [],
+                    {'lost-stop': 'program P {\npause(1)\nhalt(1)\n}'})
+        self.assertIn('lost-stop: source traces differ', trial(None, case, modes=())['errors'])
+
+    def test_bad_variant_in_one_rom_mode_fails_the_pair(self):
+        class MutatedRunner:
+            def run(self, source, events, fast):
+                broken = 'x * x' in source and fast
+                return dict(size=1, setup=0, screens=['5,' if broken else '4,'],
+                            kinds=['H'], draws=[0])
+
+        source = 'program P {\nstate { x: packed = 2 }\nhalt(x ^ 2)\n}'
+        case = Case(0, source, [], [], [], {'square': source.replace('x ^ 2', 'x * x')})
+        row = trial(MutatedRunner(), case)
+        self.assertIn('square: noSearch: ROM traces differ', row['errors'])
+        self.assertEqual(row['relations']['square']['normal']['screens'], ['4,'])
+
     def test_pinned_oracle_answers(self):
         # Keep the actual programs stable across changes to the generator.
         # These expectations are independent of the ROM and both compiler modes.
@@ -323,17 +374,99 @@ class ROMTest(unittest.TestCase):
                     result = worker.run(source, events, mode)
                     self.assertIsNone(check(events, result), str(result))
 
+    def test_values_across_calls_and_stops(self):
+        worker = Worker(Path(os.environ['MKPRO_SEMANTIC_RUNNER']).resolve())
+        self.addCleanup(worker.close)
+        for body, inputs, displays in [
+                ('halt(bit_set(8.02, 7) == bit_mask(0))', [], [0]),
+                ('halt(bit_set(8.02, 7) != bit_mask(0))', [], [1]),
+                ('a[2] = bit_set(8.02, 7)\nhalt(a[2] == 8.1)', [], [0]),
+                ('fn bits() { return bit_set(8.02, 7) }\n'
+                 'match bits() {\n bit_mask(0) => halt(1)\n otherwise => halt(0)\n}', [], [0]),
+                ('halt(-sqr(read()))', ['1E-8'], [None, D('-1E-16')]),
+                ('halt(-abs(read()))', ['-1E-8'], [None, D('-1E-8')]),
+                ('x = read()\nif x { halt(9) }\nx = read()\nhalt(2)', [0, 3], [None, None, 2]),
+                ('if x { pause(8) }\nhalt(read())', [3], [8, None, 3]),
+                ('const K = 1\npause(1)\nif K == 2 { pause(8) }\nhalt(read())', [3], [1, None, 3]),
+                ('if x { pause(8) } else { pause(9) }\nx = int(read())\nhalt(x)', [3], [8, 3]),
+                ('pause(7)\nhalt(x ^ 2 + read())', [3], [7, 7]),
+                ('fn square(p) { return p * p }\npause(7)\nhalt(square(x) + read())',
+                 [3], [7, 7]),
+                ('fn ask(p) { return read() + p }\npause(7)\nhalt(ask(x + 1))', [3], [7, 6]),
+                ('fn ask(p) { return read() }\npause(7)\nhalt(ask(2))', [3], [7, 3]),
+                ('fn unused(a) { return a }\nhalt(4)', [], [4]),
+                ('halt("1E2")', [], ['1Е2']), ('halt("O1")', [], ['01']),
+                ('halt(" 1 ")', [], ['1']), ('halt(1, 12 + sin(0):02)', [], [112]),
+                ('x = read()\nhalt(x ^ 2 == 0)', ['1E-50'], [None, 0]),
+                ('x = read()\nhalt((x ^ 2) * 1E99)', ['1E-99'], [None, D('1E-99')]),
+                ('x = read()\ni = read()\nhalt(digit_set(x, i, 2))',
+                 [-99999999, 8], [None, None, 10000001]),
+                *((f'{name} = 7\nhalt({name})', [], [7]) for name in ['board', 'const', 'fn'])]:
+            with self.subTest(body=body):
+                fields = 'x: packed = 2\ni: packed\na: packed[1..2]\nboard: packed\nconst: packed\nfn: packed'
+                source = f'program Probe {{\nstate {{\n{fields}\n}}\n{body}\n}}'
+                case = Case(0, source, inputs, [], [])
+                self.assertEqual([s.display for s in case.execute().stops], displays)
+                row = trial(worker, case)
+                self.assertFalse(row['errors'], row)
+
+    def test_documented_examples(self):
+        readme = (Path(__file__).resolve().parents[2] / 'examples' / 'README.md').read_text()
+        worker = Worker(Path(os.environ['MKPRO_SEMANTIC_RUNNER']).resolve())
+        self.addCleanup(worker.close)
+        for name, inputs, expected in [('SlotRoll', [], [4, 6, 9, 1, 8, 9, 4, 6]),
+                                       ('AddAnswer', [3], [7, 5]),
+                                       ('SmallWord', ['1E-50'], [None, 0, D('1E-50')]),
+                                       ('CompareMasks', [], [0]),
+                                       ('LiteralCells', [], ['1Е2', '01', '1'])]:
+            with self.subTest(name=name):
+                source = re.search(r'program ' + name + r' \{.*?\n\}', readme, re.S)[0]
+                if name == 'SlotRoll':
+                    stops = [Stop('pause', D(n), draws=i + 1) for i, n in enumerate(expected)]
+                else:
+                    stops = Interpreter(source, inputs).run().stops
+                    self.assertEqual([s.display for s in stops], expected)
+                for mode in (False, True):
+                    result = worker.run(source, stops, mode)
+                    self.assertIsNone(check(stops, result), str(result))
+
+    def test_generated_interactions(self):
+        worker = Worker(Path(os.environ['MKPRO_SEMANTIC_RUNNER']).resolve())
+        self.addCleanup(worker.close)
+        for body, inputs, draws, displays in [
+                ('x = read()\npause(!r)\ny = read()\npause(-sqr(y))\nhalt(sign(y) + x)',
+                 [0, '-1E8'], [], [None, 0, D('-1E16'), -1]),
+                ('x = read()\ny = read()\nr = x + r\nif sum(r, x) { r += frac(x / 2) } '
+                 'else { r -= x }\npause(r)\nhalt(!(abs(frac(r / 2))))',
+                 [5, 1], [], [None, None, D('10.5'), 0]),
+                ('x = read()\ny = read()\nr = 1 - random(2..2)\nhalt(frac(sign(r) / 4) % 4)',
+                 [3, 5], ['0.4'], [None, None, D('-0.25')]),
+                ('x = read()\nx = x ^ 2\npause(x)\nhalt(x * 1E50)', ['1E-50'], [], [None, 0, 0])]:
+            source = ('program Probe {\nstate {\nx: packed\ny: packed\nr: packed = 5\n}\n'
+                      + body + '\n}')
+            with self.subTest(body=body):
+                case = Case(0, source, inputs, draws, [])
+                self.assertEqual([s.display for s in case.execute().stops], displays)
+                row = trial(worker, case)
+                self.assertFalse(row['errors'], row)
+
     def test_roll_stream_after_copy_or_call(self):
         # The draw count alone cannot detect an RNG stuck on the first roll.
         worker = Worker(Path(os.environ['MKPRO_SEMANTIC_RUNNER']).resolve())
         self.addCleanup(worker.close)
         rolls = [4, 6, 9, 1, 8, 9, 4, 6]
-        for field, init in [('a: packed', 'a = random(1..9)\nn = a'),
+        for field, init in [('a: packed[1..2]', 'a[2] = random(1..9)'),
+                            ('a: packed', 'a = random(1..9)\nn = a'),
                             ('a: packed[1..2]', 'a[2] = random(1..9)\nn = a[2]'),
                             ('', 'n = roll()')]:
             for expression, expected in [('int(n)', rolls), ('abs(-n)', rolls),
                                          ('n % 2', [v % 2 for v in rolls]),
+                                         ('!(n % 2)', [int(v % 2 == 0) for v in rolls]),
+                                         ('int(0.5 * n)', [v // 2 for v in rolls]),
+                                         ('int(n * 0.5)', [v // 2 for v in rolls]),
                                          ('int(n / 2)', [v // 2 for v in rolls])]:
+                if init == 'a[2] = random(1..9)':
+                    expression = re.sub(r'\bn\b', 'a[2]', expression)
                 source = (f'program Rolls {{\nstate {{\nn: packed\n{field}\n}}\n'
                           'fn roll() { return random(1..9) }\n'
                           f'loop {{\n{init}\npause({expression})\n}}\n}}')
@@ -352,12 +485,22 @@ class ROMTest(unittest.TestCase):
                 ('halt(bit_mask(-1))', '0..27'),
                 ('halt(bit_mask(1.5))', '0..27'),
                 ('halt(bit_set(8, 28))', '0..27'),
+                ('a[packed_score(0, 1, 0)] = 8\nhalt(i)', '1..2'),
+                ('f = 2 + packed_score(0, 1, 0)\nhalt(f)', '0..1'),
+                ('halt(1, 12 + sin(0):1)', 'does not fit'),
+                ('halt(1, 12 + (cos(0) - 1):1)', 'does not fit'),
+                ('halt("-01")', 'display-width'),
+                ('halt("-0 1")', 'display-width'),
+                ('halt("O 1")', 'display-width'),
+                ('fn read() { return 7 }\nhalt(read())', 'reserved'),
+                *((f'match i {{\n0 => halt(1)\n{label} => halt(2)\notherwise => halt(3)\n}}',
+                   'Duplicate match') for label in ('ln(1)', 'sqrt(0)', '0 ^ 2')),
                 ('a[sin(0)] = 8\nhalt(i)', '1..2'),
                 ('a[cos(0) / 2] = 8\nhalt(i)', '1..2'),
                 ('a[1 - random(1..1)] = 8\nhalt(i)', '1..2'),
                 ('for i in 99999999..99999999 { pause(i) }\nhalt(0)', 'cannot advance'),
                 ('for i in -99999999..-99999999 step -1 { pause(i) }\nhalt(0)', 'cannot advance')]:
-            source = ('program Check {\nstate {\ni: packed = 6\n'
+            source = ('program Check {\nstate {\nf: flag\ni: packed = 6\n'
                       'a: packed[1..2] = [1, 2]\n}\n' + body + '\n}')
             for mode in (False, True):
                 with self.subTest(body=body, no_search=mode):

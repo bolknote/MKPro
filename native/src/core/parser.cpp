@@ -1033,6 +1033,18 @@ std::vector<DisplayItem> parse_display_item_list(const std::string& text, int li
   }
   if (pending_comma)
     throw ParseError("Display comma must separate two fragments", line);
+  // Normalize glyphs before choosing between decimal, video and preloaded
+  // forms. ASCII E in a preload is reserved for the numeric exponent.
+  for (auto& item : items) {
+    if (item.kind != "literal")
+      continue;
+    auto& glyphs = item.text;
+    std::replace(glyphs.begin(), glyphs.end(), 'O', '0');
+    for (auto i = glyphs.find("О"); i != std::string::npos; i = glyphs.find("О", i + 1))
+      glyphs.replace(i, sizeof("О") - 1, "0");
+    for (auto i = glyphs.find('E'); i != std::string::npos; i = glyphs.find('E', i + 2))
+      glyphs.replace(i, 1, "Е");
+  }
   return items;
 }
 
@@ -1641,6 +1653,7 @@ NamesByFunction bind_parameters(V2Program& program, const std::vector<SourceLine
     return {};
   NamesByFunction owners, calls, writes;
   std::map<std::string, const V2Rule*> same_arguments;
+  std::set<std::string> called;
   std::map<std::string, std::size_t> arity;
   std::set<std::string> returns_value;
   for (const auto& rule : program.rules) {
@@ -1659,6 +1672,7 @@ NamesByFunction bind_parameters(V2Program& program, const std::vector<SourceLine
     const auto it = arity.find(name);
     if (it == arity.end())
       return;
+    called.insert(name);
     const auto original = source_names.find(name);
     const auto& display = original == source_names.end() ? name : original->second;
     if (it->second != count)
@@ -1730,7 +1744,8 @@ NamesByFunction bind_parameters(V2Program& program, const std::vector<SourceLine
   for (auto& rule : program.rules) {
     // A pure leaf called only as f(x, y) with the matching parameters
     // already has its inputs in place. No local copy can differ from them.
-    if (same_arguments.contains(rule.name) && calls[rule.name].empty())
+    if (called.contains(rule.name) && same_arguments.contains(rule.name) &&
+        calls[rule.name].empty())
       continue;
     // Independent functions can share parameter storage. Keep that opportunity
     // for the register allocator and for merging similar function bodies.
@@ -1794,7 +1809,6 @@ class ValueExpressions {
   const std::vector<SourceLine>& lines_;
   std::set<std::string> effectful_functions_;
   std::set<std::string> observable_calls_;
-  std::set<std::string> written_by_functions_;
   NamesByFunction writes_;
   std::size_t next_ = 0;
 
@@ -1863,21 +1877,27 @@ class ValueExpressions {
            std::any_of(e.args.begin(), e.args.end(), contains_test);
   }
 
-  bool affected_by_call(const Expression& e) const {
-    // Keep an unrelated scalar expression in place. A bank may be aliased
-    // through any index. A nested call can itself have observable effects.
-    return e.kind == "indexed" || e.kind == "call" ||
-           (e.kind == "identifier" && written_by_functions_.contains(e.name)) ||
-           (e.expr && affected_by_call(*e.expr)) || (e.left && affected_by_call(*e.left)) ||
-           (e.right && affected_by_call(*e.right));
-  }
-
   bool needs_left_capture(const Expression& left, const Expression& right) const {
     // Both short-circuit tests and user calls can be lifted out of the
     // expression. Save earlier reads before a later call can change them.
-    return left.kind != "number" && left.kind != "string" &&
-           ((core::expression_calls_any(right, effectful_functions_) && affected_by_call(left)) ||
-            (contains_test(right) && !core::expression_is_call_free(left)));
+    if (left.kind == "number" || left.kind == "string")
+      return false;
+    const bool lifted_call = core::expression_calls_any(right, effectful_functions_);
+    if (!lifted_call && !contains_test(right))
+      return false;
+    // A pure formula can wait until after an input. Emitting a temporary
+    // before read() would overwrite the user's answer in X. Only observable
+    // calls and storage potentially changed by the RHS require a snapshot.
+    if (core::expression_calls_any(left, effectful_functions_))
+      return true;
+    std::set<std::string> modified;
+    collect_writes(right, modified);
+    if (modified.empty())
+      return false;
+    // A user formula may read globals not mentioned at this call site.
+    bool affected = core::expression_calls_any(left, observable_calls_);
+    core::visit_variable_names(left, [&](const auto& name) { affected |= modified.contains(name); });
+    return affected;
   }
 
   void preserve_left(Expression& left, const Expression& right, Statements& before, int line) {
@@ -1895,6 +1915,12 @@ class ValueExpressions {
                                    .expression_input = true});
       e = Expression{.kind = "identifier", .name = name};
       return;
+    }
+    // Keep remainder zero tests in the same form as explicit comparisons.
+    // Materializing a flag first loses the proof of a preceding integer roll.
+    if (e.op == "!" && e.expr && e.expr->op == "%") {
+      e = Expression{.kind = "binary", .op = "==", .left = std::move(e.expr),
+                     .right = std::make_shared<Expression>(Expression{.kind = "number", .raw = "0"})};
     }
     if (logical(e)) {
       // Fold a constant test before it acquires a flag and a branch.
@@ -2006,6 +2032,162 @@ class ValueExpressions {
     });
   }
 
+  static void substitute(Expression& formula, const V2Rule& rule, const Expression& e) {
+    std::vector<std::pair<Expression*, std::size_t>> uses;
+    core::visit_expression_nodes(formula, [&](Expression& node) {
+      if (node.kind != "identifier")
+        return;
+      const auto it = std::ranges::find(rule.params, node.name);
+      if (it != rule.params.end())
+        uses.emplace_back(&node, static_cast<std::size_t>(it - rule.params.begin()));
+    });
+    for (const auto& [node, index] : uses)
+      *node = e.args[index];
+  }
+
+  // A decimal subtraction can borrow through A..F (8.0A - 8.10 gives
+  // zero). XOR compares all seven nibbles without a decimal carry. It
+  // discards the leading digit, so both operands must be known masks.
+  std::set<std::string> mask_fields_;
+
+  bool mask(const Expression& e) const {
+    static const std::set<std::string> producers{
+        "bit_and", "bit_or", "bit_not", "bit_xor", "bit_mask", "bit_set", "bit_toggle",
+        "bit_clear", "cell_set", "cell_clear", "cell_toggle", "cell_mark"};
+    if (e.kind == "number") {
+      const auto n = core::numeric_value_of_expression(e, {});
+      return n && *n >= 8 && *n < 9;
+    }
+    if (e.kind == "call")
+      return producers.contains(e.callee) || mask_fields_.contains(e.callee + "()");
+    if (e.kind == "indexed")
+      return mask_fields_.contains(core::bank_member_key(e.base, e.field));
+    return e.kind == "identifier" && mask_fields_.contains(e.name);
+  }
+
+  // A field, bank or function can carry non-BCD digits through copies.
+  // Propagate the representation only if *all* its definitions agree.
+  // Mixed stores and unknown parameters retain ordinary numeric semantics.
+  void infer_masks() {
+    std::map<std::string, std::vector<Expression>> definitions;
+    const auto record = [&](const std::string& name, const std::string& rhs, int line) {
+      auto& values = definitions[name];
+      if (rhs.empty() || rhs.starts_with("stack."))
+        values.emplace_back();
+      else
+        values.push_back(parse_expression(rhs, line));
+    };
+    for (const auto& field : program_.state)
+      visit_field_initializers(field, [&](const auto& text) { record(field.name, text, field.line); });
+    for (const auto& c : program_.consts)
+      record(c.name, c.expr, c.line);
+    const auto target = [](const std::string& name, int line) {
+      if (name.find('[') == std::string::npos)
+        return name;
+      const auto slot = parse_expression(name, line);
+      return core::bank_member_key(slot.base, slot.field);
+    };
+    const auto collect = [&](const Statements& body, const std::string& fn) {
+      visit_statements(body, [&](const V2Statement& s) {
+        if (s.target && (s.kind == "v2_assign" || s.kind == "v2_update" || s.kind == "v2_read"))
+          record(target(*s.target, s.line), s.kind == "v2_assign" ? *s.expr : "", s.line);
+        if (s.kind == "v2_return" && s.expr)
+          record(fn + "()", *s.expr, s.line);
+        for (const auto& output : s.outputs)
+          record(target(output.target, s.line), "", s.line);
+      });
+    };
+    collect(program_.body, "");
+    for (const auto& rule : program_.rules) {
+      for (const auto& param : rule.params)
+        record(param, "", rule.line);
+      collect(rule.body, rule.name);
+    }
+    bool changed;
+    do {
+      changed = false;
+      for (const auto& [name, values] : definitions)
+        if (!mask_fields_.contains(name) &&
+            std::ranges::all_of(values, [&](const Expression& e) { return mask(e); })) {
+          mask_fields_.insert(name);
+          changed = true;
+        }
+    } while (changed);
+  }
+
+  static void compare_masks(Expression& left, Expression& right) {
+    left = Expression{.kind = "call", .callee = "bit_xor",
+                      .args = {std::move(left), std::move(right)}};
+    right = Expression{.kind = "number", .raw = "8"};
+  }
+
+  // Expose an unconditional keyboard read before any parameter stores.
+  // Storing even a literal between a prompt and its read can append its
+  // digits to the user's entry. Copy only stable arguments. Effectful
+  // arguments must still run once, at their own source position.
+  void normalize_operations() {
+    std::map<std::string, const V2Rule*> input_formulas;
+    auto other_calls = observable_calls_;
+    other_calls.erase("read");
+    for (const auto& rule : program_.rules) {
+      if (rule.params.empty() || rule.body.size() != 1 ||
+          rule.body.front().kind != "v2_return" || !rule.body.front().expr)
+        continue;
+      const auto formula = parse_expression(*rule.body.front().expr, rule.line);
+      if (core::expression_calls_any(formula, std::set<std::string>{"read"}) &&
+          !core::expression_calls_any(formula, other_calls))
+        input_formulas.emplace(rule.name, &rule);
+    }
+    infer_masks();
+    const auto normalize = [&](V2Statement& s) {
+      bool refresh = false;
+      core::visit_statement_expressions(s, [&](std::string& text, int line) {
+        if (text.find_first_of("!=") == std::string::npos &&
+            (input_formulas.empty() || text.find('(') == std::string::npos))
+          return;
+        auto e = parse_expression(text, line);
+        bool changed = false;
+        core::visit_expression_nodes(e, [&](Expression& node) {
+          if (node.kind == "call" && input_formulas.contains(node.callee) &&
+              std::ranges::none_of(node.args, [&](const Expression& a) {
+                return core::expression_calls_any(a, effectful_functions_);
+              })) {
+            const auto& rule = *input_formulas.at(node.callee);
+            auto formula = parse_expression(*rule.body.front().expr, rule.line);
+            substitute(formula, rule, node);
+            node = std::move(formula);
+            changed = true;
+          }
+          if ((node.op == "==" || node.op == "!=") && mask(*node.left) && mask(*node.right)) {
+            compare_masks(*node.left, *node.right);
+            changed = true;
+          }
+        });
+        if (changed) {
+          text = core::expression_source(e);
+          refresh = true;
+        }
+      });
+      if (refresh && s.items)
+        for (auto& item : *s.items)
+          if (item.expr)
+            item.expr = parse_expression(item.name, item.line);
+      if (s.predicate && (s.predicate->op == "==" || s.predicate->op == "!=")) {
+        auto& p = *s.predicate;
+        auto left = parse_expression(p.left, s.line);
+        auto right = parse_expression(p.right, s.line);
+        if (mask(left) && mask(right)) {
+          compare_masks(left, right);
+          p.left = core::expression_source(left);
+          p.right = "8";
+        }
+      }
+    };
+    visit_statements(program_.body, normalize);
+    for (auto& rule : program_.rules)
+      visit_statements(rule.body, normalize);
+  }
+
   // Analyze a single return with the caller's arguments. This copy is
   // only for range inference. The actual call still evaluates each argument
   // once, regardless of the optimizer's choice of whether to inline it.
@@ -2020,16 +2202,7 @@ class ValueExpressions {
       auto formula = parse_expression(*rule.body.front().expr, rule.line);
       if (core::expression_calls_any(formula, observable_calls_))
         return e;
-      std::vector<std::pair<Expression*, std::size_t>> uses;
-      core::visit_expression_nodes(formula, [&](Expression& node) {
-        if (node.kind != "identifier")
-          return;
-        const auto it = std::ranges::find(rule.params, node.name);
-        if (it != rule.params.end())
-          uses.emplace_back(&node, static_cast<std::size_t>(it - rule.params.begin()));
-      });
-      for (const auto& [node, index] : uses)
-        *node = e.args[index];
+      substitute(formula, rule, e);
       return formula;
     }
     return e;
@@ -2059,10 +2232,12 @@ class ValueExpressions {
             floor->second->max.value_or(0) <= 9)
           continue;
       }
-      const auto bounds = core::integer_bounds(e, constants, fields);
+      const auto literal = core::validation_literal(e, constants);
+      const auto& checked = literal ? *literal : e;
+      const auto bounds = core::integer_bounds(checked, constants, fields);
       // The packer shifts the preceding fields by a power of ten and adds
       // this field. Even an implicit width requires unsigned integer digits.
-      if (const auto number = core::numeric_value_of_expression(e, constants)) {
+      if (const auto number = core::numeric_value_of_expression(checked, constants)) {
         if (!std::isfinite(*number) || *number < 0 || std::trunc(*number) != *number)
           throw ParseError("Display value '" + item.name + "' must be a nonnegative integer",
                            item.line);
@@ -2316,14 +2491,18 @@ class ValueExpressions {
   // Only computed labels need local control flow. Keep the compact dispatch
   // for ordinary matches, including the integer interval optimizer.
   void match(V2Statement& s, Statements& before) {
-    bool ranges = false, ordered = false;
+    bool ranges = false, ordered = false, mask_labels = false;
+    auto selector = parse_expression(*s.expr, s.line);
+    const bool mask_selector = mask(selector);
     std::set<std::string> modified;
     for (const auto& branch : s.cases) {
       ranges |= !branch.ranges.empty();
       for (const auto& text : branch.values) {
-        if (!may_contain_test(text) && text.find('(') == std::string::npos)
+        if (!mask_selector && !may_contain_test(text) && text.find('(') == std::string::npos)
           continue;
         const auto label = parse_expression(text, branch.line);
+        mask_labels |= mask_selector && mask(label);
+        ordered |= mask_labels;
         ordered |= contains_test(label) || core::expression_calls_any(label, observable_calls_);
         collect_writes(label, modified);
       }
@@ -2333,7 +2512,6 @@ class ValueExpressions {
 
     // Read the selector once, before the first label can change it. A simple
     // read of an unaffected field can stay in its original register.
-    auto selector = parse_expression(*s.expr, s.line);
     const bool stable = (selector.kind == "identifier" && !modified.contains(selector.name)) ||
                         (selector.kind == "indexed" && !modified.contains(selector.base) &&
                          selector.index && selector.index->kind == "number");
@@ -2345,7 +2523,7 @@ class ValueExpressions {
 
     // A sole label always runs. Evaluate it after the selector and keep the
     // ordinary dispatch so identical arms can share their entire body.
-    if (!ranges && s.cases.size() == 1 && s.cases.front().values.size() == 1) {
+    if (!mask_labels && !ranges && s.cases.size() == 1 && s.cases.front().values.size() == 1) {
       auto& branch = s.cases.front();
       auto& text = branch.values.front();
       auto label = parse_expression(text, branch.line);
@@ -2383,9 +2561,13 @@ class ValueExpressions {
           break;
         auto label = parse_expression(branch.values[i], branch.line);
         V2Statement test{.kind = "v2_condition", .line = branch.line};
+        auto lhs = selector;
+        if (mask_selector && mask(label))
+          compare_masks(lhs, label);
+        value(lhs, test.body, branch.line);
         value(label, test.body, branch.line);
         test.predicate = V2Predicate{.kind = "v2_compare",
-                                     .left = *s.expr,
+                                     .left = core::expression_source(lhs),
                                      .op = "==",
                                      .right = core::expression_source(label)};
         tests.body.push_back(std::move(test));
@@ -2668,13 +2850,6 @@ public:
     observable_calls_.insert({"random", "read", "entered"});
     effectful_functions_.insert({"random", "read", "entered"});
     for (const auto& rule : program_.rules) {
-      // Include writes through nested calls, even if a callee is defined later.
-      visit_statements(rule.body, [&](const V2Statement& s) {
-        if ((s.kind == "v2_assign" || s.kind == "v2_update" || s.kind == "v2_read") && s.target)
-          written_by_functions_.insert(*s.target);
-        for (const auto& output : s.outputs)
-          written_by_functions_.insert(output.target);
-      });
       // A single return of a scalar formula cannot modify the caller's state.
       // Leave such calls on the stack, e.g. square(a) + square(b).
       if (rule.body.size() != 1 || rule.body.front().kind != "v2_return" ||
@@ -2682,11 +2857,14 @@ public:
                                      observable_calls_))
         effectful_functions_.insert(rule.name);
     }
+    normalize_operations();
     statements(program_.body);
     for (auto& rule : program_.rules)
       statements(rule.body);
   }
 };
+
+void expand_score_calls(V2Program& program);
 
 class Parser {
 public:
@@ -2827,6 +3005,13 @@ private:
     return branch;
   }
 
+  // At statement boundaries a field can have the spelling of a declaration
+  // keyword. Use the same token boundary during binding and parsing.
+  static bool field_update(const std::string& text) {
+    static const std::regex update(R"(^[A-Za-z_]\w*\s*(?:\+\+|--|(?:\*\*|[+*/%^-])?=(?!=)|\[))");
+    return std::regex_search(text, update);
+  }
+
   // Bind explicit user calls before either the parser or an optimizer can
   // introduce a builtin with the same spelling. This includes forward calls.
   void bind_language_calls(const std::string& source) {
@@ -2838,6 +3023,9 @@ private:
         std::smatch match;
         if (std::regex_search(line.text, match, shadow)) {
           const std::string name = match[1].str();
+          // Check the spelling before introducing an internal name for a builtin override.
+          if (kReservedRuleNames.contains(name))
+            throw ParseError("Function name '" + name + "' is reserved", line.line);
           if (!builtin_name(lower_ascii_text(name)))
             continue;
           std::string internal = "__mkpro_user_" + name;
@@ -2846,7 +3034,7 @@ private:
           source_function_names_.emplace(internal, name);
           functions[name] = std::move(internal);
         }
-      } else if (starts_with(line.text, "const ")) {
+      } else if (starts_with(line.text, "const ") && !field_update(line.text)) {
         declarations.consts.push_back(parse_const(line));
       }
     }
@@ -2933,11 +3121,18 @@ private:
           declare(boards, world);
         for (const auto& rule : program.rules)
           declare(functions, rule);
+        // All uses, including assignment targets and type checks, must see
+        // the same public formula as the code generator.
+        expand_score_calls(program);
         ValueExpressions(program, lines_).run(constants_, source_function_names_);
         append_implicit_read_state_fields(program);
         collect_inline_screens(program);
         rewrite_v2_spatial_expressions(program);
         return program;
+      }
+      if (field_update(line.text)) {
+        append_statement(program.body);
+        continue;
       }
       if (starts_with(line.text, "const ")) {
         ++index_;
@@ -4069,10 +4264,7 @@ void expand_score_calls(V2Program& program) {
 } // namespace
 
 ProgramAst parse_program(const std::string& source, ParseOptions options) {
-  auto parsed = Parser(source, options).parse_program();
-  if (parsed.v2)
-    expand_score_calls(*parsed.v2);
-  return parsed;
+  return Parser(source, options).parse_program();
 }
 
 std::string normalize_v2_expression_text(const std::string& text) {

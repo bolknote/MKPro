@@ -222,6 +222,28 @@ PassResult vp_x2_peephole(const std::vector<IrOp>& ops, const PassContext& conte
       remove.insert(i);
   }
 
+  // A value-preserving instruction still closes mantissa/exponent entry.
+  // Check the whole proposed run of removals, including adjacent no-ops.
+  // Without a separator, e.g. sign(-1) / 4 can turn into entry of -14.
+  bool entry_open = false;
+  std::optional<int> separator;
+  for (int i = 0; i < static_cast<int>(ops.size()); ++i) {
+    const auto& op = ops.at(static_cast<std::size_t>(i));
+    if (op.kind == IrKind::Label) {
+      entry_open |= label_entries.contains(i);
+      continue;
+    }
+    if (remove.contains(i)) {
+      if (entry_open)
+        separator = i;
+      continue;
+    }
+    const bool entry = op.kind == IrKind::Plain && op.opcode >= 0 && op.opcode <= 0x0c;
+    if (entry && separator)
+      remove.erase(*separator);
+    separator.reset();
+    entry_open = entry || op.kind == IrKind::Stop;
+  }
   if (remove.empty())
     return PassResult{.ops = ops, .applied = 0, .optimizations = {}};
 

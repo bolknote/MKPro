@@ -59,7 +59,24 @@ Restart the program for each replacement of the `pause` line.
 | `grid_norm(n, 2)` | 2, 2, 1, 1, 2, 1, 2, 2 |
 | `int(n / 2)` | 2, 3, 4, 0, 4, 4, 2, 3 |
 
-The same sequence survives a function call and a copy. From reset this
+Use `!(n % 2)` for the same even-roll test. The forms `int(0.5 * n)`
+and `int(n * 0.5)` give the same halves as `int(n / 2)`. Restart before
+each experiment so that every sequence starts from the same state.
+
+This version keeps the roll in the second bank slot. From reset it shows
+4, 6, 9, 1, 8, 9, 4 and 6. Removing `int` leaves all eight rolls unchanged.
+
+```mkpro
+program SlotRoll {
+  state { a: packed[1..2] }
+  loop {
+    a[2] = random(1..9)
+    pause(int(a[2]))
+  }
+}
+```
+
+The series of halves also survives a function call and a copy. From reset this
 program displays `2, 3, 4, 0, 4, 4, 2, 3`. Replace `int(n / 2)` with
 `abs(-n)` to see the rolls themselves.
 
@@ -339,6 +356,22 @@ program Offsets {
   i = random(1..9)
   pause(10 - (10 - i) + 24)
   halt(sum(i, 12, 12))
+}
+```
+
+### A zero on the display
+
+Enter `1E-50` using `ВП`. The first result looks like zero. Continue with
+`С/П` to see `1E-50` again. The second expression recomputes the square
+from the original input and scales it before the tiny result leaves X.
+Storing the square in `x` before the pause would lose it on recall.
+
+```mkpro
+program SmallWord {
+  state { x: packed }
+  x = read()
+  pause(x ^ 2)
+  halt((x ^ 2) * 1E50)
 }
 ```
 
@@ -654,6 +687,21 @@ program TwoAnswers {
 }
 ```
 
+### An argument and a keyboard answer
+
+Enter `3` at `7` and press `С/П` once. The result is `5`. Replace
+`ask(2)` with `x ^ 2 + read()` or `x * x + read()` and the result is
+`7` with the same single answer.
+
+```mkpro
+program AddAnswer {
+  state { x: packed = 2 }
+  fn ask(p) { return read() + p }
+  pause(7)
+  halt(ask(2))
+}
+```
+
 ### Conditional input after a pause
 
 Enter 3 at the first prompt. When 3 appears, press `С/П` without entering
@@ -725,6 +773,23 @@ program NumericLabels {
 
 Changing the final index to `1 / 3` is an error. Adding both `K` and `2`
 as labels would repeat the same value.
+
+### Comparing masks without a decimal carry
+
+The bank contains fractional digits `0A`. The first label starts with `10`,
+so the second arm runs. The result is `0`. Try replacing the label with
+`bit_or(8.02, 8.08)` to get `1`.
+
+```mkpro
+program CompareMasks {
+  state { a: packed[1..2] }
+  a[1] = bit_set(8.02, 7)
+  match a[1] {
+    bit_mask(0) => halt(1)
+    otherwise => halt(0)
+  }
+}
+```
 
 ## Counting packed bits
 
@@ -1068,6 +1133,20 @@ program Code {
 
 [Game 100 Pig](game-100-pig.mkpro) resets `roll_count` at each turn.
 Its range includes zero even though the first roll displays one.
+
+### Letters between digits
+
+This program shows `1Е2`, then `01`, then `1`. Remove the quotes around
+`1E2` for the numeric value 100.
+
+```mkpro
+program LiteralCells {
+  state { x: packed }
+  pause("1E2")
+  pause("O1")
+  halt(" 1 ")
+}
+```
 
 ### Literal cells and inferred widths
 

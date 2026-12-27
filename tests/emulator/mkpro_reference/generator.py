@@ -1,5 +1,5 @@
 """Generate bounded, well-typed programs without asking the compiler for coverage."""
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from decimal import Decimal
 from random import Random
 import re
@@ -14,6 +14,7 @@ class Case:
     inputs: list
     draws: list
     features: list
+    variants: dict[str, str] = field(default_factory=dict)
 
     def execute(self):
         return Interpreter(self.source, self.inputs, draws=self.draws, steps=500).run()
@@ -340,7 +341,138 @@ class Builder:
         self.body.append('pause(r)')
         self.body.append(f'halt(r {self.pick(["+", "-", "=="])} ({self.expr(1)}))')
 
+    def paired(self):
+        """Generate two source programs from the same semantic choices.
+
+        Keep the relation local. The context after the changed operation
+        observes both its result and any damage to live state or later draws.
+        """
+        relation = self.pick(['mask-carry', 'mask-match', 'power-entry', 'square-input',
+                              'argument-input', 'reused-input', 'partial-prompt',
+                              'text-alias', 'renamed-formal', 'bank-roll', 'even-roll',
+                              'half-roll', 'tiny-square', 'digit-position'])
+        self.use('metamorphic')
+        self.use(relation)
+        self.fields.update(x='packed', y='packed', r=f'packed = {self.digit()}')
+        self.inputs = [self.pick([-2, 0, 1, 3]), self.digit()]
+        self.body = ['x = read()', 'y = read()']
+        if relation in ('power-entry', 'tiny-square', 'digit-position') and self.r.randrange(5):
+            # Also deliver the second answer at a calculated prompt.
+            self.leaves = ['x', 'r']
+            prompt = (self.pick(['abs(r)', 'r', 'sign(r)', 'sqr(r)', 'r + 1'])
+                      if relation == 'digit-position' else self.expr(1).replace('y', 'x'))
+            self.body.insert(1, f'pause({prompt})')
+        if relation.endswith('-roll'):
+            self.inputs, self.body = [], []
+            self.fields = {'n': 'packed', 'a': 'packed[1..2]'}
+            self.draws = ['0.4', '0.6', '0.9']
+            left, right = [], []
+            for stop in ['pause', 'pause', 'halt']:
+                draw = self.pick(['random(1..9)', 'roll()'])
+                if draw == 'roll()':
+                    self.functions['roll'] = 'fn roll() { return random(1..9) }'
+                slot = self.pick(['a[1]', 'a[2]']) if relation == 'bank-roll' else 'n'
+                lhs, rhs = {'bank-roll': (f'int({slot})', slot),
+                            'even-roll': ('!(n % 2)', 'n % 2 == 0'),
+                            'half-roll': (self.pick(['int(0.5 * n)', 'int(n * 0.5)']),
+                                          'int(n / 2)')}[relation]
+                left.extend([f'{slot} = {draw}', f'{stop}({lhs})'])
+                right.extend([f'{slot} = {draw}', f'{stop}({rhs})'])
+            original, equivalent = '\n'.join(left), '\n'.join(right)
+        elif relation.startswith('mask-'):
+            # A carry into the next nibble fools a decimal subtraction.
+            start = self.pick(['8.02', '8.12', '8.22', '8.32'])
+            mask = f'bit_set({start}, 7)'
+            label = self.pick(['bit_mask(0)', mask, '8.1', '8.2', '8.3', '8.4'])
+            slot = self.pick(['direct', 'field', 'bank', 'function'])
+            if slot == 'bank':
+                self.fields['a'] = 'packed[1..2]'
+                self.body.append(f'a[2] = {mask}')
+                mask = 'a[2]'
+            elif slot == 'field':
+                self.fields['m'] = 'packed'
+                self.body.append(f'm = {mask}')
+                mask = 'm'
+            elif slot == 'function':
+                self.functions['bits'] = f'fn bits() {{ return {mask} }}'
+                mask = 'bits()'
+            op = self.pick(['==', '!=']) if relation == 'mask-carry' else '=='
+            original = (f'r = {mask} {op} {label}' if relation == 'mask-carry' else
+                        f'match {mask} {{\n {label} => r = 1\n otherwise => r = 0\n}}')
+            equivalent = f'r = bit_xor({mask}, {label}) {op} 8'
+        elif relation in ('power-entry', 'tiny-square'):
+            self.inputs[1] = self.pick(['1E-8', '-1E-8', '1E8', '-1E8'] if relation == 'power-entry'
+                                       else ['1E-50', '1E-51', '1E-70', '1E-99'])
+            self.body.append('pause(-sqr(y))')
+            original, equivalent = '-sqr(y)', '-(y * y)'
+            if relation == 'tiny-square':
+                self.body.append('halt((y ^ 2) * 1E99)')
+            else:
+                self.body.append('halt(sign(y) + x)')
+        elif relation == 'square-input':
+            self.body.append(f'pause({self.digit()})')
+            self.inputs.append(self.digit())
+            square = self.pick(['x ^ 2', 'sqr(x)', 'square(x)'])
+            if square == 'square(x)':
+                self.functions['square'] = 'fn square(p) { return p * p }'
+            original = f'r = {square} + read()'
+            equivalent = 'r = x * x + read()'
+        elif relation == 'argument-input':
+            self.body.append(f'pause({self.digit()})')
+            self.inputs.append(self.digit())
+            op = self.pick(['+', '-', '*'])
+            arg = self.pick([self.atom(), 'sqr(x)', 'x + 1', '-2'])
+            self.functions['ask'] = f'fn ask(p) {{ return read() {op} p }}'
+            original, equivalent = f'r = ask({arg})', f'r = read() {op} ({arg})'
+        elif relation == 'reused-input':
+            self.inputs[0] = 0
+            self.body = ['x = read()', 'if x { halt(9) }']
+            original, equivalent = 'x = read()\nr = x', 'y = read()\nr = y'
+            # Observe only the result, since the two traces intentionally
+            # leave different values in the original input fields.
+            if self.r.randrange(3) == 0:
+                original, equivalent = 'x = read()\nhalt(r)', 'y = read()\nhalt(r)'
+                self.body.append(original)
+            else:
+                self.body.extend([original, 'pause(r)', 'halt(' + self.pick([
+                    'r', 'abs(r)', 'sqr(r)', 'r + 1', 'r == 0', 'r % 2']) + ')'])
+        elif relation == 'partial-prompt':
+            self.inputs[0] = self.digit()
+            self.fields['k'] = f'packed = {self.inputs[0]}'
+            self.inputs.append(self.digit())
+            read = self.pick(['read()', 'int(read())'])
+            prompt = f'{{ pause({self.digit()}) }}\nr = {read}'
+            original, equivalent = 'if k ' + prompt, 'if x ' + prompt
+        elif relation == 'text-alias':
+            text = self.pick(['1E2', '3E4', 'O1', ' 1 ', 'О1', 'L O'])
+            alias = text.replace('E', 'Е').replace('O', '0').replace('О', '0').strip()
+            original, equivalent = f'pause("{text}")', f'pause("{alias}")'
+        elif relation == 'renamed-formal':
+            self.fields['a'] = 'packed[1..2]'
+            original, equivalent = 'fn f(a) { return a }', 'fn f(t) { return t }'
+            self.functions['f'] = original
+        else:
+            self.inputs = [self.pick([-99999999, -9999999, 99999999]), self.pick([1, 2])]
+            digit = self.digit()
+            original, equivalent = (f'halt(digit_set(x, y, {digit}))',
+                                    f'halt(digit_set(x, {self.inputs[1]}, {digit}))')
+        if relation not in ('reused-input', 'power-entry', 'tiny-square'):
+            if relation != 'renamed-formal':
+                self.body.append(original)
+            if not (relation.endswith('-roll') or relation == 'digit-position'):
+                self.body += ['pause(r)', f'halt(r {self.pick(["+", "-", "=="])} ({self.expr(1)}))']
+        case = self.finish()
+        assert case.source.count(original) == 1 and original != equivalent
+        case.variants[relation] = case.source.replace(original, equivalent, 1)
+        if relation == 'bank-roll':
+            # All slots in this template hold positive integers. A second
+            # identity exercises range propagation through a unary operator.
+            case.variants['bank-absolute'] = case.source.replace('int(a[', 'abs(-a[')
+        return case
+
     def build(self):
+        if self.r.randrange(4) == 0:
+            return self.paired()
         if self.r.randrange(4) == 0:
             self.interaction()
             return self.finish()

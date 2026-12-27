@@ -186,11 +186,12 @@ class Parser:
             parts.append(self.take())
         return ''.join(parts)
 
+    def field_update(self):
+        return self.token and self.tokens[self.i + 1][0] in (
+            '=', '+=', '-=', '*=', '/=', '%=', '^=', '**=', '++', '--', '[')
+
     def statement(self):
-        # Keywords are contextual. Whitespace before an assignment
-        # operator cannot turn a field reference into a new statement.
-        if self.token and self.tokens[self.i + 1][0] in (
-                '=', '+=', '-=', '*=', '/=', '%=', '^=', '**=', '++', '--'):
+        if self.field_update():
             return self.assignment_or_call()
         if self.token in ('if', 'unless'):
             inverted = self.take() == 'unless'
@@ -286,7 +287,9 @@ class Parser:
         self.take('{')
         self.lines()
         while not self.eat('}'):
-            if self.eat('const'):
+            if self.field_update():
+                p.body.append(self.assignment_or_call())
+            elif self.eat('const'):
                 name = self.name()
                 self.take('=')
                 p.constants[name] = self.expr()
@@ -300,6 +303,10 @@ class Parser:
                 p.precision = int(self.take())
             elif self.eat('fn'):
                 name = self.name()
+                if name in ('board', 'break', 'continue', 'else', 'expected_mode',
+                            'expected_mode_only', 'fn', 'for', 'halt', 'if', 'loop', 'match',
+                            'otherwise', 'pause', 'preview', 'program', 'read', 'return', 'state'):
+                    self.error(f'reserved function name {name}')
                 self.take('(')
                 p.functions[name] = (self.items(')', self.name), self.block())
             else:

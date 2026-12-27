@@ -1,7 +1,7 @@
 """Differential checks against fresh MK-61 ROM instances in both lowering modes."""
 import concurrent.futures
 from collections import Counter
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from decimal import Decimal
 import json
 import os
@@ -82,6 +82,47 @@ def check(events, result):
 
 
 def trial(worker, case, modes=(False, True)):
+    row = run_one(worker, case, modes)
+    if not case.variants:
+        return row
+    row['relations'] = {}
+    for relation, source in case.variants.items():
+        other = run_one(worker, replace(case, source=source, variants={}), modes)
+        row['relations'][relation] = {k: other[k] for k in ('expected', 'normal', 'noSearch')
+                                      if k in other}
+        errors = other['errors']
+        if source == case.source:
+            errors.append('identical source')
+        # This check is independent of agreement between compiler and
+        # interpreter. It includes keyboard answers and cumulative RNG calls.
+        if row.get('expected') != other.get('expected'):
+            errors.append('source traces differ')
+        for fast in modes:
+            name = 'noSearch' if fast else 'normal'
+            if name in row and name in other and 'expected' in row:
+                # Compare the ROM traces directly as well, even if both
+                # listings passed the independent per-program check.
+                if observed(row[name], row['expected']) != observed(other[name], row['expected']):
+                    errors.append(name + ': ROM traces differ')
+        row['errors'].extend(f'{relation}: {err}' for err in errors)
+    return row
+
+
+def observed(result, stops):
+    def screen(text, expected):
+        if expected is None:  # standalone read has no specified display
+            return None
+        if isinstance(expected, Decimal):
+            try:
+                return from_display(text)
+            except ValueError:
+                return text
+        return text if ',' in expected else text.removesuffix(',')
+    return (result.get('kinds'), result.get('draws'),
+            [screen(text, stop['display']) for text, stop in zip(result.get('screens', ()), stops)])
+
+
+def run_one(worker, case, modes):
     row = asdict(case)
     row['errors'] = []
     try:
@@ -110,7 +151,8 @@ def read_cases(path):
     # Re-evaluate the exact sources even if the generator has changed.
     with path.open() as stream:
         rows = (json.loads(line) for line in stream) if path.suffix == '.jsonl' else json.load(stream)
-        return [Case(row['index'], row['source'], row['inputs'], row['draws'], row['features'])
+        return [Case(row['index'], row['source'], row['inputs'], row['draws'], row['features'],
+                     row.get('variants', {}))
                 for row in rows]
 
 
@@ -167,6 +209,8 @@ def fuzz(args):
              'passed': len(results) - len(failed),
              'features': Counter(x for c in cases for x in c.features),
              'shapes': shapes,
+             'metamorphic': Counter(name for c in cases for name in c.variants),
+             'pairs': sum(len(c.variants) for c in cases),
              'stops': sum(len(r.get('expected', [])) for r in results)}
     inputs = [Decimal(x) for c in cases for x in c.inputs]
     stats['inputs'] = {'total': len(inputs), 'zero': inputs.count(0),

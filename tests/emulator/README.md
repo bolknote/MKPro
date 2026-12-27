@@ -84,6 +84,20 @@ literal-only variations of earlier programs are skipped before testing.
 build errors, timeouts and size overflows. `statistics.json` records coverage
 and compiled sizes. A mismatch makes the process exit with a nonzero status.
 
+Some cases include a second program under `variants`. The generator constructs
+equivalent sources with the same keys and draws, for example `!(n % 2)`
+and `n % 2 == 0` after a roll in `1..9`. Each source runs independently
+on the interpreter and in both ROM modes. The runner compares the two
+reference traces and each pair of ROM traces as well. A difference in
+stop kind, keyboard answer, displayed value or cumulative draw count fails
+the case. A standalone input stop has no specified display.
+
+Replay reads the saved sources for both sides. The `relations` object holds
+the variant results. In `statistics.json`, `total` counts distinct input
+cases and `pairs` counts additional variants. The `metamorphic` counters
+break the pairs down by relation. A saved corpus from before the addition
+of `variants` still runs as ordinary differential tests.
+
 The generated subset has deterministic visible results, including programs
 with a random draw. The driver models the actual keyboard sequence, including
 `Сх` before an answer. It checks each requested screen through the final
