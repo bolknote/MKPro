@@ -91,6 +91,7 @@ add_library(mkpro_core STATIC
   src/core/passes/cfg.cpp
   src/core/passes/conditional_branch_trampoline.cpp
   src/core/passes/constant_folding.cpp
+  src/core/passes/finite_domain.cpp
   src/core/passes/exact_decimal_remainder.cpp
   src/core/passes/cse_display_block.cpp
   src/core/passes/dead_code_after_halt.cpp

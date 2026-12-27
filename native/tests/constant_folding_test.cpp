@@ -1,4 +1,6 @@
 #include "mkpro/core/passes/constant_folding.hpp"
+#include "mkpro/core/passes/finite_domain.hpp"
+#include "mkpro/core/opcodes.hpp"
 
 #include "mkpro/emulator/mk61.hpp"
 
@@ -73,9 +75,115 @@ StackObservation observe_stack_program(const std::vector<int>& opcodes) {
   };
 }
 
+// A counted loop gives all of {-1/2, 0, 1/2} (or two extra points).
+// A label separates the producer from the window. It is not a request
+// to fold the surrounding arithmetic or a trusted input-domain annotation.
+void finite_domain_contract() {
+  using core::passes::finite_domain_superoptimizer;
+  const auto op = [](int code) { return MachineItem::op(code, opcode_by_code(code).name); };
+  const std::vector<PreloadReport> preloads{
+      {.register_name = "7", .value = "0.25", .lowered_data_value = "0.25"}};
+  const auto fixture = [&](const std::vector<int>& body, const std::vector<int>& tail,
+                           bool extra = false) {
+    std::vector<MachineItem> items{
+        op(0x67), op(extra ? 5 : 3), op(0x40), MachineItem::label("next"),
+        op(0x60), op(extra ? 3 : 2), op(0x11), op(extra ? 4 : 2), op(0x13),
+        MachineItem::label("body")};
+    for (int code : body) items.push_back(op(code));
+    for (int code : tail) items.push_back(op(code));
+    items.push_back(op(0x5d));
+    items.push_back(MachineItem::address(std::string("next")));
+    items.push_back(op(0x50));
+    items.back().stop_disposition = StopDisposition::Terminal;
+    return items;
+  };
+  const auto measure = [](const std::vector<int>& body, const std::string& value) {
+    emulator::MK61 calc;
+    std::vector<int> image{0x61};
+    image.insert(image.end(), body.begin(), body.end());
+    image.insert(image.end(), {0x0e, 0x34, 0x50, 0x0c, 1, 0x50});
+    require(calc.load_program(image).diagnostics.empty(), "finite arithmetic ROM image");
+    calc.set_register("1", value);
+    calc.set_register("7", "0.25");
+    calc.set_register("x", "31");
+    calc.set_register("y", "32");
+    calc.set_register("z", "33");
+    calc.set_register("t", "34");
+    calc.set_register("x1", "35");
+    calc.press("В/О");
+    std::vector<std::string> observations;
+    for (int i = 0; i < 2; ++i) {
+      calc.press("С/П");
+      require(calc.run_until_stable(300, 5).stopped, "finite arithmetic must reach both stops");
+      for (const auto* reg : {"x1", "x", "y", "z", "t", "7"})
+        observations.push_back(calc.read_register(reg));
+    }
+    return observations;
+  };
+  const std::vector<int> scale{2, 0x12}, keep{0x0e, 0x34}, quarter{0x0e, 0x0e, 4, 0x13};
+  const auto positive = [&](const std::vector<int>& body, const std::vector<int>& expected) {
+    const auto input = fixture(body, keep);
+    const auto choice = finite_domain_superoptimizer(input, preloads);
+    require(choice.saved == 1 && choice.rows == 3 && choice.items.size() + 1 == input.size(),
+            "a shorter arithmetic program must cover the entire loop domain: " + choice.reason);
+    std::vector<int> selected;
+    for (std::size_t i = 0; i < expected.size(); ++i)
+      selected.push_back(choice.items.at(10 + i).opcode);
+    require(selected == expected, "synthesize by value, not by the spelling of the producer");
+    for (const auto* x : {"-0.5", "0", "0.5"})
+      require(measure(body, x) == measure(selected, x),
+              "ROM stack, X1, memory and resumed VP must agree at " + std::string(x));
+  };
+  positive(scale, {0x32});
+  positive({0x0e, 0x12}, {0x22});
+  positive(quarter, {0x0e, 0x67, 0x12});
+  auto indirect = fixture(quarter, keep);
+  indirect.insert(indirect.end() - 3, op(0xde));
+  const auto carried = finite_domain_superoptimizer(indirect, preloads);
+  const std::vector<int> all_homes{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14};
+  require(carried.saved == 1 && carried.items.size() >= 4 &&
+              (carried.items.end() - 4)->indirect_memory_targets == all_homes &&
+              !(indirect.end() - 4)->indirect_memory_targets,
+          "publish the full read alias set without modifying the incumbent");
+  (indirect.end() - 4)->indirect_memory_targets = std::vector<int>{1, 3};
+  const auto pinned = finite_domain_superoptimizer(indirect, preloads);
+  require(pinned.saved == 1 && pinned.items.size() >= 4 &&
+              (pinned.items.end() - 4)->indirect_memory_targets ==
+                  (indirect.end() - 4)->indirect_memory_targets,
+          "preserve an existing indirect-read proof");
+  require(measure(scale, "0.25") != measure({0x32}, "0.25"),
+          "the extra quarter point really distinguishes the sequences on ROM");
+  const auto unchanged = [&](const std::vector<MachineItem>& image, const std::string& why) {
+    const auto answer = finite_domain_superoptimizer(image, preloads);
+    require(!answer.saved && answer.items.empty(), why);
+  };
+  unchanged(fixture(scale, keep, true), "extra quarter points invalidate the sign reduction");
+  unchanged(fixture(scale, {0x32}), "a live T distinguishes a unary from a pushed binary");
+  unchanged(fixture(quarter, {0x34, 0x0c, 2}), "VP may observe the old X2");
+  unchanged(fixture(quarter, {0x0e, 0x0f}), "F Bx consumes the changed X1");
+  auto mixed = fixture(scale, keep);
+  mixed.insert(mixed.begin() + 9,
+      {op(0x57), MachineItem::address(std::string("body")), op(0x6a)});
+  unchanged(mixed, "one unknown incoming value must poison the complete join");
+  auto changed = fixture(quarter, keep);
+  changed.insert(changed.begin() + 2, op(0x47));
+  unchanged(changed, "a store invalidates a setup constant before its use");
+  auto entered = fixture(quarter, keep);
+  entered.insert(entered.begin() + 13, MachineItem::label("middle"));
+  entered.insert(entered.begin() + 9, {op(0x57), MachineItem::address(std::string("middle"))});
+  unchanged(entered, "a branch may not bypass an instruction of the equivalent window");
+  auto opaque = fixture(quarter, keep);
+  opaque.at(12).raw = true;
+  unchanged(opaque, "raw code is not an arithmetic operand");
+  const auto limited = finite_domain_superoptimizer(fixture(quarter, keep), preloads, 1);
+  require(!limited.saved && limited.items.empty() && limited.reason.find("budget") != std::string::npos,
+          "an exhausted search cannot publish a partial witness");
+}
+
 } // namespace
 
 void constant_folding_matches_typescript_contract() {
+  finite_domain_contract();
   for (const int preceding : {0x00, 0x07, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e}) {
     for (const bool multiply : {false, true}) {
       const auto result = run_constant_folding(

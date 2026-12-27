@@ -53,6 +53,7 @@
 #include "mkpro/core/machine_profile.hpp"
 #include "mkpro/core/natural_target_component_layout.hpp"
 #include "mkpro/core/passes/finite_mode_representation.hpp"
+#include "mkpro/core/passes/finite_domain.hpp"
 #include "mkpro/core/selector_vacancy_layout.hpp"
 #include "mkpro/core/passes/zero_underflow_constant.hpp"
 #include "mkpro/core/opcodes.hpp"
@@ -85781,11 +85782,69 @@ static void consider_finite_display_layout(const std::string& source, const Comp
   result = std::move(*candidate);
 }
 
+// This is an edge out of the completed winner, not a pass inside each
+// register permutation. No program, budget or cache entry is modified until
+// the shorter image has passed the same final publication gate.
+static void consider_finite_domain_arithmetic(const std::string& source,
+                                              const CompileOptions& options,
+                                              CompileResult& result) {
+  if (!result.implemented || options.disable_candidate_search ||
+      options.disable_aggressive_post_layout || result.manual_startup_sequence ||
+      result.feature_profile != FeatureProfile::Standard || result.items.empty())
+    return;
+
+  const auto owner = result.layout_search_continuation &&
+          result.layout_search_continuation->completed_options
+      ? *result.layout_search_continuation->completed_options : options;
+  if (effective_optimizer_feature_profile(owner) != result.feature_profile) return;
+  auto proposal = core::passes::finite_domain_superoptimizer(result.items, result.preloads);
+  if (proposal.reason.empty()) return;
+  constexpr auto name = "finite-domain-arithmetic";
+  const auto before = result.steps.size();
+  const auto reject = [&](const std::string& reason) {
+    result.candidates.push_back({.site = name, .variant = "exact-decimal",
+        .steps = static_cast<int>(before), .selected = false, .reason = reason});
+    refresh_rejection_dependent_reports(result, options);
+  };
+  if (!proposal.saved) {
+    reject(proposal.reason);
+    return;
+  }
+
+  SelectedAbsoluteDarkLayout layout{.items = std::move(proposal.items),
+      .preloads = result.preloads, .optimizations = {{name, proposal.reason}}};
+  auto candidate = materialize_proved_layout_result(source, result, owner, layout);
+  if (!candidate || !candidate->implemented ||
+      candidate->steps.size() + proposal.saved != before) {
+    reject("Final layout did not realize the proved arithmetic saving.");
+    return;
+  }
+  core::emit::lowering::compact_delivered_setup(*candidate, options);
+  if (candidate->preloads != result.preloads || candidate->setup_hex != result.setup_hex ||
+      candidate->manual_setup_inputs.size() != result.manual_setup_inputs.size() ||
+      optimizer_static_gate_rejection_reason(owner, *candidate)) {
+    reject("Final setup, register or static proof did not survive arithmetic relocation.");
+    return;
+  }
+  candidate->runtime_cost = runtime_cost_for_result(*candidate);
+  candidate->candidates.push_back({.site = name, .variant = "exact-decimal",
+      .steps = static_cast<int>(candidate->steps.size()), .selected = true,
+      .reason = proposal.reason + " Final main listing " + std::to_string(before) +
+          " -> " + std::to_string(candidate->steps.size()) + "; saved " +
+          std::to_string(proposal.saved) + " cell(s), setup unchanged."});
+  candidate->layout_search_continuation.reset();
+  remember_completed_optimizer_context(*candidate, owner,
+      std::make_shared<const CompileResult>(std::move(result)));
+  result = std::move(*candidate);
+  refresh_rejection_dependent_reports(result, options);
+}
+
 CompileResult compile_source(std::string source, const CompileOptions& options) {
   // An intermediate layout may still shrink. Enforce the caller's budget
   // once, after all profile searches, including a cached winning layout.
   auto result = compile_source_for_layout(source, options);
   consider_finite_display_layout(source, options, result);
+  consider_finite_domain_arithmetic(source, options, result);
   // Layout replays can use a larger analysis budget. Report the same
   // caller budget that we enforce, including for a cached winning layout.
   result.budget = options.budget;

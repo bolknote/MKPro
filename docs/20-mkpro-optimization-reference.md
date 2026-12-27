@@ -3900,6 +3900,39 @@ while later fixed-point iterations fail closed after targets are materialized.
 
 A fixed-point loop repeats while transformations continue, up to internal iteration limits.
 
+### Finite-domain arithmetic after layout
+
+`finite-domain-arithmetic` runs once on the completed stock MK-61 listing.
+It searches straight-line windows of two to four cells. It does not infer a
+domain from a variable name, example, sampled run or the endpoints of a
+fractional interval. The return-context range proof supplies a complete
+enclosure of at most 16 integers. An uninterrupted exact image of such a set
+can admit fractions. A recall is an operand only when every incoming context
+proves the same ordinary point value in that physical register.
+
+Breadth-first enumeration tries shorter sequences of single digits, enter,
+proved recalls, addition, subtraction, multiplication, division, square,
+absolute value and sign. It uses exact decimal helpers and rejects inexact
+or unsupported intermediates. Distinct incoming stack words stay symbolic;
+the memo is local to the domain and register environment. The stack, previous
+X, entry mode and X2 must agree or be overwritten before observation.
+For example, doubling and sign coincide on {-0.5, 0, 0.5}, not on 0.25.
+Even the first domain is insufficient if T or hidden state remains live.
+
+Only direct symbolic control is moved. Compare labelled execution edges and
+return frames before and after contracting the linear fragment. Refuse interior
+entries, raw or scheduled fragments, address overlays, indirect control and
+unproved aliases. A missing alias set on an indirect *read* is conservatively
+all 15 stock homes in both the proof and the delivered candidate. The
+original image and existing alias sets are untouched. Numeric proofs and enumeration have
+independent deterministic limits; the default enumeration budget is 100,000
+state and scalar steps per listing. Exhaustion retains the incumbent.
+
+Price the proposal after address resolution and final proof. A successful
+candidate must reduce the main listing without changing the setup or preloads.
+The candidate report records the saving or rejection. This pass is outside
+the register permutation loop and never consumes the ordinary search budget.
+
 ## 14) Setup-program and preload strategy
 
 Setup generation is separate from main program layout when needed:

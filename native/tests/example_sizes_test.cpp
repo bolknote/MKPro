@@ -446,8 +446,8 @@ void example_sizes_match_typescript_baselines() {
       {"jack-pot", 94},
       {"labyrinth777", 102},
       {"lunar", 43},
-      {"minesweeper-9x7", 66},
-      {"minesweeper-9x9", 70},
+      {"minesweeper-9x7", 65},
+      {"minesweeper-9x9", 69},
       {"nekromant", 104},
       {"podvodnaya-lodka-lazarev", 105},
       {"raja-yoga", 97},
@@ -528,6 +528,11 @@ void example_sizes_match_typescript_baselines() {
       require_sea_battle_shots(measured);
     if (name == "river-battle")
       require_river_battle_shots(measured);
+    if (name == "minesweeper-9x7" || name == "minesweeper-9x9") {
+      require(has_optimization(measured, "finite-domain-arithmetic") && measured.setup_program &&
+                  measured.setup_program->steps.size() == (name == "minesweeper-9x7" ? 75U : 79U),
+              "arithmetic saving must survive publication without moving work to setup");
+    }
     if (name == "minesweeper-9x7")
       require_mine_clues(measured, 0, 6);
     if (name == "minesweeper-9x9")
