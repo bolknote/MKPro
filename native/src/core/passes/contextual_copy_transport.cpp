@@ -16,6 +16,7 @@
 #include <cstdlib>
 #include <iostream>
 #include <deque>
+#include <memory>
 #include <map>
 #include <set>
 #include <string_view>
@@ -38,7 +39,9 @@ bool direct(const IrOp& op) {
 struct Model {
   const std::vector<IrOp>& ops;
   std::vector<MachineItem> items;
-  AuthoritativePostLayoutControlFlow original, flow;
+  std::shared_ptr<const AuthoritativePostLayoutControlFlow> original_cfg, projected_cfg;
+  const AuthoritativePostLayoutControlFlow& original() const { return *original_cfg; }
+  const AuthoritativePostLayoutControlFlow& flow() const { return *projected_cfg; }
   PostLayoutControlFlowOptions control;
   PostLayoutExternalEntryContexts entries;
   std::vector<Id> item, instruction;
@@ -78,32 +81,28 @@ struct Model {
       effects.push_back(register_effects(op));
       machine += lower_ir_to_machine({op}).size();
     }
-    original = build_post_layout_control_flow(items, control);
-    if (!original.proved || !prove_post_layout_input_boundaries(items, original).proved) return;
+    original_cfg = shared_post_layout_control_flow(items, control);
+    if (!original_cfg->proved || !prove_post_layout_input_boundaries(items, original()).proved) return;
     std::map<std::string,int> positions;int pc=0;
     for(const auto& op:ops){if(op.kind==IrKind::Label)positions.emplace(op.name,pc);pc+=cells_per_op(op);}
     const bool closed_geometry=!limits.encoded_target_origins ||
         (limits.preserve_formal_execution_frames && std::all_of(limits.encoded_target_origins->begin(),limits.encoded_target_origins->end(),
             [&](const auto& entry){return positions.contains(entry.first) && positions.at(entry.first)==entry.second;}));
     const auto selected = closed_geometry
-        ? build_selector_consistent_execution_graph(items,original)
-        : build_deferred_selector_consistent_execution_graph(items,original,*limits.encoded_target_origins,
-              20000,limits.preserve_formal_execution_frames).execution;
-    if (!selected.proved) return;
-    flow = original;
-    flow.execution_states.clear();
-    for (const auto state : selected.original_states) flow.execution_states.push_back(original.execution_states[state]);
-    flow.execution_successors = selected.successors;
-    flow.execution_edges = selected.execution_edges;
-    const auto external = resolve_post_layout_external_entry_contexts(flow);
+        ? shared_selector_consistent_execution_graph(items, original_cfg)
+        : shared_deferred_selector_consistent_execution_graph(items, original_cfg,
+              *limits.encoded_target_origins, 20000, limits.preserve_formal_execution_frames);
+    projected_cfg = shared_post_layout_projected_flow(original_cfg, selected);
+    if (!projected_cfg) return;
+    const auto external = resolve_post_layout_external_entry_contexts(flow());
     if (!external) return;
     entries = *external;
-    predecessors.resize(flow.execution_states.size());
-    for (Id state = 0; state < flow.execution_states.size(); ++state) {
-      const auto found = at.find(flow.execution_states[state].item_index);
+    predecessors.resize(flow().execution_states.size());
+    for (Id state = 0; state < flow().execution_states.size(); ++state) {
+      const auto found = at.find(flow().execution_states[state].item_index);
       if (found == at.end()) return;
       instruction.push_back(found->second);
-      for (const auto next : flow.execution_successors[state]) {
+      for (const auto next : flow().execution_successors[state]) {
         if (next >= predecessors.size()) return;
         predecessors[next].push_back(state);
       }
@@ -169,7 +168,7 @@ Plan discover(const Model& m, Id store, Id budget,
     if(i==store) outgoing=true;
     if(after[s]!=outgoing) {
       after[s]=outgoing;
-      for(auto next:m.flow.execution_successors[s]) if(!queued[next]) {queued[next]=true;pending.push_back(next);}
+      for(auto next:m.flow().execution_successors[s]) if(!queued[next]) {queued[next]=true;pending.push_back(next);}
     }
   }
   std::map<Id,bool> qualified;
@@ -201,31 +200,31 @@ Plan discover(const Model& m, Id store, Id budget,
     const auto i=m.instruction[s];const auto& e=effects[i];
     bool wanted=observes(changed[i],e,plan.destination);
     if(!e.must_defs.contains(plan.destination))
-      for(auto next:m.flow.execution_successors[s]) wanted=wanted || live[next];
+      for(auto next:m.flow().execution_successors[s]) wanted=wanted || live[next];
     if(wanted!=live[s]) { live[s]=wanted; for(auto prev:m.predecessors[s]) if(!queued[prev]) {queued[prev]=true;pending.push_back(prev);} }
   }
   for(auto root:roots) {
     std::set<Id> seen;
-    pending.assign(m.flow.execution_successors[root].begin(),m.flow.execution_successors[root].end());
+    pending.assign(m.flow().execution_successors[root].begin(),m.flow().execution_successors[root].end());
     bool needs_sink=false;
-    const auto& caller=m.flow.execution_states[root].return_stack;
+    const auto& caller=m.flow().execution_states[root].return_stack;
     while(!pending.empty()) {
       if(!spend()) return plan;
       auto s=pending.front();pending.pop_front();if(!seen.insert(s).second || !live[s]) continue;
       const auto i=m.instruction[s];const auto& e=effects[i];
-      const auto& frames=m.flow.execution_states[s].return_stack;
+      const auto& frames=m.flow().execution_states[s].return_stack;
       if(frames.size()<caller.size() && std::equal(frames.begin(),frames.end(),caller.begin())) {
         if(!before[s]) return plan;
         plan.sinks.insert(i);needs_sink=true;continue;
       }
       if(observes(changed[i],e,plan.destination)) return plan;
       if(e.must_defs.contains(plan.destination)) continue;
-      pending.insert(pending.end(),m.flow.execution_successors[s].begin(),m.flow.execution_successors[s].end());
+      pending.insert(pending.end(),m.flow().execution_successors[s].begin(),m.flow().execution_successors[s].end());
     }
     if(!needs_sink) ++plan.dead_contexts;
   }
   if(plan.sinks.empty()) {plan.valid=true;return plan;}
-  const auto lift=analyze_post_layout_automatic_entry_lift(m.items,m.flow,budget-plan.work);
+  const auto lift=analyze_post_layout_automatic_entry_lift(m.items,m.flow(),budget-plan.work);
   if(!lift) return plan;
   for(auto sink:plan.sinks) {
     std::vector<Id> entries;
@@ -237,7 +236,7 @@ Plan discover(const Model& m, Id store, Id budget,
     // The delayed recall can replace X and shift all four stack slots. It
     // preserves last-X1, but not X2. Prove all these differences forgotten
     // through every actual continuation, not just the selected caller.
-    if(!prove_post_layout_stack_state_equality(lower_ir_to_machine(changed),m.flow,entries,
+    if(!prove_post_layout_stack_state_equality(lower_ir_to_machine(changed),m.flow(),entries,
         {{false,false,false,false},false,true},
         {.refine_runtime_selectors=false,.numeric_entry_closed=true,
          .transport_closed_entry_through_control=true})) return plan;
@@ -295,7 +294,7 @@ ContextWordProof prove_context_words(const Model& m,const std::vector<PreloadRep
     if(!physical_word_register(word.register_name) || !owners.insert(word.register_name).second)return result;
   for(const auto& op:m.ops)
     if(op.opcode==0x4f || op.opcode==0x6f || (op.opcode>=0x70 && (op.opcode&15)==15))return result;
-  const auto boundaries=prove_post_layout_input_boundaries(m.items,m.flow);
+  const auto boundaries=prove_post_layout_input_boundaries(m.items,m.flow());
   if(!boundaries.proved)return result;
   // Ground the greatest must fixed point. A disconnected external cycle is
   // not an independent initializer or permission to assume word equality.
@@ -305,7 +304,7 @@ ContextWordProof prove_context_words(const Model& m,const std::vector<PreloadRep
   while(!pending.empty()){
     if(!spend())return result;
     const auto s=pending.front();pending.pop_front();
-    for(auto next:m.flow.execution_successors[s])if(!reachable[next]){reachable[next]=true;pending.push_back(next);}
+    for(auto next:m.flow().execution_successors[s])if(!reachable[next]){reachable[next]=true;pending.push_back(next);}
   }
   if(std::find(reachable.begin(),reachable.end(),false)!=reachable.end())return result;
 
@@ -318,8 +317,8 @@ ContextWordProof prove_context_words(const Model& m,const std::vector<PreloadRep
     if(!spend())return result;
     const auto i=m.instruction[s];const auto& call=m.ops[i];
     if(call.kind!=IrKind::Call && call.kind!=IrKind::IndirectCall)continue;
-    if(m.flow.execution_successors[s].size()!=1U || m.predecessors[s].empty())continue;
-    const auto entry=m.flow.execution_successors[s].front();
+    if(m.flow().execution_successors[s].size()!=1U || m.predecessors[s].empty())continue;
+    const auto entry=m.flow().execution_successors[s].front();
     const auto begin=m.instruction[entry];
     IdentityCall candidate{s,entry,0,{}};
     bool found=false;
@@ -345,10 +344,10 @@ ContextWordProof prove_context_words(const Model& m,const std::vector<PreloadRep
   std::map<Id,std::vector<Id>> identity_users;
   if(!queries.empty() && result.work<maximum_work){
     const auto lift=analyze_post_layout_automatic_entry_lift_with_indirect_store_facts(
-        m.items,m.flow,maximum_work-result.work);
+        m.items,m.flow(),maximum_work-result.work);
     if(lift){
       std::sort(queries.begin(),queries.end());queries.erase(std::unique(queries.begin(),queries.end()),queries.end());
-      const auto ranges=prove_post_layout_numeric_ranges(m.items,m.flow,*lift,queries,&preloads,
+      const auto ranges=prove_post_layout_numeric_ranges(m.items,m.flow(),*lift,queries,&preloads,
           std::min<Id>(100000,(maximum_work-result.work)/2),NumericRangeInputPolicy::ValidatedRegisterTransport);
       result.work+=ranges.work;
       if(!ranges.exhausted){
@@ -385,11 +384,11 @@ ContextWordProof prove_context_words(const Model& m,const std::vector<PreloadRep
           while(expected<m.ops.size() && m.ops[expected].kind==IrKind::Label)++expected;
           if(result.unreachable.contains(returned) || m.entries.external[returned] ||
               m.instruction[returned]!=expected || m.ops[expected].opcode!=command.opcode ||
-              m.flow.execution_successors[returned].size()!=1U){exact_path=false;break;}
-          returned=m.flow.execution_successors[returned].front();++expected;
+              m.flow().execution_successors[returned].size()!=1U){exact_path=false;break;}
+          returned=m.flow().execution_successors[returned].front();++expected;
         }
         if(!exact_path || result.unreachable.contains(returned) || m.entries.external[returned] ||
-            m.flow.execution_states[returned].item_index!=call.ret)continue;
+            m.flow().execution_states[returned].item_index!=call.ret)continue;
         identities[returned].insert(call.call);
         identity_users[call.call].push_back(returned);++result.finite_returns;
       }
@@ -504,7 +503,7 @@ ContextWordProof prove_context_words(const Model& m,const std::vector<PreloadRep
     const auto outgoing=transfer(incoming,s);
     if(outgoing==after[s])continue;
     after[s]=outgoing;
-    for(auto next:m.flow.execution_successors[s])if(!result.unreachable.contains(next) && !queued[next]){queued[next]=true;pending.push_back(next);}
+    for(auto next:m.flow().execution_successors[s])if(!result.unreachable.contains(next) && !queued[next]){queued[next]=true;pending.push_back(next);}
   }
   result.proved=true;return result;
 }
@@ -529,7 +528,7 @@ Plan redundant_copy_plan(const Model& m,const ContextWordProof& equality,Id stor
     bool sensitive=use && !(direct(m.ops[i]) && m.ops[i].kind==IrKind::Recall &&
         m.ops[i].register_name==plan.destination);
     if(!effects.must_defs.contains(plan.destination))
-      for(auto next:m.flow.execution_successors[s]){wanted=wanted || live[next];sensitive=sensitive || unsafe[next];}
+      for(auto next:m.flow().execution_successors[s]){wanted=wanted || live[next];sensitive=sensitive || unsafe[next];}
     if(wanted==live[s] && sensitive==unsafe[s])continue;
     live[s]=wanted;unsafe[s]=sensitive;
     for(auto previous:m.predecessors[s])if(!queued[previous]){queued[previous]=true;pending.push_back(previous);}
@@ -542,10 +541,10 @@ Plan redundant_copy_plan(const Model& m,const ContextWordProof& equality,Id stor
     reached=true;
     if(m.entries.external[s] || m.predecessors[s].empty())return plan;
     for(auto p:m.predecessors[s])
-      if(m.instruction[p]!=store-1U || m.flow.execution_states[p].return_stack!=m.flow.execution_states[s].return_stack ||
-          m.flow.execution_states[p].formal_return_stack!=m.flow.execution_states[s].formal_return_stack)return plan;
+      if(m.instruction[p]!=store-1U || m.flow().execution_states[p].return_stack!=m.flow().execution_states[s].return_stack ||
+          m.flow().execution_states[p].formal_return_stack!=m.flow().execution_states[s].formal_return_stack)return plan;
     bool observed=false,sensitive=false;
-    for(auto next:m.flow.execution_successors[s]){observed=observed || live[next];sensitive=sensitive || unsafe[next];}
+    for(auto next:m.flow().execution_successors[s]){observed=observed || live[next];sensitive=sensitive || unsafe[next];}
     const bool same=equality.before[s].rows[0]&(std::uint64_t{1}<<destination);
     const int view=recall_slot+*physical_word_register(plan.destination);
     const bool same_view=equality.canonical_inputs.contains(s) && !sensitive &&
@@ -574,7 +573,7 @@ Plan redundant_copy_plan(const Model& m,const ContextWordProof& equality,Id stor
       else if(!word.setup_expression && !word.setup_target_name && !word.setup_expression_text)
         options.equal_entry_value_classes[word.register_name]="literal:"+word.value;
     }
-    const auto proof=analyze_unreachable_definition_uses(m.ops,m.flow,queries,options,budget-plan.work);
+    const auto proof=analyze_unreachable_definition_uses(m.ops,m.flow(),queries,options,budget-plan.work);
     plan.work+=proof.work;
     if(proof.exhausted){plan.exhausted=true;return plan;}
     if(std::any_of(queries.begin(),queries.end(),[&](const auto& q){return !proof.excluded_uses.contains(q);}))return plan;
@@ -626,7 +625,7 @@ PassResult rewrite(const Model& m,const Plan& plan,std::vector<Id>& materialized
   for(auto read:plan.reads) transport.retargeted_direct_recall_items.push_back(m.item[read]);
   for(auto [a,b]:prefixes) transport.inserted_copy_prefixes.emplace_back(item[a],item[b]);
   const auto final=build_post_layout_control_flow(image,m.control);
-  const auto relocated=prove_post_layout_execution_relocation(m.items,image,m.original,final,mapping,transport);
+  const auto relocated=prove_post_layout_execution_relocation(m.items,image,m.original(),final,mapping,transport);
   if(!relocated.proved) {
     if(std::getenv("MKPRO_NATIVE_TRACE_COPY_TRANSPORT"))for(const auto& reason:relocated.reasons)std::cerr<<"[copy-transport] relocation: "<<reason<<"\n";
     return {};
@@ -738,7 +737,7 @@ std::optional<PassResult> share_entry(const Model& m,const EntrySharing& p,
     if(t==starts.end() || *t-i>p.length) continue;
     const Id first=*t-p.length;
     // In particular, do not absorb the entered() store at a keyboard boundary.
-    if(m.flow.execution_states[s].address<2 || m.entries.external[s] || (i>first && (m.predecessors[s].empty() ||
+    if(m.flow().execution_states[s].address<2 || m.entries.external[s] || (i>first && (m.predecessors[s].empty() ||
        !std::all_of(m.predecessors[s].begin(),m.predecessors[s].end(),
                    [&](Id q){return m.instruction[q]+1U==i;})))) return std::nullopt;
     if(i==first) {
@@ -758,13 +757,13 @@ std::optional<PassResult> share_entry(const Model& m,const EntrySharing& p,
     if(ops[i].kind==IrKind::Plain) {
       const auto in=stack.stack_before_state.find(s);
       if(in==stack.stack_before_state.end() || !in->second[0].ordinary ||
-         !in->second[1].ordinary || m.flow.execution_successors[s].size()!=1U) return std::nullopt;
-      const auto out=stack.stack_before_state.find(m.flow.execution_successors[s].front());
+         !in->second[1].ordinary || m.flow().execution_successors[s].size()!=1U) return std::nullopt;
+      const auto out=stack.stack_before_state.find(m.flow().execution_successors[s].front());
       if(out==stack.stack_before_state.end() || !out->second[0].ordinary) return std::nullopt;
     }
     if(i==*t) {
-      if(!lift[s] || m.flow.execution_successors[s].size()!=1U) return std::nullopt;
-      after.push_back(m.flow.execution_successors[s].front());
+      if(!lift[s] || m.flow().execution_successors[s].size()!=1U) return std::nullopt;
+      after.push_back(m.flow().execution_successors[s].front());
       reached.insert(i);
     }
   }
@@ -776,8 +775,8 @@ std::optional<PassResult> share_entry(const Model& m,const EntrySharing& p,
   const StackValueEqualityState shadow{{true,true,true,true},false,true};
   // Moving a transfer changes X2 on BOTH sides of the argument sequence.
   // The removed transfer cannot serve as the witness for the callee proof.
-  if(!prove_post_layout_stack_state_equality(m.items,m.flow,before,shadow,options) ||
-     !prove_post_layout_stack_state_equality(m.items,m.flow,after,shadow,options))
+  if(!prove_post_layout_stack_state_equality(m.items,m.flow(),before,shadow,options) ||
+     !prove_post_layout_stack_state_equality(m.items,m.flow(),after,shadow,options))
     return std::nullopt;
   std::string entry="__shared_call_prologue";
   std::set<std::string> names;
@@ -822,7 +821,7 @@ std::optional<PassResult> share_entry(const Model& m,const EntrySharing& p,
   // built from symbolic annotations alone cannot prove that a ROM selector
   // will still land there.
   std::set<Id> pinned;
-  for(const auto& [use,targets]:m.original.indirect_flow_targets) {
+  for(const auto& [use,targets]:m.original().indirect_flow_targets) {
     (void)use;
     for(const auto& target:targets) pinned.insert(target.item_index);
   }
@@ -837,7 +836,7 @@ std::optional<PassResult> share_entry(const Model& m,const EntrySharing& p,
   }
   const auto image=lower_ir_to_machine(out);
   const auto final=build_post_layout_control_flow(image,m.control);
-  if(!final.proved || final.maximum_observed_return_depth!=m.original.maximum_observed_return_depth ||
+  if(!final.proved || final.maximum_observed_return_depth!=m.original().maximum_observed_return_depth ||
      !prove_post_layout_input_boundaries(image,final).proved) return std::nullopt;
   return PassResult{.ops=std::move(out),.applied=1,.optimizations={{"shared-fallthrough-call-entry",
       "Shared "+std::to_string(p.length)+" argument cells across "+std::to_string(starts.size())+
@@ -866,7 +865,7 @@ PassResult shared_fallthrough_call_entry(const std::vector<IrOp>& ops,const Pass
   if(candidates.empty()) return {.ops=ops};
   constexpr Id budget=100000;
   const Model m(ops,context,{});if(!m.valid) return {.ops=ops};
-  const auto lift=analyze_post_layout_automatic_entry_lift_with_indirect_store_facts(m.items,m.flow,budget);
+  const auto lift=analyze_post_layout_automatic_entry_lift_with_indirect_store_facts(m.items,m.flow(),budget);
   if(!lift) return {.ops=ops};
   std::set<Id> inputs;
   std::map<Id,std::vector<int>> demands;
@@ -879,10 +878,10 @@ PassResult shared_fallthrough_call_entry(const std::vector<IrOp>& ops,const Pass
   }
   const auto policy=context.options.ordinary_decimal_keyboard_input?
       NumericRangeInputPolicy::ValidatedOrdinaryDecimalInput:NumericRangeInputPolicy::Forget;
-  const auto stack=prove_post_layout_stack_numeric_values(m.items,m.flow,*lift,
+  const auto stack=prove_post_layout_stack_numeric_values(m.items,m.flow(),*lift,
       std::vector<Id>(inputs.begin(),inputs.end()),nullptr,budget,policy);
   if(stack.exhausted) return {.ops=ops};
-  const auto registers=prove_post_layout_register_numeric_values(m.items,m.flow,*lift,demands,nullptr,budget,policy);
+  const auto registers=prove_post_layout_register_numeric_values(m.items,m.flow(),*lift,demands,nullptr,budget,policy);
   if(registers.exhausted) return {.ops=ops};
   for(const auto& p:candidates)
     if(auto result=share_entry(m,p,*lift,stack,registers)) return std::move(*result);
@@ -1033,8 +1032,8 @@ std::vector<ContextualCopyTransportCandidate> contextual_anticipatory_copy_store
       direct(ops[i-1U])&&ops[i-1U].kind==IrKind::Recall&&ops[i].register_name!=ops[i-1U].register_name);
   if(!demand)return result;
   Model m(ops,context,limits);if(!m.valid)return result;
-  const auto deaths=prove_post_layout_register_deadness(ops,m.flow,limits.maximum_work);
-  const auto lift=analyze_post_layout_automatic_entry_lift_with_indirect_store_facts(m.items,m.original,limits.maximum_work);
+  const auto deaths=prove_post_layout_register_deadness(ops,m.flow(),limits.maximum_work);
+  const auto lift=analyze_post_layout_automatic_entry_lift_with_indirect_store_facts(m.items,m.original(),limits.maximum_work);
   if(!deaths.proved||deaths.exhausted||!lift)return result;
   Id remaining=limits.maximum_work-std::min(limits.maximum_work,deaths.work),attempts=0;
   const auto original_words=prove_context_words(m,*limits.runtime_preloads,remaining);
@@ -1053,11 +1052,11 @@ std::vector<ContextualCopyTransportCandidate> contextual_anticipatory_copy_store
       const auto& destination=ops[copy].register_name;bool reached=false,safe=true;
       for(Id state=0;state<m.instruction.size();++state)if(m.instruction[state]==producer){
         reached=true;
-        for(const auto next:m.flow.execution_successors[state])safe=safe&&deaths.before_state[next].contains(destination);
+        for(const auto next:m.flow().execution_successors[state])safe=safe&&deaths.before_state[next].contains(destination);
       }
-      for(Id state=0;state<m.original.execution_states.size();++state)
-        if(m.original.execution_states[state].item_index==m.item[producer])
-          for(const auto next:m.original.execution_successors[state])safe=safe&&lift->at(next);
+      for(Id state=0;state<m.original().execution_states.size();++state)
+        if(m.original().execution_states[state].item_index==m.item[producer])
+          for(const auto next:m.original().execution_successors[state])safe=safe&&lift->at(next);
       if(!reached||!safe)continue;
       if(attempts++>=limits.maximum_copy_sites)return result;
       auto store=ops[copy];store.meta.roles.clear();store.meta.comment="anticipatory private copy at value producer";
@@ -1075,7 +1074,7 @@ std::vector<ContextualCopyTransportCandidate> contextual_anticipatory_copy_store
       if(continuation==ops.size())continue;
       backward[inserted]=m.item[continuation];
       PostLayoutExecutionRelocationOptions transport;transport.erased_data_effect_items.push_back(inserted);
-      const auto cfg=prove_post_layout_execution_relocation(image,m.items,flow,m.original,backward,transport);
+      const auto cfg=prove_post_layout_execution_relocation(image,m.items,flow,m.original(),backward,transport);
       if(!cfg.proved)continue;
       Model proposed(changed,context,limits);if(!proposed.valid)continue;
       const auto equality=prove_context_words(proposed,*limits.runtime_preloads,remaining);
@@ -1216,7 +1215,7 @@ std::vector<ContextualCopyTransportCandidate> contextual_finite_return_selector_
   while(!roots.empty()){
     if(!spend())return result;
     const auto state=roots.front();roots.pop_front();
-    for(const auto next:m.flow.execution_successors[state])if(!rooted[next]){rooted[next]=true;roots.push_back(next);}
+    for(const auto next:m.flow().execution_successors[state])if(!rooted[next]){rooted[next]=true;roots.push_back(next);}
   }
   if(std::find(rooted.begin(),rooted.end(),false)!=rooted.end())return result;
   std::set<std::string> owners;
@@ -1272,8 +1271,8 @@ std::vector<ContextualCopyTransportCandidate> contextual_finite_return_selector_
       if(m.entries.external[state]||m.predecessors[state].empty())valid=false;
       for(const auto previous:m.predecessors[state])
         if(m.instruction[previous]+1U!=site||
-            m.flow.execution_states[previous].return_stack!=m.flow.execution_states[state].return_stack||
-            m.flow.execution_states[previous].formal_return_stack!=m.flow.execution_states[state].formal_return_stack)valid=false;
+            m.flow().execution_states[previous].return_stack!=m.flow().execution_states[state].return_stack||
+            m.flow().execution_states[previous].formal_return_stack!=m.flow().execution_states[state].formal_return_stack)valid=false;
     }
     if(!valid)continue;
     // A recall followed by sign and store produces the canonical orbit word.
@@ -1289,10 +1288,10 @@ std::vector<ContextualCopyTransportCandidate> contextual_finite_return_selector_
       normalized[state]=before_word;
       const bool after_word=before_word||stores.contains(m.instruction[state]);
       if(after_word==out[state])continue;out[state]=after_word;
-      for(const auto next:m.flow.execution_successors[state])if(!queued[next]){queued[next]=true;pending.push_back(next);}
+      for(const auto next:m.flow().execution_successors[state])if(!queued[next]){queued[next]=true;pending.push_back(next);}
     }
     const auto lift=analyze_post_layout_automatic_entry_lift_with_indirect_store_facts(
-        m.items,m.original,limits.maximum_work-work);
+        m.items,m.original(),limits.maximum_work-work);
     if(!lift)continue;
     std::set<Id> branches,returns;
     for(Id i=0;i<ops.size();++i){
@@ -1305,9 +1304,9 @@ std::vector<ContextualCopyTransportCandidate> contextual_finite_return_selector_
           !ret.meta.semantic_call_origins.empty())continue;
       bool reached=false,ready=true;
       for(Id state=0;state<m.instruction.size();++state)if(m.instruction[state]==i){reached=true;ready=ready&&normalized[state];}
-      for(Id state=0;state<m.original.execution_states.size();++state)
-        if(m.original.execution_states[state].item_index==m.item[i])ready=ready&&lift->at(state);
-      if(!reached||!ready||!prove_post_layout_direct_conditional_inversion_effects(m.items,m.original,m.item[i]))continue;
+      for(Id state=0;state<m.original().execution_states.size();++state)
+        if(m.original().execution_states[state].item_index==m.item[i])ready=ready&&lift->at(state);
+      if(!reached||!ready||!prove_post_layout_direct_conditional_inversion_effects(m.items,m.original(),m.item[i]))continue;
       if(op.opcode!=0x57&&op.opcode!=0x59&&op.opcode!=0x5c&&op.opcode!=0x5e)continue;
       branches.insert(i);if(target!=zero)returns.insert(target);
     }
@@ -1337,7 +1336,7 @@ std::vector<ContextualCopyTransportCandidate> contextual_finite_return_selector_
     for(const auto branch:branches)transport.direct_to_indirect_flow_items.push_back(m.item[branch]);
     for(const auto ret:returns)transport.equivalent_return_items.emplace_back(m.item[ret],item[relocated[zero]]);
     const auto image=lower_ir_to_machine(transformed.ops);const auto flow=build_post_layout_control_flow(image,m.control);
-    const auto proof=prove_post_layout_execution_relocation(m.items,image,m.original,flow,mapping,transport);
+    const auto proof=prove_post_layout_execution_relocation(m.items,image,m.original(),flow,mapping,transport);
     if(!proof.proved)continue;
     // A second converted condition must not invalidate the first site's X2
     // convergence. Repeat every continuation proof on the combined FINAL CFG,
@@ -1387,8 +1386,8 @@ std::map<std::string, OrdinaryNumericRange> readonly_completion_constants(
       const auto& effect = m.effects[i];
       if (effect.may_define_any_register) {valid=false;break;}
       if (op.kind==IrKind::IndirectStore) {
-        const auto aliases=m.flow.indirect_memory_targets.find(m.item[i]);
-        if(aliases==m.flow.indirect_memory_targets.end() ||
+        const auto aliases=m.flow().indirect_memory_targets.find(m.item[i]);
+        if(aliases==m.flow().indirect_memory_targets.end() ||
             std::find(aliases->second.begin(),aliases->second.end(),reg)!=aliases->second.end()){valid=false;break;}
       }
       if (!effect.must_defs.contains(word.register_name) && !effect.may_defs.contains(word.register_name)) continue;
@@ -1483,7 +1482,7 @@ static std::vector<ContextualCopyTransportCandidate> contextual_return_completio
       (ops[i].kind==IrKind::Plain&&ops[i].opcode==0x34&&ops[i-1U].kind==IrKind::Label);
   if(returns_count<2||(!scalar_leaf&&!quantizer))return result;
   Model m(ops,context,limits);if(!m.valid)return result;
-  const auto lift=analyze_post_layout_automatic_entry_lift_with_indirect_store_facts(m.items,m.flow,limits.maximum_work);
+  const auto lift=analyze_post_layout_automatic_entry_lift_with_indirect_store_facts(m.items,m.flow(),limits.maximum_work);
   if(!lift)return result;
   std::vector<Id> returns,queries;
   for(Id i=0;i<ops.size();++i)if(ops[i].kind==IrKind::Return&&ops[i].opcode==0x52&&
@@ -1496,7 +1495,7 @@ static std::vector<ContextualCopyTransportCandidate> contextual_return_completio
   }
   if(returns.empty())return result;
   const auto prove_ranges=scalar_leaf ? prove_post_layout_stack_numeric_values : prove_post_layout_numeric_ranges;
-  const auto ranges=prove_ranges(m.items,m.flow,*lift,queries,limits.runtime_preloads,
+  const auto ranges=prove_ranges(m.items,m.flow(),*lift,queries,limits.runtime_preloads,
       std::min<Id>(100000,limits.maximum_work/2U),NumericRangeInputPolicy::ValidatedRegisterTransport);
   if(ranges.exhausted)return result;
   Id work=ranges.work;
@@ -1557,13 +1556,13 @@ static std::vector<ContextualCopyTransportCandidate> contextual_return_completio
     }
     if(!reached||!complete||domain.empty())continue;
     std::vector<Id> continuations;
-    for(Id state=0;state<m.flow.execution_states.size();++state)
+    for(Id state=0;state<m.flow().execution_states.size();++state)
       if(m.instruction[state]==source)
-        continuations.insert(continuations.end(),m.flow.execution_successors[state].begin(),m.flow.execution_successors[state].end());
+        continuations.insert(continuations.end(),m.flow().execution_successors[state].begin(),m.flow().execution_successors[state].end());
     // Data observations use the complete selector-qualified graph; an
     // impossible callback must not manufacture an observed return value.
     // The independent relocation below still transports the full old CFG.
-    if(continuations.empty()||!prove_post_layout_stack_state_equality(m.items,m.flow,continuations,
+    if(continuations.empty()||!prove_post_layout_stack_state_equality(m.items,m.flow(),continuations,
         {{false,false,false,false},false,false},
         {.refine_runtime_selectors=false,.numeric_entry_closed=true,.transport_closed_entry_through_control=true}))continue;
     Id source_labels=source;while(source_labels>0&&ops[source_labels-1U].kind==IrKind::Label)--source_labels;
@@ -1619,7 +1618,7 @@ static std::vector<ContextualCopyTransportCandidate> contextual_return_completio
       for(const auto command:body.commands)completion.body_items.push_back(item[*relocated[command]]);
       transport.pure_return_completions.push_back(std::move(completion));
       const auto image=lower_ir_to_machine(transformed.ops);const auto flow=build_post_layout_control_flow(image,m.control);
-      const auto proof=prove_post_layout_execution_relocation(m.items,image,m.original,flow,mapping,transport);
+      const auto proof=prove_post_layout_execution_relocation(m.items,image,m.original(),flow,mapping,transport);
       if(!proof.proved)continue;
       transformed.applied=1;
       transformed.optimizations.push_back({scalar_leaf?"total-readonly-return-completion":"quantized-pure-return-completion",
@@ -1671,13 +1670,13 @@ std::vector<ContextualCopyTransportCandidate> contextual_edge_return_completion_
   Model m(ops, context, limits);
   if (!m.valid) return result;
   const auto lift = analyze_post_layout_automatic_entry_lift_with_indirect_store_facts(
-      m.items, m.flow, limits.maximum_work);
+      m.items, m.flow(), limits.maximum_work);
   if (!lift) return result;
   std::vector<Id> queries;
   for (const auto& [branch, target] : branches) { (void)branch; queries.push_back(m.item[target]); }
   std::sort(queries.begin(), queries.end());
   queries.erase(std::unique(queries.begin(), queries.end()), queries.end());
-  const auto ranges = prove_post_layout_stack_numeric_values(m.items, m.flow, *lift,
+  const auto ranges = prove_post_layout_stack_numeric_values(m.items, m.flow(), *lift,
       queries, limits.runtime_preloads, std::min<Id>(100000, limits.maximum_work / 2U),
       NumericRangeInputPolicy::ValidatedRegisterTransport);
   if (ranges.exhausted) return result;
@@ -1692,7 +1691,7 @@ std::vector<ContextualCopyTransportCandidate> contextual_edge_return_completion_
     bool valid = true;
     for (Id state = 0; state < m.instruction.size(); ++state) if (m.instruction[state] == branch) {
       if (!spend()) return result;
-      for (const auto& edge : m.flow.execution_edges[state])
+      for (const auto& edge : m.flow().execution_edges[state])
         if (edge.kind == PostLayoutExecutionEdgeKind::DirectTarget) {
           const auto next = edge.target_state;
           if (m.instruction[next] != target) { valid = false; break; }
@@ -1705,13 +1704,13 @@ std::vector<ContextualCopyTransportCandidate> contextual_edge_return_completion_
       if (!lift->at(state) || !ranges.stack_before_state.contains(state) || m.entries.external[state]) {
         valid = false; break;
       }
-      continuations.insert(continuations.end(), m.flow.execution_successors[state].begin(),
-          m.flow.execution_successors[state].end());
+      continuations.insert(continuations.end(), m.flow().execution_successors[state].begin(),
+          m.flow().execution_successors[state].end());
     }
     // The selected edge may forget its result. Other invocations of this same
     // physical return do not inherit that permission.
     if (!valid || continuations.empty() || !prove_post_layout_stack_state_equality(
-        m.items, m.flow, continuations, {{false, false, false, false}, false, false},
+        m.items, m.flow(), continuations, {{false, false, false, false}, false, false},
         {.refine_runtime_selectors = false, .numeric_entry_closed = true,
          .transport_closed_entry_through_control = true})) continue;
     std::set<Id> first_commands;
@@ -1759,7 +1758,7 @@ std::vector<ContextualCopyTransportCandidate> contextual_edge_return_completion_
       transport.pure_return_completions.push_back(std::move(completion));
       const auto image = lower_ir_to_machine(transformed.ops);
       const auto flow = build_post_layout_control_flow(image, m.control);
-      const auto proof = prove_post_layout_execution_relocation(m.items, image, m.original,
+      const auto proof = prove_post_layout_execution_relocation(m.items, image, m.original(),
           flow, mapping, transport);
       if (!proof.proved) continue;
       transformed.applied = 1;
@@ -1794,12 +1793,12 @@ std::vector<ContextualCopyTransportCandidate> contextual_redundant_literal_store
   const Model m(ops, context, limits);
   if (!m.valid) return result;
   const auto lift = analyze_post_layout_automatic_entry_lift_with_indirect_store_facts(
-      m.items, m.flow, limits.maximum_work);
+      m.items, m.flow(), limits.maximum_work);
   if (!lift) return result;
   std::vector<Id> queries;
   for (const auto i : candidates) queries.push_back(m.item[i]);
   const auto facts = prove_post_layout_stack_numeric_values(
-      m.items, m.flow, *lift, queries, limits.runtime_preloads, limits.maximum_work,
+      m.items, m.flow(), *lift, queries, limits.runtime_preloads, limits.maximum_work,
       NumericRangeInputPolicy::ValidatedRegisterTransport);
   if (facts.exhausted) return result;
   for (const auto literal : candidates) {
@@ -1813,17 +1812,17 @@ std::vector<ContextualCopyTransportCandidate> contextual_redundant_literal_store
           !facts.canonical_small_integer_states.contains(state) ||
           x == facts.x_before_state.end() || x->second.lower != ops[literal].opcode ||
           x->second.upper != ops[literal].opcode ||
-          m.flow.execution_successors[state].size() != 1U) {
+          m.flow().execution_successors[state].size() != 1U) {
         valid = false;
         break;
       }
-      const auto stored = m.flow.execution_successors[state].front();
+      const auto stored = m.flow().execution_successors[state].front();
       if (m.instruction[stored] != literal + 1U) {
         valid = false;
         break;
       }
-      continuations.insert(continuations.end(), m.flow.execution_successors[stored].begin(),
-                           m.flow.execution_successors[stored].end());
+      continuations.insert(continuations.end(), m.flow().execution_successors[stored].begin(),
+                           m.flow().execution_successors[stored].end());
     }
     std::sort(continuations.begin(), continuations.end());
     continuations.erase(std::unique(continuations.begin(), continuations.end()), continuations.end());
@@ -1831,7 +1830,7 @@ std::vector<ContextualCopyTransportCandidate> contextual_redundant_literal_store
     // It does not certify X2: omitting the fresh digit may preserve a different
     // entry shadow. Last-X is unchanged; every Y/Z/T/X2 difference must die.
     if (!valid || !reached || continuations.empty() ||
-        !prove_post_layout_stack_state_equality(m.items, m.flow, continuations,
+        !prove_post_layout_stack_state_equality(m.items, m.flow(), continuations,
             {.stack_equal = {true, false, false, false},
              .x2_equal = false, .x1_equal = true},
             {.refine_runtime_selectors = false, .numeric_entry_closed = true,
@@ -1848,7 +1847,7 @@ std::vector<ContextualCopyTransportCandidate> contextual_redundant_literal_store
     PostLayoutExecutionRelocationOptions relocation;
     relocation.erased_redundant_literal_item = m.item[literal];
     const auto after = build_post_layout_control_flow(image, m.control);
-    if (!prove_post_layout_execution_relocation(m.items, image, m.original, after,
+    if (!prove_post_layout_execution_relocation(m.items, image, m.original(), after,
                                                 mapping, relocation).proved)
       continue;
     transformation.applied = 1;
@@ -1870,7 +1869,7 @@ std::vector<ContextualCopyTransportCandidate> contextual_memory_backed_entry_can
   std::vector<ContextualCopyTransportCandidate> result;
   if(!limits.runtime_preloads||!limits.control||!limits.encoded_target_origins||!limits.maximum_candidates)return result;
   Model m(ops,context,limits);if(!m.valid)return result;
-  const auto lift=analyze_post_layout_automatic_entry_lift_with_indirect_store_facts(m.items,m.flow,limits.maximum_work);
+  const auto lift=analyze_post_layout_automatic_entry_lift_with_indirect_store_facts(m.items,m.flow(),limits.maximum_work);
   if(!lift)return result;
   for(Id root=1;root+3U<ops.size();++root){
     // The leading recall keeps its command identity and all provenance. Its
@@ -1895,27 +1894,27 @@ std::vector<ContextualCopyTransportCandidate> contextual_memory_backed_entry_can
     for(Id s=0;s<m.instruction.size()&&valid;++s){
       const auto i=m.instruction[s];if(i<root||i>root+2U)continue;
       if(m.entries.external[s]||m.predecessors[s].empty()){valid=false;break;}
-      if(m.flow.execution_states[s].formal_opcode &&
-          formal_address_info(*m.flow.execution_states[s].formal_opcode,m.control.address_space_model).kind!=FormalAddressKind::Official){valid=false;break;}
+      if(m.flow().execution_states[s].formal_opcode &&
+          formal_address_info(*m.flow().execution_states[s].formal_opcode,m.control.address_space_model).kind!=FormalAddressKind::Official){valid=false;break;}
       if(i!=root){for(const auto p:m.predecessors[s])if(m.instruction[p]+1U!=i)valid=false;continue;}
       reached=true;bool called_entry=false,physical_entry=false;
       for(const auto p:m.predecessors[s]){
         const auto at=m.instruction[p];const auto& caller=ops[at];
-        const bool call=caller.kind==IrKind::Call && std::any_of(m.flow.execution_edges[p].begin(),m.flow.execution_edges[p].end(),
+        const bool call=caller.kind==IrKind::Call && std::any_of(m.flow().execution_edges[p].begin(),m.flow().execution_edges[p].end(),
             [&](const auto& edge){return edge.target_state==s&&edge.kind==PostLayoutExecutionEdgeKind::DirectTarget;});
         if(call){
           if(at==0||!direct(ops[at-1U])||ops[at-1U].kind!=IrKind::Recall||ops[at-1U].register_name!=reg||
               caller.meta.raw||caller.meta.manual_interaction||caller.target_meta.formal_opcode||m.predecessors[p].empty()){valid=false;break;}
-          for(const auto q:m.predecessors[p])if(m.instruction[q]!=at-1U||m.entries.external[q]||m.flow.execution_successors[q]!=std::vector<Id>{p})valid=false;
+          for(const auto q:m.predecessors[p])if(m.instruction[q]!=at-1U||m.entries.external[q]||m.flow().execution_successors[q]!=std::vector<Id>{p})valid=false;
           callers.insert(at);erased_recalls.insert(at-1U);called_entry=true;
         }else{
           physical_entry=true;
-          for(const auto& edge:m.flow.execution_edges[p])if(edge.target_state==s){
+          for(const auto& edge:m.flow().execution_edges[p])if(edge.target_state==s){
             if(edge.kind==PostLayoutExecutionEdgeKind::Fallthrough){
               if(at+1U!=labels)valid=false;
             }else if(edge.kind==PostLayoutExecutionEdgeKind::Return){
-              const auto& before=m.flow.execution_states[p];
-              if(before.return_stack.empty()||before.return_stack.back()!=m.flow.execution_states[s].address||
+              const auto& before=m.flow().execution_states[p];
+              if(before.return_stack.empty()||before.return_stack.back()!=m.flow().execution_states[s].address||
                   (ops[labels-1U].kind!=IrKind::Call&&ops[labels-1U].kind!=IrKind::IndirectCall))valid=false;
               if(!before.formal_return_stack.empty()&&before.formal_return_stack.back()&&
                   formal_address_info(*before.formal_return_stack.back(),m.control.address_space_model).kind!=FormalAddressKind::Official)valid=false;
@@ -1925,7 +1924,7 @@ std::vector<ContextualCopyTransportCandidate> contextual_memory_backed_entry_can
       }
       if(called_entry&&physical_entry){valid=false;break;}
       auto tail=s;Id definition=s;
-      for(Id n=0;n<3U;++n){if(n==2U)definition=tail;if(m.flow.execution_successors[tail].size()!=1U){valid=false;break;}tail=m.flow.execution_successors[tail].front();}
+      for(Id n=0;n<3U;++n){if(n==2U)definition=tail;if(m.flow().execution_successors[tail].size()!=1U){valid=false;break;}tail=m.flow().execution_successors[tail].front();}
       if(valid){if(m.instruction[tail]!=root+3U)valid=false;else{
         (called_entry?called:fallthrough).push_back(tail);if(called_entry)bypassed_stores.insert(definition);
       }}
@@ -1933,18 +1932,18 @@ std::vector<ContextualCopyTransportCandidate> contextual_memory_backed_entry_can
     if(!valid||!reached||callers.empty()||fallthrough.empty())continue;
     // No computed/indirect entry may silently inherit the memory ABI. Every
     // bypassed caller explicitly supplied the same canonical memory word.
-    for(const auto& [source,targets]:m.original.indirect_flow_targets){(void)source;
+    for(const auto& [source,targets]:m.original().indirect_flow_targets){(void)source;
       for(const auto& target:targets)if(target.item_index==m.item[root])valid=false;}
     if(!valid)continue;
     std::vector<Id> queries;for(const auto call:callers){queries.push_back(m.item[call-1U]);queries.push_back(m.item[call]);}
-    const auto facts=prove_post_layout_numeric_ranges(m.items,m.flow,*lift,queries,limits.runtime_preloads,
+    const auto facts=prove_post_layout_numeric_ranges(m.items,m.flow(),*lift,queries,limits.runtime_preloads,
         limits.maximum_work,context.options.ordinary_decimal_keyboard_input?NumericRangeInputPolicy::ValidatedOrdinaryDecimalInput:NumericRangeInputPolicy::ValidatedRegisterTransport);
     if(facts.exhausted)continue;
     bool all_canonical=true;
     for(Id s=0;s<m.instruction.size();++s)if(erased_recalls.contains(m.instruction[s])){
       if(!facts.canonical_memory_load_states.contains(s))all_canonical=false;
-      if(m.flow.execution_states[s].formal_opcode &&
-          formal_address_info(*m.flow.execution_states[s].formal_opcode,m.control.address_space_model).kind!=FormalAddressKind::Official)valid=false;
+      if(m.flow().execution_states[s].formal_opcode &&
+          formal_address_info(*m.flow().execution_states[s].formal_opcode,m.control.address_space_model).kind!=FormalAddressKind::Official)valid=false;
     }
     if(!valid)continue;
 
@@ -1967,8 +1966,8 @@ std::vector<ContextualCopyTransportCandidate> contextual_memory_backed_entry_can
         const int family=op.opcode&0xf0;
         if((family>=0x70&&family<=0xe0)&&(op.opcode&15)==argument){valid=false;break;}
         if(op.kind==IrKind::IndirectStore||op.kind==IrKind::IndirectRecall){
-          const auto aliases=m.flow.indirect_memory_targets.find(m.item[i]);
-          if(aliases==m.flow.indirect_memory_targets.end() ||
+          const auto aliases=m.flow().indirect_memory_targets.find(m.item[i]);
+          if(aliases==m.flow().indirect_memory_targets.end() ||
               std::find(aliases->second.begin(),aliases->second.end(),argument)!=aliases->second.end()){valid=false;break;}
         }
         constexpr std::array<int,4> loops{0x5d,0x5b,0x58,0x5a};
@@ -1977,10 +1976,10 @@ std::vector<ContextualCopyTransportCandidate> contextual_memory_backed_entry_can
         if(counter)memory_queries[m.item[i]]={argument};
         else if(op.kind!=IrKind::Recall && (m.effects[i].uses.contains(reg)||m.effects[i].uses_all_registers) &&
             op.kind!=IrKind::IndirectStore && op.kind!=IrKind::IndirectRecall){valid=false;break;}
-        pending.insert(pending.end(),m.flow.execution_successors[s].begin(),m.flow.execution_successors[s].end());
+        pending.insert(pending.end(),m.flow().execution_successors[s].begin(),m.flow().execution_successors[s].end());
       }
       if(!valid)continue;
-      const auto memory=prove_post_layout_register_numeric_values(m.items,m.flow,*lift,memory_queries,
+      const auto memory=prove_post_layout_register_numeric_values(m.items,m.flow(),*lift,memory_queries,
           limits.runtime_preloads,limits.maximum_work,
           context.options.ordinary_decimal_keyboard_input?NumericRangeInputPolicy::ValidatedOrdinaryDecimalInput:NumericRangeInputPolicy::ValidatedRegisterTransport);
       if(memory.exhausted)continue;
@@ -2000,9 +1999,9 @@ std::vector<ContextualCopyTransportCandidate> contextual_memory_backed_entry_can
     for(const auto recall:erased_recalls)proof_items[m.item[recall]].raw=true;
     const PostLayoutStackEntryProofOptions proof_options{.refine_runtime_selectors=false,.numeric_entry_closed=true,
         .transport_closed_entry_through_control=true,.use_indirect_store_entry_facts=true};
-    if(!prove_post_layout_stack_state_equality(proof_items,m.flow,called,
+    if(!prove_post_layout_stack_state_equality(proof_items,m.flow(),called,
         {{true,true,true,true},false,true},proof_options)||
-        !prove_post_layout_stack_state_equality(proof_items,m.flow,fallthrough,
+        !prove_post_layout_stack_state_equality(proof_items,m.flow(),fallthrough,
         {{true,true,false,false},false,true},proof_options))continue;
     ContextualCopyTransportCandidate candidate;auto& out=candidate.transformation;
     for(Id i=0;i<ops.size();++i){
@@ -2029,7 +2028,7 @@ struct LazySignPlan {
 std::optional<Id> unit_store_state(const Model& m, Id source, Id& spent, Id budget) {
   while (spent < budget) {
     ++spent;
-    const auto& edges = m.flow.execution_edges[source];
+    const auto& edges = m.flow().execution_edges[source];
     if (edges.size() != 1U) return std::nullopt;
     const auto& edge = edges.front();
     const auto& origin = m.ops[m.instruction[source]];
@@ -2040,7 +2039,7 @@ std::optional<Id> unit_store_state(const Model& m, Id source, Id& spent, Id budg
     const auto& pred = m.predecessors[next];
     if (pred.size() != 1U || pred.front() != source || m.entries.external[next] ||
         m.entries.main[next] || has_noncanonical_post_layout_counter(
-            m.flow.execution_states[next], m.control.address_space_model)) return std::nullopt;
+            m.flow().execution_states[next], m.control.address_space_model)) return std::nullopt;
     const auto& op = m.ops[m.instruction[next]];
     if (op.kind == IrKind::Store && direct(op)) return next;
     if (!((op.kind == IrKind::Plain && op.opcode == 0x54) ||
@@ -2084,9 +2083,9 @@ std::optional<LazySignPlan> lazy_sign_plan(const Model& m, Id projection,
   const int reg = register_index(m.ops[store].register_name);
   trace("storage paths proved");
   const auto lift = analyze_post_layout_automatic_entry_lift_with_indirect_store_facts(
-      m.items, m.flow, limits.maximum_work - spent);
+      m.items, m.flow(), limits.maximum_work - spent);
   if (!lift) return std::nullopt;
-  const auto signs = prove_post_layout_packed_sign_inputs(m.items, m.flow, *lift, states,
+  const auto signs = prove_post_layout_packed_sign_inputs(m.items, m.flow(), *lift, states,
       limits.runtime_preloads, limits.maximum_work - spent);
   if (signs.exhausted || signs.work > limits.maximum_work - spent) return std::nullopt;
   spent += signs.work;
@@ -2097,7 +2096,7 @@ std::optional<LazySignPlan> lazy_sign_plan(const Model& m, Id projection,
     if (!ordinary_inputs) {
       const auto remaining = limits.maximum_work - spent;
       if (!remaining) return false;
-      ordinary_inputs = prove_post_layout_stack_numeric_values(m.items, m.flow, *lift,
+      ordinary_inputs = prove_post_layout_stack_numeric_values(m.items, m.flow(), *lift,
           {m.item[projection]}, limits.runtime_preloads, remaining,
           NumericRangeInputPolicy::ValidatedRegisterTransport);
     }
@@ -2116,26 +2115,26 @@ std::optional<LazySignPlan> lazy_sign_plan(const Model& m, Id projection,
     if (std::getenv("MKPRO_NATIVE_TRACE_COPY_TRANSPORT"))
       std::cerr << "[lazy-unit-projection] state=" << s << " external=" << m.entries.external[s]
                 << " predecessors=" << m.predecessors[s].size()
-                << " successors=" << m.flow.execution_successors[s].size()
+                << " successors=" << m.flow().execution_successors[s].size()
                 << " sign=" << (signs.signs.contains(s) ? signs.signs.at(s) : 9) << '\n';
     if(m.entries.external[s] || m.predecessors[s].size()!=1U ||
-        m.flow.execution_successors[s].size()!=1U)return std::nullopt;
+        m.flow().execution_successors[s].size()!=1U)return std::nullopt;
     const auto next = destinations.at(s);
     const auto previous=m.predecessors[s].front();
     const auto caller_site=m.instruction[previous];
     const auto& caller=m.ops[caller_site];
     const bool direct_call=caller.kind==IrKind::Call &&
-        std::any_of(m.flow.execution_edges[previous].begin(),m.flow.execution_edges[previous].end(),
+        std::any_of(m.flow().execution_edges[previous].begin(),m.flow().execution_edges[previous].end(),
             [&](const auto& e){return e.target_state==s && e.kind==PostLayoutExecutionEdgeKind::DirectTarget;});
     bool single_indirect_call=caller.kind==IrKind::IndirectCall &&
         (caller.opcode&15)>=7 && (caller.opcode&15)!=reg &&
         caller.meta.indirect_flow_targets && caller.meta.indirect_flow_targets->size()==1U &&
-        std::any_of(m.flow.execution_edges[previous].begin(),m.flow.execution_edges[previous].end(),
+        std::any_of(m.flow().execution_edges[previous].begin(),m.flow().execution_edges[previous].end(),
             [&](const auto& e){return e.target_state==s && e.kind==PostLayoutExecutionEdgeKind::IndirectTarget;});
     if(single_indirect_call){
       for(Id st=0;st<m.instruction.size() && single_indirect_call;++st)if(m.instruction[st]==caller_site){
-        if(m.flow.execution_edges[st].empty())single_indirect_call=false;
-        for(const auto& e:m.flow.execution_edges[st])
+        if(m.flow().execution_edges[st].empty())single_indirect_call=false;
+        for(const auto& e:m.flow().execution_edges[st])
           if(e.kind!=PostLayoutExecutionEdgeKind::IndirectTarget || m.instruction[e.target_state]!=projection)
             single_indirect_call=false;
       }
@@ -2148,7 +2147,7 @@ std::optional<LazySignPlan> lazy_sign_plan(const Model& m, Id projection,
       plan.calls.insert(caller_site);
       call_inputs[caller_site].push_back(s);
     }else if(!positive(s))return std::nullopt;
-    roots.insert(roots.end(),m.flow.execution_successors[next].begin(),m.flow.execution_successors[next].end());
+    roots.insert(roots.end(),m.flow().execution_successors[next].begin(),m.flow().execution_successors[next].end());
   }
   // A stable/direct call is eligible for normalization, not obliged to
   // perform it. If all entries are calls, one site's *entire* set of input
@@ -2186,11 +2185,11 @@ std::optional<LazySignPlan> lazy_sign_plan(const Model& m, Id projection,
     if(i==store)value=true;
     else if(effect.must_defs.contains(m.ops[store].register_name)||effect.may_defs.contains(m.ops[store].register_name))value=false;
     if(effect.may_define_any_register){
-      const auto aliases=m.flow.indirect_memory_targets.find(m.item[i]);
-      if(m.ops[i].kind!=IrKind::IndirectStore || aliases==m.flow.indirect_memory_targets.end() ||
+      const auto aliases=m.flow().indirect_memory_targets.find(m.item[i]);
+      if(m.ops[i].kind!=IrKind::IndirectStore || aliases==m.flow().indirect_memory_targets.end() ||
           std::find(aliases->second.begin(),aliases->second.end(),reg)!=aliases->second.end())value=false;
     }
-    for(const auto next:m.flow.execution_successors[s])merge(next,value);
+    for(const auto next:m.flow().execution_successors[s])merge(next,value);
   }
   std::set<Id> visited;work=raw_after;
   while(!work.empty()){
@@ -2203,8 +2202,8 @@ std::optional<LazySignPlan> lazy_sign_plan(const Model& m, Id projection,
     const int family=here.opcode&0xf0;
     if((family>=0x70&&family<=0xe0)&&(here.opcode&15)==reg)return std::nullopt;
     if(here.kind==IrKind::IndirectStore||here.kind==IrKind::IndirectRecall){
-      const auto aliases=m.flow.indirect_memory_targets.find(m.item[i]);
-      if(aliases==m.flow.indirect_memory_targets.end() ||
+      const auto aliases=m.flow().indirect_memory_targets.find(m.item[i]);
+      if(aliases==m.flow().indirect_memory_targets.end() ||
           std::find(aliases->second.begin(),aliases->second.end(),reg)!=aliases->second.end())return std::nullopt;
     }
     if(here.kind==IrKind::Recall && here.register_name==m.ops[store].register_name){
@@ -2212,7 +2211,7 @@ std::optional<LazySignPlan> lazy_sign_plan(const Model& m, Id projection,
     }else if(m.effects[i].uses_all_registers || m.effects[i].uses.contains(m.ops[store].register_name)){
       if(here.kind!=IrKind::IndirectStore && here.kind!=IrKind::IndirectRecall)return std::nullopt;
     }
-    work.insert(work.end(),m.flow.execution_successors[s].begin(),m.flow.execution_successors[s].end());
+    work.insert(work.end(),m.flow().execution_successors[s].begin(),m.flow().execution_successors[s].end());
   }
   if(plan.reads.empty() || static_cast<int>(plan.calls.size()+plan.reads.size())-1>limits.maximum_growth_cells)return std::nullopt;
   trace("all reaching definitions and projected reads proved");
@@ -2221,18 +2220,18 @@ std::optional<LazySignPlan> lazy_sign_plan(const Model& m, Id projection,
       .numeric_entry_closed=true,.transport_closed_entry_through_control=true,.use_indirect_store_entry_facts=true};
   // A decoded recall returns the same canonical unit. Its extra physical
   // last-X effect is checked independently below; it is not an equality axiom.
-  if(!prove_post_layout_stack_state_equality(proof_items,m.flow,raw_after,
+  if(!prove_post_layout_stack_state_equality(proof_items,m.flow(),raw_after,
       {{false,true,true,true},false,false},proof_options) ||
-      !prove_post_layout_stack_state_equality(proof_items,m.flow,normalized_after,
+      !prove_post_layout_stack_state_equality(proof_items,m.flow(),normalized_after,
       {{true,true,true,true},false,true},proof_options))return std::nullopt;
   trace("caller hidden-state continuations proved");
   for(const auto read:plan.reads){
     std::vector<Id> continuations;
     for(Id s=0;s<m.instruction.size();++s)if(m.instruction[s]==read){
       if(!unit[s].value_or(false))return std::nullopt;
-      continuations.insert(continuations.end(),m.flow.execution_successors[s].begin(),m.flow.execution_successors[s].end());
+      continuations.insert(continuations.end(),m.flow().execution_successors[s].begin(),m.flow().execution_successors[s].end());
     }
-    if(continuations.empty()||!prove_post_layout_stack_state_equality(proof_items,m.flow,continuations,
+    if(continuations.empty()||!prove_post_layout_stack_state_equality(proof_items,m.flow(),continuations,
         {{true,true,true,true},true,false},proof_options))return std::nullopt;
   }
   trace("every decoder continuation proved");
@@ -2252,7 +2251,7 @@ bool zero_return_entry(const Model& m,Id ret) {
         for(const auto r:m.predecessors[q])if(m.ops[m.instruction[r]].kind!=IrKind::Plain||
             m.ops[m.instruction[r]].opcode!=0x11||m.ops[m.instruction[r]].meta.raw)return false;
       }
-      bool edge=false;for(const auto& e:m.flow.execution_edges[p])if(e.target_state==s){
+      bool edge=false;for(const auto& e:m.flow().execution_edges[p])if(e.target_state==s){
         if(e.kind!=PostLayoutExecutionEdgeKind::IndirectTarget)return false;edge=true;
       }
       if(!edge)return false;
@@ -2306,8 +2305,8 @@ NullableBodyProof total_nullable_body(const Model& m,Id start,int selector,
             const auto kind=m.ops[i].kind;
             if((kind!=IrKind::IndirectCall&&kind!=IrKind::IndirectJump&&kind!=IrKind::IndirectCondJump&&kind!=IrKind::IndirectRecall&&kind!=IrKind::IndirectStore)||(m.ops[i].opcode&15)!=reg)return result;
           }
-          if(eff.may_define_any_register){const auto aliases=m.flow.indirect_memory_targets.find(m.item[i]);
-            if(m.ops[i].kind!=IrKind::IndirectStore||aliases==m.flow.indirect_memory_targets.end()||std::find(aliases->second.begin(),aliases->second.end(),reg)!=aliases->second.end())return result;}
+          if(eff.may_define_any_register){const auto aliases=m.flow().indirect_memory_targets.find(m.item[i]);
+            if(m.ops[i].kind!=IrKind::IndirectStore||aliases==m.flow().indirect_memory_targets.end()||std::find(aliases->second.begin(),aliases->second.end(),reg)!=aliases->second.end())return result;}
         }
         if(!op.meta.indirect_flow_targets||op.meta.indirect_flow_targets->size()!=1U)return result;
         const auto dest=target(op.meta.indirect_flow_targets->front());if(!dest)return result;
@@ -2442,15 +2441,15 @@ std::vector<ContextualCopyTransportCandidate> contextual_eager_unit_projection_c
   const auto pair = [&](Id a, Id b) {
     if (states[a].empty() || states[b].empty()) return false;
     for (const auto s : states[a]) {
-      const auto& edges = m.flow.execution_edges[s];
+      const auto& edges = m.flow().execution_edges[s];
       if (edges.size() != 1U || edges.front().kind != PostLayoutExecutionEdgeKind::Fallthrough ||
           m.instruction[edges.front().target_state] != b ||
-          has_noncanonical_post_layout_counter(m.flow.execution_states[s], m.control.address_space_model))
+          has_noncanonical_post_layout_counter(m.flow().execution_states[s], m.control.address_space_model))
         return false;
     }
     for (const auto s : states[b])
       if (m.entries.external[s] || m.predecessors[s].empty() ||
-          has_noncanonical_post_layout_counter(m.flow.execution_states[s], m.control.address_space_model) ||
+          has_noncanonical_post_layout_counter(m.flow().execution_states[s], m.control.address_space_model) ||
           !std::all_of(m.predecessors[s].begin(), m.predecessors[s].end(),
               [&](Id p) { return m.instruction[p] == a; })) return false;
     return true;
@@ -2466,7 +2465,7 @@ std::vector<ContextualCopyTransportCandidate> contextual_eager_unit_projection_c
     for (const auto s : states[store]) {
       if (++work > limits.maximum_work) return result;
       if (m.entries.external[s] || m.predecessors[s].empty() ||
-          has_noncanonical_post_layout_counter(m.flow.execution_states[s], m.control.address_space_model)) {
+          has_noncanonical_post_layout_counter(m.flow().execution_states[s], m.control.address_space_model)) {
         eligible = false; break;
       }
       for (const auto p : m.predecessors[s]) {
@@ -2475,7 +2474,7 @@ std::vector<ContextualCopyTransportCandidate> contextual_eager_unit_projection_c
           if (!pair(previous[site], site)) { eligible = false; break; }
           calls.insert(site);
         } else {
-          const auto& successors = m.flow.execution_successors[s];
+          const auto& successors = m.flow().execution_successors[s];
           pending.insert(pending.end(), successors.begin(), successors.end());
         }
       }
@@ -2499,7 +2498,7 @@ std::vector<ContextualCopyTransportCandidate> contextual_eager_unit_projection_c
           eligible = false;
         else reads.insert(i);
       }
-      const auto& successors = m.flow.execution_successors[s];
+      const auto& successors = m.flow().execution_successors[s];
       pending.insert(pending.end(), successors.begin(), successors.end());
     }
     if (!eligible || reads.empty()) continue;
@@ -2571,16 +2570,16 @@ std::vector<ContextualCopyTransportCandidate> contextual_nullable_callback_proje
     pc+=cells_per_op(ops[i]);
   }
   if(null_return==ops.size())return result;
-  const auto lift=analyze_post_layout_automatic_entry_lift_with_indirect_store_facts(m.items,m.flow,limits.maximum_work);if(!lift)return result;
+  const auto lift=analyze_post_layout_automatic_entry_lift_with_indirect_store_facts(m.items,m.flow(),limits.maximum_work);if(!lift)return result;
   std::vector<Id> sources;std::map<Id,std::vector<int>> query;
   for(Id i=0;i<ops.size();++i)if(i!=null_return&&ops[i].kind==IrKind::Return&&ops[i].opcode==0x52&&zero_return_entry(m,i)){
     sources.push_back(i);query[m.item[i]]={0,1,2,3,4,5,6,7,8,9,10,11,12,13,14};
   }
   if(sources.empty())return result;
   const auto policy=context.options.ordinary_decimal_keyboard_input?NumericRangeInputPolicy::ValidatedOrdinaryDecimalInput:NumericRangeInputPolicy::ValidatedRegisterTransport;
-  const auto registers=prove_post_layout_register_numeric_values(m.items,m.flow,*lift,query,limits.runtime_preloads,limits.maximum_work,policy);
+  const auto registers=prove_post_layout_register_numeric_values(m.items,m.flow(),*lift,query,limits.runtime_preloads,limits.maximum_work,policy);
   std::vector<Id> source_items;for(const auto source:sources)source_items.push_back(m.item[source]);
-  const auto stacks=prove_post_layout_stack_numeric_values(m.items,m.flow,*lift,source_items,limits.runtime_preloads,limits.maximum_work,policy);
+  const auto stacks=prove_post_layout_stack_numeric_values(m.items,m.flow(),*lift,source_items,limits.runtime_preloads,limits.maximum_work,policy);
   if(registers.exhausted||stacks.exhausted)return result;
   std::set<std::string> names;for(const auto& op:ops)if(op.kind==IrKind::Label)names.insert(op.name);
   std::string null_label="__nullable_callback_plain_return";while(names.contains(null_label))null_label+='_';
@@ -2597,17 +2596,17 @@ std::vector<ContextualCopyTransportCandidate> contextual_nullable_callback_proje
       else if(!word.setup_expression&&!word.setup_expression_text&&!word.setup_target_name)
         life.equal_entry_value_classes.emplace(word.register_name,"literal:"+word.value);
     }
-    const GuardedOldWordQuery death{source,selector_name};const auto dead=analyze_dead_old_words(ops,m.flow,{death},life,limits.maximum_work);
+    const GuardedOldWordQuery death{source,selector_name};const auto dead=analyze_dead_old_words(ops,m.flow(),{death},life,limits.maximum_work);
     if(dead.exhausted||!dead.dead_words.contains(death))continue;
     std::vector<Id> after;std::set<int> body_reads;bool total=true,reached=false;
     for(Id s=0;s<m.instruction.size();++s)if(m.instruction[s]==source){
       if(!registers.values.contains(s)||!stacks.stack_before_state.contains(s)){total=false;break;}
       auto proof=total_nullable_body(m,store,selector,stacks.stack_before_state.at(s),registers.values.at(s),
-          m.flow.execution_states[s].return_stack.size(),limits);
+          m.flow().execution_states[s].return_stack.size(),limits);
       if(!proof.proved){total=false;break;}body_reads.insert(proof.reads.begin(),proof.reads.end());
-      after.insert(after.end(),m.flow.execution_successors[s].begin(),m.flow.execution_successors[s].end());reached=true;
+      after.insert(after.end(),m.flow().execution_successors[s].begin(),m.flow().execution_successors[s].end());reached=true;
     }
-    if(!reached||!total||after.empty()||!prove_post_layout_stack_state_equality(m.items,m.flow,after,
+    if(!reached||!total||after.empty()||!prove_post_layout_stack_state_equality(m.items,m.flow(),after,
         {{false,false,false,false},false,false},{.refine_runtime_selectors=false,.numeric_entry_closed=true,
          .transport_closed_entry_through_control=true,.use_indirect_store_entry_facts=true}))continue;
     Id first_label=source;while(first_label>0&&ops[first_label-1U].kind==IrKind::Label)--first_label;
@@ -2691,7 +2690,7 @@ std::vector<PassResult> finite_copy_recall_roots(const std::vector<IrOp>& ops,
     const auto next = lower_ir_to_machine(root.ops);
     const auto graph = build_post_layout_control_flow(next, model.control);
     if (!prove_post_layout_execution_relocation(
-            model.items, next, model.original, graph, identity, relocation).proved) continue;
+            model.items, next, model.original(), graph, identity, relocation).proved) continue;
     root.applied = 1;
     root.optimizations.push_back({"finite-copy-recall-forwarding",
         "Forwarded direct recalls to a bit-identical phase home on every live return context; "

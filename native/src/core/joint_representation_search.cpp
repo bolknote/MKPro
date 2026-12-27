@@ -733,6 +733,7 @@ struct JointVariantsKey {
   std::string options;
   TransactionSearchLimits limits;
   bool coupled_geometry;
+  bool formal_frames = false;
 };
 
 struct JointLiteralKey {
@@ -806,6 +807,8 @@ bool same_order_proof_items(const std::vector<MachineItem>& a,
 namespace detail {
 
 struct JointLayoutWork {
+  using Edges = std::vector<ProvedSearchTransition<ConstrainedRepresentation>>;
+  JointWorkMemo<JointVariantsKey, Edges> expansions{16};
   JointWorkMemo<JointVariantsKey, std::vector<ConstrainedRepresentation>> variants{96};
   JointWorkMemo<JointLiteralKey, std::vector<LiteralLayout>> literals{128};
   JointWorkMemo<JointClosureKey, JointClosureProof> closures{96};
@@ -819,7 +822,7 @@ std::shared_ptr<JointLayoutWork> make_joint_layout_work() {
 
 JointLayoutWorkStats joint_layout_work_stats(const JointLayoutWork& work) {
   return {work.variants.counts(), work.literals.counts(), work.closures.counts(),
-          work.order_proofs.counts(), work.frontiers.counts()};
+          work.order_proofs.counts(), work.frontiers.counts(), work.expansions.counts()};
 }
 
 } // namespace detail
@@ -2654,15 +2657,18 @@ TransactionSearchResult<LayoutSearchArtifact> search_joint_representation_constr
   auto root_ops = preload_environment_complete ? representation_view(root, options, pending_root != nullptr)
       : std::optional{raise_machine_to_ir(root.items,
                                          effective_optimizer_feature_profile(options))};
-  if (!root_ops || !build_post_layout_control_flow(
-          lower_ir_to_machine(*root_ops), control_options).proved)
-    return output;
+  if (!root_ops) return output;
   ConstrainedRepresentation initial = pending_root ? *pending_root : ConstrainedRepresentation{root, {}};
   initial.artifact.items = lower_ir_to_machine(*root_ops);
+  if (!shared_post_layout_control_flow(initial.artifact.items, control_options)->proved)
+    return output;
   if (!refresh_constraint_targets(initial))
     return output;
   using Edge = ProvedSearchTransition<ConstrainedRepresentation>;
-  const auto expand = [&](const ConstrainedRepresentation& parent) {
+  auto* joint_work = detail::active_joint_layout_work.get();
+  const auto variant_options = joint_work ? representation_context_key(configured) : std::string{};
+  const auto options_hash = std::hash<std::string>{}(variant_options);
+  const auto build_expansion = [&](const ConstrainedRepresentation& parent) {
     std::vector<Edge> edges;
     const auto ops = raise_machine_to_ir(parent.artifact.items,
                                          effective_optimizer_feature_profile(options));
@@ -2808,8 +2814,8 @@ TransactionSearchResult<LayoutSearchArtifact> search_joint_representation_constr
       for (auto& entry_proposal : passes::deferred_idempotent_entry_prologue_candidates(
                ops, parent.artifact.preloads, control_options, *data_origins))
         add(std::move(entry_proposal), "coupled-entry-abi");
-      const auto abi_flow = build_post_layout_control_flow(parent.artifact.items, control_options);
-      if (abi_flow.proved) {
+      const auto abi_flow = shared_post_layout_control_flow(parent.artifact.items, control_options);
+      if (abi_flow->proved) {
         HelperInvariantRecallHoistOptions abi_options;
         abi_options.complete_program_control = control_options;
         abi_options.deferred_target_origins = *data_origins;
@@ -2817,7 +2823,7 @@ TransactionSearchResult<LayoutSearchArtifact> search_joint_representation_constr
         abi_options.allow_swapped_return = true;
         abi_options.allow_callsite_operand_swap = true;
         abi_options.allow_size_neutral = true;
-        for (const auto& [site, destinations] : abi_flow.indirect_flow_targets)
+        for (const auto& [site, destinations] : abi_flow->indirect_flow_targets)
           for (const auto& destination : destinations)
             abi_options.proved_indirect_flow_targets[site].push_back(destination.address);
         for (const bool at_return : {false, true}) {
@@ -2908,6 +2914,36 @@ TransactionSearchResult<LayoutSearchArtifact> search_joint_representation_constr
     if (coupled_geometry && preload_environment_complete)
       for (auto& pooled : pool_addressed_return_targets(parent, control_options, 2))
         edges.push_back({std::move(pooled), "addressed-return-pooling-equations", true});
+    return edges;
+  };
+  // The representation, projection and composition queues can reach the same
+  // parent with different histories. Share only the pure outgoing proofs. A
+  // queue must still charge every edge and run its own closure and finalizer.
+  const auto expand = [&](const ConstrainedRepresentation& parent) {
+    if (!joint_work || !preload_environment_complete || parent.artifact.items.size() > 512U)
+      return build_expansion(parent);
+    const auto hash = mix_joint_key(joint_item_key(parent.artifact.items), options_hash);
+    const auto proof = joint_work->expansions.get(hash, [&](const JointVariantsKey& key) {
+      return key.options == variant_options && key.coupled_geometry == coupled_geometry &&
+          key.formal_frames == contextual_formal_frames && same_joint_limits(key.limits, limits) &&
+          same_joint_equations(key.node, parent) &&
+          same_layout_search_artifact(key.node.artifact, parent.artifact);
+    }, [&] {
+      auto input = parent;
+      input.artifact.optimizations.clear();
+      return JointVariantsKey{std::move(input), variant_options, limits, coupled_geometry,
+                              contextual_formal_frames};
+    }, [&] {
+      auto input = parent;
+      input.artifact.optimizations.clear();
+      return build_expansion(input);
+    });
+    auto edges = *proof;
+    for (auto& edge : edges) {
+      auto& reports = edge.node.artifact.optimizations;
+      reports.insert(reports.begin(), parent.artifact.optimizations.begin(),
+                     parent.artifact.optimizations.end());
+    }
     return edges;
   };
 
@@ -3018,9 +3054,13 @@ TransactionSearchResult<LayoutSearchArtifact> search_joint_representation_constr
   if (coupled_geometry) {
   std::vector<std::vector<ConstrainedRepresentation>> product_queues;
   const auto coupled_root_limit = std::min<std::size_t>(6, limits.maximum_expansions);
-  for(const auto& source:unrotated_allocation_roots) {
+  for (const auto& source : unrotated_allocation_roots) {
     std::vector<ConstrainedRepresentation> queue;
-    for(auto& edge:expand(source)) {
+    // The first allocation root is precisely initial, whose edges are
+    // already in discovery order. Do not copy or re-expand that frontier.
+    const bool is_initial = &source == &unrotated_allocation_roots.front();
+    const auto alternatives = is_initial ? std::vector<Edge>{} : expand(source);
+    for (const auto& edge : is_initial ? seeds : alternatives) {
       if (edge.rule != "representation-equations" ||
           std::none_of(edge.node.artifact.items.begin(), edge.node.artifact.items.end(),
               [](const auto& item) {
@@ -3151,13 +3191,10 @@ TransactionSearchResult<LayoutSearchArtifact> search_joint_representation_constr
     }
     return variants;
   };
-  auto* joint_work = detail::active_joint_layout_work.get();
-  const auto variant_options = joint_work ? representation_context_key(configured) : std::string{};
   const auto coalesced_variants = [&](const ConstrainedRepresentation& node) {
     if (!joint_work || !preload_environment_complete || node.artifact.items.size() > 512U)
       return build_coalesced_variants(node);
-    const auto hash = mix_joint_key(joint_item_key(node.artifact.items),
-        std::hash<std::string>{}(variant_options));
+    const auto hash = mix_joint_key(joint_item_key(node.artifact.items), options_hash);
     const auto alternatives = joint_work->variants.get(hash, [&](const JointVariantsKey& key) {
       return key.options == variant_options && key.coupled_geometry == coupled_geometry &&
           same_joint_limits(key.limits, limits) && same_joint_equations(key.node, node) &&
@@ -3303,7 +3340,7 @@ TransactionSearchResult<LayoutSearchArtifact> search_joint_representation_constr
     if (auto view = representation_view(continuation.artifact, options)) {
       continuation.artifact.items = lower_ir_to_machine(*view);
       if (!refresh_constraint_targets(continuation) ||
-          !build_post_layout_control_flow(continuation.artifact.items, control_options).proved)
+          !shared_post_layout_control_flow(continuation.artifact.items, control_options)->proved)
         return;
       continuation.artifact.optimizations.push_back({
           "joint-proof-closed-continuation",
@@ -3451,10 +3488,10 @@ TransactionSearchResult<LayoutSearchArtifact> search_joint_representation_constr
     const auto calculate_allocations = [&](const ConstrainedRepresentation& source,
                                             std::map<std::string, int>& encoded)
         -> std::vector<DeferredNaturalTargetSelectorAllocation> {
-      const auto source_flow = build_post_layout_control_flow(source.artifact.items, control_options);
+      const auto source_flow = shared_post_layout_control_flow(source.artifact.items, control_options);
       encoded = source.encoded_selectors;
-      bool consistent = source_flow.proved;
-      for (const auto& [command, targets] : source_flow.indirect_flow_targets) {
+      bool consistent = source_flow->proved;
+      for (const auto& [command, targets] : source_flow->indirect_flow_targets) {
         const auto& item = source.artifact.items[command];
         if (charged_constraint_consumer(item)) continue;
         const int reg = item.opcode & 15;
@@ -3476,7 +3513,7 @@ TransactionSearchResult<LayoutSearchArtifact> search_joint_representation_constr
           : deferred_natural_target_selector_allocations;
       if (!consistent) return {};
       return allocate(
-          source.artifact.items, source.artifact.preloads, source_flow, encoded,
+          source.artifact.items, source.artifact.preloads, *source_flow, encoded,
           control_options, {.allow_typed_resume_conversion = coupled_geometry,
                             .maximum_assignments = 128, .maximum_candidates = cap,
                             .maximum_growth_cells = limits.maximum_growth_cells});
@@ -3699,10 +3736,10 @@ TransactionSearchResult<LayoutSearchArtifact> search_joint_representation_constr
       const auto allocation_growth = transaction_remaining_growth_budget(
           origin_cells, cells(source.artifact), limits.maximum_growth_cells);
       if (!allocation_growth) return edges;
-      const auto source_flow = build_post_layout_control_flow(source.artifact.items, control_options);
+      const auto source_flow = shared_post_layout_control_flow(source.artifact.items, control_options);
       std::map<std::string, int> encoded = source.encoded_selectors;
-      bool consistent = source_flow.proved;
-      for (const auto& [command, targets] : source_flow.indirect_flow_targets) {
+      bool consistent = source_flow->proved;
+      for (const auto& [command, targets] : source_flow->indirect_flow_targets) {
         const auto& item = source.artifact.items[command];
         if (charged_constraint_consumer(item)) continue;
         const int reg = item.opcode & 15;
@@ -3721,7 +3758,7 @@ TransactionSearchResult<LayoutSearchArtifact> search_joint_representation_constr
       }
       if (!consistent) return edges;
       const auto allocations = deferred_natural_target_selector_allocations(
-          source.artifact.items, source.artifact.preloads, source_flow, encoded,
+          source.artifact.items, source.artifact.preloads, *source_flow, encoded,
           control_options, {.maximum_assignments = 128, .maximum_candidates = 4,
                             .maximum_growth_cells = *allocation_growth});
       if (allocations.empty()) return edges;
@@ -6509,6 +6546,11 @@ TransactionSearchResult<LayoutSearchArtifact> search_joint_representation_constr
       if (completed.size() >= 32U) completed.pop_back();
       completed.insert(completed.begin(), Completed{capture(), std::move(relative)});
     }
+  }
+  if (work && std::getenv("MKPRO_NATIVE_TRACE_JOINT_WORK")) {
+    const auto counts = work->expansions.counts();
+    std::cerr << "[joint-expansion] builds/hits/waits=" << counts.builds << '/'
+              << counts.hits << '/' << counts.waits << '\n';
   }
   if (std::getenv("MKPRO_NATIVE_TRACE_JOINT_PROOF_INPUT"))
     std::cerr << "[joint-proof-input] inputs=" << proof_counts.inputs

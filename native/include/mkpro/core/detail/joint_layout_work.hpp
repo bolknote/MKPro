@@ -17,6 +17,7 @@ struct JointLayoutWorkCounts {
 struct JointLayoutWorkStats {
   JointLayoutWorkCounts variants, literals, closures, order_proofs;
   JointLayoutWorkCounts frontiers;
+  JointLayoutWorkCounts expansions;
 };
 
 std::shared_ptr<JointLayoutWork> make_joint_layout_work();

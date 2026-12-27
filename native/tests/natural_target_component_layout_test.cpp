@@ -1255,6 +1255,23 @@ void natural_target_component_layout_is_generic_and_proof_gated() {
     (void)run(returns, exit_two);
     require(stats().symbolic_evaluations == before_edge + 1,
             "an altered return edge cannot reuse a different X2 graph");
+
+    options.eager_symbolic_flow_analysis = false;
+    const auto original = run(returns, exit_one);
+    const auto before_replay = stats().layout_hits;
+    const auto repeated = run(returns, exit_one);
+    require(stats().layout_hits == before_replay + 1 && same_result(original, repeated) &&
+                original.plan.reasons == repeated.plan.reasons &&
+                original.plan.final_control_flow == repeated.plan.final_control_flow,
+            "a repeated complete transaction reuses the exact proof and report");
+    (void)run(returns, exit_two);
+    options.maximum_subset_states = 1;
+    (void)run(returns, exit_one);
+    auto annotated = returns;
+    annotated.front().comment = "new owner";
+    (void)run(annotated, exit_one);
+    require(stats().layout_hits == before_replay + 1,
+            "return edges, limits and typed ownership partition the layout cache");
   }
   {
     const auto codes = [](const std::vector<MachineItem>& items) {

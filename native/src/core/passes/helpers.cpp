@@ -78,6 +78,11 @@ IrAnalysisFacts* IrAnalysisScope::current(const std::vector<IrOp>& ops) {
   return active_->facts_.get();
 }
 
+std::shared_ptr<IrAnalysisFacts> IrAnalysisScope::for_input(const std::vector<IrOp>& ops) {
+  if (current(ops)) return active_->facts_;
+  return lookup_ir_facts(ops);
+}
+
 namespace {
 
 std::string lower_ascii(std::string value) {

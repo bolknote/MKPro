@@ -44,6 +44,14 @@
 namespace mkpro::core {
 
 struct NaturalTargetFlowProofCache {
+  struct Layout {
+    std::size_t signature;
+    LayoutSearchArtifact input;
+    AuthoritativePostLayoutControlFlow flow;
+    NaturalTargetComponentLayoutOptions options;
+    NaturalTargetComponentLayoutResult result;
+  };
+  std::deque<std::shared_ptr<const Layout>> layouts;
   std::mutex mutex;
   std::deque<std::shared_ptr<const void>> completed;
   NaturalTargetFlowProofCacheStats stats;
@@ -1994,18 +2002,18 @@ struct LayoutOrderCache {
 };
 
 std::optional<NaturalTargetLayoutOrder> compute_layout_order_for_targets(
-    const std::vector<Segment>& segments, std::size_t main_segment,
+    const std::vector<int>& lengths, std::size_t main_segment,
     const std::vector<NaturalTargetPlacement>& placements,
     std::size_t maximum_states, int maximum_padding,
     const std::vector<NaturalTargetPlacement>& bounded_placements = {},
     int maximum_bounded_target = std::numeric_limits<int>::max()) {
-  if (main_segment >= segments.size())
+  if (main_segment >= lengths.size())
     return std::nullopt;
   if (placements.empty() && bounded_placements.empty()) {
     NaturalTargetLayoutOrder layout;
-    layout.segments.reserve(segments.size());
+    layout.segments.reserve(lengths.size());
     layout.segments.push_back(main_segment);
-    for (std::size_t index = 0; index < segments.size(); ++index) {
+    for (std::size_t index = 0; index < lengths.size(); ++index) {
       if (index != main_segment)
         layout.segments.push_back(index);
     }
@@ -2014,7 +2022,7 @@ std::optional<NaturalTargetLayoutOrder> compute_layout_order_for_targets(
 
   std::map<std::size_t, int> base_by_segment;
   for (const NaturalTargetPlacement& placement : placements) {
-    if (placement.target_segment >= segments.size() ||
+    if (placement.target_segment >= lengths.size() ||
         placement.target_segment == main_segment || placement.target_offset < 0 ||
         placement.natural_target < placement.target_offset) {
       return std::nullopt;
@@ -2031,18 +2039,18 @@ std::optional<NaturalTargetLayoutOrder> compute_layout_order_for_targets(
     fixed_segments.emplace_back(base, segment);
   std::sort(fixed_segments.begin(), fixed_segments.end());
 
-  int cursor = segment_cells(segments.at(main_segment));
+  int cursor = lengths.at(main_segment);
   std::vector<int> gap_capacities;
   gap_capacities.reserve(fixed_segments.size());
   for (const auto& [base, segment] : fixed_segments) {
     if (base < cursor)
       return std::nullopt;
     gap_capacities.push_back(base - cursor);
-    cursor = base + segment_cells(segments.at(segment));
+    cursor = base + lengths.at(segment);
   }
 
   std::vector<std::size_t> eligible;
-  for (std::size_t index = 0; index < segments.size(); ++index) {
+  for (std::size_t index = 0; index < lengths.size(); ++index) {
     if (index != main_segment && !base_by_segment.contains(index))
       eligible.push_back(index);
   }
@@ -2050,7 +2058,7 @@ std::optional<NaturalTargetLayoutOrder> compute_layout_order_for_targets(
   std::map<std::size_t, int> bounded_deadline_by_segment;
   for (const NaturalTargetPlacement& placement : bounded_placements) {
     const int maximum = std::min(maximum_bounded_target, placement.maximum_address);
-    if (placement.target_segment >= segments.size() || placement.target_offset < 0 ||
+    if (placement.target_segment >= lengths.size() || placement.target_offset < 0 ||
         placement.target_offset > maximum) {
       return std::nullopt;
     }
@@ -2073,7 +2081,7 @@ std::optional<NaturalTargetLayoutOrder> compute_layout_order_for_targets(
     return bound == bounded_deadline_by_segment.end()
         ? std::numeric_limits<long long>::max()
         : static_cast<long long>(bound->second) +
-              segment_cells(segments.at(segment));
+              lengths.at(segment);
   };
   std::vector<std::tuple<long long, std::size_t, std::size_t>> ranked_bounded;
   for (const auto& [segment, deadline] : bounded_deadline_by_segment) {
@@ -2094,7 +2102,7 @@ std::optional<NaturalTargetLayoutOrder> compute_layout_order_for_targets(
   std::vector<int> eligible_lengths;
   eligible_lengths.reserve(eligible.size());
   for (const std::size_t segment : eligible)
-    eligible_lengths.push_back(segment_cells(segments.at(segment)));
+    eligible_lengths.push_back(lengths.at(segment));
   const int maximum_gap = gap_capacities.empty()
                               ? 0
                               : *std::max_element(gap_capacities.begin(),
@@ -2124,12 +2132,12 @@ std::optional<NaturalTargetLayoutOrder> compute_layout_order_for_targets(
   for (std::size_t index = eligible.size(); index > 0U; --index) {
     suffix_segment_cells.at(index - 1U) =
         suffix_segment_cells.at(index) +
-        segment_cells(segments.at(eligible.at(index - 1U)));
+        lengths.at(eligible.at(index - 1U));
   }
   for (std::size_t eligible_index = 0; eligible_index < eligible.size();
        ++eligible_index) {
     std::map<GapTotals, std::size_t> next;
-    const int length = segment_cells(segments.at(eligible.at(eligible_index)));
+    const int length = lengths.at(eligible.at(eligible_index));
     const int remaining_cells = suffix_segment_cells.at(eligible_index + 1U);
     const auto retain = [&](GapTotals totals, const std::size_t assignment_node,
                             const std::optional<std::pair<std::size_t, int>>&
@@ -2228,7 +2236,7 @@ std::optional<NaturalTargetLayoutOrder> compute_layout_order_for_targets(
       };
       NaturalTargetLayoutOrder layout;
       layout.padding_cells = padding_cells;
-      layout.segments.reserve(segments.size());
+      layout.segments.reserve(lengths.size());
       layout.segments.push_back(main_segment);
       for (std::size_t gap = 0; gap < fixed_segments.size(); ++gap) {
         std::vector<std::size_t> assigned;
@@ -2247,7 +2255,7 @@ std::optional<NaturalTargetLayoutOrder> compute_layout_order_for_targets(
         if (assignment.at(index) < 0)
           trailing.push_back(index);
       append_ordered(layout, std::move(trailing));
-      if (layout.segments.size() != segments.size())
+      if (layout.segments.size() != lengths.size())
         return std::nullopt;
 
       std::map<std::size_t, int> start_by_segment;
@@ -2257,7 +2265,7 @@ std::optional<NaturalTargetLayoutOrder> compute_layout_order_for_targets(
         if (padding != layout.padding_before_segment.end())
           address += padding->second;
         start_by_segment.emplace(segment, address);
-        address += segment_cells(segments.at(segment));
+        address += lengths.at(segment);
       }
       const bool bounded = std::all_of(
           bounded_placements.begin(), bounded_placements.end(),
@@ -2309,15 +2317,15 @@ std::optional<NaturalTargetLayoutOrder> compute_layout_order_for_targets(
       std::vector<DeadlinePackingComponent> components;
       for (const std::size_t segment : eligible) {
         const auto bound = bounded_deadline_by_segment.find(segment);
-        components.push_back({segment_cells(segments.at(segment)),
+        components.push_back({lengths.at(segment),
             bound == bounded_deadline_by_segment.end()
                 ? std::nullopt : std::optional<int>{bound->second}});
       }
       std::vector<DeadlinePackingGap> gaps;
-      int gap_start = segment_cells(segments.at(main_segment));
+      int gap_start = lengths.at(main_segment);
       for (const auto& [base, segment] : fixed_segments) {
         gaps.push_back({gap_start, base - gap_start});
-        gap_start = base + segment_cells(segments.at(segment));
+        gap_start = base + lengths.at(segment);
       }
       const auto packed = pack_components_with_deadlines(
           components, gaps, gap_start,
@@ -2352,7 +2360,7 @@ std::optional<NaturalTargetLayoutOrder> compute_layout_order_for_targets(
   NaturalTargetLayoutOrder layout;
   const GapAssignment solution_assignment = assignment_for_node(solution->second);
   layout.padding_cells = padding_cells;
-  layout.segments.reserve(segments.size());
+  layout.segments.reserve(lengths.size());
   layout.segments.push_back(main_segment);
   for (std::size_t gap = 0; gap < fixed_segments.size(); ++gap) {
     for (std::size_t index = 0; index < eligible.size(); ++index) {
@@ -2369,27 +2377,30 @@ std::optional<NaturalTargetLayoutOrder> compute_layout_order_for_targets(
     if (solution_assignment.at(index) < 0)
       layout.segments.push_back(eligible.at(index));
   }
-  return layout.segments.size() == segments.size()
+  return layout.segments.size() == lengths.size()
              ? std::optional<NaturalTargetLayoutOrder>(std::move(layout))
              : std::nullopt;
 }
 
-std::optional<NaturalTargetLayoutOrder> layout_order_for_targets(
-    LayoutOrderCache& gap_layout_cache,
-    const std::vector<Segment>& segments, std::size_t main_segment,
-    const std::vector<NaturalTargetPlacement>& placements,
-    std::size_t maximum_states, int maximum_padding,
-    const std::vector<NaturalTargetPlacement>& bounded_placements = {},
-    int maximum_bounded_target = std::numeric_limits<int>::max()) {
-  if (gap_layout_cache.maximum_entries == 0U) {
-    return compute_layout_order_for_targets(
-        segments, main_segment, placements, maximum_states, maximum_padding,
-        bounded_placements, maximum_bounded_target);
-  }
+std::vector<int> segment_lengths(const std::vector<Segment>& segments) {
   std::vector<int> lengths;
   lengths.reserve(segments.size());
-  for (const Segment& segment : segments)
-    lengths.push_back(segment_cells(segment));
+  for (const auto& segment : segments) lengths.push_back(segment_cells(segment));
+  return lengths;
+}
+
+std::optional<NaturalTargetLayoutOrder> layout_order_for_lengths(
+    LayoutOrderCache& gap_layout_cache,
+    std::vector<int> lengths, std::size_t main_segment,
+    const std::vector<NaturalTargetPlacement>& placements,
+    std::size_t maximum_states, int maximum_padding,
+    const std::vector<NaturalTargetPlacement>& bounded_placements,
+    int maximum_bounded_target) {
+  if (gap_layout_cache.maximum_entries == 0U) {
+    return compute_layout_order_for_targets(
+        lengths, main_segment, placements, maximum_states, maximum_padding,
+        bounded_placements, maximum_bounded_target);
+  }
   const auto placement_key = [](const auto& values) {
     std::vector<LayoutOrderCache::PlacementKey> keys;
     keys.reserve(values.size());
@@ -2407,11 +2418,22 @@ std::optional<NaturalTargetLayoutOrder> layout_order_for_targets(
   if (found != gap_layout_cache.entries.end())
     return found->second;
   auto result = compute_layout_order_for_targets(
-      segments, main_segment, placements, maximum_states, maximum_padding,
+      std::get<4>(key), main_segment, placements, maximum_states, maximum_padding,
       bounded_placements, maximum_bounded_target);
   if (gap_layout_cache.entries.size() < gap_layout_cache.maximum_entries)
     gap_layout_cache.entries.emplace(std::move(key), result);
   return result;
+}
+
+std::optional<NaturalTargetLayoutOrder> layout_order_for_targets(
+    LayoutOrderCache& gap_layout_cache,
+    const std::vector<Segment>& segments, std::size_t main_segment,
+    const std::vector<NaturalTargetPlacement>& placements,
+    std::size_t maximum_states, int maximum_padding,
+    const std::vector<NaturalTargetPlacement>& bounded_placements = {},
+    int maximum_bounded_target = std::numeric_limits<int>::max()) {
+  return layout_order_for_lengths(gap_layout_cache, segment_lengths(segments), main_segment,
+      placements, maximum_states, maximum_padding, bounded_placements, maximum_bounded_target);
 }
 
 struct NaturalTargetLayoutVariant {
@@ -2596,6 +2618,7 @@ layout_order_with_optional_split(
                  std::tuple{bounded_deadline(right), right};
         });
 
+        const auto lengths = segment_lengths(base_segments);
         for (const std::size_t segment : candidate_segments) {
           if (best.has_value() &&
               best->layout_cost <= existing_bridge_cells + 2) {
@@ -2653,23 +2676,19 @@ layout_order_with_optional_split(
                 !split_segment_boundary_is_safe(
                     base_segments, segment, static_cast<std::size_t>(cut)))
               continue;
-            // Reject the exact same inadmissible boundary before cloning all
-            // components. This preserves the complete candidate frontier.
-            std::vector<Segment> trial_segments = base_segments;
-            TransparentSplitBridge bridge;
-            const std::size_t bridge_origin =
-                bridge_command_origin + base_bridges.size() * 2U;
-            if (!split_segment_with_bridge(
-                    trial_segments, segment, static_cast<std::size_t>(cut),
-                    bridge_origin, bridge_origin + 1U, bridge)) {
-              continue;
-            }
+            // The order solver uses only segment lengths. An ordinary
+            // bridge adds the jump and its operand to the retained prefix.
+            // Delay cloning commands, labels and proof metadata until this
+            // exact geometry is feasible, including on a cached rejection.
+            auto trial_lengths = lengths;
+            trial_lengths[segment] = cut + 2;
+            trial_lengths.push_back(length - cut);
 
             std::vector<NaturalTargetPlacement> trial_placements =
                 base_placements;
             std::vector<NaturalTargetPlacement> trial_bounded_placements =
                 base_bounded_placements;
-            const std::size_t suffix_segment = trial_segments.size() - 1U;
+            const std::size_t suffix_segment = base_segments.size();
             for (NaturalTargetPlacement& placement : trial_placements) {
               if (placement.target_segment != segment ||
                   placement.target_offset < cut) {
@@ -2687,13 +2706,19 @@ layout_order_with_optional_split(
               placement.target_segment = suffix_segment;
               placement.target_offset -= cut;
             }
-            const auto trial_order = layout_order_for_targets(
-                gap_layout_cache, trial_segments, main_segment, trial_placements, maximum_states,
+            const auto trial_order = layout_order_for_lengths(
+                gap_layout_cache, std::move(trial_lengths), main_segment, trial_placements, maximum_states,
                 maximum_padding - existing_bridge_cells - 2,
                 trial_bounded_placements, maximum_bounded_target);
             if (!trial_order.has_value())
               continue;
 
+            std::vector<Segment> trial_segments = base_segments;
+            TransparentSplitBridge bridge;
+            const auto bridge_origin = bridge_command_origin + base_bridges.size() * 2U;
+            if (!split_segment_with_bridge(trial_segments, segment, static_cast<std::size_t>(cut),
+                                           bridge_origin, bridge_origin + 1U, bridge))
+              continue;
             std::vector<TransparentSplitBridge> bridges = base_bridges;
             bridges.push_back(bridge);
             consider(std::move(trial_segments), *trial_order,
@@ -7060,7 +7085,7 @@ std::optional<std::vector<MachineItem>> normalize_natural_target_overflow_formal
   return normalized->items;
 }
 
-NaturalTargetComponentLayoutResult optimize_natural_target_component_layout(
+static NaturalTargetComponentLayoutResult compute_natural_target_component_layout(
     const std::vector<MachineItem>& items,
     const std::vector<PreloadReport>& preloads,
     const AuthoritativePostLayoutControlFlow& control_flow,
@@ -8174,6 +8199,66 @@ NaturalTargetComponentLayoutResult optimize_natural_target_component_layout(
                        : std::max(static_cast<int>(result.plan.flows.size()),
                                   result.plan.fallthrough_jump_folds);
   result.removed_cells = result.plan.removed_cells;
+  return result;
+}
+
+NaturalTargetComponentLayoutResult optimize_natural_target_component_layout(
+    const std::vector<MachineItem>& items,
+    const std::vector<PreloadReport>& preloads,
+    const AuthoritativePostLayoutControlFlow& control_flow,
+    const NaturalTargetComponentLayoutOptions& options) {
+  const auto compute = [&] {
+    return compute_natural_target_component_layout(items, preloads, control_flow, options);
+  };
+  // Only share completed transactions in the implicit compilation scope.
+  // Never retain an explicit cache handle in its own keys. Eager and
+  // differential clients keep executing the requested independent proof.
+  const auto cache = detail::active_flow_proof_cache;
+  if (!cache || options.flow_proof_cache || !options.memoize_layout_geometry ||
+      !options.memoize_flow_effects || options.eager_symbolic_flow_analysis ||
+      !control_flow.proved || items.size() > 512U || control_flow.execution_states.size() > 2048U ||
+      cache->stats.capacity == 0U)
+    return compute();
+
+  using Layout = NaturalTargetFlowProofCache::Layout;
+  std::size_t signature = control_flow.execution_states.size();
+  for (const auto& item : items)
+    signature = signature * 16777619U + static_cast<std::size_t>(item.opcode);
+  const auto matches = [&](const std::shared_ptr<const Layout>& entry) {
+    return entry->signature == signature && entry->options == options &&
+        same_layout_search_preloads(entry->input.preloads, preloads) &&
+        same_layout_search_items(entry->input.items, items) && entry->flow == control_flow;
+  };
+  std::shared_ptr<const Layout> hit;
+  {
+    const std::lock_guard lock(cache->mutex);
+    auto& layouts = cache->layouts;
+    const auto found = std::find_if(layouts.rbegin(), layouts.rend(), matches);
+    if (found != layouts.rend()) {
+      hit = *found;
+      std::rotate(found.base() - 1, found.base(), layouts.end());
+      ++cache->stats.layout_hits;
+    }
+  }
+  if (hit) return hit->result;
+
+  // A search may start nested work; never hold a cache lock or wait for
+  // another search during computation. Only completed outcomes can escape.
+  auto result = compute();
+  if (result.plan.final_control_flow.execution_states.size() <= 2048U) {
+    auto entry = std::make_shared<const Layout>(Layout{
+        signature, {items, preloads, {}}, control_flow, options, result});
+    std::shared_ptr<const Layout> retired;
+    const std::lock_guard lock(cache->mutex);
+    auto& layouts = cache->layouts;
+    if (std::none_of(layouts.rbegin(), layouts.rend(), matches)) {
+      if (layouts.size() >= cache->stats.capacity) {
+        retired = std::move(layouts.front());
+        layouts.pop_front();
+      }
+      layouts.push_back(std::move(entry));
+    }
+  }
   return result;
 }
 

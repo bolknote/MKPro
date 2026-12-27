@@ -2163,14 +2163,25 @@ void run() {
     require(reports.size() == repeated.incumbent->optimizations.size() + 1 &&
             reports.at(input.optimizations.size()).name == "test-worker-report",
             "completed frontier must restore only the current worker's input report prefix");
+    // An opaque finalizer cannot reuse the completed frontier, but the
+    // machine-level edges underneath it are independent of its verdict.
+    const auto prior = detail::joint_layout_work_stats(*work).expansions;
+    auto current = input;
+    current.optimizations.push_back({"current-only", "new finalizer"});
+    std::size_t finalizer_vetoes = 0;
+    const auto vetoed = search_joint_representation_constraints(current, options,
+        [&](const LayoutSearchArtifact& trial) -> std::optional<LayoutSearchArtifact> {
+          ++finalizer_vetoes;
+          require(std::count_if(trial.optimizations.begin(), trial.optimizations.end(),
+                      [](const auto& entry) { return entry.name == "current-only"; }) == 1,
+                  "cached expansion must use this caller's report prefix exactly once");
+          return std::nullopt;
+        });
+    require(!vetoed.incumbent && finalizer_vetoes > 0,
+            "prepared local proofs never bypass the downstream complete-artifact contract");
+    require(detail::joint_layout_work_stats(*work).expansions.hits > prior.hits,
+            "independent finalizers must reuse proved outgoing edges");
   }
-  std::size_t finalizer_vetoes = 0;
-  const auto vetoed = search_joint_representation_constraints(input,options,
-      [&](const LayoutSearchArtifact&) -> std::optional<LayoutSearchArtifact> {
-        ++finalizer_vetoes; return std::nullopt;
-      });
-  require(!vetoed.incumbent && finalizer_vetoes > 0,
-          "prepared local proofs never bypass the downstream complete-artifact contract");
   const auto fixed = fixture(true);
   const auto rejected = search_joint_representation_constraints(fixed, options);
   require(!rejected.incumbent,

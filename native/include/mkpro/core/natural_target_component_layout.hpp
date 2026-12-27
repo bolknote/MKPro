@@ -66,6 +66,7 @@ struct NaturalTargetFlowProofCacheStats {
   std::size_t effect_evaluations = 0;
   std::size_t resident_entries = 0;
   std::size_t capacity = 0;
+  std::size_t layout_hits = 0;
 };
 std::shared_ptr<NaturalTargetFlowProofCache> make_natural_target_flow_proof_cache(
     std::size_t capacity = 16);
@@ -165,6 +166,8 @@ struct NaturalTargetComponentLayoutOptions {
   bool allow_unreferenced_jump_labels = false;
   std::vector<NaturalTargetDeferredSelectorReconciliation>
       deferred_selector_reconciliations;
+
+  bool operator==(const NaturalTargetComponentLayoutOptions&) const = default;
 };
 
 struct NaturalTargetFlowRewrite {

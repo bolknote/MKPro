@@ -1,4 +1,5 @@
 #include "mkpro/core/passes/register_coalesce.hpp"
+#include "ir_analysis.hpp"
 
 #include "mkpro/core/indirect_addressing.hpp"
 #include "mkpro/core/opcodes.hpp"
@@ -23,7 +24,7 @@ constexpr int kDirectRecallBase = 0x60;
 using RegisterSet = std::set<std::string>;
 constexpr std::size_t kMaximumHardwareRegisterCount = 16U;
 
-std::optional<std::string> loop_counter_register(const std::string& counter) {
+std::optional<std::string> checked_loop_counter_register(const std::string& counter) {
   if (counter == "L0")
     return "0";
   if (counter == "L1")
@@ -54,7 +55,7 @@ RegisterSet gather_used_registers(const std::vector<IrOp>& ops) {
       }
     }
     if (op.kind == IrKind::Loop) {
-      if (const std::optional<std::string> counter = loop_counter_register(op.counter))
+      if (const std::optional<std::string> counter = checked_loop_counter_register(op.counter))
         registers.insert(*counter);
     }
   }
@@ -109,7 +110,7 @@ bool uses_loop_counter(const std::vector<IrOp>& ops, const std::string& register
   return std::any_of(ops.begin(), ops.end(), [&](const IrOp& op) {
     if (op.kind != IrKind::Loop)
       return false;
-    return loop_counter_register(op.counter) == register_name;
+    return checked_loop_counter_register(op.counter) == register_name;
   });
 }
 
@@ -661,8 +662,9 @@ CoalesceResult coalesce_copies(const std::vector<IrOp>& ops) {
   if (registers.size() <= 1U)
     return CoalesceResult{.ops = ops, .applied = 0};
 
-  const LivenessInfo liveness = compute_liveness(ops);
-  const RegisterInterferenceGraph interference = build_register_interference_graph(ops, liveness);
+  // Reject impossible copies before requesting the full interference proof.
+  std::shared_ptr<const LivenessInfo> liveness;
+  std::shared_ptr<const RegisterInterferenceGraph> interference;
   const RegisterSet excluded = excluded_registers(ops, registers);
 
   std::map<std::string, std::vector<int>> store_indices;
@@ -687,8 +689,6 @@ CoalesceResult coalesce_copies(const std::vector<IrOp>& ops) {
       continue;
     if (excluded.contains(source) || excluded.contains(dest))
       continue;
-    if (interference.interferes(source, dest))
-      continue;
 
     const auto dest_stores = store_indices.find(dest);
     if (dest_stores == store_indices.end() || dest_stores->second.size() != 1U ||
@@ -696,14 +696,16 @@ CoalesceResult coalesce_copies(const std::vector<IrOp>& ops) {
       continue;
     }
 
-    if (liveness.live_in.at(index).contains(dest))
+    if (!interference)
+      std::tie(liveness, interference) = shared_default_interference(ops);
+    if (interference->interferes(source, dest) || liveness->live_in.at(index).contains(dest))
       continue;
 
     bool diverges = false;
     if (const auto source_stores = store_indices.find(source);
         source_stores != store_indices.end()) {
       for (const int store_index : source_stores->second) {
-        if (liveness.live_out.at(static_cast<std::size_t>(store_index)).contains(dest)) {
+        if (liveness->live_out.at(static_cast<std::size_t>(store_index)).contains(dest)) {
           diverges = true;
           break;
         }
@@ -761,7 +763,7 @@ logical_register_instruction_class_domains(const std::vector<IrOp>& ops) {
       const OpcodeInfo* instruction = find_opcode_name("F " + op.counter);
       if (!op.meta.logical_register_analysis ||
           !op.meta.logical_register_name.has_value() ||
-          !loop_counter_register(op.counter).has_value() ||
+          !checked_loop_counter_register(op.counter).has_value() ||
           instruction == nullptr || instruction->code != op.opcode ||
           !restrict_domain(*op.meta.logical_register_name, {0, 1, 2, 3})) {
         return std::nullopt;
@@ -811,10 +813,9 @@ compute_non_overlapping_register_mapping(const std::vector<IrOp>& ops,
       has_raw_register_reallocation_barrier(ops))
     return {};
 
-  const LivenessInfo liveness = compute_liveness(ops);
-  const RegisterInterferenceGraph graph = build_register_interference_graph(ops, liveness);
+  const auto [liveness, graph] = shared_default_interference(ops);
   const std::map<std::string, std::string> mapping = mapping_from_interference_graph(
-      ops, registers, liveness, graph, options.allow_live_at_entry_anchor_reuse);
+      ops, registers, *liveness, *graph, options.allow_live_at_entry_anchor_reuse);
   if (!options.allow_live_at_entry_anchor_reuse)
     return mapping;
 
@@ -823,7 +824,7 @@ compute_non_overlapping_register_mapping(const std::vector<IrOp>& ops,
   // registers, prefer that less constrained coloring; use entry-anchor reuse
   // only when it proves an additional coalesce.
   const std::map<std::string, std::string> entry_preserving_mapping =
-      mapping_from_interference_graph(ops, registers, liveness, graph, false);
+      mapping_from_interference_graph(ops, registers, *liveness, *graph, false);
   return entry_preserving_mapping.size() >= mapping.size() ? entry_preserving_mapping : mapping;
 }
 

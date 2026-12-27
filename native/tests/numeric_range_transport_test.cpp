@@ -16,6 +16,10 @@
 #include <string>
 #include <vector>
 
+namespace mkpro::core {
+std::size_t scalar_numeric_cache_hits_for_testing();
+}
+
 namespace {
 using namespace mkpro;
 using namespace mkpro::core;
@@ -260,6 +264,37 @@ void fl_rom_and_range_contracts() {
                 proof.x_before.at(final) == OrdinaryNumericRange{1, 1, true},
             "FL range must converge around a real positive countdown");
   }
+}
+
+void scalar_replay_contracts() {
+  std::vector<MachineItem> items;
+  append(items, {0x69, 0x41, 0x61, 0x42, 0x62, 0x43, 0x63});
+  stop(items, StopDisposition::Terminal);
+  const std::vector<std::size_t> queries{1, 3, 5, 7};
+  std::vector<PreloadReport> words{{.register_name = "9", .value = "43"}};
+  const auto first = ranges(items, queries, words);
+  const auto hits = scalar_numeric_cache_hits_for_testing();
+  const auto again = ranges(items, queries, words);
+  require(!first.exhausted && first.work > 0 && first.work == again.work &&
+              again.x_before == first.x_before && again.x_before_state == first.x_before_state &&
+              again.x_before.at(7) == OrdinaryNumericRange{43, 43, true} &&
+              scalar_numeric_cache_hits_for_testing() == hits + 1,
+          "identical graphs and demands share facts without refunding logical work");
+  words.front().value = "37";
+  const auto changed = ranges(items, queries, words);
+  require(changed.x_before.at(7) == OrdinaryNumericRange{37, 37, true} &&
+              scalar_numeric_cache_hits_for_testing() == hits + 1,
+          "numeric reuse requires the complete preload environment");
+  const auto graph = build_post_layout_control_flow(items);
+  const auto lift = analyze_post_layout_automatic_entry_lift(items, graph, 100000);
+  require(lift.has_value(), "numeric replay fixture has exact entry facts");
+  const auto policy = NumericRangeInputPolicy::ValidatedRegisterTransport;
+  const auto limited = prove_post_layout_numeric_ranges(items, graph, *lift, queries, &words, 1, policy);
+  require(limited.exhausted && limited.x_before.empty(), "a smaller budget must not inherit facts");
+  auto different = graph;
+  different.execution_edges.clear();
+  require(prove_post_layout_numeric_ranges(items, different, *lift, queries, &words, 100000, policy)
+              .x_before.empty(), "same bytecode with unproved edges cannot reuse the original proof");
 }
 
 void input_context_contracts() {
@@ -562,6 +597,7 @@ int main() {
     or_payload_counter_contracts();
     scientific_and_fractional_contracts();
     fl_rom_and_range_contracts();
+    scalar_replay_contracts();
     input_context_contracts();
     scientific_selector_spelling();
     scalar_ordinary_reduction_contracts();

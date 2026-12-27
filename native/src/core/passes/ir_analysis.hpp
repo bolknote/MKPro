@@ -7,6 +7,7 @@
 #include <memory>
 #include <optional>
 #include <tuple>
+#include <set>
 #include <utility>
 #include <vector>
 
@@ -21,9 +22,14 @@ struct ExposureIndexes {
   std::vector<int> returns;
 };
 
+struct LivenessInfo;
+struct RegisterInterferenceGraph;
+
 // Only pure facts of one immutable IR revision. Pass-local deletion sets,
 // scheduling decisions and provisional answers inside a DFS never live here.
 struct IrAnalysisFacts {
+  std::shared_ptr<const LivenessInfo> default_liveness;
+  std::shared_ptr<const RegisterInterferenceGraph> default_interference;
   std::array<std::shared_ptr<const X2Values>, 2> values;
   std::shared_ptr<const X2Registers> registers;
   std::optional<ExposureIndexes> exposure;
@@ -32,6 +38,9 @@ struct IrAnalysisFacts {
                       bool, bool, bool, bool>, bool> restore_queries;
   std::optional<CfgTargetIndexes> targets;
   std::map<std::tuple<bool, bool, bool, bool>, ControlFlowGraph> graphs;
+  // A failure of helper selection depends only on the input, address
+  // window and entry-repair mode, not on downstream selector sinking.
+  std::set<std::pair<int, bool>> empty_hole_selections;
 };
 
 // The owner, not a caller-owned vector address, certifies immutability.
@@ -57,6 +66,8 @@ class IrAnalysisScope {
   }
 
   static IrAnalysisFacts* current(const std::vector<IrOp>& ops);
+  // Speculative IR has no revision owner: compare all ops and metadata.
+  static std::shared_ptr<IrAnalysisFacts> for_input(const std::vector<IrOp>& ops);
 
  private:
   inline static thread_local IrAnalysisScope* active_ = nullptr;
@@ -64,6 +75,10 @@ class IrAnalysisScope {
   IrAnalysisScope* parent_;
   std::shared_ptr<IrAnalysisFacts> facts_;
 };
+
+std::shared_ptr<const LivenessInfo> shared_default_liveness(const std::vector<IrOp>& ops);
+std::pair<std::shared_ptr<const LivenessInfo>, std::shared_ptr<const RegisterInterferenceGraph>>
+shared_default_interference(const std::vector<IrOp>& ops);
 
 std::shared_ptr<const X2Values> shared_x2_values(const std::vector<IrOp>& ops,
                                                 X2ValueStatesOptions options);

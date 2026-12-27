@@ -126,6 +126,21 @@ IrOp ret() {
 
 void liveness_analysis_matches_typescript_contract() {
   {
+    std::vector<IrOp> program;
+    for (int i = 0; i < 70; ++i) program.push_back(recall("v" + std::to_string(i)));
+    const auto info = core::passes::compute_liveness(program,
+        {.include_physical_register_universe = false});
+    require(info.live_in.front().size() == 70U && info.live_out.front().size() == 69U &&
+                !info.live_out.front().contains("v0") && info.live_out.back().empty() &&
+                core::passes::build_register_interference_graph(program, info).interferes("v0", "v69"),
+            "liveness across mask boundaries retains all logical registers");
+    const std::vector<IrOp> overwrite{store("a"), recall("a"), recall("b")};
+    const auto killed = core::passes::compute_liveness(overwrite);
+    require(!killed.live_in.front().contains("a") && killed.live_in.front().contains("b") &&
+                killed.live_out.front().contains("a"),
+            "a definition blocks propagation to IN, not publication of OUT");
+  }
+  {
     // The proof needs selection, not mathematical ordering (zero is special
     // on the real machine), and it must not treat a rounded zero difference
     // as proof that the original inputs were equal.

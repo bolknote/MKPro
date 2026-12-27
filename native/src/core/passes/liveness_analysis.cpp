@@ -1,4 +1,5 @@
 #include "mkpro/core/passes/liveness_analysis.hpp"
+#include "ir_analysis.hpp"
 
 #include "mkpro/core/indirect_addressing.hpp"
 #include "mkpro/core/callee_hole_boundary_normalization.hpp"
@@ -105,8 +106,71 @@ RegisterValueSet register_universe(const std::vector<IrOp>& ops,
   return registers;
 }
 
-bool sets_equal(const RegisterValueSet& left, const RegisterValueSet& right) {
-  return left == right;
+// The equations are independent for each register. Solve 64 names at once,
+// then publish the same sorted sets as the public API. Logical registers
+// are not limited to the hardware bank or to a single word.
+template<class Index, class Instruction>
+auto solve_live_sets(const RegisterValueSet& universe, const std::vector<RegisterEffects>& effects,
+                     const std::vector<std::vector<Index>>& successors,
+                     const std::vector<std::vector<Index>>& predecessors,
+                     Instruction instruction) {
+  const auto count = successors.size();
+  std::vector<RegisterValueSet> live_in(count), live_out(count);
+  using Mask = std::uint64_t;
+  for (auto next = universe.begin(); next != universe.end();) {
+    std::array<const std::string*, 64> names{};
+    std::map<std::string, Mask> bits;
+    for (std::size_t i = 0; i < names.size() && next != universe.end(); ++i, ++next) {
+      names[i] = &*next;
+      bits.emplace(*next, Mask{1} << i);
+    }
+    const auto encode = [&](const RegisterValueSet& values) {
+      Mask mask = 0;
+      for (const auto& reg : values)
+        if (const auto found = bits.find(reg); found != bits.end()) mask |= found->second;
+      return mask;
+    };
+    struct Transfer { Mask uses, kills; };
+    std::vector<Transfer> transfers;
+    transfers.reserve(effects.size());
+    for (const auto& effect : effects)
+      transfers.push_back({encode(effect.uses), encode(effect.must_defs)});
+
+    std::vector<Mask> in(count), out(count);
+    std::vector<bool> queued(count, true);
+    std::deque<std::size_t> work;
+    for (std::size_t id = count; id-- > 0U;) work.push_back(id);
+    while (!work.empty()) {
+      const auto id = work.front();
+      work.pop_front();
+      queued[id] = false;
+      Mask outgoing = 0;
+      for (const auto target : successors[id])
+        outgoing |= in[static_cast<std::size_t>(target)];
+      out[id] = outgoing;
+      const auto transfer = transfers[instruction(id)];
+      const auto incoming = transfer.uses | (outgoing & ~transfer.kills);
+      // A predecessor reads only IN, not OUT. A killed change stops here.
+      if (in[id] == incoming) continue;
+      in[id] = incoming;
+      for (const auto source : predecessors[id]) {
+        const auto pred = static_cast<std::size_t>(source);
+        if (!queued[pred]) {
+          queued[pred] = true;
+          work.push_back(pred);
+        }
+      }
+    }
+    const auto publish = [&](Mask mask, RegisterValueSet& values) {
+      for (; mask; mask &= mask - 1U)
+        values.insert(values.end(), *names[static_cast<std::size_t>(std::countr_zero(mask))]);
+    };
+    for (std::size_t id = 0; id < count; ++id) {
+      publish(in[id], live_in[id]);
+      publish(out[id], live_out[id]);
+    }
+  }
+  return std::pair{std::move(live_in), std::move(live_out)};
 }
 
 void add_interference(RegisterInterferenceGraph& graph, const std::string& left,
@@ -1025,35 +1089,8 @@ std::optional<LivenessInfo> matched_call_liveness(const std::vector<IrOp>& ops,
   for (std::size_t from = 0; from < states.size(); ++from)
     for (const std::size_t to : successors.at(from))
       predecessors.at(to).push_back(from);
-  std::vector<RegisterValueSet> live_in(states.size());
-  std::vector<RegisterValueSet> live_out(states.size());
-  std::deque<std::size_t> worklist;
-  std::vector<bool> queued(states.size(), true);
-  for (std::size_t id = states.size(); id-- > 0U;)
-    worklist.push_back(id);
-  while (!worklist.empty()) {
-    const std::size_t id = worklist.front();
-    worklist.pop_front();
-    queued.at(id) = false;
-    RegisterValueSet next_out;
-    for (const std::size_t to : successors.at(id))
-      next_out.insert(live_in.at(to).begin(), live_in.at(to).end());
-    const RegisterEffects& effect = effects.at(states.at(id).instruction);
-    RegisterValueSet next_in = effect.uses;
-    for (const std::string& reg : next_out)
-      if (!effect.must_defs.contains(reg))
-        next_in.insert(reg);
-    if (next_in == live_in.at(id) && next_out == live_out.at(id))
-      continue;
-    live_in.at(id) = std::move(next_in);
-    live_out.at(id) = std::move(next_out);
-    for (const std::size_t predecessor : predecessors.at(id)) {
-      if (!queued.at(predecessor)) {
-        queued.at(predecessor) = true;
-        worklist.push_back(predecessor);
-      }
-    }
-  }
+  auto [live_in, live_out] = solve_live_sets(universe, effects, successors, predecessors,
+      [&](std::size_t id) { return states[id].instruction; });
 
   LivenessInfo result;
   result.live_in.resize(ops.size());
@@ -1451,45 +1488,8 @@ LivenessInfo compute_liveness(const std::vector<IrOp>& ops, LivenessOptions opti
       op_effects.may_defs.insert(universe.begin(), universe.end());
   }
 
-  std::vector<RegisterValueSet> live_in(size);
-  std::vector<RegisterValueSet> live_out(size);
-
-  std::deque<int> worklist;
-  std::vector<bool> queued(size, true);
-  for (int index = static_cast<int>(size) - 1; index >= 0; --index)
-    worklist.push_back(index);
-
-  while (!worklist.empty()) {
-    const int index = worklist.front();
-    worklist.pop_front();
-    const std::size_t offset = static_cast<std::size_t>(index);
-    queued.at(offset) = false;
-
-    RegisterValueSet new_out;
-    for (const int successor : successors.at(offset)) {
-      const RegisterValueSet& successor_in = live_in.at(static_cast<std::size_t>(successor));
-      new_out.insert(successor_in.begin(), successor_in.end());
-    }
-
-    const RegisterEffects& op_effects = effects.at(offset);
-    RegisterValueSet new_in = op_effects.uses;
-    for (const std::string& reg : new_out) {
-      if (!op_effects.must_defs.contains(reg))
-        new_in.insert(reg);
-    }
-
-    if (!sets_equal(new_in, live_in.at(offset)) || !sets_equal(new_out, live_out.at(offset))) {
-      live_in.at(offset) = std::move(new_in);
-      live_out.at(offset) = std::move(new_out);
-      for (const int predecessor : predecessors.at(offset)) {
-        const std::size_t predecessor_offset = static_cast<std::size_t>(predecessor);
-        if (queued.at(predecessor_offset))
-          continue;
-        queued.at(predecessor_offset) = true;
-        worklist.push_back(predecessor);
-      }
-    }
-  }
+  auto [live_in, live_out] = solve_live_sets(universe, effects, successors, predecessors,
+      [](std::size_t id) { return id; });
 
   return LivenessInfo{
       .live_in = std::move(live_in),
@@ -1550,8 +1550,46 @@ RegisterInterferenceGraph build_register_interference_graph(const std::vector<Ir
     graph_universe.insert(reg);
   }
 
+  // Contributions are the two cliques IN + definitions and OUT +
+  // definitions, never IN + OUT. Accumulate their adjacency masks before
+  // allocating tree nodes; preserve the sparse path for wide logical banks.
+  using Mask = std::uint64_t;
+  std::array<Mask, 64> adjacency{};
+  std::array<const std::string*, 64> names{};
+  std::map<std::string, Mask> bits;
+  if (graph_universe.size() <= names.size() && !graph_universe.contains("")) {
+    std::size_t index = 0;
+    for (const auto& reg : graph_universe) {
+      names[index] = &reg;
+      bits.emplace(reg, Mask{1} << index);
+      ++index;
+    }
+  }
+  const auto encode = [&](const RegisterValueSet& registers, Mask& mask) {
+    for (const auto& reg : registers) {
+      const auto found = bits.find(reg);
+      if (found == bits.end()) return false;
+      mask |= found->second;
+    }
+    return true;
+  };
+  const auto clique = [&](Mask members) {
+    for (auto row = members; row; row &= row - 1U)
+      adjacency[static_cast<std::size_t>(std::countr_zero(row))] |= members;
+  };
   const auto contribute = [&](std::size_t index, const RegisterValueSet& live_in,
                               const RegisterValueSet& live_out) {
+    if (!bits.empty()) {
+      const auto& effect = effects.at(index);
+      Mask inputs = 0, outputs = 0, defs = 0;
+      if (encode(live_in, inputs) && encode(live_out, outputs) &&
+          encode(effect.must_defs, defs) && encode(effect.may_defs, defs) &&
+          (!effect.may_define_any_register || encode(graph_universe, defs))) {
+        clique(inputs | defs);
+        clique(outputs | defs);
+        return;
+      }
+    }
     add_clique(graph, live_in);
     add_clique(graph, live_out);
     RegisterValueSet definitions = effects.at(index).must_defs;
@@ -1583,6 +1621,12 @@ RegisterInterferenceGraph build_register_interference_graph(const std::vector<Ir
       contribute(index, liveness.live_in.at(index), liveness.live_out.at(index));
   }
 
+  for (std::size_t i = 0; i < bits.size(); ++i) {
+    auto& neighbors = graph.neighbors.at(*names[i]);
+    for (auto row = adjacency[i] & ~(Mask{1} << i); row; row &= row - 1U)
+      neighbors.insert(neighbors.end(), *names[static_cast<std::size_t>(std::countr_zero(row))]);
+  }
+
   for (const auto& [left, right] : liveness.guarded_disjoint_pairs) {
     graph.neighbors[left].erase(right);
     graph.neighbors[right].erase(left);
@@ -1592,6 +1636,26 @@ RegisterInterferenceGraph build_register_interference_graph(const std::vector<Ir
 
 RegisterInterferenceGraph build_register_interference_graph(const std::vector<IrOp>& ops) {
   return build_register_interference_graph(ops, compute_liveness(ops));
+}
+
+// Only the default analysis is a pure fact of the IR. Guarded entry
+// assumptions and runtime preload environments deliberately bypass it.
+std::shared_ptr<const LivenessInfo> shared_default_liveness(const std::vector<IrOp>& ops) {
+  const auto facts = IrAnalysisScope::for_input(ops);
+  if (facts->default_liveness) return facts->default_liveness;
+  auto result = std::make_shared<const LivenessInfo>(compute_liveness(ops));
+  if (result->call_context_lifetimes.size() <= 512U) facts->default_liveness = result;
+  return result;
+}
+
+std::pair<std::shared_ptr<const LivenessInfo>, std::shared_ptr<const RegisterInterferenceGraph>>
+shared_default_interference(const std::vector<IrOp>& ops) {
+  const auto facts = IrAnalysisScope::for_input(ops);
+  auto live = facts->default_liveness ? facts->default_liveness : shared_default_liveness(ops);
+  if (!facts->default_interference)
+    facts->default_interference = std::make_shared<const RegisterInterferenceGraph>(
+        build_register_interference_graph(ops, *live));
+  return {std::move(live), facts->default_interference};
 }
 
 } // namespace mkpro::core::passes

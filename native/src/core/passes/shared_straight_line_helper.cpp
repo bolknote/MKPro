@@ -1,4 +1,5 @@
 #include "mkpro/core/passes/shared_straight_line_helper.hpp"
+#include "ir_analysis.hpp"
 #include "mkpro/core/passes/selector_charge_literal_sinking.hpp"
 
 #include "mkpro/core/callee_hole_boundary_normalization.hpp"
@@ -1149,8 +1150,7 @@ std::vector<SelectedHoleHelper> select_hole_helpers(const std::vector<IrOp>& ops
   std::set<int> protected_indexes;
   const std::set<std::string> globally_used_registers = hole_used_registers(ops);
   const bool local_reuse_is_provable = !has_unknown_hole_memory_access(ops);
-  const LivenessInfo liveness = compute_liveness(
-      ops, LivenessOptions{.unknown_indirect_flow_to_all = true});
+  std::shared_ptr<const LivenessInfo> liveness;
   std::set<std::string> taken_registers;
   std::vector<SelectedHoleHelper> selected;
 
@@ -1210,9 +1210,10 @@ std::vector<SelectedHoleHelper> select_hole_helpers(const std::vector<IrOp>& ops
       const std::string register_name(name);
       if (taken_registers.contains(register_name))
         return false;
-      return !globally_used_registers.contains(register_name) ||
-             (local_reuse_is_provable &&
-              hole_register_is_locally_dead(register_name, occurrences, body, liveness));
+      if (!globally_used_registers.contains(register_name)) return true;
+      if (!local_reuse_is_provable) return false;
+      if (!liveness) liveness = shared_default_liveness(ops);
+      return hole_register_is_locally_dead(register_name, occurrences, body, *liveness);
     };
     const auto stable_register_it =
         std::find_if(kHoleSelectorRegisters.begin(), kHoleSelectorRegisters.end(),
@@ -1511,10 +1512,16 @@ PassResult callee_hole_straight_line_helper_impl(const std::vector<IrOp>& ops, c
       address_space_model_for_feature_profile(
           effective_optimizer_feature_profile(context.options));
   const int official_last = official_program_last_address(address_model);
+  const auto facts = IrAnalysisScope::for_input(ops);
+  const auto selection = std::pair{static_cast<int>(address_model), repair_entry};
+  if (facts->empty_hole_selections.contains(selection))
+    return PassResult{.ops = ops, .applied = 0, .optimizations = {}};
   const std::vector<SelectedHoleHelper> selected =
       select_hole_helpers(ops, labels, official_last, address_model, repair_entry);
-  if (selected.empty())
+  if (selected.empty()) {
+    facts->empty_hole_selections.insert(selection);
     return PassResult{.ops = ops, .applied = 0, .optimizations = {}};
+  }
 
   struct HoleReplacement {
     int end = 0;

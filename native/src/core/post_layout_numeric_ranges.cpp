@@ -1632,12 +1632,14 @@ static PostLayoutNumericRangeProof prove_numeric_ranges_on_graph(
     if(const auto at=packed_signs->find(state);at!=packed_signs->end()) return at->second;
     return std::nullopt;
   };
-  // Full-stack queries over most commands usually touch a substantial part
-  // of the state/slot product. Index those facts directly; sparse requests
-  // keep their lazy hash tables. Dependent sets and work queues remain
-  // ordered exactly as before, including the logical proof-work count.
-  const bool dense = !force_sparse_numeric_for_testing && complete_stack &&
-      count <= 20000U && requested_items.size() >= items.size() / 2U;
+  // Many scalar queries (in particular, a set of stores) pull in the same
+  // register and stack dependencies as a full-stack proof. Use the same
+  // ordered dense edges on small graphs. Sparse single-site demands and
+  // large products retain their lazy storage.
+  const bool broad = complete_stack && requested_items.size() >= items.size() / 2U;
+  const bool many_sites = count <= 2048U && requested_items.size() >= 4U &&
+      requested_items.size() >= items.size() / 8U;
+  const bool dense = !force_sparse_numeric_for_testing && count <= 20000U && (broad || many_sites);
   // Four stack lanes, R0..Re and (expanded profiles only) direct Rf.
   const std::size_t stride = flow.address_space_model == AddressSpaceModel::Mk61SMiniExpanded
                                  ? 20U : 19U;
@@ -2283,7 +2285,7 @@ static PostLayoutNumericRangeProof prove_numeric_ranges_on_graph(
   return result;
 }
 
-PostLayoutNumericRangeProof prove_post_layout_numeric_ranges(
+static PostLayoutNumericRangeProof prove_scalar_ranges_uncached(
     const std::vector<MachineItem>& items,
     const AuthoritativePostLayoutControlFlow& flow,
     const std::vector<bool>& automatic_entry_lift,
@@ -2376,27 +2378,6 @@ PostLayoutNumericRangeProof prove_post_layout_numeric_ranges(
   return result;
 }
 
-PostLayoutNumericRangeProof prove_post_layout_stack_numeric_values(
-    const std::vector<MachineItem>& items,
-    const AuthoritativePostLayoutControlFlow& flow,
-    const std::vector<bool>& automatic_entry_lift,
-    const std::vector<std::size_t>& requested_items,
-    const std::vector<PreloadReport>* preloads, std::size_t maximum_work,
-    NumericRangeInputPolicy input_policy) {
-  return prove_numeric_ranges_on_graph(items, flow, automatic_entry_lift,
-      requested_items, preloads, maximum_work, input_policy, nullptr, nullptr,
-      nullptr, nullptr, true);
-}
-
-PostLayoutNumericRangeProof prove_post_layout_bank_stack_numeric_values(
-    const std::vector<MachineItem>& items, const AuthoritativePostLayoutControlFlow& flow,
-    const std::vector<bool>& lift, const std::vector<std::size_t>& requested_items,
-    const std::vector<PreloadReport>& preloads, std::size_t maximum_work,
-    NumericRangeInputPolicy input_policy) {
-  return prove_numeric_ranges_on_graph(items, flow, lift, requested_items, &preloads,
-      maximum_work, input_policy, nullptr, nullptr, nullptr, nullptr, true, nullptr,
-      true, nullptr, nullptr, nullptr, true);
-}
 
 static PostLayoutNumericRangeProof prove_bounded_stack_numeric_values_uncached(
     const std::vector<MachineItem>& items, const AuthoritativePostLayoutControlFlow& flow,
@@ -2475,18 +2456,40 @@ PostLayoutNumericRangeProof bounded_numeric_sparse_for_testing(
       items, flow, automatic_entry_lift, requested_items, preloads, maximum_work, input_policy);
 }
 
-PostLayoutNumericRangeProof prove_post_layout_bounded_stack_numeric_values(
-    const std::vector<MachineItem>& items, const AuthoritativePostLayoutControlFlow& flow,
+enum class NumericDemand { Scalar, Stack, Bank, Bounded };
+
+static thread_local std::size_t scalar_numeric_cache_hits = 0;
+
+std::size_t scalar_numeric_cache_hits_for_testing() {
+  return scalar_numeric_cache_hits;
+}
+
+static PostLayoutNumericRangeProof memoized_numeric_proof(
+    NumericDemand demand, const std::vector<MachineItem>& items,
+    const AuthoritativePostLayoutControlFlow& flow,
     const std::vector<bool>& automatic_entry_lift, const std::vector<std::size_t>& requested_items,
-    const std::vector<PreloadReport>& preloads, std::size_t maximum_work,
+    const std::vector<PreloadReport>* preloads, std::size_t maximum_work,
     NumericRangeInputPolicy input_policy) {
+  const auto compute = [&] {
+    if (demand == NumericDemand::Scalar)
+      return prove_scalar_ranges_uncached(items, flow, automatic_entry_lift,
+          requested_items, preloads, maximum_work, input_policy);
+    if (demand == NumericDemand::Bounded)
+      return prove_bounded_stack_numeric_values_uncached(items, flow, automatic_entry_lift,
+          requested_items, *preloads, maximum_work, input_policy);
+    const bool bank = demand == NumericDemand::Bank;
+    return prove_numeric_ranges_on_graph(items, flow, automatic_entry_lift, requested_items,
+        preloads, maximum_work, input_policy, nullptr, nullptr, nullptr, nullptr,
+        true, nullptr, bank, nullptr, nullptr, nullptr, bank);
+  };
   const char* enabled = std::getenv("MKPRO_NATIVE_NUMERIC_PROOF_CACHE");
-  if (enabled && std::string_view(enabled) == "0")
-    return prove_bounded_stack_numeric_values_uncached(
-        items, flow, automatic_entry_lift, requested_items, preloads, maximum_work, input_policy);
+  if ((enabled && std::string_view(enabled) == "0") || force_sparse_numeric_for_testing ||
+      !flow.proved || items.size() > 512U || flow.execution_states.size() > 20000U)
+    return compute();
 
   struct Entry {
     LayoutSearchArtifact artifact;
+    bool has_preloads;
     AuthoritativePostLayoutControlFlow flow;
     std::vector<bool> lift;
     std::vector<std::size_t> queries;
@@ -2495,29 +2498,28 @@ PostLayoutNumericRangeProof prove_post_layout_bounded_stack_numeric_values(
     PostLayoutNumericRangeProof proof;
     std::size_t weight = 0;
   };
-  static thread_local std::vector<Entry> cache;
-  const auto flow_key = [](const AuthoritativePostLayoutControlFlow& value) {
-    return std::tie(value.proved, value.address_space_model, value.external_entries,
-        value.indirect_flow_targets, value.indirect_memory_targets, value.empty_return_target,
-        value.execution_states, value.execution_successors, value.execution_edges,
-        value.maximum_observed_return_depth, value.explored_states, value.reasons);
-  };
+  // Keep the bounded-product working set independent of the many small
+  // scalar queries. A null environment is not a proved empty environment.
+  // Never identify a graph by its storage address or a bytecode hash.
+  static thread_local std::array<std::deque<Entry>, 4> caches;
+  auto& cache = caches.at(static_cast<std::size_t>(demand));
   const bool trace = std::getenv("MKPRO_NATIVE_TRACE_NUMERIC_PROOF_CACHE") != nullptr;
   for (auto entry = cache.rbegin(); entry != cache.rend(); ++entry) {
     if (entry->maximum_work != maximum_work || entry->policy != input_policy ||
-        entry->lift != automatic_entry_lift || entry->queries != requested_items ||
-        !same_layout_search_preloads(entry->artifact.preloads, preloads) ||
-        !same_layout_search_items(entry->artifact.items, items) ||
-        flow_key(entry->flow) != flow_key(flow)) continue;
-    ++bounded_numeric_cache_hits;
+        entry->has_preloads != (preloads != nullptr) || entry->queries != requested_items ||
+        entry->lift != automatic_entry_lift ||
+        (preloads && !same_layout_search_preloads(entry->artifact.preloads, *preloads)) ||
+        !same_layout_search_items(entry->artifact.items, items) || entry->flow != flow)
+      continue;
+    if (demand == NumericDemand::Bounded) ++bounded_numeric_cache_hits;
+    if (demand == NumericDemand::Scalar) ++scalar_numeric_cache_hits;
     if (trace) std::cerr << "[numeric-proof-cache] hit work=" << entry->proof.work << '\n';
     // Preserve the original logical work charge: a cache hit is not a larger
     // proof budget or permission to export different partial evidence.
     return entry->proof;
   }
 
-  auto proof = prove_bounded_stack_numeric_values_uncached(
-      items, flow, automatic_entry_lift, requested_items, preloads, maximum_work, input_policy);
+  auto proof = compute();
   if (trace) std::cerr << "[numeric-proof-cache] miss work=" << proof.work
                        << " exhausted=" << proof.exhausted << '\n';
   std::size_t weight = items.size() + flow.execution_states.size() +
@@ -2528,19 +2530,57 @@ PostLayoutNumericRangeProof prove_post_layout_bounded_stack_numeric_values(
       proof.nonnegative_words_before.size() + proof.nonnegative_words_before_state.size();
   for (const auto& edges : flow.execution_edges) weight += edges.size();
   for (const auto& successors : flow.execution_successors) weight += successors.size();
-  constexpr std::size_t maximum_entries = 16, maximum_weight = 262144;
-  if (!proof.exhausted && flow.proved && weight <= maximum_weight) {
+  const std::size_t maximum_entries = demand == NumericDemand::Bounded ? 16U : 48U;
+  const std::size_t maximum_weight = demand == NumericDemand::Bounded ? 262144U : 65536U;
+  if (!proof.exhausted && weight <= maximum_weight) {
     std::size_t total = weight;
     for (const auto& entry : cache) total += entry.weight;
     while (!cache.empty() && (cache.size() >= maximum_entries || total > maximum_weight)) {
       total -= cache.front().weight;
-      cache.erase(cache.begin());
+      cache.pop_front();
     }
-    cache.push_back({LayoutSearchArtifact{.items = items, .preloads = preloads},
-                     flow, automatic_entry_lift, requested_items,
+    cache.push_back({LayoutSearchArtifact{.items = items,
+                        .preloads = preloads ? *preloads : std::vector<PreloadReport>{}},
+                     preloads != nullptr, flow, automatic_entry_lift, requested_items,
                      maximum_work, input_policy, proof, weight});
   }
   return proof;
+}
+
+PostLayoutNumericRangeProof prove_post_layout_numeric_ranges(
+    const std::vector<MachineItem>& items, const AuthoritativePostLayoutControlFlow& flow,
+    const std::vector<bool>& lift, const std::vector<std::size_t>& requested_items,
+    const std::vector<PreloadReport>* preloads, std::size_t maximum_work,
+    NumericRangeInputPolicy input_policy) {
+  return memoized_numeric_proof(NumericDemand::Scalar, items, flow, lift,
+      requested_items, preloads, maximum_work, input_policy);
+}
+
+PostLayoutNumericRangeProof prove_post_layout_stack_numeric_values(
+    const std::vector<MachineItem>& items, const AuthoritativePostLayoutControlFlow& flow,
+    const std::vector<bool>& lift, const std::vector<std::size_t>& requested_items,
+    const std::vector<PreloadReport>* preloads, std::size_t maximum_work,
+    NumericRangeInputPolicy input_policy) {
+  return memoized_numeric_proof(NumericDemand::Stack, items, flow, lift,
+      requested_items, preloads, maximum_work, input_policy);
+}
+
+PostLayoutNumericRangeProof prove_post_layout_bank_stack_numeric_values(
+    const std::vector<MachineItem>& items, const AuthoritativePostLayoutControlFlow& flow,
+    const std::vector<bool>& lift, const std::vector<std::size_t>& requested_items,
+    const std::vector<PreloadReport>& preloads, std::size_t maximum_work,
+    NumericRangeInputPolicy input_policy) {
+  return memoized_numeric_proof(NumericDemand::Bank, items, flow, lift,
+      requested_items, &preloads, maximum_work, input_policy);
+}
+
+PostLayoutNumericRangeProof prove_post_layout_bounded_stack_numeric_values(
+    const std::vector<MachineItem>& items, const AuthoritativePostLayoutControlFlow& flow,
+    const std::vector<bool>& lift, const std::vector<std::size_t>& requested_items,
+    const std::vector<PreloadReport>& preloads, std::size_t maximum_work,
+    NumericRangeInputPolicy input_policy) {
+  return memoized_numeric_proof(NumericDemand::Bounded, items, flow, lift,
+      requested_items, &preloads, maximum_work, input_policy);
 }
 
 
