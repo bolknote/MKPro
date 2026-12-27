@@ -452,7 +452,7 @@ void example_sizes_match_typescript_baselines() {
       {"podvodnaya-lodka-lazarev", 105},
       {"raja-yoga", 97},
       {"rambo-iii", 103},
-      {"river-battle", 90},
+      {"river-battle", 89},
       {"sea-battle", 63},
       {"teleport", 96},
       {"tic-tac-toe", 105},

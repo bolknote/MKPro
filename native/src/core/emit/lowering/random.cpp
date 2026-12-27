@@ -1,4 +1,5 @@
 #include "random.hpp"
+#include "mkpro/core/integer_bounds.hpp"
 
 #include "mkpro/core/constant_folder.hpp"
 #include "mkpro/core/parser.hpp"
@@ -249,19 +250,9 @@ void RandomBlockOrigins::enter(std::size_t index) {
         if (prev.kind == "v2_assign" && prev.target && prev.expr &&
             reaching_.contains(*prev.target)) {
           context_.preceding_draw = &prev;
-          // Plain copies keep the roll in X. Follow only consecutive
-          // assignments so a write or an intervening operation ends the proof.
-          const V2Statement* origin = &prev;
-          for (std::size_t n = index - 1; n > 0; --n) {
-            const auto& source = statements_[n - 1];
-            if (source.kind != "v2_assign" || !source.target || !source.expr ||
-                *origin->expr != *source.target)
-              break;
-            origin = &source;
-          }
-          if (origin != &prev && from_draw(parse_expression(*origin->expr, origin->line), {}, {})) {
-            copied_draw_ = *origin;
-            copied_draw_->target = prev.target;
+          if (auto roll = preceding_roll(context_.program, statements_, index)) {
+            copied_draw_ = prev;
+            copied_draw_->expr = expression_source(*roll);
             context_.preceding_draw = &*copied_draw_;
           }
         }

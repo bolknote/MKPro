@@ -59,6 +59,25 @@ Restart the program for each replacement of the `pause` line.
 | `grid_norm(n, 2)` | 2, 2, 1, 1, 2, 1, 2, 2 |
 | `int(n / 2)` | 2, 3, 4, 0, 4, 4, 2, 3 |
 
+The same sequence survives a function call and a copy. From reset this
+program displays `2, 3, 4, 0, 4, 4, 2, 3`. Replace `int(n / 2)` with
+`abs(-n)` to see the rolls themselves.
+
+```mkpro
+program RollHalf {
+  state {
+    a: packed
+    n: packed
+  }
+  fn roll() { return random(1..9) }
+  loop {
+    a = roll()
+    n = a
+    pause(int(n / 2))
+  }
+}
+```
+
 To see which roll produced each parity, copy the draw and pause twice.
 From a cold start the first four pairs are `0, 4`, `0, 6`, `1, 9` and
 `1, 1`. Replacing `n % 2` with `n % 2 > 0` gives the same pairs. The
@@ -178,8 +197,8 @@ statement after the declarations. Entering −2 still gives −8.
   The installer enters `81020088 ВП 7` to fit the eight-digit mantissa.
   At the other end of the scale, `halt(1.2 / 1E10)` displays `1.2E-10`.
 
-- [Functions Demo](functions-demo.mkpro) defines its own `sqr(n)` using `n * n`.
-  The equivalent spellings `n ^ 2`, `n ** 2` and `pow(n, 2)` use the same
+- [Functions Demo](functions-demo.mkpro) defines its own `sqr(n)` using `n ^ 2`.
+  The equivalent spellings `n * n`, `n ** 2` and `pow(n, 2)` use the same
   calculator instruction. The whole program occupies 11 cells.
   In `sqr(x) + sqr(y)` both calls can inline the square directly in X.
   Try inputs 3 and 4 for a result of 25. Changing the body of `sqr` to
@@ -651,6 +670,33 @@ program AskIfNeeded {
 }
 ```
 
+### One answer after either prompt
+
+Enter `1` or `0` to select a prompt. On the displayed `1` or `2`, enter `3`.
+The program finishes at `3`. The call to `ask()` uses the answer from
+the selected prompt. Replacing the final line with `halt(x + !read())`
+and entering `0` on that prompt gives `x + 1`.
+
+```mkpro
+program AskOnce {
+  state { x: packed }
+  fn ask() { return read() }
+  x = read()
+  if x { pause(1) } else { pause(2) }
+  halt(ask())
+}
+```
+
+To try an input label, replace `halt(ask())` with this block. Enter `1` at
+either prompt to see `7`. Any other answer gives `8`.
+
+```mkpro
+match 1 {
+  read() => halt(7)
+  otherwise => halt(8)
+}
+```
+
 ## Numeric labels and return values
 
 This program displays `0`, `1`, then `7`. Neither the tiny first label
@@ -769,6 +815,33 @@ program FourInputs {
     }
   }
   halt(result)
+}
+```
+
+### Ordered inputs
+
+Calls in `takes` run in source order. The first call puts `1` in X, the
+second puts `2` in Y. The result of `Y - X` is `1`. Reverse the slot names
+to get `-1`. With `takes X = n, Y = tick()` the result is `1` again
+because X retains the initial zero.
+
+```mkpro
+program OrderedInputs {
+  state {
+    n: packed = 0
+    r: packed
+  }
+  fn tick() {
+    n++
+    return n
+  }
+  raw {
+    takes X = tick(), Y = tick()
+    returns X -> r
+    clobbers X, Y, Z, T, X1
+    code { - }
+  }
+  halt(r)
 }
 ```
 
@@ -996,6 +1069,20 @@ program Code {
 [Game 100 Pig](game-100-pig.mkpro) resets `roll_count` at each turn.
 Its range includes zero even though the first roll displays one.
 
+### Literal cells and inferred widths
+
+Enter `2` at the `1 2` prompt. The middle position stays blank.
+The next screen is `L02,02`, with two digits for each occurrence of `b`.
+
+```mkpro
+program LabelledFraction {
+  state { b: counter 0..99 }
+  pause("1 2")
+  b = read()
+  halt("L", b, ".", b)
+}
+```
+
 ## Logical conditions
 
 - [Dangerous Loading](dangerous-loading.mkpro) checks `boat == 8 && loaded`
@@ -1020,6 +1107,12 @@ Its range includes zero even though the first roll displays one.
   minute counter reaches 60.
 - [Sea Battle](sea-battle.mkpro) uses `continue` to start the next turn
   with a negative ship count after a hit by the player.
+
+For a precision boundary, try
+`for i in 99999999..99999999 step 10 { pause(i) }` with `i: packed`.
+It stops once at `99999999` and leaves the loop. With a step of one,
+`1E8` still compares equal to the upper bound and the next step cannot
+advance the counter. The compiler diagnoses this constant loop.
 
 ## Board games
 
@@ -1137,7 +1230,7 @@ compiled size minus reference size. A dash means no measured reference.
 | [podvodnaya-lodka-lazarev.mkpro](podvodnaya-lodka-lazarev.mkpro) | 105 | 105 | 0 |
 | [raja-yoga.mkpro](raja-yoga.mkpro) | 97 | 98 | -1 |
 | [rambo-iii.mkpro](rambo-iii.mkpro) | 103 | - | - |
-| [river-battle.mkpro](river-battle.mkpro) | 90 | - | - |
+| [river-battle.mkpro](river-battle.mkpro) | 89 | - | - |
 | [sea-battle.mkpro](sea-battle.mkpro) | 63 | 102 | -39 |
 | [teleport.mkpro](teleport.mkpro) | 96 | 105 | -9 |
 | [tic-tac-toe.mkpro](tic-tac-toe.mkpro) | 105 | - | - |

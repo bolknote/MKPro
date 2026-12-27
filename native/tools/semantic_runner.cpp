@@ -63,9 +63,20 @@ std::string run(const std::string& source, bool no_search,
     const int pc = calc.program_counter_value();
     // Indirect flow can leave the counter on a side branch (e.g. C4
     // executes physical cell 12). Project the *previous* formal address.
-    const int prior = (pc + 159) % 160;
-    const int code = (prior / 10) * 16 + prior % 10;
-    const auto site = static_cast<std::size_t>(mkpro::formal_address_info(code).actual);
+    const auto previous_site = [pc](int distance) {
+      const int prior = (pc + 160 - distance) % 160;
+      const int code = (prior / 10) * 16 + prior % 10;
+      return static_cast<std::size_t>(mkpro::formal_address_info(code).actual);
+    };
+    // A typed error instruction stops *two* cells ahead, even when
+    // the terminal opcode has no padding cell in the listing.
+    const auto error_site = previous_site(2);
+    const auto site = error_site < compiled.steps.size() && error_site < stops.size() &&
+                              compiled.steps[error_site].opcode == 0x29 &&
+                              stops[error_site] != mkpro::StopDisposition::Unknown &&
+                              calc.display_text() == "ЕГГ0Г"
+                          ? error_site
+                          : previous_site(1);
     const auto stop = site < stops.size() ? stops[site] : mkpro::StopDisposition::Unknown;
     const char kind = stop == mkpro::StopDisposition::Terminal ? 'H'
                       : stop == mkpro::StopDisposition::Resumable ? 'P' : '?';

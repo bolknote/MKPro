@@ -11228,7 +11228,10 @@ std::optional<RegisterValueSet> vp_entry_sign_mantissas_from_x2_restore(const X2
 std::optional<RegisterValueSet> vp_entry_sign_source_mantissas(const X2ValueDataflowState& input) {
   if (input.vpEntrySignMantissa.has_value())
     return input.vpEntrySignMantissa;
-  if (input.vpEntryMantissa.has_value())
+  // The transient splice describes what a subsequent ВП could restore
+  // from X2, not the result in X. For example after x - 3 it can still
+  // contain the literal 3. /-/ applies to the actual difference.
+  if (!input.vpEntryMantissaTransient && input.vpEntryMantissa.has_value())
     return input.vpEntryMantissa;
   return shared_normalized_decimal_mantissas(&input.x, &input.x2);
 }

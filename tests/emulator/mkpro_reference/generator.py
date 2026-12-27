@@ -254,7 +254,96 @@ class Builder:
         self.body.append('pause(r)')
         self.body.append(f'halt(r {self.pick(["+", "-", "=="])} ({self.expr(1)}))')
 
+    def roll_sequence(self):
+        # The first three 1..9 rolls from reset are 4, 6, 9. These samples
+        # specify those integer outcomes only, not the ROM's random digits.
+        self.use('roll-sequence')
+        self.draws = ['0.4', '0.6', '0.9']
+        self.fields.update(a='packed', n='packed')
+        self.functions['roll'] = 'fn roll() { return random(1..9) }'
+        for stop in ('pause', 'pause', 'halt'):
+            draw = self.pick(['roll()', 'random(1..9)'])
+            if self.r.randrange(2):
+                self.body.extend([f'a = {draw}', 'n = a'])
+            else:
+                self.body.append(f'n = {draw}')
+            expr = self.pick(['abs(-n)', 'int(n)', 'n', 'n % 2', 'int(n / 2)'])
+            self.body.append(f'{stop}({expr})')
+
+    def interaction(self):
+        """Combine a sensitive operation with a second, observable use."""
+        kind = self.pick(['return-edge', 'unary-proof', 'exponent-entry', 'ordered-takes',
+                          'joined-prompt', 'input-value', 'first-label', 'literal-screen',
+                          'fraction-screen', 'mask-equality', 'loop-input', 'roll-sequence'])
+        if kind == 'roll-sequence':
+            self.roll_sequence()
+            return
+        self.use(kind)
+        self.fields.update(x='packed', y='packed', r=f'packed = {self.digit()}')
+        self.inputs = [self.pick([-2, 0, 1, 3, 5]), self.pick([-1, 0, 2, 4])]
+        self.body = ['x = read()', 'y = read()']
+        if kind == 'return-edge':
+            self.fields['n'] = 'packed = 1'
+            self.functions['tick'] = 'fn tick() {\n  n++\n  return n\n}'
+            test = self.pick(['t', 't == 1', 't != 0', 't > 0'])
+            self.functions['pick'] = ('fn pick(t) {\n  if ' + test +
+                                      ' { return tick() }\n  return n\n}')
+            self.body += [f'r = pick({self.atom()})', 'pause(r)', 'pause(n)']
+        elif kind == 'unary-proof':
+            self.inputs[1] = self.pick(['-0.5', '0.5', 1, 3])
+            term = self.pick(['y - 3', '5 * y', 'y + 2', 'y - x', 'x * y'])
+            limit = self.pick(['1', '2', 'x'])
+            outer = self.pick(['int', 'sign', 'abs', 'frac'])
+            self.body.append(f'r = {outer}(min({term}, {limit}))')
+        elif kind == 'exponent-entry':
+            self.inputs[1] = self.pick(['0.00000001', '-0.00000001', '0.99999999',
+                                        '-0.99999999', '100000000'])
+            self.body.append('r = ' + self.pick(['-y', 'int(-y)', 'frac(-y)', 'min(y, 2)']))
+        elif kind == 'ordered-takes':
+            self.fields['n'] = 'packed = 0'
+            self.functions['tick'] = 'fn tick() {\n  n++\n  return n\n}'
+            lhs = self.pick(['n', 'tick()', 'x', 'n + 1'])
+            slots = self.pick(['X', 'Y'])
+            other = 'Y' if slots == 'X' else 'X'
+            self.body.append(f'raw {{\n  takes {slots} = {lhs}, {other} = tick()\n'
+                             '  returns X -> r\n  clobbers X, Y, Z, T, X1\n  code { - }\n}')
+            self.body.append('pause(n)')
+        elif kind in ('joined-prompt', 'loop-input', 'input-value', 'first-label'):
+            self.body.pop()
+            if kind in ('joined-prompt', 'loop-input'):
+                self.body.append(self.pick(['if x { pause(1) } else { pause(2) }',
+                                            'match x {\n  0 => pause(1)\n  otherwise => pause(2)\n}']))
+            else:
+                self.body.append('pause(42)')
+            if kind == 'joined-prompt':
+                expr = self.pick(['read()', '!read()', 'read() == 0'])
+                self.functions['ask'] = 'fn ask() { return ' + expr + ' }'
+                self.body.append('y = ask()')
+            elif kind == 'loop-input':
+                self.body.append('for y in read()..3 { break }')
+            elif kind == 'input-value':
+                self.body.append('y = ' + self.pick(['x + !read()', 'x + (read() && 1)',
+                                                      'max(x, !read())', 'x == (read() || 0)']))
+            else:
+                self.body.append('match x {\n  read() => y = 1\n  otherwise => y = 2\n}')
+            self.body.append('r = y')
+        elif kind == 'literal-screen':
+            self.body.append(self.pick(['pause("1 2")', 'pause("3  4")', 'pause("1C2")',
+                                        'pause("1.2")', 'pause("ЕГГОГ")']))
+        elif kind == 'fraction-screen':
+            self.fields['y'] = 'counter 0..99'
+            self.inputs[1] = self.pick([0, 1, 10, 99])
+            self.body.append('pause("L", y, ".", y)')
+        elif kind == 'mask-equality':
+            self.inputs[1] = self.pick([3, 2, 1])
+            self.body.append('r = bit_set(8.8, y) == bit_set(8.8, y)')
+        self.body.append('pause(r)')
+        self.body.append(f'halt(r {self.pick(["+", "-", "=="])} ({self.expr(1)}))')
+
     def build(self):
+        if self.r.randrange(4) == 0:
+            self.interaction()
+            return self.finish()
         if self.r.randrange(3) == 0:
             self.boundary_case()
             return self.finish()
@@ -314,6 +403,19 @@ def alternate_inputs(case):
     if 'match-word' in tags:
         # Cross the exponent boundary, in both comparison directions.
         inputs = [10, '9.9999999'] if Decimal(x) != 10 else ['9.9999999', 10]
+    elif tags & {'joined-prompt', 'input-value', 'first-label', 'loop-input'}:
+        # Flip the predecessor of a join and change which answer is truthy.
+        inputs = [0 if Decimal(x) else 3, 0 if Decimal(y) else 4]
+    elif 'exponent-entry' in tags:
+        inputs = [x, str(-Decimal(y))]
+    elif 'unary-proof' in tags:
+        inputs = [x, '-0.5' if Decimal(y) >= 0 else '0.5']
+    elif 'fraction-screen' in tags:
+        inputs = [x, 0 if Decimal(y) else 99]
+    elif 'mask-equality' in tags:
+        inputs = [x, 1 if Decimal(y) != 1 else 2]
+    elif tags & {'return-edge', 'literal-screen', 'ordered-takes'}:
+        inputs = [0 if Decimal(x) else 1, 0 if Decimal(y) else 2]
     elif 'conditional-input' in tags:
         inputs = [0 if Decimal(x) else -1, y]
         if len(case.inputs) == 2:

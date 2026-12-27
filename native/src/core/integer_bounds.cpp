@@ -19,6 +19,45 @@
 
 namespace mkpro::core {
 
+std::optional<Expression> preceding_roll(const V2Program* program,
+                                         const std::vector<V2Statement>& block, std::size_t index) {
+  if (!index)
+    return std::nullopt;
+  const auto* origin = &block[--index];
+  if (origin->kind != "v2_assign" || !origin->target || !origin->expr)
+    return std::nullopt;
+  while (index) {
+    const auto& source = block[--index];
+    if (source.kind != "v2_assign" || !source.target || !source.expr ||
+        *source.target != *origin->expr)
+      break;
+    const auto location = parse_expression(*source.target, source.line);
+    if (location.kind != "identifier" &&
+        !(location.kind == "indexed" && location.index && numeric_index_value(*location.index)))
+      break;
+    origin = &source;
+  }
+  auto rhs = parse_expression(*origin->expr, origin->line);
+  std::set<std::string> seen;
+  while (program && rhs.kind == "call" && rhs.args.empty()) {
+    const auto fn = std::ranges::find(program->rules, rhs.callee, &V2Rule::name);
+    if (fn == program->rules.end())
+      break;
+    if (!seen.insert(rhs.callee).second || !fn->params.empty() || fn->body.size() != 1 ||
+        fn->body.front().kind != "v2_return" || !fn->body.front().expr)
+      return std::nullopt;
+    rhs = parse_expression(*fn->body.front().expr, fn->body.front().line);
+  }
+  static const std::set<std::string> random_call{"random"};
+  if (!expression_calls_any(rhs, random_call))
+    return std::nullopt;
+  // Never reuse bounds that depend on the post-assignment value of a
+  // mutable variable, or on bindings private to a called function.
+  bool closed = true;
+  visit_variable_names(rhs, [&](const auto&) { closed = false; });
+  return closed ? std::optional<Expression>(std::move(rhs)) : std::nullopt;
+}
+
 std::optional<std::pair<int, int>> coord_field_bounds(const LoweringContext& context,
                                                       const V2StateField& field) {
   if (field.type != "coord" || !field.domain.has_value())

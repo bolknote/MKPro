@@ -385,7 +385,7 @@ program ImpureArgGuard {
     require(!has_scratch, "impure-arg canonicalization should not allocate unary arg scratch");
   }
 
-  const std::string multi_group_source = R"mkpro(
+  const std::string multi_group_prefix = R"mkpro(
 program MultiGroupUnaryEq {
   state {
     a: packed = 3
@@ -399,12 +399,13 @@ program MultiGroupUnaryEq {
     c -= sqr(b + 1)
     d -= abs(b - a)
     c = c + d
-    halt(c)
-  }
-}
 )mkpro";
 
-  {
+  // A final halt only consumes X. To compare the stored value too, make
+  // c live across a pause that can replace X with a keyboard answer.
+  for (const bool live_across_pause : {false, true}) {
+    const auto multi_group_source = multi_group_prefix +
+        (live_across_pause ? "    pause(c)\n    halt(c + d)" : "    halt(c)") + "\n  }\n}\n";
     const CompileResult baseline = compile_variant(multi_group_source, false, false);
     const CompileResult canonicalized = compile_variant(multi_group_source, false, true);
     require(!has_error_diagnostic(canonicalized),
@@ -426,11 +427,14 @@ program MultiGroupUnaryEq {
     const Observation before = observe(baseline_codes, {"В/О", "С/П"}, baseline.preloads, {baseline_c});
     const Observation after =
         observe(canonicalized_codes, {"В/О", "С/П"}, canonicalized.preloads, {canonicalized_c});
-    require(after.stopped == before.stopped, "multi-group canonicalization stop state should match");
-    require(after.display == before.display,
-            "multi-group canonicalization display should match baseline");
-    require(after.registers.at(canonicalized_c) == before.registers.at(baseline_c),
-            "multi-group canonicalization register value should match");
+    require(before.stopped && after.stopped, "both multi-group variants must stop");
+    require(before.display == "194," && after.display == before.display,
+            "both multi-group variants must show (200 - 16 - 36) + (50 - 2 - 2)");
+    if (live_across_pause) {
+      require(before.registers.at(baseline_c) == "194," &&
+                  after.registers.at(canonicalized_c) == before.registers.at(baseline_c),
+              "multi-group canonicalization must preserve the live register across pause");
+    }
   }
 
   const std::string packed_score_pair_sum_source = R"mkpro(

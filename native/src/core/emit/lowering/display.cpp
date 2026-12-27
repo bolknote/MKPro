@@ -1857,7 +1857,12 @@ std::optional<bool> lower_formatted_fields(DisplayEmitApi& api, LoweringContext&
                           !plan_variable_leading_display_mask_template(context, items);
   const bool safe_blanks =
       blank && items.front().kind == "source" && display_source_can_be_zero(context, items.front());
-  if (!layout.spaces && !(decimal && layout.fixed) &&
+  // Only a list of ordinary fields and one decimal point can use
+  // the packed decimal path. A label, a literal integer part or an
+  // internal space must keep its cells even when all widths are inferred.
+  const bool mixed_decimal = decimal && (layout.text || items.front().kind == "literal");
+  if (!layout.spaces && !(blank && layout.fields.empty()) && !(decimal && layout.fixed) &&
+      !mixed_decimal &&
       !(layout.text && (wide_first || leading_zeros || layout.expression || safe_blanks)))
     return std::nullopt;
   // Keep the comma of a compact 8.xxx label in the same position when

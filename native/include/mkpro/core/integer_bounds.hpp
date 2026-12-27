@@ -2,10 +2,12 @@
 
 #include "mkpro/core/ast.hpp"
 
+#include <cstddef>
 #include <map>
 #include <optional>
 #include <set>
 #include <utility>
+#include <vector>
 
 namespace mkpro {
 struct LoweringContext;
@@ -15,6 +17,11 @@ namespace mkpro::core {
 
 using IntegerBounds = std::pair<long long, long long>;
 using BoundedFields = std::map<std::string, const V2StateField*>;
+
+// For range proofs only. Trace consecutive copies and simple, closed
+// return formulas without duplicating or moving a draw.
+std::optional<Expression> preceding_roll(const V2Program* program,
+                                         const std::vector<V2Statement>& block, std::size_t index);
 
 std::set<std::string> unstable_scalar_ranges(const V2Program& program,
                                               const std::map<std::string, Expression>& constants);

@@ -1570,6 +1570,16 @@ void bind_state_banks(V2Program& program, const std::map<std::string, Expression
           throw ParseError("Indexed state '" + node.name + "' requires an index", line);
         names.insert(node.name);
       }
+      if (node.kind == "call" && !functions.contains(node.callee)) {
+        const auto name = lower_ascii_text(node.callee);
+        const bool mask = name == "bit_mask" && node.args.size() == 1;
+        const bool indexed_bit =
+            node.args.size() == 2 &&
+            (name == "bit_has" || name == "bit_set" || name == "bit_clear" || name == "bit_toggle");
+        if ((mask || indexed_bit) && !core::expression_calls_any(node.args.back(), functions) &&
+            invalid_static_integer(node.args.back(), constants, 0, 27))
+          throw ParseError("Bit index for '" + node.callee + "' must be an integer in 0..27", line);
+      }
       if (node.kind != "indexed" || !node.index)
         return;
       const auto key = core::bank_member_key(node.base, node.field);
@@ -1867,8 +1877,7 @@ class ValueExpressions {
     // expression. Save earlier reads before a later call can change them.
     return left.kind != "number" && left.kind != "string" &&
            ((core::expression_calls_any(right, effectful_functions_) && affected_by_call(left)) ||
-            (contains_test(right) &&
-             (!core::expression_is_call_free(left) || !core::expression_is_call_free(right))));
+            (contains_test(right) && !core::expression_is_call_free(left)));
   }
 
   void preserve_left(Expression& left, const Expression& right, Statements& before, int line) {
@@ -1890,7 +1899,11 @@ class ValueExpressions {
     if (logical(e)) {
       // Fold a constant test before it acquires a flag and a branch.
       // At this stage calls still need validation and ordering.
-      if (core::expression_is_call_free(e)) {
+      // Resolve identifiers before short-circuit folding can erase an
+      // undeclared name. Literal-only conditions need no flag storage.
+      bool has_name = false;
+      core::visit_variable_names(e, [&](const auto&) { has_name = true; });
+      if (!has_name && core::expression_is_call_free(e)) {
         if (auto literal = core::fold_numeric_constant(e, {})) {
           e = std::move(*literal);
           return;
@@ -1920,15 +1933,15 @@ class ValueExpressions {
   }
 
   void arguments(std::vector<Expression>& args, Statements& before, int line,
-                 const std::string& callee = {}) {
+                 const std::string& callee = {}, bool stack_inputs = false) {
     // These arithmetic expansions reuse or reorder their operands. Save
     // observable arguments in source order before expanding the formula.
-    const bool expand = callee == "digit_set" || callee == "digit_add" ||
+    const bool expand = stack_inputs || callee == "digit_set" || callee == "digit_add" ||
                         callee == "packed_add" || callee == "near_any" ||
-                        (callee == "eq_any" && args.size() > 2) ||
-                        callee == "diag_left_index" || callee == "diag_right_index" ||
-                        callee == "bit_mask" || callee == "bit_has" || callee == "bit_set" ||
-                        callee == "bit_clear" || callee == "bit_toggle";
+                        (callee == "eq_any" && args.size() > 2) || callee == "diag_left_index" ||
+                        callee == "diag_right_index" || callee == "bit_mask" ||
+                        callee == "bit_has" || callee == "bit_set" || callee == "bit_clear" ||
+                        callee == "bit_toggle";
     for (auto it = args.begin(); it != args.end(); ++it) {
       value(*it, before, line);
       // digit_set reads the original number twice. A computed selector
@@ -2465,8 +2478,17 @@ class ValueExpressions {
         for (std::size_t i = 0; i < args.size(); ++i)
           s.args[i] = core::expression_source(args[i]);
     }
-    for (auto& input : s.inputs)
-      rewrite(input.expr, before, input.line);
+    // takes is an argument list. Evaluate effects in source order before
+    // arranging the results in physical T,Z,Y,X order, including snapshots
+    // of fields a later argument can modify.
+    if (!s.inputs.empty()) {
+      std::vector<Expression> args;
+      for (const auto& input : s.inputs)
+        args.push_back(parse_expression(input.expr, input.line));
+      arguments(args, before, s.line, {}, true);
+      for (std::size_t i = 0; i < args.size(); ++i)
+        s.inputs[i].expr = core::expression_source(args[i]);
+    }
     if (s.items)
       display_items(*s.items, before);
     for (auto& prelude : before)
@@ -3385,7 +3407,8 @@ private:
   // Use the ordinary counted-while representation whenever possible, so a
   // range loop has the same optimization opportunities as its expanded form.
   void append_statement(std::vector<V2Statement>& statements) {
-    if (!starts_with(peek().text, "for ") && !starts_with(peek().text, "for\t")) {
+    if (!ends_with(peek().text, "{") ||
+        (!starts_with(peek().text, "for ") && !starts_with(peek().text, "for\t"))) {
       statements.push_back(parse_statement());
       return;
     }
@@ -3401,14 +3424,15 @@ private:
       throw ParseError("Expected 'for name in first..last [step integer] {'", header.line);
     const auto& first = bounds.front();
     const auto& last = bounds.back();
-    (void)parse_expression(first, header.line);
+    const auto initial = parse_expression(first, header.line);
     const auto bound = parse_expression(last, header.line);
     const int step = match[3].matched ? integer_bound(match[3].str(), header.line) : 1;
     const bool descending = step < 0;
     if (step == 0)
       throw ParseError("The step of a for loop cannot be zero", header.line);
-    statements.push_back(
-        V2Statement{.kind = "v2_assign", .target = name, .expr = first, .line = header.line});
+    // A read in the initializer uses the same keyboard protocol as a
+    // standalone assignment, including after a branch ending in pause.
+    statements.push_back(parse_inline_statement(name + " = " + first, header.line));
     V2Statement loop{
         .kind = "v2_while",
         .predicate =
@@ -3424,7 +3448,36 @@ private:
     // after each step, and its effects must be visible to the call graph.
     if (!core::expression_is_call_free(bound))
       move_loop_predicate_to_condition(loop);
-    statements.push_back(parse_loop_body(std::move(loop), std::move(update)));
+    auto parsed = parse_loop_body(std::move(loop), std::move(update));
+    if (parsed.kind == "v2_while")
+      check_for_progress(initial, bound, step, parsed, name, header.line);
+    statements.push_back(std::move(parsed));
+  }
+
+  void check_for_progress(const Expression& first, const Expression& last, int step,
+                          const V2Statement& loop, const std::string& name, int line) const {
+    if (!core::expression_is_call_free(first) ||
+        !core::constant_range_stalls(first, last, step, constants_))
+      return;
+    // Do not reject an intentional early exit or a loop that updates
+    // its own index. The final statement is our generated increment.
+    for (std::size_t i = 0; i + 1 < loop.body.size(); ++i) {
+      const auto& s = loop.body[i];
+      if ((s.target && *s.target == name) ||
+          (s.kind != "v2_show" && s.kind != "v2_preview" && s.kind != "v2_assign" &&
+           s.kind != "v2_update" && s.kind != "v2_read"))
+        return;
+      bool calls = false;
+      core::visit_statement_expressions(s, [&](const std::string& text, int) {
+        if (text.find('(') != std::string::npos)
+          calls |= !core::expression_is_call_free(parse_expression(text, s.line));
+      });
+      if (calls)
+        return;
+    }
+    throw ParseError("The for step cannot advance '" + name +
+                         "' at MK-61 precision. Use a larger step or a smaller range",
+                     line);
   }
 
   static void move_loop_predicate_to_condition(V2Statement& loop) {
@@ -3690,21 +3743,6 @@ private:
     if (std::regex_match(text, read_match, read_assignment)) {
       return V2Statement{.kind = "v2_read", .target = read_match[1].str(), .line = line};
     }
-    if (starts_with(text, "pause "))
-      throw ParseError("Pause must look like 'pause(...)'", line);
-    if (starts_with(text, "preview "))
-      throw ParseError("Preview must look like 'preview(expr)'", line);
-    if (std::regex_match(text, std::regex(R"(^read\s+[A-Za-z_][A-Za-z0-9_]*$)"))) {
-      throw ParseError("Read input with 'name = read()'", line);
-    }
-    if (starts_with(text, "read "))
-      throw ParseError("Read input with 'name = read()'", line);
-    if (text == "return" || starts_with(text, "return ")) {
-      const std::string expr = trim(text.substr(std::string("return").size()));
-      if (expr.empty())
-        throw ParseError("'return' must return a value, e.g. 'return x + 1'", line);
-      return V2Statement{.kind = "v2_return", .expr = expr, .line = line};
-    }
     if (ends_with(text, "++") || ends_with(text, "--")) {
       const auto target = trim(text.substr(0, text.size() - 2));
       validate_assignment_target(target, line);
@@ -3740,6 +3778,21 @@ private:
           .expr = rhs,
           .line = line,
       };
+    }
+    if (starts_with(text, "pause "))
+      throw ParseError("Pause must look like 'pause(...)'", line);
+    if (starts_with(text, "preview "))
+      throw ParseError("Preview must look like 'preview(expr)'", line);
+    if (std::regex_match(text, std::regex(R"(^read\s+[A-Za-z_][A-Za-z0-9_]*$)"))) {
+      throw ParseError("Read input with 'name = read()'", line);
+    }
+    if (starts_with(text, "read "))
+      throw ParseError("Read input with 'name = read()'", line);
+    if (text == "return" || starts_with(text, "return ")) {
+      const std::string expr = trim(text.substr(std::string("return").size()));
+      if (expr.empty())
+        throw ParseError("'return' must return a value, e.g. 'return x + 1'", line);
+      return V2Statement{.kind = "v2_return", .expr = expr, .line = line};
     }
     if (auto call = parse_call(text); call.has_value()) {
       if (call->first == "break" || call->first == "continue")

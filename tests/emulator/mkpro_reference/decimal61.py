@@ -59,6 +59,12 @@ def fraction(x):
 
 
 def binary(op, a, b):
+    if isinstance(a, tuple) or isinstance(b, tuple):
+        # Hex mantissas cannot be subtracted as Decimal values. Only
+        # exact pattern equality is defined for these non-BCD operands.
+        if op in ('==', '!='):
+            return D(int((a == b) == (op == '==')))
+        raise Unsupported(f'{op} with a hexadecimal mask')
     if op in ('==', '!=', '>', '<', '<=', '>='):
         diff = add(a, -b)
         compare = {'==': operator.eq, '!=': operator.ne, '>': operator.gt, '<': operator.lt,
@@ -81,7 +87,10 @@ def binary(op, a, b):
             raise ZeroDivisionError('remainder by zero')
         return add(a, -binary('*', D(int(binary('/', a, b))), b))
     if op in ('^', '**'):
-        if abs(b) <= 64 and b == int(b):
+        odd = abs(int(b))
+        while odd and odd % 2 == 0:
+            odd //= 2
+        if abs(b) <= 99 and b == int(b) and odd <= 9:
             if b < 0:
                 return binary('/', D(1), binary('^', a, -b))
             if b == 0:

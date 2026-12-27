@@ -362,5 +362,215 @@
     "inputs": [10, "9.9999999"],
     "draws": [],
     "features": ["match-word", "effect"]
+  },
+  {
+    "index": 31,
+    "source": "program ReturnEdge {\nstate {\nn: packed = 1\n}\nfn inc() {\n n++\n return n\n}\nfn f(x) {\n if x { return inc() }\n return n\n}\nhalt(f(read()))\n}\n",
+    "inputs": [1],
+    "draws": [],
+    "features": ["return-edge"]
+  },
+  {
+    "index": 32,
+    "source": "program ReturnEdge {\nstate {\nn: packed = 1\n}\nfn inc() {\n n++\n return n\n}\nfn f(x) {\n if x { return inc() }\n return n\n}\nhalt(f(read()))\n}\n",
+    "inputs": [0],
+    "draws": [],
+    "features": ["return-edge"]
+  },
+  {
+    "index": 33,
+    "source": "program UnaryProof {\nstate {\nx: packed\n}\nx = read()\nhalt(abs(min(x - 3, 1)))\n}\n",
+    "inputs": ["0.5"],
+    "draws": [],
+    "features": ["unary-proof"]
+  },
+  {
+    "index": 34,
+    "source": "program UnaryProof {\nstate {\nx: packed\n}\nx = read()\nhalt(int(min(x - 3, 1)))\n}\n",
+    "inputs": ["0.5"],
+    "draws": [],
+    "features": ["unary-proof"]
+  },
+  {
+    "index": 7173,
+    "source": "program Trial {\nstate {\n  x: counter 1..5\n  y: counter 1..5\n  r: packed = 5\n}\nx = read()\ny = read()\nr -= max(5, y)\nr = (r - 0.5)\nhalt(sign(min((5 * r), 1)))\n}\n",
+    "inputs": [3, 3],
+    "draws": [],
+    "features": ["unary-proof"]
+  },
+  {
+    "index": 36,
+    "source": "program ExponentEntry {\nstate {\nx: packed\n}\nhalt(-read())\n}\n",
+    "inputs": ["0.00000001"],
+    "draws": [],
+    "features": ["exponent-entry"]
+  },
+  {
+    "index": 37,
+    "source": "program ExponentEntry {\nstate {\nx: packed\n}\nx = read()\nhalt(int(-x))\n}\n",
+    "inputs": ["0.99999999"],
+    "draws": [],
+    "features": ["exponent-entry"]
+  },
+  {
+    "index": 38,
+    "source": "program OrderedTakes {\nstate {\nn: packed = 0\nr: packed\n}\nfn tick() {\n  n++\n  return n\n}\nraw {\n  takes X = tick(), Y = tick()\n  returns X -> r\n  clobbers X, Y, Z, T, X1\n  code { - }\n}\nhalt(r)\n}\n",
+    "inputs": [],
+    "draws": [],
+    "features": ["ordered-takes"]
+  },
+  {
+    "index": 39,
+    "source": "program OrderedTakes {\nstate {\nn: packed = 0\nr: packed\n}\nfn tick() {\n  n++\n  return n\n}\nraw {\n  takes X = n, Y = tick()\n  returns X -> r\n  clobbers X, Y, Z, T, X1\n  code { - }\n}\nhalt(r)\n}\n",
+    "inputs": [],
+    "draws": [],
+    "features": ["ordered-takes"]
+  },
+  {
+    "index": 40,
+    "source": "program OrderedTakes {\nstate {\nn: packed = 0\nr: packed\n}\nfn tick() {\n  n++\n  return n\n}\nraw {\n  takes Y = tick(), X = tick()\n  returns X -> r\n  clobbers X, Y, Z, T, X1\n  code { - }\n}\nhalt(r)\n}\n",
+    "inputs": [],
+    "draws": [],
+    "features": ["ordered-takes"]
+  },
+  {
+    "index": 41,
+    "source": "program OrderedTakes {\nstate {\nn: packed = 0\nr: packed\n}\nfn tick() {\n  n++\n  return n\n}\nraw {\n  takes X = read(), Y = read()\n  returns X -> r\n  clobbers X, Y, Z, T, X1\n  code { - }\n}\nhalt(r)\n}\n",
+    "inputs": [1, 2],
+    "draws": [],
+    "features": ["ordered-takes"]
+  },
+  {
+    "index": 42,
+    "source": "program JoinedPrompt {\nstate {\nx: packed\n}\nfn f() { return read() }\nx = read()\nif x { pause(1) } else { pause(2) }\nhalt(f())\n}\n",
+    "inputs": [2, 3],
+    "draws": [],
+    "features": ["joined-prompt"]
+  },
+  {
+    "index": 43,
+    "source": "program LoopInput {\nstate {\nx: packed\ni: packed\n}\nx = read()\nif x { pause(1) } else { pause(2) }\nfor i in read()..3 { break }\nhalt(i)\n}\n",
+    "inputs": [2, 3],
+    "draws": [],
+    "features": ["loop-input"]
+  },
+  {
+    "index": 44,
+    "source": "program InputValue {\nstate {\nx: packed = 2\n}\npause(42)\nhalt(x + (read() && 1))\n}\n",
+    "inputs": [3],
+    "draws": [],
+    "features": ["input-value"]
+  },
+  {
+    "index": 45,
+    "source": "program InputValue {\nstate {\nx: packed = 2\n}\npause(42)\nhalt(x + !read())\n}\n",
+    "inputs": [0],
+    "draws": [],
+    "features": ["input-value"]
+  },
+  {
+    "index": 46,
+    "source": "program LiteralScreen {\nstate {\nx: packed\n}\nhalt(\"1 2\")\n}\n",
+    "inputs": [],
+    "draws": [],
+    "features": ["literal-screen"]
+  },
+  {
+    "index": 47,
+    "source": "program FractionScreen {\nstate {\nb: counter 0..99\n}\nb = read()\nhalt(\"L\", b, \".\", b)\n}\n",
+    "inputs": [2],
+    "draws": [],
+    "features": ["fraction-screen"]
+  },
+  {
+    "index": 48,
+    "source": "program Assignment {\nstate {\nfor: packed = 2\n}\nfor = 7\nhalt(for)\n}\n",
+    "inputs": [],
+    "draws": [],
+    "features": ["assignment"]
+  },
+  {
+    "index": 49,
+    "source": "program Assignment {\nstate {\nreturn: packed = 2\n}\nreturn = 7\nhalt(return)\n}\n",
+    "inputs": [],
+    "draws": [],
+    "features": ["assignment"]
+  },
+  {
+    "index": 50,
+    "source": "program LiteralScreen {\nstate {\nx: packed\n}\npause(\"ЕГГОГ\")\nhalt(1)\n}\n",
+    "inputs": [],
+    "draws": [],
+    "features": ["literal-screen"]
+  },
+  {
+    "index": 51,
+    "source": "program LiteralScreen {\nstate {\nx: packed\n}\nhalt(\"ЕГГОГ\")\n}\n",
+    "inputs": [],
+    "draws": [],
+    "features": ["literal-screen"]
+  },
+  {
+    "index": 52,
+    "source": "program LiteralScreen {\nstate {\nx: packed\n}\nhalt(\"1C2\")\n}\n",
+    "inputs": [],
+    "draws": [],
+    "features": ["literal-screen"]
+  },
+  {
+    "index": 53,
+    "source": "program LiteralScreen {\nstate {\nx: packed\n}\nhalt(\"1.2\")\n}\n",
+    "inputs": [],
+    "draws": [],
+    "features": ["literal-screen"]
+  },
+  {
+    "index": 54,
+    "source": "program Power {\nstate {\nx: packed\n}\nx = read()\nhalt(x ^ 2)\n}\n",
+    "inputs": [3],
+    "draws": [],
+    "features": ["power"]
+  },
+  {
+    "index": 55,
+    "source": "program FirstLabel {\nstate {\nx: packed\n}\npause(42)\nmatch 1 {\n  read() => halt(7)\n  otherwise => halt(8)\n}\n}\n",
+    "inputs": [1],
+    "draws": [],
+    "features": ["first-label"]
+  },
+  {
+    "index": 56,
+    "source": "program GuardedLabel {\nstate {\nx: packed\n}\nx = read()\npause(42)\nmatch x {\n  0 => halt(0)\n  read() => halt(7)\n  otherwise => halt(8)\n}\n}\n",
+    "inputs": [1, 1],
+    "draws": [],
+    "features": ["guarded-label"]
+  },
+  {
+    "index": 57,
+    "source": "program LoopBoundary {\nstate {\ni: packed\n}\nfor i in 99999998..99999998 { pause(i) }\nhalt(0)\n}\n",
+    "inputs": [],
+    "draws": [],
+    "features": ["loop-boundary"]
+  },
+  {
+    "index": 58,
+    "source": "program LoopBoundary {\nstate {\ni: packed\n}\nfor i in 99999999..99999999 step 10 { pause(i) }\nhalt(0)\n}\n",
+    "inputs": [],
+    "draws": [],
+    "features": ["loop-boundary"]
+  },
+  {
+    "index": 59,
+    "source": "program MaskEquality {\nstate {\nx: packed\n}\nx = read()\nhalt(bit_set(8.2, x) == bit_set(8.2, x))\n}\n",
+    "inputs": [3],
+    "draws": [],
+    "features": ["mask-equality"]
+  },
+  {
+    "index": 60,
+    "source": "program Trial {\nstate {\n  a: packed\n  n: packed\n}\nfn roll() { return random(1..9) }\na = roll()\nn = a\npause(int(n / 2))\nn = roll()\npause(n)\nn = random(1..9)\nhalt(n % 2)\n}\n",
+    "inputs": [],
+    "draws": ["0.4", "0.6", "0.9"],
+    "features": ["roll-sequence"]
   }
 ]

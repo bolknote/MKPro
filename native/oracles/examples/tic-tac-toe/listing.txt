@@ -54,8 +54,8 @@
  Step | Code | Command                 | Comment
 ------+------+-------------------------+----------------
    00 |  67  | П→X 7                   | display __inline_show_29_0 source
-   01 |  0E  | В↑                      | keep displayed value in Y
-   02 |  50  | С/П                     | show __inline_show_29_0
+   01 |  50  | С/П                     | show __inline_show_29_0
+   02 |  67  | П→X 7                   | recall screen_5
    03 |  11  | −                       | risk combine
    04 |  31  | К |x|                   | risk integer result
    05 |  04  | 4                       |

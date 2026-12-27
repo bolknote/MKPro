@@ -90,6 +90,13 @@ with a random draw. The driver models the actual keyboard sequence, including
 halt. The stopped program counter identifies the executed stop in the
 compiler's listing, including its resumable or terminal disposition. A ROM
 counter checks the cumulative number of random draws at each stop.
+The `roll-sequence` family also compares values derived from the first
+three integer rolls after reset. Fixed ROM tests check eight consecutive
+rolls through scalar copies, array slots and function calls. Other families
+combine input with joins, labels, unary operations, calls and loop headers.
+Static diagnostics have separate negative tests so rejected source cannot
+count as a successful generated program.
+
 `--vary-inputs` reuses generated boundary programs with alternate keyboard
 answers and matching draw streams. Each rerun keeps its original index.
 Repeat `--exclude` to skip structures from several earlier corpora.

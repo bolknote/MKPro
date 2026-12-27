@@ -5,6 +5,33 @@ from .decimal61 import Unsupported, number, binary, builtin, add, mask_display
 from .syntax import parse
 
 
+DISPLAY_CHARACTERS = str.maketrans({
+    'C': 'С', 'D': 'Г', 'G': 'Г', 'E': 'Е', 'B': 'L', 'В': 'L', 'Л': 'L',
+    'O': '0', 'О': '0', '.': ',', '–': '-', '—': '-',
+})
+
+
+def assigned_fields(body):
+    """Conservative source-level write set, including indirect bank writes."""
+    for s in body:
+        if s[0] in ('set', 'raw'):
+            targets = [s[2]] if s[0] == 'set' else [target for _, target in s[2]]
+            for target in targets:
+                while target[0] in ('member', 'index'):
+                    target = target[1]
+                yield target[1]
+        elif s[0] in ('while', 'for'):
+            if s[0] == 'for':
+                yield s[1]
+            yield from assigned_fields(s[-1])
+        elif s[0] == 'if':
+            for branch in s[3:]:
+                yield from assigned_fields(branch)
+        elif s[0] == 'match':
+            for _, branch in s[2]:
+                yield from assigned_fields(branch)
+
+
 class Transfer(Exception):
     def __init__(self, kind, value=None):
         self.kind, self.value = kind, value
@@ -84,6 +111,9 @@ class Interpreter:
         self.state, self.locals, self.constants, self.bounds = {}, {}, {}, {}
         self.pending = False
         self.draw_count = 0
+        self.written = set(assigned_fields(self.p.body))
+        for params, body in self.p.functions.values():
+            self.written.update(set(assigned_fields(body)) - set(params))
 
     def tick(self):
         self.remaining -= 1
@@ -153,6 +183,38 @@ class Interpreter:
             return self.value(node[1]), node[2]
         raise ValueError(f'not a location {node}')
 
+    def fixed_exponent(self, e):
+        """A numeric input with value 2 still uses general F x^y."""
+        if e[0] == 'number':
+            return True
+        if e[0] == 'unary':
+            return self.fixed_exponent(e[2])
+        if e[0] == 'binary':
+            return self.fixed_exponent(e[2]) and self.fixed_exponent(e[3])
+        if e[0] == 'call' and not e[2] and e[1] in self.p.functions:
+            _, body = self.p.functions[e[1]]
+            return len(body) == 1 and body[0][0] == 'return' and self.fixed_exponent(body[0][1])
+        if e[0] == 'index' and self.fixed_exponent(e[2]):
+            e = e[1]
+        if e[0] != 'name' or e[1] in self.locals:
+            return False
+        key = e[1]
+        if key in self.p.constants:
+            return True
+        if key in self.written or key not in self.p.fields:
+            return False
+        kind, _, _, _, init = self.p.fields[key]
+        if kind != 'packed' or not init:
+            return False
+        values = init[1] if init[0] == 'list' else [init]
+        return all(v[0] == 'number' or (v[0] == 'name' and v[1] in self.p.constants) or
+                   (v[0] == 'unary' and v[1] == '-' and v[2][0] == 'number') for v in values)
+
+    def operation(self, op, left, right, rhs):
+        if op in ('^', '**') and not self.fixed_exponent(rhs):
+            raise Unsupported('runtime exponent uses F x^y, which requires a hardware oracle')
+        return binary(op, left, right)
+
     def value(self, node):
         kind = node[0]
         if kind == 'number':
@@ -199,7 +261,7 @@ class Interpreter:
                 if not isinstance(right, Cells):
                     raise Unsupported('encoded board membership')
                 return D(int(left in right.marked))
-            return binary(op, left, right)
+            return self.operation(op, left, right, rhs)
         if kind == 'call':
             return self.call(node[1], node[2])
         raise Unsupported(kind)
@@ -277,6 +339,8 @@ class Interpreter:
             self.stops[-1].answer = answer
             self.trace.append(('input', answer))
             return answer
+        if name == 'pow' and len(args) == 2:
+            return self.operation('^', *args, nodes[1])
         if name == 'random':
             return self.random(args)
         if name in ('line_count', 'neighbor_count'):
@@ -359,7 +423,7 @@ class Interpreter:
             value = self.value(fields[0])
             if isinstance(value, tuple) and len(value) == 7:
                 return mask_display(value)
-            return value
+            return value.translate(DISPLAY_CHARACTERS) if isinstance(value, str) else value
         parts = []
         for field in fields:
             spec = None
@@ -367,7 +431,7 @@ class Interpreter:
                 _, field, spec = field
             x = self.value(field)
             if isinstance(x, str):
-                parts.append(x.replace('.', ','))
+                parts.append(x.translate(DISPLAY_CHARACTERS))
                 continue
             bounds = self.bounds_of(field)
             # Only explicit zero padding preserves a leading integer zero.
@@ -426,16 +490,24 @@ class Interpreter:
                         raise ValueError('invalid set operation')
                     (old.marked.add if op == '+=' else old.marked.discard)(value)
                 else:
-                    store[key] = value if op == '=' else binary(op[:-1], old, value)
+                    store[key] = value if op == '=' else self.operation(op[:-1], old, value, rhs)
             elif kind == 'if':
                 condition = bool(self.value(s[1])) != s[2]
                 self.pending = False
                 self.block(s[3] if condition else s[4])
             elif kind == 'match':
                 selector = self.value(s[1])
-                self.pending = False
+                # The first label is mandatory. Later labels and all
+                # branch bodies are conditional and need their own prompt.
                 for labels, branch in s[2]:
-                    if not labels or any(self.matches(selector, self.value(x)) for x in labels):
+                    matched = not labels
+                    for label in labels:
+                        matched = self.matches(selector, self.value(label))
+                        self.pending = False
+                        if matched:
+                            break
+                    if matched:
+                        self.pending = False
                         self.block(branch)
                         break
             elif kind in ('for', 'while'):
@@ -450,7 +522,7 @@ class Interpreter:
 
     @staticmethod
     def matches(value, label):
-        if isinstance(label, tuple):
+        if isinstance(label, tuple) and len(label) == 2:
             return value == int(value) and label[0] <= value <= label[1]
         return value == label
 

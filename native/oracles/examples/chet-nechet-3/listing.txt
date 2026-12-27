@@ -111,9 +111,9 @@
    77 | 11    | −                       | expr -
    78 | 22    | F x²                    | sqr()
    79 | 12    | ×                       | expr *
-   80 | 10    | +                       | expr +
-   81 | 01    | 1                       |
-   82 | 11    | −                       | expr -
+   80 | 01    | 1                       |
+   81 | 11    | −                       | expr -
+   82 | 10    | +                       | expr +
    83 | 40    | X→П 0                   | set score
    84 | DB    | К П→X b                 | indexed recall balance; indirect-memory-targets=1,2,3,4,5,6,7,8
    85 | 02    | 2                       |

@@ -523,6 +523,13 @@ program Ranges {
     throw std::runtime_error("invalid bound or duplicate case was accepted: " + body);
   };
   rejected("state { x: counter 0..unknown }", 3, "unknown");
+  rejected("for i in 99999999..99999999 { pause(i) }", 3, "cannot advance");
+  rejected("for i in -99999999..-99999999 step -1 { pause(i) }", 3, "cannot advance");
+  rejected("halt(bit_mask(28))", 3, "0..27");
+  rejected("halt(bit_clear(8, -1))", 3, "0..27");
+  rejected("state { a: packed[1..2] }\na[sin(0)] = 8", 4, "1..2");
+  // A transfer can end the loop before the rounded step is reached.
+  (void)parse_program("program Once {\nfor i in 99999999..99999999 { break }\nhalt(i)\n}");
   rejected("const F = 0.5\nboard field(0..F, 0..N)", 4, "integer");
   rejected("const Z = 0\nfor i in 1..3 step Z { halt(i) }", 4, "zero");
   rejected("const K = 1 + 1E12 - 1E12\nfor i in 1..3 step K { halt(i) }", 4, "zero");
@@ -1719,6 +1726,13 @@ void emulator_input_operands_and_stops() {
       check("state { a: packed = 5 }\na += read()\nhalt(a)", {3}, {8}, clear);
     }
     check("halt(10 + read())", {3}, {13});
+    check("state { n: packed = 1 }\nfn inc() {\nn++\nreturn n\n}\n"
+          "fn pick(t) {\nif t { return inc() }\nreturn n\n}\nhalt(pick(read()))", {1}, {2});
+    check("state { x: packed = 2 }\npause(42)\nhalt(x + !read())", {0}, {3});
+    check("state { x: packed }\nfn ask() { return read() }\nx = read()\n"
+          "if x { pause(1) } else { pause(2) }\nhalt(ask())", {0, 3}, {3});
+    check("state {\na: packed\nn: packed\n}\nfn roll() { return random(1..9) }\n"
+          "loop {\na = roll()\nn = a\npause(int(n / 2))\n}", {}, {2, 3, 4, 0, 4, 4, 2, 3});
     check("fn ABS(v) { return 7 }\nhalt(ABS(-3) + abs(-2))", {}, {9});
     check("fn f(v) { return v * v }\nhalt(f(READ()) + f(read()))", {3, 4}, {25});
     check("halt(read() == read())", {3, 3}, {1});

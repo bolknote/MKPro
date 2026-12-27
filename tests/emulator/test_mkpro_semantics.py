@@ -6,6 +6,7 @@ import tempfile
 import unittest
 
 from mkpro_reference import Interpreter
+from mkpro_reference.runtime import Stop
 from mkpro_reference.decimal61 import Unsupported, binary, from_display, number
 from mkpro_reference.fuzz import check, read_cases, trial, Worker
 from mkpro_reference.generator import alternate_inputs, corpus, generate, shape
@@ -193,6 +194,25 @@ halt(a, ".", b)''', fields='a: counter 0..23 = 9\nb: counter 0..99 = 5')
                             '"draws":[],"features":[],"expected":[999]}\n')
             self.assertEqual(read_cases(path)[0].execute().stops[-1].display, 3)
 
+    def test_exponents_and_masks(self):
+        for expression in ('x ^ y', 'x ** y', 'pow(x, y)'):
+            with self.subTest(expression=expression), self.assertRaisesRegex(Unsupported, 'exponent'):
+                run(f'x = read()\ny = read()\nhalt({expression})', 3, 2, fields='x: packed\ny: packed')
+        self.assertEqual(run('halt(3 ^ 2)').stops[-1].display, 9)
+        self.assertEqual(run('fn power() { return a[1] }\nhalt((-2) ^ power())',
+                             fields='a: packed[1..2] = [3, 2]').stops[-1].display, -8)
+        with self.assertRaises(Unsupported):
+            run('a[1] = read()\nhalt(3 ^ a[1])', 2, fields='a: packed[1..2] = [3, 2]')
+        self.assertEqual(run('halt(bit_set(8.2, 3) != bit_set(8.2, 3))').stops[-1].display, 0)
+        with self.assertRaises(Unsupported):
+            run('halt(bit_set(8.2, 3) < 9)')
+
+    def test_interaction_coverage(self):
+        tags = {tag for case in corpus(26123053, 500) for tag in case.features}
+        self.assertFalse({'return-edge', 'unary-proof', 'exponent-entry', 'ordered-takes',
+                          'joined-prompt', 'input-value', 'first-label', 'literal-screen',
+                          'fraction-screen', 'mask-equality', 'loop-input', 'roll-sequence'} - tags)
+
     def test_pinned_oracle_answers(self):
         # Keep the actual programs stable across changes to the generator.
         # These expectations are independent of the ROM and both compiler modes.
@@ -239,6 +259,36 @@ halt(a, ".", b)''', fields='a: counter 0..23 = 9\nb: counter 0..99 = 5')
             10422: [D('3.5'), 203, D('5.5')],
             15375: [2],                   # fractional part of a negative integer
             16633: [0, 0],                # branchless mask over a keyboard value
+            31: [2],
+            32: [1],
+            33: [D('2.5')],
+            34: [-2],
+            7173: [-1],
+            36: [D('-1E-8')],
+            37: [0],
+            38: [1],
+            39: [1],
+            40: [-1],
+            41: [1],
+            42: [1, 3],
+            43: [1, 3],
+            44: [42, 3],
+            45: [42, 3],
+            46: ['1 2'],
+            47: ['L02,02'],
+            48: [7],
+            49: [7],
+            50: ['ЕГГ0Г', 1],
+            51: ['ЕГГ0Г'],
+            52: ['1С2'],
+            53: ['1,2'],
+            54: [9],
+            55: [42, 7],
+            56: [42, 7],
+            57: [99999998, 0],
+            58: [99999999, 0],
+            59: [1],
+            60: [2, 6, 1],
         }
         cases = read_cases(REGRESSIONS)
         self.assertCountEqual([c.index for c in cases], expected.keys())
@@ -260,6 +310,59 @@ class ROMTest(unittest.TestCase):
             for mode in (False, True):
                 result = worker.run('program P {\n' + mutation + '\n}', events, mode)
                 self.assertIn(reason, check(events, result) or '')
+
+    def test_keyboard_power_uses_the_rom_instruction(self):
+        worker = Worker(Path(os.environ['MKPRO_SEMANTIC_RUNNER']).resolve())
+        self.addCleanup(worker.close)
+        events = [Stop('read', None, D(3)), Stop('read', None, D(2)), Stop('halt', D('8.9999984'))]
+        for expression in ('x ^ y', 'x ** y', 'pow(x, y)'):
+            source = ('program Power {\nstate {\nx: packed\ny: packed\n}\n'
+                      'x = read()\ny = read()\nhalt(' + expression + ')\n}')
+            for mode in (False, True):
+                with self.subTest(expression=expression, no_search=mode):
+                    result = worker.run(source, events, mode)
+                    self.assertIsNone(check(events, result), str(result))
+
+    def test_roll_stream_after_copy_or_call(self):
+        # The draw count alone cannot detect an RNG stuck on the first roll.
+        worker = Worker(Path(os.environ['MKPRO_SEMANTIC_RUNNER']).resolve())
+        self.addCleanup(worker.close)
+        rolls = [4, 6, 9, 1, 8, 9, 4, 6]
+        for field, init in [('a: packed', 'a = random(1..9)\nn = a'),
+                            ('a: packed[1..2]', 'a[2] = random(1..9)\nn = a[2]'),
+                            ('', 'n = roll()')]:
+            for expression, expected in [('int(n)', rolls), ('abs(-n)', rolls),
+                                         ('n % 2', [v % 2 for v in rolls]),
+                                         ('int(n / 2)', [v // 2 for v in rolls])]:
+                source = (f'program Rolls {{\nstate {{\nn: packed\n{field}\n}}\n'
+                          'fn roll() { return random(1..9) }\n'
+                          f'loop {{\n{init}\npause({expression})\n}}\n}}')
+                events = [Stop('pause', D(n), draws=i + 1) for i, n in enumerate(expected)]
+                for mode in (False, True):
+                    with self.subTest(init=init, expression=expression, no_search=mode):
+                        result = worker.run(source, events, mode)
+                        self.assertIsNone(check(events, result), str(result))
+
+    def test_static_diagnostics(self):
+        worker = Worker(Path(os.environ['MKPRO_SEMANTIC_RUNNER']).resolve())
+        self.addCleanup(worker.close)
+        for body, message in [
+                ('fn unused() { return 0 && typo }\nhalt(1)', 'typo'),
+                ('fn unused() { return 1 || typo }\nhalt(1)', 'typo'),
+                ('halt(bit_mask(-1))', '0..27'),
+                ('halt(bit_mask(1.5))', '0..27'),
+                ('halt(bit_set(8, 28))', '0..27'),
+                ('a[sin(0)] = 8\nhalt(i)', '1..2'),
+                ('a[cos(0) / 2] = 8\nhalt(i)', '1..2'),
+                ('a[1 - random(1..1)] = 8\nhalt(i)', '1..2'),
+                ('for i in 99999999..99999999 { pause(i) }\nhalt(0)', 'cannot advance'),
+                ('for i in -99999999..-99999999 step -1 { pause(i) }\nhalt(0)', 'cannot advance')]:
+            source = ('program Check {\nstate {\ni: packed = 6\n'
+                      'a: packed[1..2] = [1, 2]\n}\n' + body + '\n}')
+            for mode in (False, True):
+                with self.subTest(body=body, no_search=mode):
+                    result = worker.run(source, [Stop('halt', None)], mode)
+                    self.assertIn(message, result.get('error', ''))
 
     def test_pinned_counterexamples(self):
         worker = Worker(Path(os.environ['MKPRO_SEMANTIC_RUNNER']).resolve())

@@ -12,14 +12,16 @@ program FunctionsDemo {
   }
 
   // n * n, n ^ 2 and n ** 2 all use one square instruction in X.
-  // With inputs 10.3125 and 0, the MK-61 keeps 106.34765.
+  // Keep the exponent fixed. With x and y both supplied by read(),
+  // x ^ y at 3 and 2 uses F x^y and displays 8.9999984 on the MK-61.
+  // With inputs 10.3125 and 0, the sum of squares is 106.34765.
   // Try n ^ 3 instead. Inputs -3 and 4 then give -27 + 64 = 37.
   // For the same cube, add powers: packed[1..2] = [3, 2] to state
   // and return n ^ powers[1 + 0]. The fixed exponent works for -3 too.
   // This declaration shadows the builtin sqr. Try returning 7 here.
   // The result for inputs 3 and 4 will change from 25 to 14.
   fn sqr(n) {
-    return n * n
+    return n ^ 2
   }
 
   fn sum_of_squares(x, y) { // These parameters are local copies of the inputs.

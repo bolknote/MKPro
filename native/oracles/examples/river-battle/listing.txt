@@ -121,30 +121,29 @@
    59 | 4C    | X→П c                   | set report
    60 | 63    | П→X 3                   | recall shells
    61 | 0B    | /-/                     | negate shells for zero test
-   62 | 59    | F x≥0                   | false branch for <=
-   63 | 66    | 66                      | false branch for <=
-   64 | 51    | БП                      | terminal rule lost
-   65 | 87    | 87                      | terminal rule lost
-   66 | 3B    | К СЧ                    | random()
-   67 | 6E    | П→X e                   | preload const 10
-   68 | 12    | ×                       | expr *
-   69 | 0E    | В↑                      | random int keep scaled draw
-   70 | 35    | К {x}                   | random int fractional part
-   71 | 11    | −                       | random int floor
-   72 | 50    | С/П                     | show __inline_show_68_1
-   73 | 0B    | /-/                     | negate response for zero test
-   74 | 5C    | F x<0                   | false branch for >
-   75 | 00    | 00                      | false branch for >
-   76 | 64    | П→X 4                   | recall __packed_counter_0
-   77 | 01    | 1                       |
-   78 | 11    | −                       | expr -
-   79 | 44    | X→П 4                   | set __packed_counter_0
-   80 | 6E    | П→X e                   | preload const 10
-   81 | 13    | ÷                       | expr /
-   82 | 35    | К {x}                   | frac()
-   83 | 6D    | П→X d                   | preload const 0.1
-   84 | 11    | −                       | condition compare
-   85 | 5C    | F x<0                   | false branch for <
-   86 | 00    | 00                      | false branch for <
-   87 | 07 0B | -7                      | negative number
-   89 | 50    | С/П                     | halt
+   62 | 5C    | F x<0                   | false branch for >
+   63 | 86    | 86                      | false branch for >
+   64 | 3B    | К СЧ                    | random()
+   65 | 6E    | П→X e                   | preload const 10
+   66 | 12    | ×                       | expr *
+   67 | 0E    | В↑                      | random int keep scaled draw
+   68 | 35    | К {x}                   | random int fractional part
+   69 | 11    | −                       | random int floor
+   70 | 50    | С/П                     | show __inline_show_68_1
+   71 | 0E    | В↑                      | close keyboard exponent entry before sign change
+   72 | 0B    | /-/                     | negate response for zero test
+   73 | 5C    | F x<0                   | false branch for >
+   74 | 00    | 00                      | false branch for >
+   75 | 64    | П→X 4                   | recall __packed_counter_0
+   76 | 01    | 1                       |
+   77 | 11    | −                       | expr -
+   78 | 44    | X→П 4                   | set __packed_counter_0
+   79 | 6E    | П→X e                   | preload const 10
+   80 | 13    | ÷                       | expr /
+   81 | 35    | К {x}                   | frac()
+   82 | 6D    | П→X d                   | preload const 0.1
+   83 | 11    | −                       | condition compare
+   84 | 5C    | F x<0                   | false branch for <
+   85 | 00    | 00                      | false branch for <
+   86 | 07 0B | -7                      | negative number
+   88 | 50    | С/П                     | halt

@@ -18861,6 +18861,8 @@ bool lower_literal_display_body(LoweringContext& context, const std::string& dis
   // zeroes. Keep the written positions, including any leading zeroes.
   if (literal.size() > 1 &&
       (literal.starts_with('0') ||
+       (literal.find(' ') != std::string::npos &&
+        literal.find_first_not_of("0123456789 ") == std::string::npos) ||
        (literal.ends_with('0') && literal.find_first_of(".,") != std::string::npos &&
         literal.find_first_not_of("0123456789.,") == std::string::npos))) {
     auto api = display_emit_api(context);
@@ -30618,8 +30620,12 @@ bool lower_direct_terminal_if_branch(LoweringContext& context, const V2Statement
   };
   std::vector<Candidate> candidates;
 
+  // A sign-flipped zero test has a direct complement of exactly the
+  // same cost. Jump straight to a shared terminal arm instead of
+  // branching over a second, unconditional jump to it.
   if (then_target.has_value() &&
-      (!statement.else_body.empty() || context.aggressive_terminal_direct)) {
+      (!statement.else_body.empty() || context.aggressive_terminal_direct ||
+       negated_zero_test_match(context, *statement.predicate, statement.line, false))) {
     const int inverted_cost = estimate_branch_order_condition_cost(
         context, *statement.predicate, !statement.negated, statement.line);
     if (inverted_cost < branch_order_infinite_cost()) {
@@ -45143,6 +45149,18 @@ bool lower_single_stored_assignment_helper_entry(
   return true;
 }
 
+// A fused consumer bypasses RandomBlockOrigins::enter and emits its
+// own unary transforms. Leave a copied roll on the ordinary path, where
+// int(n/d) and n%d preserve the state of the next К СЧ.
+bool copied_roll_consumer(const LoweringContext& context,
+                          const std::vector<V2Statement>& statements, std::size_t consumer) {
+  if (!consumer || context.random_values.empty())
+    return false;
+  const auto& prev = statements[consumer - 1];
+  return prev.target && context.random_values.contains(*prev.target) &&
+         core::preceding_roll(context.program, statements, consumer).has_value();
+}
+
 bool lower_stack_resident_temps(LoweringContext& context,
                                 const std::vector<V2Statement>& statements, std::size_t start,
                                 std::size_t& consumed) {
@@ -45151,7 +45169,7 @@ bool lower_stack_resident_temps(LoweringContext& context,
     return false;
   const std::optional<core::emit::StackResidentFusionSite> site =
       core::emit::find_stack_resident_fusion_site(statements, start);
-  if (!site.has_value())
+  if (!site.has_value() || copied_roll_consumer(context, statements, site->consumer_index))
     return false;
   const bool materialize_for_register_abi =
       stack_resident_fusion_requires_register_materialization(context, *site);
@@ -45277,6 +45295,9 @@ bool lower_single_use_stack_temp(LoweringContext& context,
       consumer.kind != "v2_assign" || !consumer.expr || !scalar_assignment_target_name(consumer)) {
     return false;
   }
+
+  if (copied_roll_consumer(context, statements, start + 1U))
+    return false;
 
   const Expression temp_expression = parse_expression(*temp.expr, temp.line);
   if (!expression_pure_for_substitution(temp_expression) ||
@@ -54409,9 +54430,41 @@ bool is_prompt_stop(const MachineItem& item, std::string_view role) {
          std::ranges::find(item.roles, role) != item.roles.end();
 }
 
-// ПП leaves X intact. At a direct call immediately following a prompt,
-// the first keyboard stop can display X itself. Keep that stop in the
-// shared procedure so callers without a prompt still request input.
+// A join may have several incoming pauses. Collect the complete set of
+// predecessors before moving the keyboard stop across a direct jump. Never
+// merge one arm alone: another path might not have offered an input at all.
+bool prompt_predecessors(const std::vector<MachineItem>& items, std::size_t end,
+                         std::set<std::size_t>& prompts, std::set<std::size_t>& active) {
+  if (!active.insert(end).second)
+    return false;
+  auto i = end;
+  while (i && items[i - 1].kind == MachineItemKind::Label) {
+    const auto& label = items[--i];
+    if (label.procedure_boundary)
+      return false;
+    for (std::size_t j = 0; j < items.size(); ++j) {
+      const auto& edge = items[j];
+      if (edge.indirect_flow_targets &&
+          std::ranges::find(*edge.indirect_flow_targets, IrTarget{label.name}) !=
+              edge.indirect_flow_targets->end())
+        return false;
+      if (edge.kind != MachineItemKind::Address || edge.target != IrTarget{label.name})
+        continue;
+      if (!j || edge.raw || items[j - 1].kind != MachineItemKind::Op ||
+          items[j - 1].opcode != 0x51 || items[j - 1].raw ||
+          !prompt_predecessors(items, j - 1, prompts, active))
+        return false;
+    }
+  }
+  if (!i || !is_prompt_stop(items[i - 1], kAvailablePrompt))
+    return false;
+  prompts.insert(i - 1);
+  active.erase(end);
+  return true;
+}
+
+// ПП leaves X intact. Keep the keyboard stop in a shared procedure for
+// callers without a prompt. Inlining can expose the same stop at a join.
 void fuse_shared_prompt_calls(std::vector<MachineItem>& items) {
   std::set<std::string> input_entries;
   for (std::size_t i = 1; i < items.size(); ++i) {
@@ -54420,18 +54473,52 @@ void fuse_shared_prompt_calls(std::vector<MachineItem>& items) {
         label.procedure_name && is_prompt_stop(items[i], kKeyboardInput))
       input_entries.insert(*label.procedure_name);
   }
-  if (input_entries.empty())
-    return;
-  for (std::size_t i = items.size(); i >= 3; --i) {
-    const auto& call = items[i - 2];
-    const auto& address = items[i - 1];
-    if (call.kind != MachineItemKind::Op || call.opcode != 0x53 || call.raw ||
-        call.manual_interaction || address.kind != MachineItemKind::Address || address.raw ||
-        !is_prompt_stop(items[i - 3], kAvailablePrompt))
+  std::set<std::size_t> remove;
+  for (std::size_t i = 1; i < items.size(); ++i) {
+    const auto& op = items[i];
+    if (!is_prompt_stop(op, kKeyboardInput)) {
+      if (op.kind != MachineItemKind::Op || op.opcode != 0x53 || op.raw || op.manual_interaction ||
+          i + 1 == items.size())
+        continue;
+      const auto& address = items[i + 1];
+      const auto* target = std::get_if<std::string>(&address.target);
+      if (address.kind != MachineItemKind::Address || address.raw || !target ||
+          !input_entries.contains(*target))
+        continue;
+    }
+    std::set<std::size_t> prompts, active;
+    if (prompt_predecessors(items, i, prompts, active))
+      remove.insert(prompts.begin(), prompts.end());
+  }
+  for (auto it = remove.rbegin(); it != remove.rend(); ++it)
+    items.erase(items.begin() + static_cast<std::ptrdiff_t>(*it));
+}
+
+// The MK-61 keeps exponent entry active across С/П and register stores.
+// In that state /−/ negates the exponent, not X. Close entry only at a
+// sign consumer, after elimination of stores/recalls and call inlining.
+void close_keyboard_exponent_entry(std::vector<MachineItem>& items) {
+  bool keyboard = false;
+  for (std::size_t i = 0; i < items.size(); ++i) {
+    const auto& item = items[i];
+    if (item.kind == MachineItemKind::Label)
       continue;
-    if (const auto* target = std::get_if<std::string>(&address.target);
-        target && input_entries.contains(*target))
-      items.erase(items.begin() + static_cast<std::ptrdiff_t>(i - 3));
+    if (item.kind == MachineItemKind::Op && !item.raw && !item.manual_interaction) {
+      if (item.opcode == 0x50 && item.stop_disposition == StopDisposition::Resumable) {
+        keyboard = true;
+        continue;
+      }
+      if ((item.opcode >= 0x40 && item.opcode <= 0x4e) || item.opcode == 0x54)
+        continue;
+      if (keyboard && item.opcode == 0x0b) {
+        auto lift = MachineItem::op(0x0e, "В↑");
+        lift.comment = "close keyboard exponent entry before sign change";
+        lift.roles.push_back("preserve-dependent-current-x");
+        items.insert(items.begin() + static_cast<std::ptrdiff_t>(i), std::move(lift));
+        ++i;
+      }
+    }
+    keyboard = false;
   }
 }
 
@@ -54480,6 +54567,21 @@ inline_single_use_procedures(std::vector<MachineItem> items) {
           }
           terminal_return = index;
         }
+      }
+      // Inlining drops the caller's return address. Every branch (including
+      // an inverted tail call) must stay inside the procedure. Only ПП
+      // supplies a new return address for an external destination.
+      for (std::size_t index = start + 1U; body_safe && index < end; ++index) {
+        const auto& item = result.items[index];
+        const auto local = [&](const IrTarget& target) {
+          const auto* label = std::get_if<std::string>(&target);
+          return label && *label != entry && local_labels.contains(*label) &&
+                 *label != result.items[end].name;
+        };
+        if (item.kind == MachineItemKind::Address && result.items[index - 1].opcode != 0x53)
+          body_safe = local(item.target);
+        if (item.indirect_flow_targets && (item.opcode & 0xf0) != 0xa0)
+          body_safe = body_safe && std::ranges::all_of(*item.indirect_flow_targets, local);
       }
       if (!body_safe || !terminal_return.has_value())
         continue;
@@ -55889,6 +55991,7 @@ CompileResult compile_source_once(std::string source, const CompileOptions& requ
       inline_single_use_procedures(optimized.items);
   std::vector<MachineItem> post_layout_items = std::move(single_use_inline.items);
   fuse_shared_prompt_calls(post_layout_items);
+  close_keyboard_exponent_entry(post_layout_items);
   for (auto& item : post_layout_items) {
     if (item.kind == MachineItemKind::Op && item.opcode == 0x50) {
       std::erase(item.roles, kAvailablePrompt);

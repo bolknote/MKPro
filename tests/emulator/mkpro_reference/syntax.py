@@ -187,6 +187,11 @@ class Parser:
         return ''.join(parts)
 
     def statement(self):
+        # Keywords are contextual. Whitespace before an assignment
+        # operator cannot turn a field reference into a new statement.
+        if self.token and self.tokens[self.i + 1][0] in (
+                '=', '+=', '-=', '*=', '/=', '%=', '^=', '**=', '++', '--'):
+            return self.assignment_or_call()
         if self.token in ('if', 'unless'):
             inverted = self.take() == 'unless'
             condition = self.expr()
@@ -226,6 +231,9 @@ class Parser:
             return ('return', self.expr())
         if self.eat('raw'):
             return self.raw()
+        return self.assignment_or_call()
+
+    def assignment_or_call(self):
         target = self.expr()
         if target[0] == 'call':
             return target

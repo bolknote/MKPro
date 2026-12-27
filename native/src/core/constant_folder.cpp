@@ -1297,6 +1297,7 @@ class ConstantFolder {
         recognize_centered_packed_scores_(recognize_centered_packed_scores) {}
 
   ConstantFoldResult fold_program(V2Program& program) {
+    program_ = &program;
     for (const auto& rule : program.rules) {
       functions_.insert(rule.name);
       written_.insert(rule.params.begin(), rule.params.end());
@@ -1414,6 +1415,7 @@ class ConstantFolder {
   bool recognize_centered_packed_scores_ = false;
   bool evaluating_constant_ = false;
   bool validating_ = false;
+  const V2Program* program_ = nullptr;
   std::set<std::string> functions_;
   std::set<std::string> scalar_predicates_;
   std::map<std::string, Expression> literal_returns_;
@@ -1620,6 +1622,11 @@ class ConstantFolder {
         return args.size() == 2 ? args[0] : args[2];
     }
     if (args.size() == 1 && (name == "abs" || name == "int" || name == "frac")) {
+      if (name == "abs" && args[0].kind == "unary" && args[0].op == "-" && args[0].expr) {
+        const auto bounds = scalar_bounds(*args[0].expr);
+        if (bounds && bounds->first >= 0)
+          return *args[0].expr;
+      }
       const auto a = scalar_bounds(args[0]);
       if (a && args[0].kind == "identifier") {
         if (name == "frac")
@@ -1985,6 +1992,20 @@ class ConstantFolder {
       if (functions_.contains(expression.callee))
         return expression;
       const std::string callee = lower_ascii(expression.callee);
+      // For diagnostics a singleton draw has a known numeric value. Do
+      // not drop its observable К СЧ when emitting executable code.
+      if (validating_ && expression.args.size() == 1) {
+        const auto& arg = expression.args.front();
+        if (callee == "int" && arg.kind == "call" && lower_ascii(arg.callee) == "random" &&
+            arg.args.empty())
+          return folded(number_expression("0"));
+        if (is_numeric_value(arg, 0)) {
+          if (callee == "cos")
+            return folded(number_expression("1"));
+          if (callee == "sin" || callee == "tg" || callee == "asin" || callee == "atg")
+            return folded(number_expression("0"));
+        }
+      }
       const bool decimal_power =
           callee == "pow10" ||
           (callee == "pow" && expression.args.size() == 2U &&
@@ -2470,7 +2491,9 @@ class ConstantFolder {
         if (prev.kind == "v2_assign" && prev.target && prev.expr &&
             fields_.contains(*prev.target) && fields_.at(*prev.target)->type == "packed" &&
             !call_writes_.contains(*prev.target)) {
-          const auto rhs = parse_expression(*prev.expr, prev.line);
+          const auto roll = preceding_roll(program_, statements,
+                                           static_cast<std::size_t>(it - statements.begin()));
+          const auto rhs = roll ? *roll : parse_expression(*prev.expr, prev.line);
           if (!expression_calls_any(rhs, functions_)) {
             if (const auto range = integer_bounds(rhs, constants_, ranges_);
                 range && range->first >= -99999999 && range->second <= 99999999) {
@@ -2618,6 +2641,40 @@ std::optional<Expression> validation_literal(const Expression& expression,
                                             const std::map<std::string, Expression>& constants) {
   return ConstantFolder(false, constants, ConstantFoldMode::Full, false)
       .numeric_constant(expression, ConstantFoldCost::Ignore, true);
+}
+
+bool constant_range_stalls(const Expression& first, const Expression& last, int step,
+                           const std::map<std::string, Expression>& constants) {
+  const auto a = validation_literal(first, constants);
+  const auto b = validation_literal(last, constants);
+  if (!a || !b || !step)
+    return false;
+  const auto start = decimal_from_expression(*a);
+  const auto end = decimal_from_expression(*b);
+  if (!start || !end || start->scale || end->scale)
+    return false;
+  const auto within_range = [&](DecimalValue value) {
+    const auto diff = calculator_sum(value, negate_decimal(*end));
+    return diff && (step > 0 ? diff->num <= 0 : diff->num >= 0);
+  };
+  if (!within_range(*start))
+    return false;
+  // Do not require a literal spelling for an intermediate value. For
+  // example, 99999999 + 1 and the next step both produce 1E8, which
+  // still compares equal to 99999999 after decimal alignment.
+  const auto stalls_at = [&](DecimalValue value) {
+    const auto next = calculator_sum(value, decimal(step));
+    if (!next || !within_range(*next))
+      return false;
+    const auto again = calculator_sum(*next, decimal(step));
+    return again && again->num == next->num && again->scale == next->scale;
+  };
+  if (stalls_at(*start))
+    return true;
+  // The endpoint is reachable by exact integer steps only inside the
+  // eight-digit interval. Never extrapolate through a rounded increment.
+  return abs_int128(start->num) <= 99'999'999 && abs_int128(end->num) <= 99'999'999 &&
+         (end->num - start->num) % step == 0 && stalls_at(*end);
 }
 
 ConstantFoldResult fold_program_constants(V2Program& program,

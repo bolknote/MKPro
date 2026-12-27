@@ -31,6 +31,10 @@ std::optional<Expression> fold_numeric_constant(const Expression& expression,
 std::optional<Expression> validation_literal(const Expression& expression,
                                             const std::map<std::string, Expression>& constants);
 
+// Only report a stall proved with the same decimal alignment as comparisons.
+bool constant_range_stalls(const Expression& first, const Expression& last, int step,
+                           const std::map<std::string, Expression>& constants);
+
 std::string expression_source(const Expression& expression);
 
 ConstantFoldResult fold_program_constants(V2Program& program,
