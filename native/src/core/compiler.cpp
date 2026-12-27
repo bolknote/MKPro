@@ -85821,10 +85821,17 @@ static void consider_finite_domain_arithmetic(const std::string& source,
   }
   core::emit::lowering::compact_delivered_setup(*candidate, options);
   if (candidate->preloads != result.preloads || candidate->setup_hex != result.setup_hex ||
-      candidate->manual_setup_inputs.size() != result.manual_setup_inputs.size() ||
-      optimizer_static_gate_rejection_reason(owner, *candidate)) {
-    reject("Final setup, register or static proof did not survive arithmetic relocation.");
+      candidate->manual_setup_inputs.size() != result.manual_setup_inputs.size()) {
+    reject("Arithmetic relocation changed the delivered setup or register preloads.");
     return;
+  }
+  // The static gate dispatches among specialized lowering families. A
+  // plain direct-control owner has no such family, not a failed proof.
+  if (candidate_needs_static_proof_gate(owner)) {
+    if (const auto reason = optimizer_static_gate_rejection_reason(owner, *candidate)) {
+      reject(*reason);
+      return;
+    }
   }
   candidate->runtime_cost = runtime_cost_for_result(*candidate);
   candidate->candidates.push_back({.site = name, .variant = "exact-decimal",
