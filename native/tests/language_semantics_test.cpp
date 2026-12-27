@@ -1202,6 +1202,74 @@ void emulator_expression_and_board_composition() {
   }
 }
 
+void emulator_operand_preservation() {
+  for (const bool no_search : {false, true}) {
+    CompileOptions options;
+    options.strict = true;
+    options.disable_candidate_search = no_search;
+    const auto screens = startup_screens(options);
+    const std::string input = "state { x: packed }\nx = read()\n";
+    screens(input + "if x > 0 { x += 2 }\nhalt(x)", {"9,"}, {"7"});
+    screens(input + "if x > 0 { x += 2 }\nhalt(x)", {"-7,"}, {"7-"});
+    screens(input + "pause(!x)\nhalt(x)", {"0,", "7,"}, {"7"});
+    screens(input + "if x < 0 { halt(0) }\nhalt(x)", {"7,"}, {"7"});
+    screens("state { x: packed }\nx = 7\nif x { pause(1) }\nhalt(x)", {"1,", "7,"});
+    const std::string bank = "state {\na: packed[1..2] = [3, 4]\ni: packed = 1\n}\n";
+    screens(bank + "a[i] += a[i] + i\nhalt(a[1])", {"7,"});
+    screens(bank + "a[i] += a[i] * a[i]\nhalt(a[1])", {"12,"});
+    screens(bank + "halt(read() ^ a[1 + 0])", {"-8,"}, {"2-"});
+    screens(bank + "fn cube() { return a[1] }\nhalt(read() ^ cube())", {"-8,"}, {"2-"});
+    screens("const N = 3\nstate { a: packed[1..2] = [N, 4] }\nhalt(read() ^ a[1])",
+            {"-8,"}, {"2-"});
+    screens(bank + "a[i] = 2\nhalt(read() ^ a[1 + 0] < 10)", {"1,"}, {"3"});
+    const std::string ask = input + "if x == 1 { pause(42) } else { pause(43) }\nhalt(read()+1)";
+    screens(ask, {"4,"}, {"1", "3"});
+    screens(ask, {"6,"}, {"2", "5"});
+    screens(input + "if x == 1 { pause(42) } else { pause(43) }\nhalt(!read())",
+            {"0,"}, {"1", "3"});
+    screens(input + "match x {\n1 => pause(42)\notherwise => pause(43)\n}\nhalt(!read())",
+            {"1,"}, {"2", "0"});
+    screens(input + "if x == 1 { pause(42) }\nhalt(read()+1)", {"6,"}, {"2", "5"});
+    screens("halt(int(1 + 2 * random(1, 1.5)))", {"3,"});
+    screens("state { x: packed = 9 - int(random(2, 3)) }\nhalt(x)", {"7,"});
+    for (const std::string draw : {"n = random(1..9)", "a = random(1..9)\nn = a"}) {
+      for (const std::string parity : {"n % 2", "n % 2 > 0", "1 <= n % 2"}) {
+        screens("state {\na: packed\nn: packed\n}\nloop {\n" + draw + "\npause(" + parity +
+                    ")\npause(n)\n}",
+                {"0,", "4,", "0,", "6,", "1,", "9,", "1,", "1,", "0,", "2,", "1,", "3,"});
+      }
+    }
+    screens("halt(2 < bit_mask(1))", {"1,"});
+    screens("halt(9 - bit_has(bit_mask(0), 0))", {"8,"});
+    screens("state { b: packed = 9 - bit_mask(0) }\nhalt(b)", {"9,       -01"});
+    screens("state { b: packed = bit_or(bit_mask(0), bit_mask(1)) }\nhalt(b)", {"8,3"});
+    screens("halt(bit_mask(27))", {"8,0000008"});
+    for (const std::string count : {"line_count", "neighbor_count"})
+      screens("board f(0..1, 0..1)\nstate { m: cells(f) = 0 }\nm += 0\nhalt(9 - " +
+                  count + "(m, 1))", {"8,"});
+    const std::string field = "state { x: counter 0..99 }\nfn next(t) { return t + 1 }\nx = read()\n";
+    screens(field + "halt(1, next(x))", {"1043,"}, {"42"});
+    screens(field + "halt(1, next(x))", {"1100,"}, {"99"});
+
+    const std::string pair = "state {\ni: counter 1..9\nj: counter 1..9\n}\ni = read()\nj = read()\n";
+    const std::string single = "state { i: counter 1..9 }\ni = read()\n";
+    const auto compact = [&](const std::string& expr, const std::string& result, std::size_t limit,
+                             bool two = false) {
+      const auto body = (two ? pair : single) + "halt(" + expr + ")";
+      const auto code = two ? screens(body, {result}, {"5", "2"}) : screens(body, {result}, {"5"});
+      require(code.steps.size() <= limit, "compact lowering for " + expr);
+    };
+    compact("min(i,j) == max(j,i)", "0,", 12, true);
+    compact("i^2 + j^2 - 2*i*j", "9,", 8, true);
+    compact("i % 4 % 2", "1,", 10);
+    compact("digit_at(digit_set(12,1,i),1)", "5,", 2);
+    compact("eq_any(i,3,4,5,6,7) == 0", "1,", 13);
+    screens(single + "halt(i % 3 % 2)", {"0,"}, {"5"});
+    screens(single + "halt(eq_any(i,3,4,6,7) == 0)", {"0,"}, {"5"});
+    screens(single + "halt(digit_at(digit_set(12,1,i),2))", {"1,"}, {"5"});
+  }
+}
+
 void emulator_indexed_setup_and_display_interactions() {
   for (const bool no_search : {false, true}) {
     CompileOptions options;

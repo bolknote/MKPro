@@ -177,6 +177,12 @@ An unknown field in a packed number defaults to one digit. Specify an
 explicit width for a multi-digit `packed` value. A single expression without
 a width uses the calculator's ordinary numeric display.
 
+For a function with a single `return`, the compiler can infer the width from
+the arguments at the call site. With `x: counter 0..99` and
+`fn next(t) { return t + 1 }`, the range of `next(x)` is `1..100`.
+The second field takes three digits. For input 42, both `halt(1, next(x))`
+and `halt(1, x + 1)` display `1043`.
+
 With `i: counter 0..9`, `digit_add(i, 2, 7)` ranges from 70 to 79 and
 `grid_norm(i, 10)` ranges from 1 to 10. Each field takes two digits.
 At `i = 5`, `halt(1, digit_add(i, 2, 7))` displays `175`. At `i = 0`,
@@ -280,6 +286,16 @@ entering `3` at the caller's `pause(42)` gives `0` in one step.
 A call without a preceding pause still requests input. When a function
 ends in `match`, a following read can use the last prompt if every arm,
 including `otherwise`, ends in a pause.
+
+This also works directly after an `if` with an `else` or an exhaustive
+`match`. When every branch ends in `pause`, enter the answer at that
+prompt. If any path skips the pause, the following `read()` issues its
+own stop.
+
+An input stays in its variable until the next write. With `x = read()`
+and input 7, `pause(!x)` displays 0 and a subsequent `halt(x)` displays 7.
+Replace the pause with `if x > 0 { x += 2 }` and the result is 9. Testing
+the value or displaying another number inside a branch leaves `x` intact.
 
 ```mkpro
 program Ask {
@@ -609,6 +625,10 @@ to change the array.
 The assignment `a[i] = touch()` replaces only the selected element.
 If `i = 1` and `touch()` writes `7` to `a[2]` and returns `2`, the first two
 elements after the assignment are `2` and `7`.
+
+Each read of the same element before the write sees its previous value.
+With `a = [3, 4]` and `i = 1`, the update `a[i] += a[i] + i` stores
+`3 + (3 + 1)`, or 7, in the first slot.
 
 Indexed arrays can use a per-element initializer list when a published setup
 loads different constants into a contiguous register bank:
@@ -1311,6 +1331,17 @@ these identities while the bounds hold and intermediate results are exact.
 | `grid_norm(i + 9, 9)` | `i` |
 | `near_any(i, 1, 4, 5, 6) >= 0` | `abs(i - 5) <= 2` |
 | `int(i / 2) * 2 + i % 2` | `i` |
+| `min(i, j) == max(i, j)` | `i == j` |
+| `i ^ 2 + j ^ 2 - 2 * i * j` | `(i - j) ^ 2` |
+| `i % 4 % 2` | `i % 2` |
+| `digit_at(digit_set(12, 1, i), 1)` | `i` |
+| `eq_any(i, 3, 4, 5, 6, 7) == 0` | `abs(i - 5) <= 2` |
+
+The last rule requires every integer between the endpoints. For nested
+remainders, the outer divisor must divide the inner one exactly. At
+`i = 5`, for example, `i % 3 % 2` gives 0 while `i % 2` gives 1.
+The square of a difference requires all intermediate results to fit the
+mantissa exactly.
 
 If two calls to `read()` supplied the values, both inputs are still requested.
 The `near_any` test needs a contiguous set of matching integers. For example,
@@ -1356,6 +1387,10 @@ A fixed exponent can come from an array element or a function. With
 `-8`. With `fn f() { return -3 }`, the same input at `halt(read() ^ f())`
 produces `-0.125`. A write through a variable index can change the exponent,
 so the compiler takes these writes into account too.
+
+For an unchanged element the same rule applies to a computed index
+`a[1 + 0]`, a named initializer `[N, 2]` with `const N = 3`, or a call to
+`fn power() { return a[1] }`. All three forms give `-8` for input `-2`.
 
 `a % b` computes the remainder `a - int(a / b) * b`, where `int` truncates
 toward zero. The divisor must be nonzero. The remainder keeps the sign of
@@ -1436,6 +1471,13 @@ and `int(n / 2)` displays `2, 3, 4, 0, 4, 4, 2, 3`. For small nonnegative
 rolls, the compiler can use `(n - n % 2) / 2`, retaining the original
 roll without drawing a second time.
 
+In this range `n % 2 > 0` and `n % 2 != 0` are equivalent. If you copy
+the draw with `a = random(1..9)` followed by `n = a`, the compiler still
+avoids a second fractional part extraction and extra `К ЗН` instructions
+when testing parity. These can affect the next draw. The
+[two-pause example](../examples/README.md#random-integers) displays both
+the parity and the roll.
+
 The compiler calculates the width at compile time. `random(0..9)` emits the
 same code as `int(random(10))`. For `random(-2..2)` it evaluates
 `int(random(5)) - 2`. Ordinary `int(x)` takes one `К [x]` instruction.
@@ -1476,6 +1518,10 @@ excludes the upper bound and accepts fractional bounds. For example,
 `random(0, 9)` returns a number below 9 and `int(random(0, 9))` gives an
 integer from 0 through 8. `random(domain)` draws a board coordinate.
 
+`int(1 + 2 * random(1, 1.5))` gives 3 because the value before truncation
+is in `[3, 4)`. In a `state` initializer and in the main program,
+`9 - int(random(2, 3))` gives 7. Each expression draws once.
+
 `entered()` consumes the current keyboard-entered X value without emitting a new
 `С/П`. Use it only immediately after an existing stop when a published MK-61 UI
 expects the player to continue with calculator control keys and the program then
@@ -1512,6 +1558,14 @@ Indices `0`, `1`, `2`, `3` and `4` yield `8.1`, `8.2`, `8.4`, `8.8`
 and `8.01` respectively. The leading `8` anchors the digits. The last valid
 index is `27`. The call `bit_has(bit_mask(4), 4)` returns `1` and
 `bit_has(bit_mask(4), 0)` returns `0`. For board cells use `in`, `+=` and `-=`.
+
+The compiler can evaluate masks with constant indices at compile time.
+In an initializer or in the main program, `bit_or(bit_mask(0), bit_mask(1))`
+gives `8.3`. The comparison `2 < bit_mask(1)` gives 1 and
+`9 - bit_has(bit_mask(0), 0)` gives 8. On `board f(0..1, 0..1)` with only
+cell 0 marked in `m`, both `9 - neighbor_count(m, 1)` and
+`9 - line_count(m, 1)` also give 8.
+
 `bit_and(left, right)` and `bit_not(value)` are also supported and lower to the
 bitwise logical operations (`К ∧`, `К ИНВ`) in the same expression family.
 `bit_or(left, right)` and `bit_xor(left, right)` are supported as well.

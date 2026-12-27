@@ -1328,6 +1328,14 @@ class ConstantFolder {
             fixed_values_.emplace(name, *literal);
       }
       collect_bank_exponents(program);
+      for (const auto& rule : program.rules) {
+        if (!rule.params.empty() || rule.body.size() != 1 ||
+            rule.body.front().kind != "v2_return" || !rule.body.front().expr)
+          continue;
+        const auto value = parse_expression(*rule.body.front().expr, rule.line);
+        if (const auto exponent = immutable_exponent(value))
+          returned_exponents_.emplace(rule.name, *exponent);
+      }
     }
     fold_statements(program.body);
     for (const auto& name : written_)
@@ -1365,6 +1373,7 @@ class ConstantFolder {
   std::set<std::string> invariant_;
   std::map<std::string, Expression> fixed_values_;
   std::map<std::string, Expression> bank_exponents_;
+  std::map<std::string, Expression> returned_exponents_;
   BoundedFields fields_;
   BoundedFields ranges_;
   ConstantFoldResult result_;
@@ -1417,11 +1426,37 @@ class ConstantFolder {
         // syntax, not an expression or a known exponent.
         if (text.starts_with("stack."))
           continue;
-        const auto init = parse_expression(text, field.line);
-        if (const auto n = numeric_index_value(init); n && emit::integer_power_exponent(*n))
-          bank_exponents_.emplace(name, number_expression(std::to_string(*n)));
+        const auto init = fold_numeric_constant(parse_expression(text, field.line), constants_);
+        if (init && emit::integer_power_exponent(numeric_literal_value(*init))) {
+          bank_exponents_.emplace(name, *init);
+          // A subscript such as 1+0 may only become constant on this pass,
+          // after the first conversion of bank accesses to storage names.
+          bank_exponents_.emplace(state_bank_key(field) + "[" + std::to_string(i) + "]", *init);
+        }
       }
     }
+  }
+
+  std::optional<Expression> immutable_exponent(const Expression& e) const {
+    if (e.kind == "call" && e.args.empty()) {
+      if (const auto it = returned_exponents_.find(e.callee); it != returned_exponents_.end())
+        return it->second;
+    }
+    if (e.kind != "identifier" && e.kind != "indexed")
+      return std::nullopt;
+    auto key = e.name;
+    if (e.kind == "indexed") {
+      const auto i = e.index ? numeric_index_value(*e.index) : std::nullopt;
+      if (!i)
+        return std::nullopt;
+      key = bank_member_key(e.base, e.field) + "[" + std::to_string(*i) + "]";
+    }
+    if (const auto it = bank_exponents_.find(key); it != bank_exponents_.end())
+      return it->second;
+    if (const auto it = fixed_values_.find(key); it != fixed_values_.end() &&
+        emit::integer_power_exponent(numeric_literal_value(it->second)))
+      return it->second;
+    return std::nullopt;
   }
 
   bool scalar_read(const Expression& e) const {
@@ -1450,6 +1485,18 @@ class ConstantFolder {
       const auto range = scalar_bounds(arg);
       return range && range->first >= 0 && range->second <= 9;
     };
+    // Reading the digit just written discards the original number. It
+    // must be a pure exact integer, and the digit must fit without carry.
+    if (name == "digit_at" && args.size() == 2 && args[0].kind == "call" &&
+        lower_ascii(args[0].callee) == "digit_set" && !functions_.contains(args[0].callee) &&
+        args[0].args.size() == 3) {
+      const auto& write = args[0].args;
+      const auto place = numeric_index_value(args[1]);
+      const auto prior = scalar_bounds(write[0]);
+      if (place && *place >= 1 && *place <= 8 && numeric_index_value(write[1]) == place &&
+          prior && prior->first >= 0 && prior->second <= 99999999 && digit(write[2]))
+        return write[2];
+    }
     // Restoring an existing digit is a no-op only for a stable, exact
     // integer and a valid position. In particular do not merge two draws.
     if (name == "digit_set" && args.size() == 3 && args[2].kind == "call" &&
@@ -1608,6 +1655,20 @@ class ConstantFolder {
       }
     }
     if (op == "==" || op == "!=") {
+      if (left.kind == "call" && right.kind == "call" && left.args.size() == 2 &&
+          right.args.size() == 2 && !functions_.contains(left.callee) &&
+          !functions_.contains(right.callee) &&
+          ((lower_ascii(left.callee) == "min" && lower_ascii(right.callee) == "max") ||
+           (lower_ascii(left.callee) == "max" && lower_ascii(right.callee) == "min"))) {
+        const auto& a = left.args[0];
+        const auto& b = left.args[1];
+        const auto same = [&](const auto& x, const auto& y) {
+          return expression_key(x) == expression_key(right.args[0]) &&
+                 expression_key(y) == expression_key(right.args[1]);
+        };
+        if (scalar_bounds(a) && scalar_bounds(b) && (same(a, b) || same(b, a)))
+          return binary_expression(a, op, b);
+      }
       // A contiguous set touching a known end of an integer interval
       // needs one comparison. Avoid changing calls, gaps or large products.
       const auto& set = is_numeric_value(right, 0) ? left : right;
@@ -1642,6 +1703,13 @@ class ConstantFolder {
             if (*labels.rbegin() == range->second)
               return binary_expression(set.args.front(), op == "==" ? ">=" : "<",
                                        number_expression(std::to_string(*labels.begin())));
+            if (labels.size() >= 3 && labels.size() % 2 == 1 && !functions_.contains("abs")) {
+              const auto center = *labels.begin() + static_cast<long long>(labels.size() / 2);
+              auto offset = subtract_expression(set.args.front(), number_expression(std::to_string(center)));
+              Expression distance{.kind = "call", .callee = "abs", .args = {std::move(offset)}};
+              return binary_expression(distance, op == "==" ? "<=" : ">",
+                                       number_expression(std::to_string(labels.size() / 2)));
+            }
           }
         }
       }
@@ -1761,6 +1829,25 @@ class ConstantFolder {
 
   std::optional<Expression> fold_macro(const std::string& name,
                                        const std::vector<Expression>& args) {
+    // One bit occupies a decimal nibble after the leading 8. Build the
+    // exact digits directly, including leading zeroes for the far bits.
+    if ((name == "bit_mask" && args.size() == 1) || (name == "bit_has" && args.size() == 2)) {
+      const auto index = numeric_index_value(args.back());
+      if (!index || *index < 0 || *index >= 28)
+        return std::nullopt;
+      const auto place = static_cast<std::size_t>(1 + *index / 4);
+      const int bit = 1 << (*index % 4);
+      if (name == "bit_has") {
+        const auto mask = decimal_from_expression(args.front());
+        if (!mask)
+          return std::nullopt;
+        return number_expression((decimal_mantissa_digits(*mask).at(place) & bit) ? "1" : "0");
+      }
+      std::vector<int> digits(8);
+      digits[0] = 8;
+      digits[place] = bit;
+      return decimal_number_expression(decimal_from_digits(digits, 7));
+    }
     const bool digits = name == "digit_at" || name == "digit_set" || name == "digit_add" ||
                         name == "packed_digit" || name == "packed_add";
     const bool small_set = emit::small_set_macro_arity_ok(name, args.size());
@@ -1849,16 +1936,9 @@ class ConstantFolder {
         return expression;
       // Share the emitter's exact-chain eligibility. F x^y fails on a
       // negative base even when a read-only register holds an integer.
-      if (callee == "pow" && expression.args.size() == 2 &&
-          expression.args[1].kind == "identifier") {
-        const auto known = fixed_values_.find(expression.args[1].name);
-        if (known != fixed_values_.end() &&
-            emit::integer_power_exponent(numeric_literal_value(known->second))) {
-          expression.args[1] = known->second;
-          ++result_.applied;
-        } else if (const auto elem = bank_exponents_.find(expression.args[1].name);
-                   elem != bank_exponents_.end()) {
-          expression.args[1] = elem->second;
+      if (callee == "pow" && expression.args.size() == 2) {
+        if (const auto known = immutable_exponent(expression.args[1])) {
+          expression.args[1] = *known;
           ++result_.applied;
         }
       }
@@ -2002,6 +2082,35 @@ class ConstantFolder {
     // a register before its consumer and undo branch fusion.
     if (op == "%" && is_numeric_value(right, 1) && scalar_bounds(left))
       return number_expression("0");
+    // Truncating remainders compose when the outer divisor divides the
+    // inner one. Both divisions must retain the full integer precision.
+    if (op == "%" && left.kind == "binary" && left.op == "%") {
+      const auto a = numeric_index_value(*left.right), b = numeric_index_value(right);
+      const auto magnitude = exact_integer_magnitude(*left.left, ranges_);
+      if (a && b && *a > 0 && *b > 0 && *a % *b == 0 && magnitude &&
+          exact_decimal_division(*magnitude, *a) && exact_decimal_division(*magnitude, *b))
+        return binary_expression(*left.left, "%", right);
+    }
+
+    // The absolute sum bounds both the expanded polynomial and (a-b)^2.
+    // This excludes rounded products and repeated reads with effects.
+    if (op == "-" && left.kind == "binary" && left.op == "+" &&
+        right.kind == "binary" && right.op == "*" && right.left->kind == "binary" &&
+        right.left->op == "*" && is_numeric_value(*right.left->left, 2) &&
+        !functions_.contains("pow")) {
+      const auto& a = *right.left->right;
+      const auto& b = *right.right;
+      const auto square = [](const Expression& e, const Expression& base) {
+        return e.kind == "call" && lower_ascii(e.callee) == "pow" && e.args.size() == 2 &&
+               is_numeric_value(e.args[1], 2) && expression_key(e.args[0]) == expression_key(base);
+      };
+      const auto magnitude = exact_integer_magnitude(add_expression(a, b), ranges_);
+      if (magnitude && *magnitude <= 9999 &&
+          ((square(*left.left, a) && square(*left.right, b)) ||
+           (square(*left.left, b) && square(*left.right, a))))
+        return Expression{.kind = "call", .callee = "pow",
+                          .args = {subtract_expression(a, b), number_expression("2")}};
+    }
 
     if (op == "+") {
       if (is_numeric_value(left, 0))

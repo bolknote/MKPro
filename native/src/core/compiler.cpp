@@ -1126,70 +1126,16 @@ int count_identifier_reads_in_program(const V2Program& program, const std::strin
   return count;
 }
 
-int count_ephemeral_read_count_statement(const V2Statement& statement, const std::string& name);
-
-int count_ephemeral_read_count_statements(const std::vector<V2Statement>& statements,
-                                          const std::string& name) {
-  int count = 0;
-  for (const V2Statement& statement : statements)
-    count += count_ephemeral_read_count_statement(statement, name);
-  return count;
-}
-
-int count_ephemeral_read_count_statement(const V2Statement& statement, const std::string& name) {
-  int count = 0;
-  if ((statement.kind == "v2_preview" || statement.kind == "v2_stop" ||
-       statement.kind == "v2_return" || statement.kind == "v2_assign") &&
-      statement.expr.has_value()) {
-    count += count_identifier_reads_in_text(*statement.expr, name, statement.line);
-  }
-  if (statement.kind == "v2_show" || statement.items) {
-    if (statement.target.has_value())
-      count += count_identifier_reads_in_text(*statement.target, name, statement.line);
-    if (statement.items.has_value()) {
-      for (const DisplayItem& item : *statement.items) {
-        if (item.expr.has_value())
-          count += count_identifier_reads(*item.expr, name);
-        else if (item.kind == "source" && item.name == name)
-          count += 1;
-      }
-    }
-  }
-  if (statement.predicate.has_value())
-    count += count_identifier_reads_in_predicate(*statement.predicate, name, statement.line);
-  if (statement.kind == "v2_match" && statement.expr.has_value()) {
-    count += count_identifier_reads_in_text(*statement.expr, name, statement.line);
-    for (const V2MatchCase& match_case : statement.cases) {
-      for (const std::string& value : match_case.values)
-        count += count_identifier_reads_in_text(value, name, match_case.line);
-    }
-  }
-  count += count_ephemeral_read_count_statements(statement.body, name);
-  count += count_ephemeral_read_count_statements(statement.then_body, name);
-  count += count_ephemeral_read_count_statements(statement.else_body, name);
-  for (const V2MatchCase& match_case : statement.cases) {
-    if (match_case.action != nullptr)
-      count += count_ephemeral_read_count_statement(*match_case.action, name);
-  }
-  if (statement.otherwise != nullptr)
-    count += count_ephemeral_read_count_statement(*statement.otherwise, name);
-  return count;
-}
-
-int count_ephemeral_read_count_program(const V2Program& program, const std::string& name) {
-  int count = count_ephemeral_read_count_statements(program.body, name);
-  for (const V2Rule& rule : program.rules)
-    count += count_ephemeral_read_count_statements(rule.body, name);
-  return count;
-}
-
+// A keyboard value is ephemeral only when the test is its sole use.
+// Count the same reads as other liveness checks, including halt targets,
+// compound updates, subscripts and arguments.
 bool match_reads_only_input_target(const V2Program& program, const V2Statement& match,
                                    const std::string& target) {
   if (match.kind != "v2_match" || !match.expr.has_value())
     return false;
   return expression_can_consume_identifier_from_x(parse_expression(*match.expr, match.line),
                                                    target) &&
-         count_ephemeral_read_count_program(program, target) == 1;
+         count_identifier_reads_in_program(program, target) == 1;
 }
 
 bool branch_reads_only_input_target(const V2Program& program, const V2Statement& branch,
@@ -1198,7 +1144,7 @@ bool branch_reads_only_input_target(const V2Program& program, const V2Statement&
     return false;
   const auto& test = *branch.predicate;
   if (count_identifier_reads_in_predicate(test, target, branch.line) != 1 ||
-      count_ephemeral_read_count_program(program, target) != 1)
+      count_identifier_reads_in_program(program, target) != 1)
     return false;
   // A single use is insufficient if an earlier operand displaces the
   // keyboard value. Keep storage for expressions such as K == K - read().
@@ -45986,6 +45932,29 @@ bool lower_statement_block(LoweringContext& context, const std::vector<V2Stateme
     const V2Statement& current_statement = statements.at(index);
     if (current_statement.is_loop_transfer())
       return lower_statement(context, current_statement, nullptr);
+    // A branch can already have been fused with its own leading read.
+    // Inspect the source join, not just the last emitted instruction.
+    if (index && current_statement.kind == "v2_read" && current_statement.target) {
+      const auto& previous = statements[index - 1];
+      const auto& target = *current_statement.target;
+      std::set<std::string> visiting;
+      if ((previous.kind == "v2_if" || previous.kind == "v2_logical_if" ||
+           previous.kind == "v2_match" || previous.kind == "v2_block") &&
+          !context.constants.contains(target) && !context.scaled_coord_cell_names.contains(target) &&
+          ends_in_prompt(context, previous, visiting)) {
+        clear_current_x_facts(context);
+        context.emitter.machine_entry_open = true;
+        mark_current_x(context, target);
+        if (!context.stack_only_state_fields.contains(target) &&
+            !context.ephemeral_input_targets.contains(target))
+          emit_store(context, target, "read " + target);
+        context.optimizations.push_back(OptimizationReport{
+            .name = "show-read-fusion",
+            .detail = "Read " + target + " at the final prompt of every branch.",
+        });
+        continue;
+      }
+    }
     const auto entered_anchor = context.entered_interaction_anchors.find(&current_statement);
     if (entered_anchor != context.entered_interaction_anchors.end()) {
       if (entered_anchor->second.kind == ManualInteractionAnchorKind::SingleStepCommand) {

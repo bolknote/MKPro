@@ -1644,6 +1644,10 @@ bool lower_setup_random_call_to_x(MachineEmitter& setup, const Expression& expre
   }
   if (expression.args.size() == 2U) {
     Expression range = subtract_expression(expression.args.at(1), expression.args.at(0));
+    // Computing both endpoints above the draw can overflow the four-slot
+    // stack in an initializer. Use the same literal width as main.
+    if (const auto width = fold_numeric_constant(range, {}))
+      range = *width;
     Expression scaled = multiply_expression(call_expression("random", {}), std::move(range));
     return lower_setup_expression_to_x(setup, add_expression(expression.args.at(0), std::move(scaled)),
                                        preloads, reserved);

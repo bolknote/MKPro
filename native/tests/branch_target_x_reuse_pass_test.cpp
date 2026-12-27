@@ -23,6 +23,12 @@ namespace mkpro::tests {
 
 void branch_target_x_reuse_matches_typescript_contract() {
   using namespace mkpro::tests::irbuild;
+  // Only an explicitly terminal stop separates the two control-flow paths.
+  const auto halt = [] {
+    auto op = irbuild::halt();
+    op.meta.stop_disposition = StopDisposition::Terminal;
+    return op;
+  };
   const mkpro::CompileOptions options = noop_options();
   const core::passes::PassContext ctx{.options = options};
   const auto run = [&](const std::vector<IrOp>& program) {
@@ -84,6 +90,11 @@ void branch_target_x_reuse_matches_typescript_contract() {
                                        halt()};
     const auto result = run(program);
     check_applied(result.applied, 1, "treats stop as no-fallthrough target separator");
+    for (auto separator : {pause(), irbuild::halt()}) {
+      auto resumable = program;
+      resumable[2] = separator;
+      check_applied(run(resumable).applied, 0, "preserves recall after pause or untyped stop");
+    }
     check_ops(result.ops,
               {recall("6"), cjump("target"), halt(), label("target"),
                plain(0x32, "\u041a \u0417\u041d"), halt()},

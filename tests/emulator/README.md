@@ -80,6 +80,15 @@ The last five cases assert cell limits and replay the compiled expression
 with different inputs. Use `--expanded --seed 261259 --start 12 --count 1`
 to replay a single case.
 
+The `preservation` family adds 20 variants. It checks input across a
+conditional update or a pause, repeated reads of the same array slot,
+fixed exponents, and prompts shared by all branches. It also checks
+operands around a draw, a bit mask or a board count, and the width of
+a function result in a display. For copied rolls it checks eight pairs
+of parity and value after a cold start. Five arithmetic variants enforce
+cell limits and replay the compiled program with other inputs. Use
+`--expanded --seed 26122761 --start 15 --count 1` to replay one case.
+
 Scalar functions return comparisons or signed remainders. The generator
 calls each function once or twice to cover inlining and shared calls.
 Multi-way `match` cases mix small integers, powers of ten and labels below

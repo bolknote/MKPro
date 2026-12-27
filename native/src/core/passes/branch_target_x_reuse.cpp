@@ -35,8 +35,11 @@ std::optional<int> previous_executable(const std::vector<IrOp>& ops, int start) 
 }
 
 bool is_no_fallthrough(const IrOp& op) {
+  // A pause resumes at the following instruction, possibly with new input in X.
   return op.kind == IrKind::Jump || op.kind == IrKind::IndirectJump ||
-         op.kind == IrKind::Return || op.kind == IrKind::Stop;
+         op.kind == IrKind::Return ||
+         (op.kind == IrKind::Stop && op.opcode == 0x50 && !op.meta.raw &&
+          !op.meta.manual_interaction && op.meta.stop_disposition == StopDisposition::Terminal);
 }
 
 bool has_fallthrough_into_index(const std::vector<IrOp>& ops, int target_index) {

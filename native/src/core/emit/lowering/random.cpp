@@ -247,8 +247,24 @@ void RandomBlockOrigins::enter(std::size_t index) {
       if (index > 0) {
         const auto& prev = statements_[index - 1];
         if (prev.kind == "v2_assign" && prev.target && prev.expr &&
-            reaching_.contains(*prev.target))
+            reaching_.contains(*prev.target)) {
           context_.preceding_draw = &prev;
+          // Plain copies keep the roll in X. Follow only consecutive
+          // assignments so a write or an intervening operation ends the proof.
+          const V2Statement* origin = &prev;
+          for (std::size_t n = index - 1; n > 0; --n) {
+            const auto& source = statements_[n - 1];
+            if (source.kind != "v2_assign" || !source.target || !source.expr ||
+                *origin->expr != *source.target)
+              break;
+            origin = &source;
+          }
+          if (origin != &prev && from_draw(parse_expression(*origin->expr, origin->line), {}, {})) {
+            copied_draw_ = *origin;
+            copied_draw_->target = prev.target;
+            context_.preceding_draw = &*copied_draw_;
+          }
+        }
       }
       reaching_.swap(context_.random_values);
       active_ = true;

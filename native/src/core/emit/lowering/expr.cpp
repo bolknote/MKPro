@@ -673,16 +673,14 @@ std::optional<bool> lower_full_stack_binary(ExpressionEmitApi& api, LoweringCont
                                             int opcode, const std::string& display) {
   // A direct bitwise operand leaves its first argument in Y. Evaluate it
   // before a reloadable left operand, or preserve the latter in a register.
-  const auto callee = second.kind == "call" ? lower_ascii(second.callee) : std::string{};
-  const bool clobbers = callee == "bit_and" || callee == "bit_or" || callee == "bit_xor" ||
-                        BuiltinStackEffects(&context).clobbers_pending_operands(second);
+  const bool clobbers = BuiltinStackEffects(&context).clobbers_pending_operands(second);
   if (!clobbers && (pure_numeric_stack_peak(second).value_or(0) < 4U ||
                     numeric_value_of_expression(second, context.constants).has_value()))
     return std::nullopt;
   // К max leaves its first operand in Y. A pure min/max can run first,
-  // just like an expression that uses all four stack levels. Keep draws
-  // and user calls in source order.
-  if (clobbers && !expression_is_reorder_safe(second))
+  // just like an expression that uses all four stack levels. A numeric
+  // literal can also be loaded after a draw or call without spilling it.
+  if (clobbers && first.kind != "number" && !expression_is_reorder_safe(second))
     return lower_isolated_binary(api, context, first, second, opcode, display);
   // Do not defer a stack-only parameter or a computation. The existing
   // isolated ABI saves it before the right operand can destroy it.
@@ -1620,15 +1618,26 @@ bool lower_binary_expression_to_x(ExpressionEmitApi& api, LoweringContext& conte
       roll_modulus(*expression.right, context))
     return api.lower_expression_to_x(binary_expression(*expression.right, expression.op,
                                                        *expression.left));
-  if (expression.op == "==" || expression.op == "!=") {
+  if (is_comparison_operator(expression.op)) {
     for (bool swapped : {false, true}) {
       const auto& test = swapped ? *expression.right : *expression.left;
       const auto& value = swapped ? *expression.left : *expression.right;
       if (const auto modulus = roll_modulus(test, context)) {
-        if (is_numeric_value(context, value, 0.0))
-          return lower_roll_test(api, context, test, *modulus, expression.op == "==");
-        if (*modulus == 2 && is_numeric_value(context, value, 1.0))
-          return lower_roll_test(api, context, test, *modulus, expression.op == "!=");
+        const auto& op = expression.op;
+        // The small-roll proof guarantees a nonnegative remainder. In
+        // particular parity > 0 and parity >= 1 are already parity itself.
+        if (is_numeric_value(context, value, 0.0)) {
+          if (op == "==" || op == (swapped ? ">=" : "<="))
+            return lower_roll_test(api, context, test, *modulus, true);
+          if (op == "!=" || op == (swapped ? "<" : ">"))
+            return lower_roll_test(api, context, test, *modulus, false);
+        }
+        if (*modulus == 2 && is_numeric_value(context, value, 1.0)) {
+          if (op == "!=" || op == (swapped ? ">" : "<"))
+            return lower_roll_test(api, context, test, *modulus, true);
+          if (op == "==" || op == (swapped ? "<=" : ">="))
+            return lower_roll_test(api, context, test, *modulus, false);
+        }
       }
     }
   }
@@ -1886,6 +1895,10 @@ bool lower_binary_expression_to_x(ExpressionEmitApi& api, LoweringContext& conte
     }
     if (!api.lower_expression_to_x(*expression.left))
       return false;
+    // The left operand owns this stack slot. Reusing an anonymous bank
+    // recall inside the right operand would consume it twice (a[i] += a[i]+i).
+    if (expression.left->kind == "indexed")
+      api.emitter.current_x_expression.reset();
     const auto lower_right = [&] { return api.lower_expression_to_x(*expression.right); };
     bool preserved_dependent_current_x = false;
     if (expression.left->kind == "identifier" &&

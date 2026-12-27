@@ -70,7 +70,16 @@ public:
       // Setup stages random macro arguments in a register, leaving the
       // captured value in X. The digit_add formula also needs the value,
       // delta, index and 1 concurrently for a variable decimal place.
-      if (callee == "digit_set" || callee == "near_any" ||
+      // Spatial counts and packed bit macros can use the whole stack.
+      // A bitwise operation also leaves a copy of an argument in Y.
+      // A two-bound draw holds the lower bound while scaling the draw.
+      if (callee == "neighbor_count" || callee == "line_count" ||
+          callee == "bit_mask" || callee == "bit_has" || callee == "bit_set" ||
+          callee == "bit_clear" || callee == "bit_toggle" || callee == "bit_and" ||
+          callee == "bit_or" || callee == "bit_xor" ||
+          (callee == "random" && expression.args.size() == 2U &&
+           (held > 0 || !context_)) ||
+          callee == "digit_set" || callee == "near_any" ||
           (!context_ && (emit::packed_grid_macro_arity(callee) == expression.args.size() ||
                          emit::small_set_macro_arity_ok(callee, expression.args.size())) &&
            emit::setup_expression_contains_any_random(expression)) ||

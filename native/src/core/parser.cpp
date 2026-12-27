@@ -1993,6 +1993,35 @@ class ValueExpressions {
     });
   }
 
+  // Analyze a single return with the caller's arguments. This copy is
+  // only for range inference. The actual call still evaluates each argument
+  // once, regardless of the optimizer's choice of whether to inline it.
+  Expression display_formula(const Expression& e) const {
+    if (e.kind != "call" || !observable_calls_.contains(e.callee))
+      return e;
+    for (const auto& rule : program_.rules) {
+      if (rule.name != e.callee || rule.params.size() != e.args.size() ||
+          rule.body.size() != 1 || rule.body.front().kind != "v2_return" ||
+          !rule.body.front().expr)
+        continue;
+      auto formula = parse_expression(*rule.body.front().expr, rule.line);
+      if (core::expression_calls_any(formula, observable_calls_))
+        return e;
+      std::vector<std::pair<Expression*, std::size_t>> uses;
+      core::visit_expression_nodes(formula, [&](Expression& node) {
+        if (node.kind != "identifier")
+          return;
+        const auto it = std::ranges::find(rule.params, node.name);
+        if (it != rule.params.end())
+          uses.emplace_back(&node, static_cast<std::size_t>(it - rule.params.begin()));
+      });
+      for (const auto& [node, index] : uses)
+        *node = e.args[index];
+      return formula;
+    }
+    return e;
+  }
+
   // Resolve widths while expressions still refer to declared fields. After
   // lifting a call or folding b+0, a temporary can look like an untyped digit.
   void resolve_display_fields(std::vector<DisplayItem>& items,
@@ -2001,7 +2030,8 @@ class ValueExpressions {
     for (auto& item : items) {
       if (item.kind != "source" || (!item.width && items.size() == 1))
         continue;
-      const auto e = item.expr ? *item.expr : Expression{.kind = "identifier", .name = item.name};
+      const auto e = item.expr ? display_formula(*item.expr)
+                               : Expression{.kind = "identifier", .name = item.name};
       if (core::expression_calls_any(e, observable_calls_))
         continue;
       // The one-digit floor display splices a bitwise row into the
@@ -2051,7 +2081,7 @@ class ValueExpressions {
       if (!item.width && digits > 1 && (item.expr || constants.contains(item.name)))
         item.width = digits;
       if (items.size() == 1 && item.width && bounds->first == bounds->second &&
-          e.kind == "number") {
+          item.expr && item.expr->kind == "number") {
         std::string text = std::to_string(bounds->first);
         if (item.pad == "zero")
           text.insert(0, static_cast<std::size_t>(*item.width - digits), '0');
@@ -2456,7 +2486,9 @@ class ValueExpressions {
     // Expose the stop to pause/read fusion without moving guarded inputs
     // or pulling reads out of loops.
     for (std::size_t i = 1; i < next.size(); ++i) {
-      if ((next[i - 1].kind != "v2_show" && next[i - 1].kind != "v2_invoke") ||
+      const auto& previous = next[i - 1].kind;
+      if ((previous != "v2_show" && previous != "v2_invoke" && previous != "v2_if" &&
+           previous != "v2_logical_if" && previous != "v2_match" && previous != "v2_block") ||
           next[i].kind != "v2_logical_if" || next[i].body.empty())
         continue;
       auto* test = &next[i].body.front();

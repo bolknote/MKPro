@@ -1,8 +1,8 @@
 # MK-Pro examples
 
-All 35 top-level examples fit the 105-cell stock MK-61 window using their
+All 36 top-level examples fit the 105-cell stock MK-61 window using their
 documented input contracts. [Lazarev's submarine](podvodnaya-lodka-lazarev.mkpro)
-uses all 105 cells. Its 85-cell installer runs first and is then replaced
+uses all 105 cells. Its 84-cell installer runs first and is then replaced
 by the main listing.
 
 ## Random integers
@@ -58,6 +58,26 @@ Restart the program for each replacement of the `pause` line.
 | `n % 2 != 1` | 1, 1, 0, 0, 1, 0, 1, 1 |
 | `grid_norm(n, 2)` | 2, 2, 1, 1, 2, 1, 2, 2 |
 | `int(n / 2)` | 2, 3, 4, 0, 4, 4, 2, 3 |
+
+To see which roll produced each parity, copy the draw and pause twice.
+From a cold start the first four pairs are `0, 4`, `0, 6`, `1, 9` and
+`1, 1`. Replacing `n % 2` with `n % 2 > 0` gives the same pairs. The
+second pause can affect later rolls because the MK-61 generator uses Y.
+
+```mkpro
+program ParityCopy {
+  state {
+    a: packed
+    n: packed
+  }
+  loop {
+    a = random(1..9)
+    n = a
+    pause(n % 2)
+    pause(n)
+  }
+}
+```
 
 This single-value range still advances the generator. The whole program
 fits in three cells, `3B 08 50`, and the display reads 8.
@@ -147,6 +167,11 @@ program TwoWrites {
 }
 ```
 
+Now replace `a[i] = touch()` with `a[i] += a[i] + i`. The two reads
+of `a[i]` both give 3, so the screens show 7 and 4. In a separate run
+with the array unchanged, try `halt(read() ^ a[1 + 0])` as the only
+statement after the declarations. Entering −2 still gives −8.
+
 ## Arithmetic and comparisons
 
 - The victory code in [Rambo III](rambo-iii.mkpro) is `8.1020088E14`.
@@ -179,6 +204,33 @@ program TwoWrites {
 - [4x4 tic-tac-toe](tic-tac-toe-4x4.mkpro) uses `max0(score, best_score)` to
   preserve the MK-61 rule that zero wins. Both `max0` and `min0` return zero
   if either input is zero.
+
+### Compact arithmetic
+
+Enter 5 and 2. The result is 9. Try replacing the expression inside
+`halt` with `(i - j) ^ 2`. Both versions take eight cells including the
+two input stops and the final display.
+
+```mkpro
+program SquareDifference {
+  state {
+    i: counter 1..9
+    j: counter 1..9
+  }
+  i = read()
+  j = read()
+  halt(i ^ 2 + j ^ 2 - 2 * i * j)
+}
+```
+
+For the last three rows remove the declaration and input of `j`.
+
+| Expression inside `halt` | Result for these inputs | Cells |
+|---|---:|---:|
+| `min(i, j) == max(i, j)` | 0 | 12 |
+| `i % 4 % 2` | 1 | 10 |
+| `digit_at(digit_set(12, 1, i), 1)` | 5 | 2 |
+| `eq_any(i, 3, 4, 5, 6, 7) == 0` | 1 | 13 |
 
 ### Initial values and rollover
 
@@ -494,6 +546,25 @@ program Index {
 }
 ```
 
+### Reading after a branch
+
+Enter 1 to see 42, or 2 to see 43. At either prompt enter 3 and
+press `С/П` once. The result is 4. If you remove the `else` branch,
+the program needs a separate input stop because one path has no prompt.
+
+```mkpro
+program ConditionalPrompt {
+  state { x: packed }
+  x = read()
+  if x == 1 { pause(42) } else { pause(43) }
+  halt(read() + 1)
+}
+```
+
+To keep the original input, replace the last two statements with
+`pause(!x)` and `halt(x)`. Input 7 gives 0 and then 7. Alternatively,
+use `if x > 0 { x += 2 }` and `halt(x)` to get 9.
+
 ### Reading at the caller's pause
 
 Enter 3 when 42 appears. Press `С/П` once to see 4.
@@ -550,6 +621,17 @@ Changing the final index to `1 / 3` is an error. Adding both `K` and `2`
 as labels would repeat the same value.
 
 ## Counting packed bits
+
+Set bits 0 and 1 in the initial state, then test bit 0 in the main
+program. The screens show 8.3 and 8.
+
+```mkpro
+program MaskPair {
+  state { bits: packed = bit_or(bit_mask(0), bit_mask(1)) }
+  pause(bits)
+  halt(9 - bit_has(bits, 0))
+}
+```
 
 The [guessing game](zagaday-tsifru.mkpro) counts set bits after XOR.
 This smaller program counts them in a single input. Enter `8.7777777`
@@ -752,6 +834,19 @@ program Fields {
   pause(a, b:3)
   pause(a, b:03)
   halt("L", a:02, "-", b:02)
+}
+```
+
+The function below can return 100, so its field uses three digits.
+Enter 42 to see `1043` or 99 to see `1100`. Replacing `next(x)` with
+`x + 1` leaves the field width unchanged.
+
+```mkpro
+program NextField {
+  state { x: counter 0..99 }
+  fn next(t) { return t + 1 }
+  x = read()
+  halt(1, next(x))
 }
 ```
 

@@ -122,6 +122,9 @@ function generate(seed, index, expanded = false) {
         default: return { form: 'offsets', a: next(10), k: 10 + next(89), m: 10 + next(89) };
       }
     }
+    if ((slot === 12 || slot === 15) && (bits & 1))
+      return { form: 'preservation', variant: next(20), x: 1 + next(9), y: 1 + next(9),
+        k: 10 + next(89), digit: next(10) };
     if ((slot === 12 || slot === 15) && next(3) !== 0)
       return { form: 'composition', variant: next(20), x: 1 + next(9), y: 1 + next(9),
         k: 10 + next(89), digit: next(10) };
@@ -1135,7 +1138,97 @@ loop {
   }
 }
 
+// Observe the value still needed after the tested operation. Keep the
+// expected arithmetic independent of the alternative source spelling.
+function preservationProgram({variant, x, y, k, digit}) {
+  const input = 'state { x: packed }\nx = read()\n';
+  const bank = `state {\n  a: packed[1..2] = [${x}, ${y}]\n  i: packed = 1\n}\n`;
+  const expression = (e, result, opts = {}) => sample(`halt(${e})`, result, opts);
+  const setup = (e, result, draw = 0) =>
+    sample(`state { n: packed = ${e} }\nhalt(n)`, result, {
+      setupDraws: draw, opposite: expression(e, result, {draws: draw}),
+    });
+  const compact = (e, evalAt, maxCells, two = false) => {
+    const body = two ? 'state {\n  i: counter 1..9\n  j: counter 1..9\n}\ni = read()\nj = read()'
+      : 'state { i: counter 1..9 }\ni = read()';
+    const data = (a, b) => ({inputs: two ? [a, b] : [a], expected: [evalAt(a, b)]});
+    return sample(`${body}\nhalt(${e})`, evalAt(x, y), {
+      inputs: data(x, y).inputs, maxCells, stops: two ? 3 : 2, replay: [data(1, 1), data(9, 2)],
+    });
+  };
+  const bit = digit % 4;
+  switch (variant) {
+    case 0:
+      return sample(input + `if x > 0 { x += ${k} }\nhalt(x)`, x + k,
+        {inputs: [x], replay: [{inputs: [0], expected: [0]}]});
+    case 1:
+      return sample(input + `pause(${['!x', 'x == 0', 'x || 0'][digit % 3]})\nhalt(x)`,
+        [+(digit % 3 === 2), x], {inputs: [x], replay: [{inputs: [0], expected: [+(digit % 3 !== 2), 0]}]});
+    case 2:
+      return sample(`state { x: packed }\nx = ${k}\nif x { pause(${digit}) }\nhalt(x)`, [digit, k]);
+    case 3:
+      return sample(bank + 'a[i] += a[i] + i\nhalt(a[1])', 2 * x + 1,
+        {opposite: sample(bank + 'a[i] += a[1] + i\nhalt(a[1])', 2 * x + 1)});
+    case 4: {
+      const n = 2 + x % 3;
+      const decl = digit % 3 === 1 ? `const N = ${n}\n` : '';
+      const fn = digit % 3 === 2 ? 'fn power() { return a[1] }\n' : '';
+      const exp = fn ? 'power()' : decl ? 'a[1]' : 'a[1 + 0]';
+      return sample(`${decl}state { a: packed[1..2] = [${decl ? 'N' : n}, ${k}] }\n${fn}halt(read() ^ ${exp})`,
+        (-y) ** n, {inputs: [`${y}-`], replay: [{inputs: ['2-'], expected: [(-2) ** n]}]});
+    }
+    case 5:
+      return sample(input + `if x == 1 { pause(${k}) } else { pause(${k + 1}) }\nhalt(read() + ${y})`,
+        x + y, {inputs: [1, x], replay: [{inputs: [2, digit], expected: [digit + y]}]});
+    case 6:
+      return expression(`int(${x} + 2 * random(${y}, ${y}.5))`, x + 2 * y, {draws: 1});
+    case 7:
+      return setup(`${k} - int(random(${x}, ${x + 1}))`, k - x, 1);
+    case 8: {
+      // The second pause exposes the actual roll, not just its parity.
+      const rolls = [4, 6, 9, 1, 2, 3, 5, 6];
+      const draw = digit % 2 ? 'a = random(1..9)\n  n = a' : 'n = random(1..9)';
+      const parity = ['n % 2', 'n % 2 > 0', '0 < n % 2', 'n % 2 >= 1'][x % 4];
+      return sample(`state {\n  n: packed\n  a: packed\n}\nloop {\n  ${draw}\n  pause(${parity})\n  pause(n)\n}`,
+        rolls.flatMap(n => [n % 2, n]), {draws: 1});
+    }
+    case 9:
+      return expression(`${x} < bit_mask(${k % 28})`, +(x <= 8));
+    case 10:
+      return expression(`${k} - bit_has(bit_mask(${x}), ${digit})`, k - +(x === digit));
+    case 11:
+      return setup(`${k} - bit_mask(${bit})`, (10 * (k - 8) - 2 ** bit) / 10);
+    case 12:
+      return setup(`bit_or(bit_mask(${bit}), bit_mask(${4 + y % 4}))`,
+        (800 + 10 * 2 ** bit + 2 ** (y % 4)) / 100);
+    case 13: {
+      const count = digit % 2 ? 'neighbor_count' : 'line_count';
+      const board = 'board f(0..1, 0..1)\nstate { m: cells(f) = 0 }\nm += 0\n';
+      return sample(board + `halt(${k} - ${count}(m, 1))`, k - 1);
+    }
+    case 14:
+      return sample(`state { x: counter 0..99 }\nfn next(t) { return t + ${y} }\nx = read()\nhalt(${x}, next(x))`,
+        1000 * x + k + y, {inputs: [k], replay: [{inputs: [99], expected: [1000 * x + 99 + y]}]});
+    case 15:
+      return compact(digit % 2 ? 'min(i,j) == max(j,i)' : 'max(i,j) == min(i,j)',
+        (i, j) => +(i === j), 12, true);
+    case 16:
+      return compact(`i ^ 2 + j ^ 2 - 2 * ${digit % 2 ? 'j * i' : 'i * j'}`,
+        (i, j) => (i - j) ** 2, 8, true);
+    case 17:
+      return compact(`i % ${digit % 2 ? 4 : 8} % 2`, i => i % 2, 10);
+    case 18:
+      return compact(`digit_at(digit_set(${k}, 1, i), 1)`, i => i, 2);
+    case 19: {
+      const mid = 4 + x % 3;
+      const labels = [mid - 2, mid - 1, mid, mid + 1, mid + 2];
+      return compact(`eq_any(i, ${labels.join(', ')}) == 0`, i => +(Math.abs(i - mid) <= 2), 13);
+    }
+  }
+}
+
 function program(test) {
+  if (test.form === 'preservation') return preservationProgram(test);
   if (test.form === 'composition') return compositionProgram(test);
   if (test.form === 'interaction') return interactionProgram(test);
   if (test.form === 'boundary') return boundaryProgram(test);
@@ -1471,7 +1564,8 @@ function* reductions(expr) {
 // Reduce the shape first, then the data. Keep indices in range, steps
 // nonzero, and each expression within the original exact arithmetic domain.
 function* smallerTests(test) {
-  if (test.form === 'boundary' || test.form === 'interaction' || test.form === 'composition') {
+  if (test.form === 'boundary' || test.form === 'interaction' ||
+      test.form === 'composition' || test.form === 'preservation') {
     for (const [field, value] of Object.entries({x: 1, y: 1, k: 10, digit: 0}))
       if (test[field] > value) yield {...test, [field]: value};
     return;

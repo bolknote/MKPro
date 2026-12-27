@@ -23,6 +23,7 @@ public:
 private:
   LoweringContext& context_;
   const std::vector<V2Statement>& statements_;
+  std::optional<V2Statement> copied_draw_;
   std::set<std::string> reaching_;
   std::size_t next_ = 0;
   bool active_ = false;

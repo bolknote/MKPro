@@ -46,7 +46,7 @@ test('expanded corpus includes distinct deep, indexed, fractional and loop progr
     'shadow', 'precision', 'popcount', 'grouping', 'constant', 'bound', 'threshold', 'preview',
     'return', 'dispatch', 'normalize', 'static', 'operands', 'case', 'alignment',
     'initializer', 'square', 'preload', 'offsets', 'rollover', 'residue', 'relation',
-    'readBranch', 'macroDraw', 'bankInit', 'stops', 'assigned', 'composition'])
+    'readBranch', 'macroDraw', 'bankInit', 'stops', 'assigned', 'composition', 'preservation'])
     assert.ok(forms.has(target));
   assert.ok(deep && power && variableDivisor && fractional);
 });
@@ -524,4 +524,39 @@ test('composition probes replay input, board origins, draw sequences and cell bu
   assert.deepEqual(fixed(14).expected.slice(0, 6), [2, 3, 4, 0, 4, 4]);
   for (const variant of [5, 6, 12, 13, 14]) assert.equal(fixed(variant).draws, 1);
   assert.deepEqual([15, 16, 17, 18, 19].map(i => fixed(i).maxCells), [5, 8, 2, 14, 2]);
+});
+
+test('preservation probes keep inputs, pending operands, setup and roll sequences observable', () => {
+  const variants = new Set();
+  for (let i = 12; i < 10000; i += 20) {
+    const probe = generate(26122761, i, true);
+    if (probe.form !== 'preservation') continue;
+    variants.add(probe.variant);
+    const generated = program(probe);
+    assert.deepEqual(generated, program(generate(26122761, i, true)));
+    if (generated.opposite) assert.deepEqual(generated.expected, generated.opposite.expected);
+    for (const reduced of smallerTests(probe))
+      assert.ok(program(reduced).expected.every(Number.isFinite));
+  }
+  assert.equal(variants.size, 20);
+  const fixed = (variant, digit = 0) =>
+    program({form: 'preservation', variant, x: 7, y: 2, k: 42, digit});
+  assert.deepEqual(fixed(0).expected, [49]);
+  assert.deepEqual(fixed(1).expected, [0, 7]);
+  assert.deepEqual(fixed(2).expected, [0, 42]);
+  assert.deepEqual(fixed(3).expected, [15]);
+  assert.deepEqual(fixed(4, 2).expected, [-8]);
+  assert.deepEqual(fixed(5, 1).replay, [{inputs: [2, 1], expected: [3]}]);
+  assert.deepEqual(fixed(6).expected, [11]);
+  assert.equal(fixed(7).setupDraws, 1);
+  assert.equal(fixed(7).opposite.draws, 1);
+  assert.deepEqual(fixed(8, 1).expected.slice(0, 8), [0, 4, 0, 6, 1, 9, 1, 1]);
+  assert.deepEqual(fixed(9).expected, [1]);
+  assert.deepEqual(fixed(10, 7).expected, [41]);
+  assert.deepEqual(fixed(11).expected, [33.9]);
+  assert.deepEqual(fixed(12).expected, [8.14]);
+  assert.match(fixed(13, 1).source, /neighbor_count/);
+  assert.match(fixed(13).source, /line_count/);
+  assert.deepEqual(fixed(14).expected, [7044]);
+  assert.deepEqual([15, 16, 17, 18, 19].map(i => fixed(i).maxCells), [12, 8, 10, 2, 13]);
 });
