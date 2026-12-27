@@ -36,6 +36,23 @@ auto run(const Graph& graph, std::vector<Edge> seeds,
       });
 }
 void chain_tests() {
+  {
+    int evaluations = 0;
+    std::vector<std::string> visits;
+    const auto result = search_proved_transaction_closures(
+        std::vector<Edge>{{{"a", 19}, "seed", true}, {{"b", 18}, "seed", true}},
+        std::vector<State>{}, 20, TransactionSearchLimits{},
+        [&](const State& value) { ++evaluations; return value.cells; },
+        [](const State& a, const State& b) { return a == b; },
+        [](const State&) { return std::vector<Edge>{}; },
+        [&](const State& value, const std::vector<std::string>&) {
+          visits.push_back(value.name);
+          return std::vector<State>{value};
+        });
+    require(result.incumbent && result.incumbent->name == "b" &&
+                visits == std::vector<std::string>{"b", "a"} && evaluations == 4,
+            "each seed and closure is measured once, with the smaller state first");
+  }
   for (const auto& order : {std::vector<std::string>{"reassign", "literal"},
                              std::vector<std::string>{"literal", "reassign"}}) {
     Graph graph{

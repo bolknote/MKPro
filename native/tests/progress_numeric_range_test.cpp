@@ -18,6 +18,7 @@
 #include <exception>
 #include <future>
 #include <iostream>
+#include <set>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -194,6 +195,27 @@ void dense_progress_numeric_equivalence() {
                 work.pop_min() == 20000 && work.empty(),
             "queue supports reinsertion below the current minimum, deduplication and multiple levels");
   }
+  {
+    constexpr std::size_t capacity = 345001;
+    detail::DenseOrderedWorklist work(capacity);
+    std::set<std::size_t> reference;
+    const auto pop = [&] {
+      require(!work.empty() && work.pop_min() == *reference.begin(),
+              "cached minimum must follow the ordered set through every level");
+      reference.erase(reference.begin());
+      require(work.empty() == reference.empty(), "worklist must track empty transitions");
+    };
+    for (std::size_t i = 0; i < 8192; ++i) {
+      const auto rank = i % 9 == 0 ? i % 65 : (i * 65537U) % capacity;
+      work.insert(rank);
+      work.insert(rank);
+      reference.insert(rank);
+      if (i % 3 != 0) pop();
+    }
+    while (!reference.empty()) pop();
+    work.insert(capacity - 1U);
+    require(work.pop_min() == capacity - 1U && work.empty(), "reuse after a complete drain");
+  }
   for (const bool interactive : {false, true}) {
     const auto f = fixture(interactive);
     const auto flow = build_post_layout_control_flow(f.items);
@@ -223,7 +245,8 @@ void dense_progress_numeric_equivalence() {
       for (std::size_t slot = 0; slot < slots.size(); ++slot)
         require(slots[slot].range == found->second[slot].range &&
                     slots[slot].ordinary == found->second[slot].ordinary &&
-                    slots[slot].enclosure == found->second[slot].enclosure,
+                    slots[slot].enclosure == found->second[slot].enclosure &&
+                    slots[slot].excludes_pow10_faults == found->second[slot].excludes_pow10_faults,
                 "dense and sparse stack slots must agree");
     }
     for (const auto& [state, word] : dense.memory_selector_before_state) {
@@ -285,6 +308,46 @@ void bounded_ranges_and_input() {
     const auto lift=analyze_post_layout_automatic_entry_lift(f.items,control,100000);
     require(!expand_post_layout_progress(f.items,control,*lift,*p.witness,1),
             "state-product exhaustion must fail closed");
+    const auto product = expand_post_layout_progress(f.items, control, *lift, *p.witness, 100000);
+    require(product.has_value(), "a bounded fixture must have a reachable state product");
+    const auto& origin = product->original_states;
+    const auto& rank = product->analysis_order;
+    const auto& graph = product->control;
+    const auto last = p.witness->maximum_traversals + 1U;
+    std::size_t advances = 0, cut = 0;
+    for (std::size_t i = 0; i < graph.execution_states.size(); ++i) {
+      require(i == 0 || rank[i - 1] < rank[i] ||
+                  (rank[i - 1] == rank[i] && origin[i - 1] < origin[i]),
+              "rows must retain original priority inside each progress layer");
+      require(graph.execution_states[i] == control.execution_states[origin[i]] &&
+                  product->automatic_entry_lift[i] == (*lift)[origin[i]],
+              "rank packing must preserve execution contexts and lift facts");
+      const auto& edges = graph.execution_edges[i];
+      auto next = edges.begin();
+      for (const auto& edge : control.execution_edges[origin[i]]) {
+        const bool growth = origin[i] == p.witness->source_state &&
+            edge.target_state == p.witness->target_state && edge.kind == p.witness->edge_kind;
+        if (growth && rank[i] == last) {
+          ++cut;
+          continue;
+        }
+        require(next != edges.end() && next->target_state < origin.size(),
+                "every feasible typed edge must survive packing");
+        const auto to = next->target_state;
+        auto projected = *next++;
+        projected.target_state = origin[to];
+        require(projected == edge, "the typed edge must project to its original target");
+        if (growth) {
+          require(rank[to] == rank[i] + 1U, "growth must advance one layer");
+          ++advances;
+        } else if (rank[i] > 0 && rank[i] <= last && rank[to] > 0 && rank[to] <= last) {
+          require(rank[to] == rank[i], "ordinary intra-loop edges cannot advance progress");
+        }
+      }
+      require(next == edges.end(), "rank packing cannot invent an edge");
+    }
+    require(advances == p.witness->maximum_traversals && cut == 1,
+            "only the final infeasible growth edge may be omitted");
   }
 
   auto f=fixture(true);

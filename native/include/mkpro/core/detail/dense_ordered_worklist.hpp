@@ -22,10 +22,11 @@ class DenseOrderedWorklist {
     }
   }
 
-  bool empty() const noexcept { return levels_.empty() || levels_.back().front() == 0; }
+  bool empty() const noexcept { return first_word_ == no_word; }
 
   void insert(std::size_t rank) noexcept {
     assert(rank < capacity_);
+    if (rank / 64U < first_word_) first_word_ = rank / 64U;
     for (auto& level : levels_) {
       const auto index = rank / 64U;
       auto& word = level[index];
@@ -38,21 +39,31 @@ class DenseOrderedWorklist {
 
   std::size_t pop_min() noexcept {
     assert(!empty());
-    std::size_t rank = 0;
-    for (auto level = levels_.rbegin(); level != levels_.rend(); ++level)
-      rank = rank * 64U + static_cast<std::size_t>(std::countr_zero((*level)[rank]));
-    const auto minimum = rank;
-    for (auto& level : levels_) {
-      const auto index = rank / 64U;
-      auto& word = level[index];
-      word &= ~(std::uint64_t{1} << (rank % 64U));
-      if (word != 0) break;
-      rank = index;
+    auto index = first_word_;
+    auto& bits = levels_.front()[index];
+    const auto minimum = index * 64U + static_cast<std::size_t>(std::countr_zero(bits));
+    bits &= bits - 1U;
+    if (bits != 0) return minimum;
+
+    // The old minimum has no occupied siblings to its left at any level.
+    // Stop at the first remaining sibling, then descend just that subtree.
+    first_word_ = no_word;
+    for (std::size_t level = 1; level < levels_.size(); ++level) {
+      auto& word = levels_[level][index / 64U];
+      word &= ~(std::uint64_t{1} << (index % 64U));
+      index /= 64U;
+      if (word == 0) continue;
+      for (auto depth = level; depth != 0; --depth)
+        index = index * 64U + static_cast<std::size_t>(std::countr_zero(levels_[depth][index]));
+      first_word_ = index;
+      break;
     }
     return minimum;
   }
 
  private:
+  static constexpr auto no_word = static_cast<std::size_t>(-1);
+  std::size_t first_word_ = no_word;
   [[maybe_unused]] std::size_t capacity_;
   std::vector<std::vector<std::uint64_t>> levels_;
 };

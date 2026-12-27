@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <deque>
 #include <limits>
 #include <optional>
 #include <set>
@@ -232,13 +233,15 @@ TransactionSearchResult<Node> search_proved_transaction_closures(
     std::vector<std::string> path;
     std::size_t lane = 0;
     bool expanded = false;
+    int cell_count = 0;
   };
   TransactionSearchResult<Node> result;
-  std::vector<Entry> entries;
+  // Appending children must not invalidate the parent during expansion.
+  std::deque<Entry> entries;
+  int incumbent_cells = original_cells;
   std::vector<std::string> lanes;
   const auto admit = [&](ProvedSearchTransition<Node> transition,
-                         std::vector<std::string> path, std::size_t lane) {
-    const int count = cells(transition.node);
+                         std::vector<std::string> path, std::size_t lane, int count) {
     if (!transition.proved ||
         !transaction_growth_fits(original_cells, count, limits.maximum_growth_cells)) {
       ++result.rejected;
@@ -257,7 +260,7 @@ TransactionSearchResult<Node> search_proved_transaction_closures(
       return;
     }
     path.push_back(std::move(transition.rule));
-    entries.push_back({std::move(transition.node), std::move(path), lane, false});
+    entries.push_back({std::move(transition.node), std::move(path), lane, false, count});
     ++result.admitted;
   };
   for (auto& seed : seeds) {
@@ -266,7 +269,8 @@ TransactionSearchResult<Node> search_proved_transaction_closures(
       lanes.push_back(seed.rule);
       lane = lanes.end() - 1;
     }
-    admit(std::move(seed), {}, static_cast<std::size_t>(lane - lanes.begin()));
+    const int count = cells(seed.node);
+    admit(std::move(seed), {}, static_cast<std::size_t>(lane - lanes.begin()), count);
   }
   std::size_t next_lane = 0;
   while (result.expanded < limits.maximum_expansions) {
@@ -284,7 +288,7 @@ TransactionSearchResult<Node> search_proved_transaction_closures(
             const bool right_closure = right.path.back() == "final-layout";
             if (left_closure != right_closure) return !left_closure;
           }
-          return cells(left.node) < cells(right.node);
+          return left.cell_count < right.cell_count;
         };
         if (!selected || better(entries[i], entries[*selected])) selected = i;
       }
@@ -296,23 +300,26 @@ TransactionSearchResult<Node> search_proved_transaction_closures(
     if (!selected)
       break;
     entries[*selected].expanded = true;
-    // Child admission can reallocate entries. Keep the parent independent.
-    const Entry parent = entries[*selected];
+    const Entry& parent = entries[*selected];
     ++result.expanded;
     // Closure is a relation, not a greedy canonicalizer. A shorter executable
     // artifact can have fewer legal continuations than a neutral alternative
     // (for example after an irreversible address/code overlay). Keep every
     // independently proved closure within the same ordinary search bounds.
     for (auto& closed : finalize(parent.node, parent.path)) {
-      if (transaction_growth_fits(original_cells, cells(closed), limits.maximum_growth_cells) &&
-          cells(closed) < original_cells &&
-          (!result.incumbent || cells(closed) < cells(*result.incumbent)))
+      const int count = cells(closed);
+      if (count < incumbent_cells &&
+          transaction_growth_fits(original_cells, count, limits.maximum_growth_cells)) {
+        incumbent_cells = count;
         result.incumbent = closed;
-      admit({std::move(closed), "final-layout", true}, parent.path, parent.lane);
+      }
+      admit({std::move(closed), "final-layout", true}, parent.path, parent.lane, count);
     }
     if (parent.path.size() < limits.maximum_depth) {
-      for (auto& child : expand(parent.node))
-        admit(std::move(child), parent.path, parent.lane);
+      for (auto& child : expand(parent.node)) {
+        const int count = cells(child.node);
+        admit(std::move(child), parent.path, parent.lane, count);
+      }
     }
   }
   result.budget_exhausted = result.budget_exhausted ||

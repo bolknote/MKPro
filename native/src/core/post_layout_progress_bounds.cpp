@@ -95,31 +95,36 @@ MonotoneProgressProof prove_post_layout_monotone_progress(
       carriers.insert(reg);
     }
   }
-  for (const int carrier : carriers) {
-    bool legal = true;
-    bool has_store = false;
-    for (const auto& execution : flow.execution_states) {
-      const auto& item = items[execution.item_index];
-      const int code = item.opcode;
-      if (item.raw || !known_opcode(code, flow.address_space_model)) { legal = false; break; }
-      if (code == 0x40 + carrier) {
-        has_store = true;
-        if (item.manual_interaction) { legal = false; break; }
-      }
-      constexpr std::array<int, 4> loops{0x5d, 0x5b, 0x58, 0x5a};
-      if (carrier < 4 && code == loops[static_cast<std::size_t>(carrier)]) {
-        legal = false; break;
-      }
-      if (indirect(code) && (code & 15) == carrier) { legal = false; break; }
+  // A direct store is necessary. Manual writes, counter updates, selector
+  // write-back and possible aliases disqualify their respective registers.
+  // Summarize them once, not once per candidate preload.
+  std::array<bool, 15> stored{}, blocked{};
+  constexpr std::array<int, 4> counter_opcodes{0x5d, 0x5b, 0x58, 0x5a};
+  for (const auto& execution : flow.execution_states) {
+    const auto& item = items[execution.item_index];
+    const int code = item.opcode;
+    if (item.raw || !known_opcode(code, flow.address_space_model)) return result;
+    if (code >= 0x40 && code <= 0x4e) {
+      const auto reg = static_cast<std::size_t>(code - 0x40);
+      stored[reg] = true;
+      if (item.manual_interaction) blocked[reg] = true;
+    } else if (indirect(code)) {
+      blocked[static_cast<std::size_t>(code & 15)] = true;
       if ((code & 0xf0) == 0xb0) {
         const auto targets = flow.indirect_memory_targets.find(execution.item_index);
-        if (targets == flow.indirect_memory_targets.end() ||
-            std::find(targets->second.begin(), targets->second.end(), carrier) !=
-                targets->second.end()) { legal = false; break; }
+        if (targets == flow.indirect_memory_targets.end()) return result;
+        for (const int reg : targets->second)
+          if (reg >= 0 && reg < 15) blocked[static_cast<std::size_t>(reg)] = true;
       }
+    } else if (code >= 0x58 && code <= 0x5d) {
+      for (std::size_t i = 0; i < counter_opcodes.size(); ++i)
+        if (code == counter_opcodes[i]) blocked[i] = true;
     }
-    if (!legal || !has_store)
-      continue;
+  }
+  for (const int carrier : carriers) {
+    const auto home = static_cast<std::size_t>(carrier);
+    if (!stored[home] || blocked[home]) continue;
+    bool legal = true;
     std::vector<std::optional<State>> incoming(size), outgoing(size);
     std::deque<std::size_t> pending;
     std::vector<bool> queued(size, false);
@@ -324,8 +329,8 @@ std::optional<ProgressExpandedControlFlow> expand_post_layout_progress(
     return std::nullopt;
   const auto boundaries = prove_post_layout_input_boundaries(items, flow);
   if (!boundaries.proved) return std::nullopt;
-  // Copies of one source context occupy consecutive rows. Keep their
-  // numbering, but do not build and copy two full graphs to prune the first.
+  // Use contiguous copies per source only for reachability. Materialize
+  // the reachable product once, in the order used by range propagation.
   struct Copies { std::size_t first, count; };
   std::vector<Copies> copies;
   copies.reserve(size);
@@ -388,27 +393,43 @@ std::optional<ProgressExpandedControlFlow> expand_post_layout_progress(
   pruned.automatic_entry_lift.reserve(pending.size());
   pruned.analysis_order.reserve(pending.size());
   pruned.original_states.reserve(pending.size());
-  for (std::size_t state = 0; state < live.size(); ++state)
-    if (live[state]) {
-      remap[state] = final.execution_states.size();
-      const auto source = origins[state];
-      final.execution_states.push_back(flow.execution_states[source]);
-      pruned.automatic_entry_lift.push_back(automatic_entry_lift[source]);
-      pruned.analysis_order.push_back(copies[source].count > 1U ? state - copies[source].first + 1U
-          : backward[source] ? 0U : witness.maximum_traversals + 2U);
-      pruned.original_states.push_back(source);
-    }
-  for (std::size_t state = 0; state < live.size(); ++state)
-    if (live[state]) {
-      auto& successors = final.execution_successors[remap[state]];
-      auto& edges = final.execution_edges[remap[state]];
-      if (!visit_edges(state, [&](auto edge, auto target) {
-            edge.target_state = remap[target];
-            edges.push_back(edge);
-            successors.push_back(edge.target_state);
-          })) return std::nullopt;
-      successors.sort_unique();
-    }
+  // Stable counting sort by progress rank. The worklist breaks ties by
+  // source row, so this preserves priority while keeping adjacent facts
+  // close in memory. Reuse the now-complete reachability queue as the order.
+  const auto rank_of = [&](std::size_t row) -> std::size_t {
+    const auto source = origins[row];
+    if (copies[source].count > 1U) return row - copies[source].first + 1U;
+    return backward[source] ? 0U : witness.maximum_traversals + 2U;
+  };
+  std::vector<std::size_t> offsets(witness.maximum_traversals + 3U, 0);
+  for (const auto row : pending) ++offsets[rank_of(row)];
+  std::size_t cursor = 0;
+  for (auto& offset : offsets) {
+    const auto count = offset;
+    offset = cursor;
+    cursor += count;
+  }
+  for (std::size_t row = 0; row < live.size(); ++row) {
+    if (!live[row]) continue;
+    const auto destination = offsets[rank_of(row)]++;
+    pending[destination] = row;
+    remap[row] = destination;
+  }
+  for (const auto row : pending) {
+    const auto source = origins[row];
+    final.execution_states.push_back(flow.execution_states[source]);
+    pruned.automatic_entry_lift.push_back(automatic_entry_lift[source]);
+    pruned.analysis_order.push_back(rank_of(row));
+    pruned.original_states.push_back(source);
+    auto& successors = final.execution_successors[remap[row]];
+    auto& edges = final.execution_edges[remap[row]];
+    if (!visit_edges(row, [&](auto edge, auto target) {
+          edge.target_state = remap[target];
+          edges.push_back(edge);
+          successors.push_back(edge.target_state);
+        })) return std::nullopt;
+    successors.sort_unique();
+  }
   final.explored_states = final.execution_states.size();
   return pruned;
 }

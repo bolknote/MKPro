@@ -59,7 +59,19 @@ class StableWords {
     return value ? intern(std::move(*value)) : nullptr;
   }
 
+  StableWord recall(std::size_t slot, StableWord value);
+  StableWord write_back(std::size_t slot, StableWord value,
+                        IndirectOperationKind kind, AddressSpaceModel model);
+
  private:
+  // One entry per register and operation for this proof only. Exact interned
+  // spellings matter, even when two words have equal decimal values.
+  struct Projection {
+    StableWord input = nullptr;
+    StableWord output = nullptr;
+    AddressSpaceModel model{};
+  };
+  std::array<Projection, kTrackedRegisters> recalls_{}, flow_{}, memory_{};
   std::unordered_set<std::string> words_;
 };
 
@@ -163,6 +175,27 @@ std::optional<std::string> selector_write_back(const std::string& register_name_
   }
 }
 
+StableWord StableWords::recall(std::size_t slot, StableWord value) {
+  if (!value) return nullptr;
+  auto& previous = recalls_[slot];
+  if (previous.input != value) {
+    previous.output = recalled_value(*this, value);
+    previous.input = value;
+  }
+  return previous.output;
+}
+
+StableWord StableWords::write_back(std::size_t slot, StableWord value,
+                                   IndirectOperationKind kind, AddressSpaceModel model) {
+  if (!value) return nullptr;
+  auto& previous = (kind == IndirectOperationKind::Flow ? flow_ : memory_)[slot];
+  if (previous.input != value || previous.model != model) {
+    previous = {value, known(selector_write_back(tracked_register_name(slot), value, kind, model)),
+                model};
+  }
+  return previous.output;
+}
+
 // Transfer of one executed command over the abstract state. Everything not
 // explicitly modeled forgets X and ends any number entry while keeping the
 // tracked registers, which is sound because only stores, indirect memory
@@ -222,9 +255,12 @@ AbstractState transfer(const AbstractState& input, const MachineItem& item,
   }
   if (opcode >= 0x60 && opcode <= 0x6e) {  // П->X r
     const int register_index_value = opcode - 0x60;
-    state.x = register_index_value >= 7
-                  ? recalled_value(words, state.registers[static_cast<std::size_t>(register_index_value - 7)])
-                  : nullptr;
+    if (register_index_value >= 7) {
+      const auto slot = static_cast<std::size_t>(register_index_value - 7);
+      state.x = words.recall(slot, state.registers[slot]);
+    } else {
+      state.x = nullptr;
+    }
     return state;
   }
   if (opcode == 0x50 || opcode == 0x51 || opcode == 0x52 || opcode == 0x53 ||
@@ -238,9 +274,8 @@ AbstractState transfer(const AbstractState& input, const MachineItem& item,
     const int selector = opcode & 0x0f;
     if (selector >= 7 && selector <= 0x0e) {
       const std::size_t slot = static_cast<std::size_t>(selector - 7);
-      state.registers[slot] = words.known(selector_write_back(
-          tracked_register_name(slot), state.registers[slot],
-          IndirectOperationKind::Flow, model));
+      state.registers[slot] = words.write_back(
+          slot, state.registers[slot], IndirectOperationKind::Flow, model);
     }
     return state;
   }
@@ -248,9 +283,8 @@ AbstractState transfer(const AbstractState& input, const MachineItem& item,
     const int selector = opcode & 0x0f;
     if (selector >= 7 && selector <= 0x0e) {
       const std::size_t slot = static_cast<std::size_t>(selector - 7);
-      state.registers[slot] = words.known(selector_write_back(
-          tracked_register_name(slot), state.registers[slot],
-          IndirectOperationKind::Memory, model));
+      state.registers[slot] = words.write_back(
+          slot, state.registers[slot], IndirectOperationKind::Memory, model);
     }
     if ((opcode & 0xf0) == 0xb0) {  // К X->П r may write a tracked register
       const auto targets = flow.indirect_memory_targets.find(item_index);
@@ -296,19 +330,30 @@ PostLayoutInputBoundaryProof prove_post_layout_input_boundaries(
       flow.execution_edges.size() != flow.execution_states.size()) {
     return fail("stable-register value flow requires an authoritative execution graph");
   }
-  for (const PostLayoutExecutionState& state : flow.execution_states) {
-    if (state.item_index >= items.size() ||
-        items.at(state.item_index).kind != MachineItemKind::Op) {
+  // Only external input contexts need reverse edges. Still validate the
+  // complete typed graph, including successors that cannot be entries.
+  PostLayoutSuccessors states_by_item(items.size());
+  std::vector<bool> entry_items(items.size(), false);
+  for (const auto& entry : flow.external_entries)
+    if (entry.entry.item_index < items.size()) entry_items[entry.entry.item_index] = true;
+  std::vector<std::size_t> predecessor_row(flow.execution_states.size());
+  PostLayoutSuccessors predecessors;
+  for (std::size_t state = 0; state < flow.execution_states.size(); ++state) {
+    const auto item = flow.execution_states[state].item_index;
+    if (item >= items.size() || items[item].kind != MachineItemKind::Op)
       return fail("an execution state does not reference an ordinary command");
+    if (entry_items[item]) {
+      states_by_item[item].push_back(state);
+      predecessor_row[state] = predecessors.size();
+      predecessors.emplace_back();
     }
   }
-
-  PostLayoutSuccessors predecessors(flow.execution_states.size());
   for (std::size_t state = 0; state < flow.execution_successors.size(); ++state) {
     for (const std::size_t successor : flow.execution_successors.at(state)) {
       if (successor >= flow.execution_states.size())
         return fail("the execution graph references a missing state");
-      predecessors.at(successor).push_back(state);
+      if (entry_items[flow.execution_states[successor].item_index])
+        predecessors[predecessor_row[successor]].push_back(state);
     }
     const auto& successors = flow.execution_successors.at(state);
     const auto& edges = flow.execution_edges.at(state);
@@ -326,16 +371,6 @@ PostLayoutInputBoundaryProof prove_post_layout_input_boundaries(
       return fail("labelled execution edges do not match their successor projection");
   }
 
-  // The bounded progress product can repeat each item in many return
-  // contexts. Narrow the scan by item before matching every frame exactly.
-  PostLayoutSuccessors states_by_item(items.size());
-  std::vector<bool> entry_items(items.size(), false);
-  for (const auto& entry : flow.external_entries)
-    if (entry.entry.item_index < items.size()) entry_items[entry.entry.item_index] = true;
-  for (std::size_t state = 0; state < flow.execution_states.size(); ++state) {
-    const auto item = flow.execution_states[state].item_index;
-    if (entry_items[item]) states_by_item[item].push_back(state);
-  }
   const auto matching_states = [&](const PostLayoutExternalEntryState& entry) {
     detail::InlineProofRow<std::size_t, 2> matched;
     for (const auto state : states_by_item[entry.entry.item_index]) {
@@ -401,8 +436,8 @@ PostLayoutInputBoundaryProof prove_post_layout_input_boundaries(
         return fail("manual input does not follow its prompt or preceding store phase");
       for (const auto state : matched) {
         const auto& target = flow.execution_states.at(state);
-        const bool linked = std::any_of(
-            predecessors.at(state).begin(), predecessors.at(state).end(),
+        const auto& incoming = predecessors[predecessor_row[state]];
+        const bool linked = std::any_of(incoming.begin(), incoming.end(),
             [&](std::size_t predecessor) {
               const auto& origin = flow.execution_states.at(predecessor);
               if (origin.item_index != *previous ||
@@ -425,8 +460,8 @@ PostLayoutInputBoundaryProof prove_post_layout_input_boundaries(
     case ExternalEntryKind::ResumableStop: {
       for (const auto state : matched) {
         const auto& target = flow.execution_states.at(state);
-        const bool linked = std::any_of(
-            predecessors.at(state).begin(), predecessors.at(state).end(),
+        const auto& incoming = predecessors[predecessor_row[state]];
+        const bool linked = std::any_of(incoming.begin(), incoming.end(),
             [&](std::size_t predecessor) {
               const auto& origin = flow.execution_states.at(predecessor);
               const auto& stop = items.at(origin.item_index);
