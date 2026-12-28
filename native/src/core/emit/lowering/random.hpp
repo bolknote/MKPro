@@ -54,6 +54,9 @@ inline void emit_unary_transform(LoweringContext& context, const Expression& ope
 // without duplicating a preceding load or an explicit seed.
 template <typename LowerRight>
 bool lower_preserving_x_before_random(MachineEmitter& emitter, LowerRight lower_right) {
+  // The pending left operand owns X. A zero on the right must lift it
+  // into Y, even when the value in X is already known to be zero.
+  emitter.current_x_known_zero = false;
   const auto start = emitter.items.size();
   if (!lower_right())
     return false;

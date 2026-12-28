@@ -1389,6 +1389,17 @@ class ConstantFolder {
           if (auto literal = negate_number_expression(*initial.expr))
             fixed_values_.emplace(name, *literal);
       }
+      // Exponents and indices can use read-only counters too. Keep this
+      // information local to the proof, not to ordinary range folding.
+      immutable_values_ = fixed_values_;
+      for (const auto& [name, field] : fields_) {
+        if (field->type == "packed" || written_.contains(name) ||
+            !field->initial || field->initial_stack)
+          continue;
+        if (auto literal = fold_numeric_constant(parse_expression(*field->initial, field->line),
+                                                constants_))
+          immutable_values_.emplace(name, *literal);
+      }
       collect_bank_exponents(program);
       for (const auto& rule : program.rules) {
         if (rule.body.size() != 1 ||
@@ -1402,10 +1413,8 @@ class ConstantFolder {
         if (is_comparison_operator(value.op) && value.left && value.right &&
             scalar(*value.left) && scalar(*value.right))
           scalar_predicates_.insert(rule.name);
-        if (!rule.params.empty())
-          continue;
-        if (const auto exponent = immutable_exponent(value))
-          returned_exponents_.emplace(rule.name, *exponent);
+        if (rule.params.empty())
+          return_formulas_.emplace(rule.name, value);
       }
     }
     fold_statements(program.body);
@@ -1453,8 +1462,8 @@ class ConstantFolder {
   std::set<std::string> call_writes_;
   std::set<std::string> invariant_;
   std::map<std::string, Expression> fixed_values_;
-  std::map<std::string, Expression> bank_exponents_;
-  std::map<std::string, Expression> returned_exponents_;
+  std::map<std::string, Expression> immutable_values_;
+  std::map<std::string, Expression> return_formulas_;
   BoundedFields fields_;
   BoundedFields ranges_;
   ConstantFoldResult result_;
@@ -1508,36 +1517,65 @@ class ConstantFolder {
         if (text.starts_with("stack."))
           continue;
         const auto init = fold_numeric_constant(parse_expression(text, field.line), constants_);
-        if (init && emit::integer_power_exponent(numeric_literal_value(*init))) {
-          bank_exponents_.emplace(name, *init);
+        if (init) {
+          immutable_values_.emplace(name, *init);
           // A subscript such as 1+0 may only become constant on this pass,
           // after the first conversion of bank accesses to storage names.
-          bank_exponents_.emplace(state_bank_key(field) + "[" + std::to_string(i) + "]", *init);
+          immutable_values_.emplace(state_bank_key(field) + "[" + std::to_string(i) + "]", *init);
         }
       }
     }
   }
 
-  std::optional<Expression> immutable_exponent(const Expression& e) const {
+  // Evaluate the index and the exponent with the same decimal arithmetic.
+  // Never substitute through an effect, a mutable slot or a recursive call.
+  std::optional<Expression> immutable_number(const Expression& e, unsigned& budget) {
+    if (!budget)
+      return std::nullopt;
+    --budget;
+    if (e.kind == "number")
+      return e;
     if (e.kind == "call" && e.args.empty()) {
-      if (const auto it = returned_exponents_.find(e.callee); it != returned_exponents_.end())
-        return it->second;
+      if (auto it = return_formulas_.find(e.callee); it != return_formulas_.end())
+        return immutable_number(it->second, budget);
+    }
+    if (e.kind == "unary" && e.op == "-" && e.expr) {
+      if (auto n = immutable_number(*e.expr, budget))
+        return negate_number_expression(*n);
+    }
+    if (e.kind == "binary" && e.left && e.right &&
+        (e.op == "+" || e.op == "-" || e.op == "*" || e.op == "/" || e.op == "%")) {
+      auto a = immutable_number(*e.left, budget);
+      auto b = immutable_number(*e.right, budget);
+      if (a && b)
+        return fold_numeric_binary(e.op, *a, *b);
     }
     if (e.kind != "identifier" && e.kind != "indexed")
       return std::nullopt;
     auto key = e.name;
     if (e.kind == "indexed") {
-      const auto i = e.index ? numeric_index_value(*e.index) : std::nullopt;
+      if (!e.index)
+        return std::nullopt;
+      const auto index = immutable_number(*e.index, budget);
+      const auto i = index ? numeric_index_value(*index) : std::nullopt;
       if (!i)
         return std::nullopt;
       key = bank_member_key(e.base, e.field) + "[" + std::to_string(*i) + "]";
     }
-    if (const auto it = bank_exponents_.find(key); it != bank_exponents_.end())
+    if (const auto it = immutable_values_.find(key); it != immutable_values_.end())
       return it->second;
-    if (const auto it = fixed_values_.find(key); it != fixed_values_.end() &&
-        emit::integer_power_exponent(numeric_literal_value(it->second)))
-      return it->second;
+    if (const auto it = constants_.find(key); it != constants_.end())
+      return immutable_number(it->second, budget);
     return std::nullopt;
+  }
+
+  std::optional<Expression> immutable_exponent(const Expression& e) {
+    if (!program_ || e.kind == "number")
+      return std::nullopt;
+    unsigned budget = 64;
+    auto value = immutable_number(e, budget);
+    return value && emit::integer_power_exponent(numeric_literal_value(*value)) ? value
+                                                                              : std::nullopt;
   }
 
   // Only identities that keep the base evaluation count unchanged are
@@ -1551,6 +1589,23 @@ class ConstantFolder {
          (e.callee == "pow" && e.args.size() == 2 && is_numeric_value(e.args[1], 2))))
       return &e.args.front();
     return nullptr;
+  }
+
+  bool may_have_extended_order(const Expression& e) const {
+    if (const auto* base = square_base(e))
+      return !integer_bounds(*base, constants_, ranges_);
+    if (e.kind != "binary" || (e.op != "*" && e.op != "/") || !e.left || !e.right)
+      return false;
+    const auto a = numeric_literal_value(*e.left);
+    const auto b = numeric_literal_value(*e.right);
+    // Multiplication by a magnitude >= 1 or division by a magnitude <= 1
+    // cannot make a normal, nonzero operand smaller.
+    if (b && (e.op == "*" ? std::abs(*b) >= 1 : std::abs(*b) <= 1))
+      return may_have_extended_order(*e.left);
+    if (a && e.op == "*" && std::abs(*a) >= 1)
+      return may_have_extended_order(*e.right);
+    return !integer_bounds(*e.left, constants_, ranges_) ||
+           !integer_bounds(*e.right, constants_, ranges_);
   }
 
   bool scalar_read(const Expression& e) const {
@@ -2010,6 +2065,10 @@ class ConstantFolder {
       return expression;
     }
     if (expression.kind == "unary" && expression.expr != nullptr) {
+      // Cancel before changing the inner minus into a multiplication.
+      if (mode_ == ConstantFoldMode::Full && expression.op == "-" &&
+          expression.expr->kind == "unary" && expression.expr->op == "-" && expression.expr->expr)
+        return folded(fold_expression(*expression.expr->expr));
       Expression inner = fold_expression(*expression.expr);
       if (mode_ == ConstantFoldMode::Full && expression.op == "!" && inner.kind == "number")
         return folded(number_expression(is_numeric_value(inner, 0) ? "1" : "0"));
@@ -2023,14 +2082,10 @@ class ConstantFolder {
       }
       if (inner.kind == "unary" && inner.op == "-" && inner.expr != nullptr)
         return folded(*inner.expr);
-      // В↑ and /-/ both lose the exponent of an extended square. An
-      // arithmetic change of sign consumes the complete word in Y. Choose
-      // it here so stack scheduling includes the extra literal operand.
-      if (!validating_ && !evaluating_constant_) {
-        if (const auto* base = square_base(inner);
-            base && !integer_bounds(*base, constants_, ranges_))
-          return folded(binary_expression(std::move(inner), "*", number_expression("-1")));
-      }
+      // В↑ and /-/ can discard the extended order of an intermediate
+      // product or quotient. Arithmetic consumes the complete word in Y.
+      if (!validating_ && !evaluating_constant_ && may_have_extended_order(inner))
+        return folded(binary_expression(std::move(inner), "*", number_expression("-1")));
       expression.expr = std::make_shared<Expression>(std::move(inner));
       return expression;
     }
@@ -2045,12 +2100,16 @@ class ConstantFolder {
           !functions_.contains(expression.callee) && expression.args.size() == 1 &&
           (expression.callee == "abs" || expression.callee == "sign")) {
         const auto& input = expression.args.front();
-        if (input.op == "-" && input.expr && square_base(*input.expr)) {
-          auto square = fold_expression(*input.expr);
-          if (expression.callee == "abs")
-            return folded(std::move(square));
+        if (input.op == "-" && input.expr &&
+            (square_base(*input.expr) || may_have_extended_order(*input.expr))) {
+          auto operand = fold_expression(*input.expr);
+          if (expression.callee == "abs") {
+            if (square_base(operand))
+              return folded(std::move(operand));
+            return folded(Expression{.kind = "call", .callee = "abs", .args = {std::move(operand)}});
+          }
           return folded(unary_expression("-", Expression{.kind = "call", .callee = "sign",
-                                                         .args = {std::move(square)}}));
+                                                         .args = {std::move(operand)}}));
         }
       }
       for (Expression& arg : expression.args)

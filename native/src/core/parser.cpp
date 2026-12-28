@@ -23,6 +23,7 @@
 #include <sstream>
 #include <string>
 #include <unordered_set>
+#include <utility>
 
 namespace mkpro {
 
@@ -1577,9 +1578,31 @@ static void substitute(Expression& formula, const V2Rule& rule, const Expression
 
 // Project single-return functions for static checks only. The executable
 // tree keeps all argument evaluations, including unused draws. Recursive
-// or large formulas stay dynamic. Reparse to detach shared child nodes.
-Expression checked_formula(const V2Program& program, const Expression& source, int line) {
-  auto value = parse_expression(core::expression_source(source), line);
+// or large formulas stay dynamic. Count every use, including repeated
+// arguments. Copies must not share children with the executable tree.
+Expression analysis_formula(const V2Program& program, const Expression& source,
+                            const std::set<std::string>& functions) {
+  if (!core::expression_calls_any(source, functions))
+    return source;
+  int nodes = 4096;
+  const auto detach = [&](Expression& e, const auto& self) -> bool {
+    if (--nodes < 0)
+      return false;
+    for (auto* child : {&e.index, &e.expr, &e.left, &e.right}) {
+      if (*child) {
+        *child = std::make_shared<Expression>(**child);
+        if (!self(**child, self))
+          return false;
+      }
+    }
+    for (auto& arg : e.args)
+      if (!self(arg, self))
+        return false;
+    return true;
+  };
+  auto value = source;
+  if (!detach(value, detach))
+    return source;
   int remaining = 32;
   core::visit_expression_nodes(value, [&](Expression& call) {
     while (call.kind == "call" && remaining > 0) {
@@ -1591,6 +1614,8 @@ Expression checked_formula(const V2Program& program, const Expression& source, i
       --remaining;
       auto body = parse_expression(*rule->body.front().expr, rule->line);
       substitute(body, *rule, call);
+      if (!detach(body, detach))
+        return;
       call = std::move(body);
     }
   });
@@ -1633,6 +1658,11 @@ void bind_state_banks(V2Program& program, const std::map<std::string, Expression
   // here and leave unbound names to the compiler's normal scope checks.
   const auto declared = names;
   const auto inspect = [&](const std::string& text, int line) {
+    const auto invalid = [&](const Expression& value, int lo, int hi) {
+      const auto projected = analysis_formula(program, value, functions);
+      return !core::expression_calls_any(projected, functions) &&
+             invalid_static_integer(projected, constants, lo, hi);
+    };
     const auto expr = parse_expression(text, line);
     core::visit_expression_nodes(expr, [&](const Expression& node) {
       if (node.kind == "identifier") {
@@ -1643,16 +1673,14 @@ void bind_state_banks(V2Program& program, const std::map<std::string, Expression
       if (node.kind == "call" && !functions.contains(node.callee)) {
         const auto name = lower_ascii_text(node.callee);
         if ((name == "digit_at" || name == "digit_add" || name == "digit_set") &&
-            node.args.size() >= 2 && !core::expression_calls_any(node.args[1], functions) &&
-            invalid_static_integer(node.args[1], constants, std::numeric_limits<int>::min(),
-                                   std::numeric_limits<int>::max()))
+            node.args.size() >= 2 && invalid(node.args[1], std::numeric_limits<int>::min(),
+                                             std::numeric_limits<int>::max()))
           throw ParseError("Digit position for '" + node.callee + "' must be an integer", line);
         const bool mask = name == "bit_mask" && node.args.size() == 1;
         const bool indexed_bit =
             node.args.size() == 2 &&
             (name == "bit_has" || name == "bit_set" || name == "bit_clear" || name == "bit_toggle");
-        if ((mask || indexed_bit) && !core::expression_calls_any(node.args.back(), functions) &&
-            invalid_static_integer(node.args.back(), constants, 0, 27))
+        if ((mask || indexed_bit) && invalid(node.args.back(), 0, 27))
           throw ParseError("Bit index for '" + node.callee + "' must be an integer in 0..27", line);
       }
       if (node.kind != "indexed" || !node.index)
@@ -1664,12 +1692,8 @@ void bind_state_banks(V2Program& program, const std::map<std::string, Expression
           throw ParseError("Unknown indexed state '" + key + "'", line);
         return;
       }
-      const auto index = core::expression_calls_any(*node.index, functions)
-                             ? checked_formula(program, *node.index, line)
-                             : *node.index;
       const auto& bank = *it->second->bank;
-      if (!core::expression_calls_any(index, functions) &&
-          invalid_static_integer(index, constants, bank.min, bank.max))
+      if (invalid(*node.index, bank.min, bank.max))
         throw ParseError("Index '" + core::expression_source(*node.index) + "' for '" + key +
                              "' must be an integer in " + std::to_string(bank.min) + ".." +
                              std::to_string(bank.max),
@@ -2018,7 +2042,7 @@ class ValueExpressions {
     // branch until the mandatory input on its right has consumed X.
     // Never pull an input through a short-circuit guard or another effect.
     if (e.left && e.right && contains_test(*e.left) &&
-        !core::expression_calls_any(*e.left, observable_calls_) &&
+        !core::expression_calls_any(*e.left, effectful_functions_) &&
         core::expression_calls_any(*e.right, std::set<std::string>{"read"}) &&
         !needs_left_capture(*e.left, *e.right)) {
       value(*e.right, before, line);
@@ -2122,6 +2146,7 @@ class ValueExpressions {
   }
 
   std::set<std::string> mask_fields_;
+  std::set<std::string> decimal_mask_fields_;
   std::set<std::string> row_fields_;
 
   static bool bitwise_row(const Expression& e) {
@@ -2129,6 +2154,7 @@ class ValueExpressions {
                                 e.callee == "bit_or" || e.callee == "bit_xor");
   }
   struct Facts {
+    bool reachable = true;
     core::ReachingValues<bool> masks, rows;
     core::ReachingValues<core::IntegerBounds> integers;
 
@@ -2138,21 +2164,37 @@ class ValueExpressions {
       integers.invalidate(name);
     }
     void intersect(const Facts& other) {
+      if (!other.reachable)
+        return;
+      if (!reachable) {
+        *this = other;
+        return;
+      }
       masks.intersect(other.masks);
       rows.intersect(other.rows);
       integers.intersect(other.integers);
     }
   } facts_;
+  std::vector<Facts> loop_exits_;
+  std::map<std::string, core::ReachingValues<bool>> entry_masks_;
+  std::map<std::string, Facts> return_facts_;
+  std::map<std::string, Expression> index_constants_;
   std::map<std::string, V2Rule> input_formulas_;
   std::map<std::string, Expression> named_constants_;
 
   // Exact slots can only alias through an unknown subscript. A dynamic
   // store kills the local bank facts, never facts about unrelated scalars.
-  static std::string storage_key(const Expression& e) {
+  std::string storage_key(const Expression& e) const {
     if (e.kind == "identifier")
       return e.name;
     if (e.kind == "indexed" && e.index) {
-      if (const auto i = core::numeric_index_value(*e.index))
+      auto i = core::numeric_index_value(*e.index);
+      if (!i && !core::expression_calls_any(*e.index, effectful_functions_)) {
+        const auto index = analysis_formula(program_, *e.index, user_functions_);
+        if (const auto literal = core::validation_literal(index, index_constants_))
+          i = core::numeric_index_value(*literal);
+      }
+      if (i)
         return core::bank_member_key(e.base, e.field) + "[" + std::to_string(*i) + "]";
     }
     return {};
@@ -2172,11 +2214,161 @@ class ValueExpressions {
     const auto key = storage_key(e);
     if (!key.empty() && (facts_.masks.find(key) || mask_fields_.contains(binding(scope_, key))))
       return true;
-    if (e.kind == "call")
-      return producers.contains(e.callee) || mask_fields_.contains(e.callee + "()");
+    if (e.kind == "call") {
+      if (mask_fields_.contains(e.callee + "()"))
+        return true;
+      if (!user_functions_.contains(e.callee))
+        return producers.contains(e.callee);
+      const auto result = analysis_formula(program_, e, user_functions_);
+      return !core::expression_calls_any(result, user_functions_) && mask(result);
+    }
     if (e.kind == "indexed")
       return mask_fields_.contains(core::bank_member_key(e.base, e.field));
     return false;
+  }
+
+  // AND with a decimal word only clears bits in each digit. Its result
+  // cannot contain A..F, so two such masks compare with a single subtraction.
+  bool decimal_mask(const Expression& e) const {
+    if (e.kind == "number")
+      return true;
+    if (e.kind == "call" && e.callee == "bit_and" && !user_functions_.contains(e.callee))
+      return std::ranges::any_of(e.args, [](const Expression& arg) {
+        return arg.kind == "number";
+      });
+    const auto key = storage_key(e);
+    return !key.empty() && decimal_mask_fields_.contains(binding(scope_, key));
+  }
+
+  bool needs_mask_comparison(const Expression& a, const Expression& b) const {
+    return mask(a) && mask(b) && !(decimal_mask(a) && decimal_mask(b));
+  }
+
+  // Use the same control-flow joins when collecting call sites and when
+  // selecting instructions. A loop test can fail on its first iteration.
+  // An unconditional loop reaches its successor only through a break.
+  static bool loop_statement(const V2Statement& s) {
+    return s.kind == "v2_while" || s.kind == "v2_logical_while" ||
+           s.kind == "v2_loop" || s.kind == "v2_control_loop";
+  }
+
+  void enter_flow(const V2Statement& s) {
+    if (loop_statement(s)) {
+      const bool conditional = s.kind != "v2_loop" &&
+                               (s.kind != "v2_control_loop" || !s.body.empty());
+      loop_exits_.push_back(Facts{.reachable = facts_.reachable && conditional});
+      facts_ = Facts{.reachable = facts_.reachable};
+    }
+    forget_writes(s);
+  }
+
+  void follow_flow(auto& s, const auto& visit) {
+    visit(s.body);
+    if (!s.then_body.empty() || !s.else_body.empty()) {
+      auto incoming = facts_;
+      visit(s.then_body);
+      std::swap(incoming, facts_);
+      visit(s.else_body);
+      facts_.intersect(incoming);
+    }
+    if (loop_statement(s)) {
+      facts_ = std::move(loop_exits_.back());
+      loop_exits_.pop_back();
+    } else if (s.is_loop_transfer() || s.kind == "v2_stop" || s.kind == "v2_return") {
+      if (s.kind == "v2_break" && !loop_exits_.empty())
+        loop_exits_.back().intersect(facts_);
+      facts_.reachable = false;
+    }
+  }
+
+  static void visit_calls(const V2Statement& s, const auto& bind) {
+    if (s.kind == "v2_invoke" && s.name) {
+      std::vector<Expression> args;
+      for (const auto& text : s.args)
+        args.push_back(parse_expression(text, s.line));
+      bind(*s.name, args);
+    }
+    core::visit_statement_expressions(s, [&](const std::string& text, int line) {
+      if (text.find('(') != std::string::npos)
+        core::visit_expression_nodes(parse_expression(text, line), [&](const Expression& e) {
+          if (e.kind == "call")
+            bind(e.callee, e.args);
+        });
+    });
+  }
+
+  // At entry a function can rely only on masks shared by every caller,
+  // including globals read without passing them as arguments. At exit a
+  // caller can rely only on definitions shared by every return. Repeat
+  // until facts passed through wrappers and procedure stores agree.
+  void infer_call_flow(const std::map<std::string, const V2Rule*>& rules) {
+    std::map<std::string, core::ReachingValues<bool>> previous;
+    const auto bind = [&](const std::string& name, const std::vector<Expression>& args) {
+      const auto it = rules.find(name);
+      if (!facts_.reachable || it == rules.end() || it->second->params.size() != args.size())
+        return;
+      auto incoming = facts_.masks;
+      if (scope_)
+        for (const auto& local : scope_->params)
+          incoming.invalidate(local);
+      for (std::size_t i = 0; i < args.size(); ++i)
+        incoming.define(it->second->params[i], mask(args[i]) ? std::optional{true} : std::nullopt);
+      const auto [entry, first] = entry_masks_.try_emplace(name, incoming);
+      if (!first)
+        entry->second.intersect(incoming);
+    };
+    const auto collect = [&](const V2Rule* rule, const auto& collect_rule) -> void {
+      // An unfinished recursive summary promises no facts and may return.
+      if (rule && !return_facts_.try_emplace(rule->name).second)
+        return;
+      auto saved = std::exchange(facts_, Facts{});
+      const auto* caller = std::exchange(scope_, rule);
+      if (rule && previous.contains(rule->name))
+        facts_.masks = previous.at(rule->name);
+      Facts exits{.reachable = false};
+      const auto inspect = [&](const V2Statement& s, const auto& self) -> void {
+        enter_flow(s);
+        visit_calls(s, bind);
+        if (s.kind == "v2_invoke" && s.name && rules.contains(*s.name))
+          collect_rule(rules.at(*s.name), collect_rule);
+        if (s.kind == "v2_return")
+          exits.intersect(facts_);
+        track_store(s);
+        follow_flow(s, [&](const Statements& body) {
+          for (const auto& child : body)
+            self(child, self);
+        });
+        if (s.kind == "v2_match") {
+          const auto branch = [&](const V2StatementPtr& action) {
+            auto incoming = facts_;
+            if (action)
+              self(*action, self);
+            std::swap(incoming, facts_);
+            return incoming;
+          };
+          auto joined = branch(s.otherwise);
+          for (const auto& arm : s.cases)
+            joined.intersect(branch(arm.action));
+          facts_ = std::move(joined);
+        }
+      };
+      for (const auto& s : rule ? rule->body : program_.body)
+        inspect(s, inspect);
+      if (rule) {
+        exits.intersect(facts_);
+        return_facts_.at(rule->name) = std::move(exits);
+      }
+      scope_ = caller;
+      facts_ = std::move(saved);
+    };
+    do {
+      previous = std::move(entry_masks_);
+      entry_masks_.clear();
+      return_facts_.clear();
+      collect(nullptr, collect);
+      for (const auto& rule : program_.rules)
+        collect(&rule, collect);
+    } while (previous != entry_masks_);
   }
 
   // A field, bank or function can carry non-BCD digits through copies.
@@ -2237,21 +2429,8 @@ class ValueExpressions {
     };
     const auto collect = [&](const Statements& body, const std::string& fn) {
       visit_statements(body, [&](const V2Statement& s) {
-        if (!rules.empty()) {
-          if (s.kind == "v2_invoke" && s.name) {
-            std::vector<Expression> args;
-            for (const auto& text : s.args)
-              args.push_back(parse_expression(text, s.line));
-            bind(*s.name, args);
-          }
-          core::visit_statement_expressions(s, [&](const std::string& text, int line) {
-            if (text.find('(') != std::string::npos)
-              core::visit_expression_nodes(parse_expression(text, line), [&](const Expression& e) {
-                if (e.kind == "call")
-                  bind(e.callee, e.args);
-              });
-          });
-        }
+        if (!rules.empty())
+          visit_calls(s, bind);
         if (s.target && (s.kind == "v2_assign" || s.kind == "v2_update" || s.kind == "v2_read"))
           store(*s.target, s.kind == "v2_assign" ? *s.expr : "", s.line);
         if (s.kind == "v2_return" && s.expr)
@@ -2268,22 +2447,31 @@ class ValueExpressions {
     scope_ = nullptr;
     // A row buffer may be empty (zero) before its first draw. A plain
     // packed digit, including 8, carries no evidence of video encoding.
-    for (const auto& [key, values] : definitions)
+    for (const auto& [key, values] : definitions) {
       if (std::ranges::any_of(values, bitwise_row) &&
           std::ranges::all_of(values, [](const Expression& e) {
             return bitwise_row(e) || (e.kind == "number" && e.raw == "0");
           }))
         row_fields_.insert(key);
+    }
     bool changed;
     do {
       changed = false;
-      for (const auto& [name, values] : definitions)
+      for (const auto& [name, values] : definitions) {
+        if (!decimal_mask_fields_.contains(name) &&
+            std::ranges::all_of(values, [&](const Expression& e) { return decimal_mask(e); })) {
+          decimal_mask_fields_.insert(name);
+          changed = true;
+        }
         if (!mask_fields_.contains(name) &&
             std::ranges::all_of(values, [&](const Expression& e) { return mask(e); })) {
           mask_fields_.insert(name);
           changed = true;
         }
+      }
     } while (changed);
+    if (!rules.empty())
+      infer_call_flow(rules);
   }
 
   static void compare_masks(Expression& left, Expression& right) {
@@ -2404,7 +2592,7 @@ class ValueExpressions {
           changed = true;
         }
       }
-      if ((node.op == "==" || node.op == "!=") && mask(*node.left) && mask(*node.right)) {
+      if ((node.op == "==" || node.op == "!=") && needs_mask_comparison(*node.left, *node.right)) {
         compare_masks(*node.left, *node.right);
         changed = true;
       }
@@ -2423,24 +2611,26 @@ class ValueExpressions {
       for (auto& item : *s.items)
         if (item.expr)
           item.expr = parse_expression(item.name, item.line);
-    if (s.items && s.items->size() == 3) {
+    if (s.items && std::ranges::any_of(*s.items, [](const auto& item) {
+          return item.kind == "literal" && item.text == ".";
+        })) {
       auto& items = *s.items;
-      auto& fraction = items.back();
-      if (items.front().kind == "source" && items[1].kind == "literal" &&
-          items[1].text == "." && fraction.kind == "source" && !fraction.width) {
-        const auto value = fraction.expr.value_or(
-            Expression{.kind = "identifier", .name = fraction.name});
-        const auto key = storage_key(value);
-        if (!bitwise_row(value) && !row_fields_.contains(key) && !facts_.rows.find(key)) {
-          // Carry implicit decimal widths through expression materialization.
-          // Only a proven row may reach the video splice without a width.
-          for (auto* item : {&items.front(), &fraction}) {
-            if (item->width)
-              continue;
-            const auto field = std::ranges::find(program_.state, item->name, &V2StateField::name);
-            if (item->expr || field == program_.state.end() || field->type == "packed")
-              item->width = 1;
-          }
+      const auto& fraction = items.back();
+      const auto value = fraction.expr.value_or(
+          Expression{.kind = "identifier", .name = fraction.name});
+      const auto key = storage_key(value);
+      const bool row = items.size() == 3 && items[0].kind == "source" &&
+                       items[1].text == "." && fraction.kind == "source" && !fraction.width &&
+                       (bitwise_row(value) || row_fields_.contains(key) || facts_.rows.find(key));
+      // Promote only implicit decimal fields. Preserve inferred widths, and
+      // leave a packed video row for the separate mantissa splice.
+      if (!row) {
+        for (auto& item : items) {
+          if (item.kind != "source" || item.width)
+            continue;
+          const auto field = std::ranges::find(program_.state, item.name, &V2StateField::name);
+          if (item.expr || field == program_.state.end() || field->type == "packed")
+            item.width = 1;
         }
       }
     }
@@ -2448,7 +2638,7 @@ class ValueExpressions {
       auto& p = *s.predicate;
       auto left = parse_expression(p.left, s.line);
       auto right = parse_expression(p.right, s.line);
-      if (mask(left) && mask(right)) {
+      if (needs_mask_comparison(left, right)) {
         compare_masks(left, right);
         p.left = core::expression_source(left);
         p.right = "8";
@@ -2457,11 +2647,9 @@ class ValueExpressions {
   }
 
   void forget_writes(const V2Statement& s) {
-    if (facts_.masks.empty() && facts_.integers.empty())
+    if (facts_.masks.empty() && facts_.integers.empty() && facts_.rows.empty())
       return;
     std::set<std::string> modified;
-    if (s.kind == "v2_invoke" && s.name && writes_.contains(*s.name))
-      modified = writes_.at(*s.name);
     if (!writes_.empty())
       core::visit_statement_expressions(s, [&](const std::string& text, int line) {
         if (text.find('(') != std::string::npos)
@@ -2474,6 +2662,19 @@ class ValueExpressions {
   }
 
   void track_store(const V2Statement& s) {
+    // Actual arguments use the incoming definitions. Only after binding
+    // them may the callee's guaranteed writes replace the caller's facts.
+    if (s.kind == "v2_invoke" && s.name && return_facts_.contains(*s.name)) {
+      const auto& result = return_facts_.at(*s.name);
+      facts_.reachable &= result.reachable;
+      if (!writes_.contains(*s.name))
+        return;
+      for (const auto& name : writes_.at(*s.name)) {
+        facts_.masks.replace(name, result.masks);
+        facts_.rows.replace(name, result.rows);
+        facts_.integers.replace(name, result.integers);
+      }
+    }
     if (!s.target || (s.kind != "v2_assign" && s.kind != "v2_update" && s.kind != "v2_read"))
       return;
     const auto location = parse_expression(*s.target, s.line);
@@ -2487,32 +2688,12 @@ class ValueExpressions {
       facts_.invalidate(key);
       return;
     }
-    const auto value = parse_expression(*s.expr, s.line);
+    const auto value = analysis_formula(program_, parse_expression(*s.expr, s.line), user_functions_);
     const auto range = integral_range(value);
     facts_.masks.define(key, mask(value) ? std::optional{true} : std::nullopt);
     const bool row = bitwise_row(value) || facts_.rows.find(storage_key(value));
     facts_.rows.define(key, row ? std::optional{true} : std::nullopt);
     facts_.integers.define(key, range);
-  }
-
-  // Analyze a single return with the caller's arguments. This copy is
-  // only for range inference. The actual call still evaluates each argument
-  // once, regardless of the optimizer's choice of whether to inline it.
-  Expression display_formula(const Expression& e) const {
-    if (e.kind != "call" || !observable_calls_.contains(e.callee))
-      return e;
-    for (const auto& rule : program_.rules) {
-      if (rule.name != e.callee || rule.params.size() != e.args.size() ||
-          rule.body.size() != 1 || rule.body.front().kind != "v2_return" ||
-          !rule.body.front().expr)
-        continue;
-      auto formula = parse_expression(*rule.body.front().expr, rule.line);
-      if (core::expression_calls_any(formula, observable_calls_))
-        return e;
-      substitute(formula, rule, e);
-      return formula;
-    }
-    return e;
   }
 
   // Resolve widths while expressions still refer to declared fields. After
@@ -2523,7 +2704,7 @@ class ValueExpressions {
     for (auto& item : items) {
       if (item.kind != "source" || (!item.width && items.size() == 1))
         continue;
-      const auto e = item.expr ? display_formula(*item.expr)
+      const auto e = item.expr ? analysis_formula(program_, *item.expr, user_functions_)
                                : Expression{.kind = "identifier", .name = item.name};
       if (core::expression_calls_any(e, observable_calls_))
         continue;
@@ -2805,6 +2986,10 @@ class ValueExpressions {
     bool ranges = false, ordered = false, mask_labels = false;
     auto selector = parse_expression(*s.expr, s.line);
     const bool mask_selector = mask(selector);
+    const bool decimal_selector = mask_selector && decimal_mask(selector);
+    const auto bit_test = [&](const Expression& label) {
+      return mask_selector && mask(label) && !(decimal_selector && decimal_mask(label));
+    };
     std::set<std::string> modified;
     for (const auto& branch : s.cases) {
       ranges |= !branch.ranges.empty();
@@ -2812,7 +2997,7 @@ class ValueExpressions {
         if (!mask_selector && !may_contain_test(text) && text.find('(') == std::string::npos)
           continue;
         const auto label = parse_expression(text, branch.line);
-        mask_labels |= mask_selector && mask(label);
+        mask_labels |= bit_test(label);
         ordered |= mask_labels;
         ordered |= contains_test(label) || core::expression_calls_any(label, observable_calls_);
         collect_writes(label, modified);
@@ -2873,7 +3058,7 @@ class ValueExpressions {
         auto label = parse_expression(branch.values[i], branch.line);
         V2Statement test{.kind = "v2_condition", .line = branch.line};
         auto lhs = selector;
-        if (mask_selector && mask(label))
+        if (bit_test(label))
           compare_masks(lhs, label);
         value(lhs, test.body, branch.line);
         value(label, test.body, branch.line);
@@ -2895,11 +3080,7 @@ class ValueExpressions {
   }
 
   void lower(V2Statement s, Statements& result) {
-    const bool loop = s.kind == "v2_while" || s.kind == "v2_logical_while" ||
-                      s.kind == "v2_loop" || s.kind == "v2_control_loop";
-    if (loop)
-      facts_ = {};
-    forget_writes(s);
+    enter_flow(s);
     normalize_statement(s);
     track_store(s);
     if (s.kind == "v2_assign" || s.kind == "v2_update") {
@@ -2919,16 +3100,7 @@ class ValueExpressions {
     }
     if (guarded_value(s, result))
       return;
-    statements(s.body);
-    if (!s.then_body.empty() || !s.else_body.empty()) {
-      auto incoming = facts_;
-      statements(s.then_body);
-      std::swap(incoming, facts_);
-      statements(s.else_body);
-      facts_.intersect(incoming);
-    }
-    if (loop)
-      facts_ = {};
+    follow_flow(s, [&](Statements& body) { statements(body); });
     Statements before;
     if (s.predicate) {
       auto& p = *s.predicate;
@@ -3071,7 +3243,7 @@ public:
     const auto check_value = [&](const V2StateField& field, const std::string& text, int line) {
       if ((field.type != "counter" && field.type != "flag") || text.starts_with("stack."))
         return;
-      const auto expr = parse_expression(text, line);
+      const auto expr = analysis_formula(program_, parse_expression(text, line), user_functions_);
       if (core::expression_calls_any(expr, observable_calls_))
         return;
       const int min = field.min.value_or(0);
@@ -3167,8 +3339,18 @@ public:
       if (field.initial || field.initial_stack)
         initialized.insert(field.name);
     }
+    // Only read-only scalar initializers are valid subscript constants in
+    // the body. A write anywhere (including raw output) invalidates one.
+    index_constants_ = constants;
+    for (const auto& [name, value] : initial_literals)
+      if (scalars.contains(name))
+        index_constants_.emplace(name, value);
     const auto check_assignments = [&](Statements& body) {
       visit_statements(body, [&](V2Statement& s) {
+        if (s.target)
+          index_constants_.erase(*s.target);
+        for (const auto& output : s.outputs)
+          index_constants_.erase(output.target);
         if (s.items)
           resolve_display_fields(*s.items, constants, bounded);
         if (s.kind != "v2_assign" || !s.target || !s.expr)
@@ -3187,19 +3369,26 @@ public:
       check_assignments(rule.body);
 
     observable_calls_.insert({"random", "read", "entered"});
-    effectful_functions_.insert({"random", "read", "entered"});
-    for (const auto& rule : program_.rules) {
-      // A single return of a scalar formula cannot modify the caller's state.
-      // Leave such calls on the stack, e.g. square(a) + square(b).
-      if (rule.body.size() != 1 || rule.body.front().kind != "v2_return" ||
-          core::expression_calls_any(parse_expression(*rule.body.front().expr, rule.line),
-                                     observable_calls_))
-        effectful_functions_.insert(rule.name);
-    }
+    // Prove purity from leaves towards callers. Test the original body:
+    // even an unused argument can read input or advance the generator.
+    effectful_functions_ = observable_calls_;
+    std::size_t unresolved;
+    do {
+      unresolved = effectful_functions_.size();
+      for (const auto& rule : program_.rules) {
+        if (effectful_functions_.contains(rule.name) && rule.body.size() == 1 &&
+            rule.body.front().kind == "v2_return" && rule.body.front().expr &&
+            !core::expression_calls_any(parse_expression(*rule.body.front().expr, rule.line),
+                                        effectful_functions_))
+          effectful_functions_.erase(rule.name);
+      }
+    } while (unresolved != effectful_functions_.size());
     prepare_operations(constants);
     statements(program_.body);
     for (auto& rule : program_.rules) {
       facts_ = {};
+      if (const auto it = entry_masks_.find(rule.name); it != entry_masks_.end())
+        facts_.masks = it->second;
       scope_ = &rule;
       statements(rule.body);
     }
@@ -3313,7 +3502,8 @@ private:
 
   // Check a single canonical form after public macros have been expanded.
   // Keep the original label lines, including overlaps with integer intervals.
-  void validate_match_labels(const V2Statement& statement) const {
+  void validate_match_labels(const V2Statement& statement, const V2Program& program,
+                             const std::set<std::string>& functions) const {
     if (statement.kind != "v2_match")
       return;
     MatchLabels labels;
@@ -3323,7 +3513,10 @@ private:
         labels.add(range.min, range.max, std::to_string(range.min) + ".." +
                    std::to_string(range.max), line);
       for (const auto& part : branch.values) {
-        const auto expression = parse_expression(part, line);
+        const auto expression = analysis_formula(program, parse_expression(part, line),
+                                                 functions);
+        if (core::expression_calls_any(expression, functions))
+          continue;
         if (const auto literal = core::validation_literal(expression, constants_)) {
           if (const auto number = core::numeric_value_of_expression(*literal, constants_))
             labels.add(*number, *number, part, line);
@@ -3481,7 +3674,9 @@ private:
         // All uses, including assignment targets and type checks, must see
         // the same public formula as the code generator.
         expand_score_calls(program);
-        const auto check_labels = [&](const V2Statement& s) { validate_match_labels(s); };
+        const auto check_labels = [&](const V2Statement& s) {
+          validate_match_labels(s, program, functions);
+        };
         visit_statements(program.body, check_labels);
         for (const auto& rule : program.rules)
           visit_statements(rule.body, check_labels);

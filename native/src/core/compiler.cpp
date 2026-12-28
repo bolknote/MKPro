@@ -31047,6 +31047,56 @@ std::optional<bool> lower_compact_minmax(LoweringContext& context, const Express
                                          bool minimum) {
   const auto& left = expression.args[0];
   const auto& right = expression.args[1];
+  // A tiny square is still a nonzero arithmetic operand, but /-/ and
+  // К max lose its extended order. For |x| < 1 and a bound >= 1 the
+  // minimum is the square itself. Keep x in Y across the test, so even
+  // for non-square bounds we never round the answer through sqrt(bound).
+  if (minimum) {
+    for (const bool swapped : {false, true}) {
+      const auto& square = swapped ? right : left;
+      const auto& limit = swapped ? left : right;
+      if (limit.kind != "number" || numeric_literal_value(limit).value_or(0) < 1)
+        continue;
+      const Expression* base = nullptr;
+      if (square.kind == "call" && !context.rules.contains(square.callee) &&
+          ((square.callee == "sqr" && square.args.size() == 1) ||
+           (square.callee == "pow" && square.args.size() == 2 &&
+            numeric_literal_value(square.args[1]) == 2)))
+        base = &square.args.front();
+      if (square.op == "*" && square.left && square.right &&
+          square.left->kind == "identifier" && square.right->kind == "identifier" &&
+          square.left->name == square.right->name)
+        base = square.left.get();
+      if (!base || base->kind != "identifier" || minmax_integer_bounds(context, *base))
+        continue;
+      if (!lower_expression_to_x(context, *base))
+        return false;
+      auto& out = context.emitter;
+      const auto small = out.fresh_label("small_square");
+      const auto done = out.fresh_label("clamped_square");
+      out.emit_op(0x0e, "В↑", "save square operand");
+      out.emit_op(0x31, "К |x|", "square magnitude");
+      out.emit_number("1");
+      out.emit_op(0x11, "-", "compare magnitude with one");
+      out.emit_jump(0x59, "F x>=0", small, "small square cannot reach the bound");
+      out.emit_op(0x14, "<->", "restore square operand");
+      out.emit_op(0x22, "F x^2", "normal square");
+      out.emit_op(0x0b, "/-/", "negate normal square");
+      if (!lower_expression_to_x(context, limit))
+        return false;
+      out.emit_op(0x0b, "/-/", "negate positive bound");
+      out.emit_op(0x36, "К max", "clamp normal square");
+      out.emit_op(0x0b, "/-/", "restore minimum sign");
+      out.emit_jump(0x51, "БП", done);
+      out.emit_label(small, {.hidden = true});
+      out.emit_op(0x14, "<->", "restore small operand");
+      out.emit_op(0x22, "F x^2", "preserve extended order");
+      out.emit_label(done, {.hidden = true});
+      clear_current_x_facts(context);
+      context.current_y_variable.reset();
+      return true;
+    }
+  }
   if (minimum && left.kind == "call" && lower_ascii(left.callee) == "max" &&
       left.args.size() == 2U && !context.rules.contains(left.callee) &&
       numeric_literal_value(left.args[1]) == 1.0) {
@@ -34802,6 +34852,18 @@ bool lower_update_statement(LoweringContext& context, const V2Statement& stateme
                   " after computing packed_score() from a current-X argument at line " +
                   std::to_string(statement.line) + ".",
     });
+    return true;
+  }
+  // Only scalar arithmetic reaches this point. In particular, adding cell 0
+  // to a collection and evaluating an indexed lvalue are not identities.
+  if ((statement.op == "+=" || statement.op == "-=") && delta.kind == "number" &&
+      normalize_number_key(delta.raw) == "0") {
+    // A previous store can be deferred to the read implicit in this
+    // update. Commit that definition before its forwarding region ends.
+    if (context.deferred_values.contains(*statement.target)) {
+      emit_recall(context, *statement.target);
+      emit_store(context, *statement.target, "materialize deferred " + *statement.target);
+    }
     return true;
   }
   if (statement.op == "+=" && delta.kind == "number") {

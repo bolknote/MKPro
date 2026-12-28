@@ -41,8 +41,13 @@ INTERACTIONS = ('tail-order', 'comparison-store', 'prompt-chain', 'prompt-argume
                 'mask-through-stop', 'mask-merge', 'mask-other-slot', 'mask-constant',
                 'decimal-repeat', 'literal-zero', 'roll-copy', 'parity-bool',
                 'sign-square', 'repeat-square', 'cell-input', 'shadow-range')
+VALUE_RELATIONS = ('prompt-flag', 'prompt-short-circuit', 'power-subscript', 'power-formula',
+                   'width-nested', 'width-point', 'width-cancel', 'width-slot', 'width-minus',
+                   'mask-exit', 'mask-procedure', 'mask-actual', 'mask-subscript',
+                   'sign-quotient', 'clamp-square', 'zero-update')
 # bank-roll contributes a second independent variant.
-REQUIRED_RELATIONS = (*RANDOM_RELATIONS, 'bank-absolute', *FLOW_RELATIONS, *INTERACTIONS)
+REQUIRED_RELATIONS = (*RANDOM_RELATIONS, 'bank-absolute', *FLOW_RELATIONS, *INTERACTIONS,
+                      *VALUE_RELATIONS)
 
 
 class Builder:
@@ -665,6 +670,96 @@ class Builder:
         case.variants[relation] = case.source.replace(original, other, 1)
         return case
 
+    def value_pair(self, relation):
+        """Move a value across a call, control-flow join or storage boundary."""
+        self.features.update(('metamorphic', 'value-flow', relation))
+        a, b = self.r.randint(1, 8), self.r.randint(0, 9)
+        self.fields = {'x': f'packed = {a}'}
+        if relation.startswith('prompt-'):
+            self.inputs = [b]
+            self.fields['x'] = f'packed = {b % 2}'
+            self.body = [f'pause({a})']
+            if relation == 'prompt-flag':
+                self.functions['id'] = 'fn id(t) { return t }'
+                original, other = 'id(!x)', '!x'
+            else:
+                original, other = '(x || 1)', '1'
+            self.body.append(f'halt({original} + read())')
+        elif relation.startswith('power-'):
+            self.inputs = [-self.r.randint(1, 4)]
+            if relation == 'power-subscript':
+                slot = self.pick([1, 2])
+                self.fields.update(k=f'counter 1..2 = {slot}', p='packed[1..2] = [3, 2]')
+                original, other = self.pick(['p[k]', 'p[k + 0]']), str(4 - slot)
+            else:
+                n = self.r.randint(2, 4)
+                self.fields['x'] = f'packed = {n}'
+                original, other = self.pick([('(-x)', f'(-{n})'), ('(x + 1)', str(n + 1))])
+            self.body = [f'halt(read() ^ {original})']
+        elif relation.startswith('width-'):
+            self.fields['y'] = f'counter 0..9 = {b}'
+            if relation == 'width-nested':
+                self.functions['inc'] = 'fn inc(t) { return t + 1 }'
+                original, other = 'inc(inc(y))', '(y + 2):02'
+            elif relation == 'width-point':
+                self.fields['y'] = f'counter 0..99 = {b}'
+                original, other = 'x, ".", y + 0', 'x + y / 100'
+            elif relation == 'width-slot':
+                self.fields['p'] = f'counter[1..2] 0..99 = [{b}, {a}]'
+                original, other = 'p[1]', 'p[1]:02'
+            elif relation == 'width-minus':
+                original, other = 'y - -y', '(2 * y):02'
+            else:
+                original, other = 'y + y - y', 'y:01'
+            self.body = [f'halt({original})' if relation == 'width-point' else f'halt(x, {original})']
+        elif relation.startswith('mask-'):
+            store = f'x = bit_set(8.{a - 1}2, 7)'
+            # Include equal words and the decimal-carry trap 0A versus 10.
+            operand = 'x'
+            target = self.pick([f'8.{a}', f'bit_toggle(8.{a - 1}2, 7)'])
+            if relation == 'mask-exit':
+                self.inputs = [b]
+                self.body = [f'if read() {{ {store} }} else {{ halt(3) }}']
+            elif relation == 'mask-procedure':
+                self.functions['fill'] = f'fn fill() {{ {store} }}'
+                self.body = ['fill()']
+            elif relation == 'mask-subscript':
+                self.fields.update(k='counter 1..2 = 1', p='packed[1..2] = [0, 0]')
+                self.body = [store.replace('x =', 'p[k] =')]
+                operand = 'p[1 + 0]'
+            else:
+                self.functions['eq'] = 'fn eq(l, r) { return l == r }'
+                self.body = [store]
+            original = (f'eq({operand}, {target})' if relation == 'mask-actual'
+                        else f'{operand} == {target}')
+            other = f'bit_xor({operand}, {target}) == 8'
+            self.body.append(f'halt({original})')
+        elif relation in ('sign-quotient', 'clamp-square'):
+            self.inputs = [f'{self.pick([-1, 1]) * a}E-50']
+            if relation == 'sign-quotient':
+                original, other = 'sign(-(x / 1E50))', '-sign(x / 1E50)'
+            else:
+                square = self.pick(['sqr(x)', 'x * x', 'x ^ 2'])
+                original, other = f'min({square}, {a + 1})', square
+                original, other = f'sign({original})', f'sign({other})'
+            self.body = ['x = read()', f'halt({original})']
+        elif relation == 'zero-update':
+            original, other = self.pick(['x += 0', 'x -= 0']), ''
+            if self.r.randrange(2):
+                self.body = [f'pause({b})', f'x = !{a}', original, 'pause(x)', 'halt(x)']
+            else:
+                # The identity update may be the first consumer of a
+                # definition whose code generation was postponed.
+                self.fields['y'] = 'packed'
+                self.inputs = [b]
+                self.body = ['y = read()', 'x = y + 0.125', original, 'pause(x)', 'halt(x)']
+        else:
+            raise ValueError(relation)
+        case = self.finish()
+        assert case.source.count(original) == 1
+        case.variants[relation] = case.source.replace(original, other, 1)
+        return case
+
     def build(self):
         if self.r.randrange(4) == 0:
             return self.paired()
@@ -728,7 +823,9 @@ def alternate_inputs(case):
         # partial prompt, or the literal copy of the position y).
         if 'cell-input' in tags:
             return replace(case, inputs=[11 if case.inputs[0] != 11 else 22])
-        if tags & {'sign-square', 'repeat-square'}:
+        if tags & {'power-formula', 'power-subscript'}:
+            return replace(case, inputs=[-2 if case.inputs[0] != -2 else -1])
+        if tags & {'sign-square', 'repeat-square', 'clamp-square', 'sign-quotient'}:
             return replace(case, inputs=['1E-52'])
         slot = 0 if tags & {'digit-position', 'tiny-square', 'power-entry'} else -1
         inputs = list(case.inputs)
@@ -784,13 +881,14 @@ def required_pairs(seed, quota, attempts=None):
     """Count distinct dialogues, including the variant and actual inputs."""
     index, seen = 0, set()
     for _ in range(quota):
-        for name in (*RANDOM_RELATIONS, *FLOW_RELATIONS, *INTERACTIONS):
+        for name in (*RANDOM_RELATIONS, *FLOW_RELATIONS, *INTERACTIONS, *VALUE_RELATIONS):
             for attempt in range(max(256, 8 * quota)):
                 builder = Builder(seed, index)
                 index += 1
                 case = (builder.paired(name) if name in RANDOM_RELATIONS else
                         builder.flow_pair(name) if name in FLOW_RELATIONS else
-                        builder.interaction_pair(name))
+                        builder.interaction_pair(name) if name in INTERACTIONS else
+                        builder.value_pair(name))
                 if attempts is not None:
                     attempts.update(case.variants.keys())
                 keys = {(rule, pair_key(case, variant)) for rule, variant in case.variants.items()}

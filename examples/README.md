@@ -405,6 +405,24 @@ program DecimalFields {
 }
 ```
 
+### Widths through a function and an array
+
+The result of the two calls ranges from 2 to 11. It occupies two places
+beside the leading 1, so the first screen reads `111`. The array element
+keeps both digits after the decimal point. The final screen reads `1,02`.
+
+```mkpro
+program Widths {
+  state {
+    n: counter 0..9 = 9
+    a: counter[1..2] 0..99 = [2, 3]
+  }
+  fn inc(t) { return t + 1 }
+  pause(1, inc(inc(n)))
+  halt(1, ".", a[1] + 0)
+}
+```
+
 ### Checking a mask after a choice
 
 Enter 1 to set a bit in the first mask or 0 to use the second mask.
@@ -579,6 +597,21 @@ program Bonus {
   pause(score + !miss)
   pause(!score + 1)
   halt(!(score + 1))
+}
+```
+
+### A fixed exponent in an array
+
+Enter `-2` at the input stop. The index is fixed at 1, so the compiler
+can use a cube even with a negative base. The result is `-8`.
+
+```mkpro
+program FixedPower {
+  state {
+    powers: packed[1..2] = [3, 2]
+    i: counter 1..2 = 1
+  }
+  halt(read() ^ powers[i])
 }
 ```
 
@@ -796,6 +829,20 @@ program SeparateAnswer {
 }
 ```
 
+### A flag beside the answer
+
+Enter 3 at the 7. The program adds the flag value 1 and stops at 4.
+The call to `id` keeps the same prompt as `!x + read()`.
+
+```mkpro
+program FlagAnswer {
+  state { x: packed = 0 }
+  fn id(t) { return t }
+  pause(7)
+  halt(id(!x) + read())
+}
+```
+
 ### Conditional input after a pause
 
 Enter 3 at the first prompt. When 3 appears, press `С/П` without entering
@@ -903,6 +950,23 @@ program MaskLocations {
     8 + 0.1 => halt(1)
     otherwise => halt(0)
   }
+}
+```
+
+### A mask returned through a procedure
+
+Enter 0 to stop at 3. Any other input passes a mask to `fill`.
+The function stores it in `x` for `equal` to read. The result is 0
+because the mask starts with fractional digits `0A` and the literal
+starts with `10`.
+
+```mkpro
+program MaskExit {
+  state { x: packed = 0 }
+  fn fill(m) { x = m }
+  fn equal() { return x == 8.1 }
+  if read() { fill(bit_set(8.02, 7)) } else { halt(3) }
+  halt(equal())
 }
 ```
 

@@ -193,6 +193,11 @@ std::optional<IntegerBounds> integer_bounds(const Expression& e,
                    [](unsigned char ch) { return std::tolower(ch); });
     const auto& arg = e.args.front();
     if (name == "grid_norm" || name == "grid_wrap") {
+      // The exact remainder proof covers only eight input digits. Do not
+      // reinstate a range rejected by the decimal folder for a larger input.
+      if (const auto input = numeric_value_of_expression(arg, constants);
+          input && std::abs(*input) >= 1e8)
+        return std::nullopt;
       if (const auto width = emit::grid_norm_call_width(e.args))
         return IntegerBounds{1, *width};
     }
@@ -362,6 +367,17 @@ std::optional<IntegerBounds> integer_bounds(const Expression& e,
     if (e.left->kind == "identifier" && e.right->kind == "identifier" &&
         e.left->name == e.right->name)
       return IntegerBounds{0, 0};
+    // Keep correlations in exact integer sums. The same scalar denotes
+    // the same value only if evaluating the other term cannot write it.
+    if (e.left->op == "+" && e.left->left && e.left->right &&
+        e.right->kind == "identifier" && a->first >= -99999999 && a->second <= 99999999 &&
+        expression_is_call_free(*e.left)) {
+      for (bool swapped : {false, true}) {
+        const auto& term = swapped ? *e.left->left : *e.left->right;
+        if (term.kind == "identifier" && term.name == e.right->name)
+          return bounds(swapped ? *e.left->right : *e.left->left);
+      }
+    }
     return IntegerBounds{a->first - b->second, a->second - b->first};
   }
   if (e.op == "*" && e.left->kind == "identifier" && e.right->kind == "identifier" &&

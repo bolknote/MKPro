@@ -13,6 +13,7 @@ namespace mkpro::core {
 template <class Fact>
 class ReachingValues {
  public:
+  bool operator==(const ReachingValues&) const = default;
   bool empty() const { return facts_.empty(); }
   void clear() { facts_.clear(); }
   const Fact* find(const std::string& key) const {
@@ -29,10 +30,23 @@ class ReachingValues {
   }
   void invalidate(const std::string& name) {
     facts_.erase(name);
-    const auto prefix = name + "[";
-    auto it = facts_.lower_bound(prefix);
-    while (it != facts_.end() && it->first.starts_with(prefix))
-      it = facts_.erase(it);
+    for (const auto& prefix : {name + "[", name + "."}) {
+      auto it = facts_.lower_bound(prefix);
+      while (it != facts_.end() && it->first.starts_with(prefix))
+        it = facts_.erase(it);
+    }
+  }
+  // Import one global written by a callee, including its exact slots.
+  // Local bindings in the summary must not escape to the caller.
+  void replace(const std::string& name, const ReachingValues& outgoing) {
+    invalidate(name);
+    if (const auto* fact = outgoing.find(name))
+      define(name, *fact);
+    for (const auto& prefix : {name + "[", name + "."}) {
+      auto it = outgoing.facts_.lower_bound(prefix);
+      while (it != outgoing.facts_.end() && it->first.starts_with(prefix))
+        facts_.insert(*it++);
+    }
   }
   void intersect(const ReachingValues& other) {
     std::erase_if(facts_, [&](const auto& entry) {

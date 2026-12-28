@@ -606,6 +606,7 @@ bool lower_binary_operand_above_x(ExpressionEmitApi& api, LoweringContext& conte
   // A repeated anonymous expression (including a bank recall) must
   // produce a new stack value, even if it matches all of X.
   api.emitter.current_x_expression.reset();
+  api.emitter.current_x_known_zero = false;
   const auto chain = peel_current_x_unary_chain(expression);
   if (chain && chain->terminal && chain->terminal->kind == "identifier" &&
       current_x_holds_name(api, chain->terminal->name)) {
@@ -1611,6 +1612,13 @@ bool lower_binary_expression_to_x(ExpressionEmitApi& api, LoweringContext& conte
     context.current_y_variable.reset();
     return true;
   }
+
+  // Use the same stack order for 1 - parity and parity == 0. Even a
+  // redundant store/recall can perturb the following К СЧ on the MK-61.
+  if (expression.op == "-" && expression.left->kind == "number" &&
+      is_numeric_value(context, *expression.left, 1.0) &&
+      roll_modulus(*expression.right, context) == 2)
+    return lower_roll_test(api, context, *expression.right, 2, true);
 
   // Keep the draw in X. Loading a literal and recalling a stored roll
   // instead can change the input to the next К СЧ. Only a literal moves.

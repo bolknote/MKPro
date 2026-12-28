@@ -1471,5 +1471,516 @@
     "inputs": ["0.1"],
     "draws": [],
     "features": ["kill-mask"]
+  },
+  {
+    "index": 310000,
+    "source": "program Probe {\n  state {\n    x: packed = 0\n  }\n  fn id(n) { return n }\n  pause(7)\n  halt(id(!x) + read())\n}\n",
+    "inputs": [3],
+    "draws": [],
+    "features": ["prompt-call"]
+  },
+  {
+    "index": 310001,
+    "source": "program Probe {\n  state {\n    a: packed[1..2] = [3, 2]\n    i: packed = 1\n  }\n  halt(read() ^ (a[i]))\n}\n",
+    "inputs": [-2],
+    "draws": [],
+    "features": ["pow-index"]
+  },
+  {
+    "index": 310002,
+    "source": "program Probe {\n  state {\n    a: packed[1..2] = [3, 2]\n    k: packed = 3\n  }\n  halt(read() ^ (a[k - 2]))\n}\n",
+    "inputs": [-2],
+    "draws": [],
+    "features": ["pow-computed"]
+  },
+  {
+    "index": 310003,
+    "source": "program Probe {\n  state {\n    k: packed = 3\n  }\n  halt(read() ^ (-k))\n}\n",
+    "inputs": [-2],
+    "draws": [],
+    "features": ["power-var-neg"]
+  },
+  {
+    "index": 310004,
+    "source": "program Probe {\n  state {\n    k: packed = 3\n  }\n  halt(read() ^ (k + 1))\n}\n",
+    "inputs": [-2],
+    "draws": [],
+    "features": ["power-addition"]
+  },
+  {
+    "index": 310005,
+    "source": "program Probe {\n  fn p() { return 3 }\n  halt(read() ^ (p() + 0))\n}\n",
+    "inputs": [-2],
+    "draws": [],
+    "features": ["pow-fnz"]
+  },
+  {
+    "index": 310006,
+    "source": "program Probe {\n  state {\n    b: counter 0..9 = 9\n  }\n  fn id(n) { return n }\n  halt(1, id(b) * 2)\n}\n",
+    "inputs": [],
+    "draws": [],
+    "features": ["display-double"]
+  },
+  {
+    "index": 310007,
+    "source": "program Probe {\n  state {\n    b: counter 0..9 = 9\n  }\n  fn inc(t) { return t + 1 }\n  halt(1, inc(inc(b)))\n}\n",
+    "inputs": [],
+    "draws": [],
+    "features": ["display-nested"]
+  },
+  {
+    "index": 310008,
+    "source": "program Probe {\n  state {\n    a: packed = 1\n    b: counter 0..99 = 2\n  }\n  fn id(n) { return n }\n  halt(a, \".\", id(b))\n}\n",
+    "inputs": [],
+    "draws": [],
+    "features": ["dot-fn"]
+  },
+  {
+    "index": 310009,
+    "source": "program Probe {\n  state {\n    a: packed = 1\n    b: counter 0..99 = 2\n  }\n  halt(a, \".\", b + 0)\n}\n",
+    "inputs": [],
+    "draws": [],
+    "features": ["dot-plus"]
+  },
+  {
+    "index": 310010,
+    "source": "program Probe {\n  state {\n    b: counter 0..9 = 2\n  }\n  halt(1, b + b - b)\n}\n",
+    "inputs": [],
+    "draws": [],
+    "features": ["display-cancel"]
+  },
+  {
+    "index": 310011,
+    "source": "program Probe {\n  state {\n    x: packed = 0\n  }\n  loop {\n    x = bit_set(8.02, 7)\n    break\n  }\n  halt(x == 8.1)\n}\n",
+    "inputs": [],
+    "draws": [],
+    "features": ["mask-break"]
+  },
+  {
+    "index": 310012,
+    "source": "program Probe {\n  state {\n    x: packed = 0\n  }\n  if read() { x = bit_set(8.02, 7) } else { halt(3) }\n  halt(x == 8.1)\n}\n",
+    "inputs": [1],
+    "draws": [],
+    "features": ["mask-halt"]
+  },
+  {
+    "index": 310013,
+    "source": "program Probe {\n  state {\n    x: packed = 0\n  }\n  fn get() { return x }\n  x = bit_set(8.02, 7)\n  halt(get() == 8.1)\n}\n",
+    "inputs": [],
+    "draws": [],
+    "features": ["mask-get"]
+  },
+  {
+    "index": 310014,
+    "source": "program Probe {\n  state {\n    x: packed = 0\n  }\n  fn fill() { x = bit_set(8.02, 7) }\n  fill()\n  halt(x == 8.1)\n}\n",
+    "inputs": [],
+    "draws": [],
+    "features": ["mask-proc"]
+  },
+  {
+    "index": 310015,
+    "source": "program Probe {\n  state {\n    x: packed = 0\n  }\n  fn id(n) { return n }\n  x = bit_set(8.02, 7)\n  halt(id(x) == 8.1)\n}\n",
+    "inputs": [],
+    "draws": [],
+    "features": ["mask-id"]
+  },
+  {
+    "index": 310016,
+    "source": "program Probe {\n  state {\n    x: packed = 0\n  }\n  fn eq(p, q) { return p == q }\n  x = bit_set(8.02, 7)\n  halt(eq(x, 8.1))\n}\n",
+    "inputs": [],
+    "draws": [],
+    "features": ["parameter-flow"]
+  },
+  {
+    "index": 310017,
+    "source": "program Probe {\n  state {\n    a: packed[1..2] = [0,0]\n  }\n  fn eq(p, q) { return p == q }\n  a[1] = bit_set(8.02, 7)\n  halt(eq(a[1], 8.1))\n}\n",
+    "inputs": [],
+    "draws": [],
+    "features": ["parameter-index"]
+  },
+  {
+    "index": 310018,
+    "source": "program Probe {\n  state {\n    a: packed[1..2] = [0, 0]\n  }\n  a[1] = bit_set(8.02, 7)\n  halt(a[1 + 0] == bit_mask(0))\n}\n",
+    "inputs": [],
+    "draws": [],
+    "features": ["array-read"]
+  },
+  {
+    "index": 310019,
+    "source": "program Probe {\n  state {\n    a: packed[1..2] = [0, 0]\n  }\n  a[1 + 0] = bit_set(8.02, 7)\n  halt(a[1] == bit_mask(0))\n}\n",
+    "inputs": [],
+    "draws": [],
+    "features": ["array-write"]
+  },
+  {
+    "index": 310020,
+    "source": "program Probe {\n  state {\n    a: packed[1..2] = [0, 0]\n  }\n  a[1 + 0] = bit_set(8.02, 7)\n  halt(a[1 + 0] == bit_mask(0))\n}\n",
+    "inputs": [],
+    "draws": [],
+    "features": ["array-calculated"]
+  },
+  {
+    "index": 310021,
+    "source": "program Probe {\n  state {\n    a: packed[1..2] = [0, 0]\n    i: counter 1..2 = 1\n  }\n  a[i] = bit_set(8.02, 7)\n  halt(a[i] == bit_mask(0))\n}\n",
+    "inputs": [],
+    "draws": [],
+    "features": ["array-dynamic"]
+  },
+  {
+    "index": 310022,
+    "source": "program Probe {\n  state {\n    x: packed\n  }\n  x = read()\n  halt(sign(-(x / 1E50)))\n}\n",
+    "inputs": ["1E-50"],
+    "draws": [],
+    "features": ["tiny-neg"]
+  },
+  {
+    "index": 310023,
+    "source": "program Probe {\n  state {\n    x: packed\n  }\n  x = read()\n  halt(sign(-(-sqr(x))))\n}\n",
+    "inputs": ["1E-50"],
+    "draws": [],
+    "features": ["tiny-dneg"]
+  },
+  {
+    "index": 310024,
+    "source": "program Probe {\n  state {\n    x: packed\n  }\n  x = read()\n  halt(sign(min(sqr(x), 2)))\n}\n",
+    "inputs": ["1E-50"],
+    "draws": [],
+    "features": ["tiny-small"]
+  },
+  {
+    "index": 310025,
+    "source": "program Probe {\n  state {\n    x: packed\n  }\n  x = read()\n  halt(min(sqr(x), 2) * 1E50)\n}\n",
+    "inputs": ["1E-50"],
+    "draws": [],
+    "features": ["tiny-product"]
+  },
+  {
+    "index": 310026,
+    "source": "program Probe {\n  state {\n    x: packed = 0\n    y: packed = 1\n  }\n  pause(7)\n  halt((x || y) + read())\n}\n",
+    "inputs": [3],
+    "draws": [],
+    "features": ["ref-needed"]
+  },
+  {
+    "index": 310027,
+    "source": "program Probe {\n  state {\n    x: packed = 0\n    y: packed = 1\n  }\n  pause(7)\n  halt((y && x) + read())\n}\n",
+    "inputs": [3],
+    "draws": [],
+    "features": ["ref-needed2"]
+  },
+  {
+    "index": 310028,
+    "source": "program Probe {\n  state {\n    x: packed = 0\n    y: packed = 1\n  }\n  pause(7)\n  halt((y || x) + read())\n}\n",
+    "inputs": [3],
+    "draws": [],
+    "features": ["ref-skipped"]
+  },
+  {
+    "index": 310029,
+    "source": "program Probe {\n  state {\n    x: packed = 0\n    y: packed = 1\n  }\n  pause(7)\n  halt((x && y) + read())\n}\n",
+    "inputs": [3],
+    "draws": [],
+    "features": ["ref-skipped2"]
+  },
+  {
+    "index": 310030,
+    "source": "program Probe {\n  state {\n    a: counter[1..2] 0..99 = [2,3]\n    i:packed=1\n  }\n  halt(1, a[i])\n}\n",
+    "inputs": [],
+    "draws": [],
+    "features": ["width-index"]
+  },
+  {
+    "index": 310031,
+    "source": "program Probe {\n  state {\n    a: counter[1..2] 0..99 = [2,3]\n  }\n  halt(1, a[1]*2)\n}\n",
+    "inputs": [],
+    "draws": [],
+    "features": ["width-product"]
+  },
+  {
+    "index": 310032,
+    "source": "program Probe {\n  state {\n    b: counter 0..9 = 2\n  }\n  halt(1, b - -b)\n}\n",
+    "inputs": [],
+    "draws": [],
+    "features": ["display-refminus"]
+  },
+  {
+    "index": 310033,
+    "source": "program Trial {\nstate {\n  x: counter 1..5\n  y: counter 1..5\n  r: packed = 2\n}\nx = read()\ny = read()\nr = (5 < 4)\nr += (3 == (r > r))\npause(r)\npause(x, y:03)\nhalt(r - ((4 == x)))\n}\n",
+    "inputs": [1, 3],
+    "draws": [],
+    "features": ["zero-update", "26123587-17209"]
+  },
+  {
+    "index": 310034,
+    "source": "program Probe {\n  state { r: packed }\n  pause(3)\n  r = !1\n  r += 0\n  pause(r)\n  halt(r)\n}\n",
+    "inputs": [],
+    "draws": [],
+    "features": ["zero-update"]
+  },
+  {
+    "index": 310035,
+    "source": "program Clamp {\n  state { x: packed }\n  x = read()\n  halt(min(sqr(x), 2))\n}\n",
+    "inputs": ["-2"],
+    "draws": [],
+    "features": ["square-bound"]
+  },
+  {
+    "index": 310036,
+    "source": "program Clamp {\n  state { x: packed }\n  x = read()\n  halt(min(2, x * x))\n}\n",
+    "inputs": ["0.5"],
+    "draws": [],
+    "features": ["square-bound"]
+  },
+  {
+    "index": 310037,
+    "source": "program Clamp {\n  state { x: packed }\n  x = read()\n  halt(min(x ^ 2, 2))\n}\n",
+    "inputs": ["0"],
+    "draws": [],
+    "features": ["square-bound"]
+  },
+  {
+    "index": 310038,
+    "source": "program Clamp {\n  state { x: packed }\n  x = read()\n  halt(min(sqr(x), 2))\n}\n",
+    "inputs": ["1"],
+    "draws": [],
+    "features": ["square-bound"]
+  },
+  {
+    "index": 310039,
+    "source": "program Clamp {\n  state { x: packed }\n  x = read()\n  halt(min(sqr(x), 2))\n}\n",
+    "inputs": ["1.25"],
+    "draws": [],
+    "features": ["square-bound"]
+  },
+  {
+    "index": 310040,
+    "source": "program Join {\n  state { x: packed = 0 }\n  fn make() { x = bit_set(8.02, 7) }\n  fn fill() { make() }\n  fill()\n  halt(x == 8.1)\n}\n",
+    "inputs": [],
+    "draws": [],
+    "features": ["mask-return"]
+  },
+  {
+    "index": 310041,
+    "source": "program Join {\n  state { x: packed = 0 }\n  fn fill() {\n    if read() { x = bit_set(8.02, 7) } else { x = bit_mask(1) }\n  }\n  fill()\n  halt(x == 8.1)\n}\n",
+    "inputs": [1],
+    "draws": [],
+    "features": ["mask-return"]
+  },
+  {
+    "index": 310042,
+    "source": "program Join {\n  state { x: packed = 0 }\n  loop {\n    if read() {\n      x = bit_set(8.02, 7)\n      break\n    }\n    x = bit_mask(1)\n    break\n  }\n  halt(x == 8.1)\n}\n",
+    "inputs": [1],
+    "draws": [],
+    "features": ["mask-return"]
+  },
+  {
+    "index": 310043,
+    "source": "program Join {\n  state { x: packed = 0 }\n  if read() { x = 0.1 } else { x = bit_mask(0) }\n  halt(x == 8.1)\n}\n",
+    "inputs": [1],
+    "draws": [],
+    "features": ["mask-return"]
+  },
+  {
+    "index": 310044,
+    "source": "program Join {\n  state { x: packed = 0 }\n  fn fill() { x = 0.1 }\n  x = bit_mask(0)\n  fill()\n  halt(x == 8.1)\n}\n",
+    "inputs": [],
+    "draws": [],
+    "features": ["mask-return"]
+  },
+  {
+    "index": 310045,
+    "source": "program Probe {\n  state {\n    b: counter 0..9 = 9\n  }\n  fn id(n) { return n }\n  halt(1, id(b) * 2:01)\n}\n",
+    "inputs": [],
+    "draws": [],
+    "features": ["display-check"],
+    "diagnostic": "can exceed its"
+  },
+  {
+    "index": 310046,
+    "source": "program Probe {\n  state {\n    v: flag = 0\n  }\n  fn p() { return 2 }\n  v = p()\n  halt(v)\n}\n",
+    "inputs": [],
+    "draws": [],
+    "features": ["invalid-flag-fn"],
+    "diagnostic": "0..1"
+  },
+  {
+    "index": 310047,
+    "source": "program Probe {\n  state {\n    v: flag = 0\n  }\n  fn id(n) { return n }\n  v = id(2)\n  halt(v)\n}\n",
+    "inputs": [],
+    "draws": [],
+    "features": ["invalid-flag-id"],
+    "diagnostic": "0..1"
+  },
+  {
+    "index": 310048,
+    "source": "program Probe {\n  state {\n    v: counter 0..1 = 0\n  }\n  fn id(n) { return n }\n  v = id(2)\n  halt(v)\n}\n",
+    "inputs": [],
+    "draws": [],
+    "features": ["invalid-counter-id"],
+    "diagnostic": "0..1"
+  },
+  {
+    "index": 310049,
+    "source": "program Probe {\n  fn p() { return 28 }\n  halt(bit_mask(p()))\n}\n",
+    "inputs": [],
+    "draws": [],
+    "features": ["invalid-bit-fn"],
+    "diagnostic": "0..27"
+  },
+  {
+    "index": 310050,
+    "source": "program Probe {\n  fn id(n) { return n }\n  halt(bit_mask(id(28)))\n}\n",
+    "inputs": [],
+    "draws": [],
+    "features": ["invalid-bit-id"],
+    "diagnostic": "0..27"
+  },
+  {
+    "index": 310051,
+    "source": "program Probe {\n  fn p() { return 1.5 }\n  halt(digit_at(173, p()))\n}\n",
+    "inputs": [],
+    "draws": [],
+    "features": ["invalid-position-fn"],
+    "diagnostic": "must be an integer"
+  },
+  {
+    "index": 310052,
+    "source": "program Probe {\n  fn id(n) { return n }\n  halt(digit_at(173, id(1.5)))\n}\n",
+    "inputs": [],
+    "draws": [],
+    "features": ["invalid-position-id"],
+    "diagnostic": "must be an integer"
+  },
+  {
+    "index": 310053,
+    "source": "program Probe {\n  state {\n    a: packed[1..2] = [0, 0]\n  }\n  fn p() { return 0 }\n  halt(a[p()])\n}\n",
+    "inputs": [],
+    "draws": [],
+    "features": ["invalid-bank-fn"],
+    "diagnostic": "1..2"
+  },
+  {
+    "index": 310054,
+    "source": "program Probe {\n  state {\n    a: packed[1..2] = [0, 0]\n  }\n  fn id(n) { return n }\n  halt(a[id(0)])\n}\n",
+    "inputs": [],
+    "draws": [],
+    "features": ["invalid-bank-id"],
+    "diagnostic": "1..2"
+  },
+  {
+    "index": 310055,
+    "source": "program Probe {\n  state {\n    x: packed = 0\n  }\n  fn p() { return 0 }\n  match x {\n    0 => halt(1)\n    p() => halt(2)\n    otherwise => halt(3)\n  }\n}\n",
+    "inputs": [],
+    "draws": [],
+    "features": ["invalid-label-fn"],
+    "diagnostic": "Duplicate match value"
+  },
+  {
+    "index": 310056,
+    "source": "program Probe {\n  state {\n    x: packed = 0\n  }\n  fn id(n) { return n }\n  match x {\n    0 => halt(1)\n    id(0) => halt(2)\n    otherwise => halt(3)\n  }\n}\n",
+    "inputs": [],
+    "draws": [],
+    "features": ["invalid-label-id"],
+    "diagnostic": "Duplicate match value"
+  },
+  {
+    "index": 310057,
+    "source": "program Trial {\nstate {\n  x: counter 1..5\n  y: counter 1..5\n  r: packed = 1\n  a: packed[1..2] = [5, 3]\n}\nx = read()\ny = read()\na[read()] -= min(x, y)\npause(a[1])\npause(a[2])\nr += a[1]\nr += (abs(4) - 4)\npause(r)\nhalt(r - (sign(x)))\n}\n",
+    "inputs": [4, 2, 1],
+    "draws": [],
+    "features": ["deferred-zero-update", "26123713-159"]
+  },
+  {
+    "index": 310058,
+    "source": "program Trial {\nstate {\n  x: counter 1..5\n  y: counter 1..5\n  r: packed = 2\n}\nx = read()\ny = read()\nr = (y + 0.125)\nr -= int((sign(2)) / 4)\npause(r)\nhalt((!(r) + min(y, r)))\n}\n",
+    "inputs": [3, 3],
+    "draws": [],
+    "features": ["deferred-zero-update", "26123713-3351"]
+  },
+  {
+    "index": 310059,
+    "source": "program Trial {\nstate {\n  x: counter 1..5\n  y: counter 1..5\n  r: packed = 2\n  a: packed[1..2] = [1, 3]\n  i: counter 1..2\n}\nx = read()\ny = read()\ni = read()\na[i] -= int((i) / 2)\nr += a[i]\nr += (y * (5 < 1))\npause(a[i])\npause(r)\nhalt(r - (int(((i % 2)) / 2)))\n}\n",
+    "inputs": [4, 2, 2],
+    "draws": [],
+    "features": ["deferred-zero-update", "26123713-9967"]
+  },
+  {
+    "index": 310060,
+    "source": "program Transfer {\n  state {\n    a: packed[1..2] = [0,0]\n  }\n  fn fill() { a[1] = bit_set(8.02, 7) }\n  fill()\n  halt(a[1] == 8.1)\n}\n",
+    "inputs": [],
+    "draws": [],
+    "features": ["flow-exit"]
+  },
+  {
+    "index": 310061,
+    "source": "program Transfer {\n  state {\n    a: packed[1..2] = [0,0]\n  }\n  fn fill() { a[1] = 0.1 }\n  a[1] = bit_set(8.02, 7)\n  fill()\n  halt(a[1] == 8.1)\n}\n",
+    "inputs": [],
+    "draws": [],
+    "features": ["flow-exit"]
+  },
+  {
+    "index": 310062,
+    "source": "program Transfer {\n  state {\n    x: packed = 0\n  }\n  fn fill() { x = bit_set(8.02, 7) }\n  fn id(n) { return n }\n  fn eq(l,r) { return l == r }\n  fill()\n  halt(eq(id(x),8.1))\n}\n",
+    "inputs": [],
+    "draws": [],
+    "features": ["flow-exit"]
+  },
+  {
+    "index": 310063,
+    "source": "program Transfer {\n  state {\n    x: packed = 0\n  }\n  fn id(n) { return n }\n  fn f(p) { return id(p) }\n  pause(7)\n  halt(f(!x) + read())\n}\n",
+    "inputs": [3],
+    "draws": [],
+    "features": ["nested-flag-answer"]
+  },
+  {
+    "index": 310064,
+    "source": "program Transfer {\n  state {\n    x: packed = 0\n  }\n  fn put() { x = bit_and(8.1, 9.5555555) }\n  put()\n  halt(x == bit_set(8.02, 7))\n}\n",
+    "inputs": [],
+    "draws": [],
+    "features": ["flow-exit"]
+  },
+  {
+    "index": 310065,
+    "source": "program Transfer {\n  state {\n    x: packed = 0\n  }\n  fn put() { x = bit_and(8.1, 9.5555555) }\n  put()\n  halt(x == 8.1)\n}\n",
+    "inputs": [],
+    "draws": [],
+    "features": ["flow-exit"]
+  },
+  {
+    "index": 310066,
+    "source": "program Transfer {\n  state {\n    x: packed = 0\n    i: counter 1..2 = 1\n    a: packed[1..2] = [0,0.1]\n  }\n  x = bit_set(8.02, 7)\n  a[i] = x\n  i = 2\n  halt(a[i] == 8.1)\n}\n",
+    "inputs": [],
+    "draws": [],
+    "features": ["flow-exit"]
+  },
+  {
+    "index": 310067,
+    "source": "program Transfer {\n  state {\n    x: packed = 0\n  }\n  match read() {\n    1 => x = bit_set(8.02, 7)\n    otherwise => halt(1)\n  }\n  halt(x == 8.1)\n}\n",
+    "inputs": [1],
+    "draws": [],
+    "features": ["flow-exit"]
+  },
+  {
+    "index": 310068,
+    "source": "program Transfer {\n  state {\n    x: packed = 0\n  }\n  x = bit_set(8.02, 7)\n  loop {\n    if read() { x = 0.1 } else { x = bit_mask(0) }\n    break\n  }\n  halt(x == 8.1)\n}\n",
+    "inputs": [1],
+    "draws": [],
+    "features": ["flow-exit"]
+  },
+  {
+    "index": 310069,
+    "source": "program Bounds {\n  state { a: packed[1..3] = [4,5,6] }\n  fn id(t) { return t }\n  halt(a[grid_norm(1E9)])\n}\n",
+    "inputs": [],
+    "draws": [],
+    "features": ["grid-index"],
+    "diagnostic": "integer in 1..3"
+  },
+  {
+    "index": 310070,
+    "source": "program Bounds {\n  state { a: packed[1..3] = [4,5,6] }\n  fn id(t) { return t }\n  halt(a[grid_wrap(id(-1E8))])\n}\n",
+    "inputs": [],
+    "draws": [],
+    "features": ["grid-index"],
+    "diagnostic": "integer in 1..3"
   }
 ]

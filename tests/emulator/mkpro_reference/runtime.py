@@ -110,6 +110,7 @@ class Interpreter:
         self.trace = []
         self.state, self.locals, self.constants, self.bounds = {}, {}, {}, {}
         self.pending = False
+        self.guarded_prompt = None
         self.draw_count = 0
         self.written = set(assigned_fields(self.p.body))
         for params, body in self.p.functions.values():
@@ -204,7 +205,7 @@ class Interpreter:
         if key in self.written or key not in self.p.fields:
             return False
         kind, _, _, _, init = self.p.fields[key]
-        if kind != 'packed' or not init:
+        if kind not in ('packed', 'counter', 'flag') or not init:
             return False
         values = init[1] if init[0] == 'list' else [init]
         return all(v[0] == 'number' or (v[0] == 'name' and v[1] in self.p.constants) or
@@ -250,10 +251,15 @@ class Interpreter:
             if op in ('&&', '||'):
                 if bool(left) == (op == '||'):
                     return D(int(bool(left)))
-                # The answer to a conditional request is not available on
-                # a preceding pause. First decide whether to ask at all.
-                self.pending = False
-                return D(int(bool(self.value(rhs))))
+                # A read guarded by this operand needs its own stop. If
+                # the operand is pure, a subsequent unconditional read can
+                # still take the answer on the preceding pause.
+                previous = self.guarded_prompt
+                self.guarded_prompt = len(self.stops)
+                try:
+                    return D(int(bool(self.value(rhs))))
+                finally:
+                    self.guarded_prompt = previous
             right = self.value(rhs)
             if op == '..':
                 return left, right
@@ -343,7 +349,7 @@ class Interpreter:
             return
         name = name.lower()
         if name in ('read', 'entered'):
-            if not self.pending:
+            if not self.pending or len(self.stops) == self.guarded_prompt:
                 if name == 'entered':
                     raise Unsupported('manual single-step input without a prompt')
                 self.persist_across_stop()
@@ -375,10 +381,26 @@ class Interpreter:
             return x, x
         if e[0] == 'name':
             return env.get(e[1])
+        if e[0] == 'index':
+            return self.bounds_of(e[1], env)
+        if e[0] == 'unary':
+            if e[1] == '!':
+                return 0, 1
+            arg = self.bounds_of(e[2], env)
+            if arg:
+                return (-arg[1], -arg[0]) if e[1] == '-' else arg
         if e[0] == 'binary':
             if e[1] in ('==', '!=', '>', '>=', '<', '<=', 'in', '&&', '||'):
                 return (0, 1)
             a, b = self.bounds_of(e[2], env), self.bounds_of(e[3], env)
+            if e[1] == '-' and e[3][0] == 'name' and a and b:
+                if e[2] == e[3]:
+                    return 0, 0
+                if (e[2][:2] == ('binary', '+') and max(map(abs, a)) < 100000000
+                        and all(x[0] in ('number', 'name') for x in e[2][2:])):
+                    for j in (2, 3):
+                        if e[2][j] == e[3]:
+                            return self.bounds_of(e[2][5-j], env)
             if e[1] == '%' and a and min(a) >= 0 and b and min(b) > 0:
                 return 0, min(max(a), max(b) - 1)
             if a and b and (e[1] in ('+', '-', '*') or

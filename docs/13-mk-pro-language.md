@@ -188,6 +188,13 @@ An unknown field in a packed number defaults to one digit. Specify an
 explicit width for a multi-digit `packed` value. A single expression without
 a width uses the calculator's ordinary numeric display.
 
+Array elements and simple function results retain their inferred widths.
+With `b: counter 0..9 = 9` and `fn inc(t) { return t + 1 }`,
+`halt(1, inc(inc(b)))` displays `111`. The two calls give a range of
+2 through 11, which takes two places. The expression `b + b - b` fits
+in one place. With `c: counter 0..99 = 2`, `halt(1, ".", c + 0)` displays
+`1,02` because the range reserves two places after the point.
+
 For `packed` fields `a = 1` and `b = 2`, `halt(a, ".", b)` and
 `halt(a + 0, ".", b)` display `1,2`. Repeating `a` displays `1,1`.
 A bitwise row such as `bit_not(5 / 9)` after the point uses its video
@@ -334,6 +341,11 @@ input even for `x = x` or a result that is never used again.
 With `fn plus(t) { return ask() + t }`, type 3 at `pause(7)`.
 The following `halt(plus(2))` displays 5. An intervening assignment
 requires a separate stop for the answer, even through nested calls.
+
+With `x = 0` and `fn id(t) { return t }`, enter 3 at `pause(7)`.
+Both `halt(id(!x) + read())` and `halt((x || 1) + read())` go straight
+to 4. A read inside the right operand of `||` or `&&` asks for input
+only when that operand runs.
 
 Pure calculations in a formula preserve an answer to a mandatory input
 immediately following a pause. With `x = 2`, entering `3` at `pause(7)`
@@ -523,6 +535,12 @@ duplicate label, including when a `const` names one of the expressions.
 `acos(1)` is zero in every angular mode, so `a[acos(1)]` is out of
 bounds for `a: packed[1..2]`. Duplicate label checks include expanded
 formulas. For example, `packed_score(0, 1, 0)` and `0` denote the same label.
+
+The checks also follow simple functions with a single return. Given
+`fn id(t) { return t }`, the compiler rejects assigning `id(2)` to a
+`flag`, calling `bit_mask(id(28))` or `digit_at(42, id(1.5))`, and
+using both `0` and `id(0)` in one match. This analysis preserves argument
+evaluation in the executable program.
 
 The range belongs to the declared variable. With `a: flag = 1` and
 `x: packed`, the assignment `x = a + 0.5` stores `1.5` in `x`.
@@ -1461,6 +1479,9 @@ so the compiler takes these writes into account too.
 For an unchanged element the same rule applies to a computed index
 `a[1 + 0]`, a named initializer `[N, 2]` with `const N = 3`, or a call to
 `fn power() { return a[1] }`. All three forms give `-8` for input `-2`.
+If `state` initializes `i = 1` and `k = 3` and both stay unchanged,
+the same input gives `-8` for `read() ^ a[i]`, `16` for `read() ^ (k + 1)`
+and `-0.125` for `read() ^ (-k)`.
 
 `a % b` computes the remainder `a - int(a / b) * b`, where `int` truncates
 toward zero. The divisor must be nonzero. The remainder keeps the sign of
@@ -1537,6 +1558,10 @@ and `min(random(1..9), 9)` preserve the sequence from `random(1..9)`.
 With a fixed `i`, `int(a[i])` needs no truncation immediately after
 `a[i] = random(1..9)`. For a roll `n`, `(n ^ 1) % 2` and `n % 2` produce
 the same parity sequence. Each turn still consumes one draw.
+
+With `fn roll() { return random(1..9) }` and `n = roll()`, use
+`!!(n % 2)` for odd rolls and `1 - (n % 2)` for even rolls.
+Displaying either expression in a loop preserves the sequence of draws.
 
 For `n = random(1..9)`, `n % 10` is just `n`. Displaying `n % 2` on
 each iteration gives `0, 0, 1, 1, 0, 1, 0, 0` after a reset. The compiler
@@ -1664,6 +1689,20 @@ an ordinary number changes the next comparison. A parameter with the same
 name in another function has no effect. Both `sum(8, 0.1)` and `-(-8.1)`
 also denote the mask `8.1`.
 
+Only paths that reach the comparison contribute values. If one branch
+ends in `halt`, a mask assignment in the other branch suffices.
+After an unconditional `loop`, the exits through `break` determine the
+value. The compiler also tracks mask stores in procedures and mask
+arguments at call sites. With a fixed `i = 1`, both `a[1 + 0]` and
+`a[i]` refer to the same slot.
+
+When a function reads `x` from `state`, the bit comparison applies if
+`x` holds a mask at every call. In the [procedure example](../examples/README.md#a-mask-returned-through-a-procedure),
+`fill` stores its argument in `x` and the next function reads it.
+A single subtraction suffices when both words contain only decimal
+digits. For example, each fractional digit of `bit_and(v, 9.5555555)`
+is 0, 1, 4 or 5.
+
 The compiler can evaluate masks with constant indices at compile time.
 In an initializer or in the main program, `bit_or(bit_mask(0), bit_mask(1))`
 gives `8.3`. The comparison `2 < bit_mask(1)` gives 1 and
@@ -1702,6 +1741,8 @@ quotient rounding. It returns `0.8` for `9999997`.
 The reference interpreter enforces the same limit for both functions.
 It expects `8` from `grid_norm(99999998, 9)` and reports `Unsupported`
 for `grid_norm(1E8, 9)`. An exact result is outside the contract there.
+For an array `a: packed[1..3]`, the compiler rejects `a[grid_norm(1E9)]`
+because it cannot establish a valid slot for that constant.
 
 `sum(a, b, c)` adds from left to right, like `a + b + c`.
 With `a: counter 0..9 = 7`, the compiler reduces `sum(a, 12, 12)` to
@@ -1826,7 +1867,9 @@ the square in a register and recalling it after the stop yields zero.
 Entering `1E-8` with `ВП` and evaluating `-sqr(x)` gives `-1E-16`.
 
 For `x = 1E-50`, `sign(-sqr(x))` gives −1, `sign(min(sqr(x), 1))` gives 1,
-and `abs(-sqr(x)) * 1E50` recovers `1E-50` within one expression. Both
+and `abs(-sqr(x)) * 1E50` recovers `1E-50` within one expression.
+For the same input, `sign(-(x / 1E50))` gives −1 and
+`min(sqr(x), 2) * 1E50` recovers `1E-50`. Both
 `(x ^ 2) == (x ^ 2)` and `sqr(x) / sqr(x)` give 1 on this input.
 For `x = 0` the quotient still involves division by zero.
 

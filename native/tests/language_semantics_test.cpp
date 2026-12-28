@@ -321,10 +321,16 @@ void emulator_expression_effects() {
   // No packed-word pattern here. Keep both operands live when entering a
   // literal after В↑ and reuse the saved subtrahend in the second term.
   for (const std::string half : {"int(d / 2)", "int(d * 0.5)"}) {
-    const auto bits = compile_probe(
-        "program Digit {\nstate {\na: packed = 7.7\nd: counter 0..7 = 0\n"
-        "h: counter 0..3 = 0\nt: counter 0..21 = 0\n}\nd = int(a)\nh = " +
-        half + "\nt += d - h - int(h/2)\nhalt(t)\n}");
+    // A literal initializer can specialize the entire expression. Keep
+    // the fixed case, and leave the register open for the parameter sweep.
+    const auto digit_program = [&](const std::string& initial) {
+      return compile_probe(
+          "program Digit {\nstate {\na: packed" + initial + "\nd: counter 0..7 = 0\n"
+          "h: counter 0..3 = 0\nt: counter 0..21 = 0\n}\nd = int(a)\nh = " +
+          half + "\nt += d - h - int(h/2)\nhalt(t)\n}");
+    };
+    check_display(digit_program(" = 7.7"), {}, 3, "fixed digit in " + half);
+    const auto bits = digit_program("");
     for (int digit = 0; digit < 8; ++digit)
       check_display(bits, {{"a", digit}}, digit - digit / 2 - digit / 4,
                     "stack-resident shared operand in " + half);
@@ -697,6 +703,14 @@ void compiler_source_validation() {
   rejected("state { g: group(1..2) { x: packed } }\ng[0.5].x++\nhalt(0)", "integer in 1..2");
   rejected("state { g: group(0..1) { x: packed } }\ng[1 / 3].x++\nhalt(0)", "integer in 0..1");
   rejected(bank + "state { v: packed = a[1.5] }\nhalt(v)", "integer in 1..3");
+  const std::string wrapped = "fn id(v) { return v }\nfn pass(t) { return id(t) }\n";
+  rejected(bank + wrapped + "halt(a[pass(0)])", "integer in 1..3");
+  rejected(bank + wrapped + "halt(a[grid_wrap(pass(-1E8))])", "integer in 1..3");
+  rejected("state { f: flag }\n" + wrapped + "f = pass(2)\nhalt(f)", "integer in 0..1");
+  rejected(wrapped + "halt(bit_mask(pass(28)))", "integer in 0..27");
+  rejected(wrapped + "halt(digit_at(42, pass(1.5)))", "must be an integer");
+  rejected(wrapped + "match 0 {\n0 => halt(1)\npass(0) => halt(2)\notherwise => halt(3)\n}",
+           "Duplicate match value");
   rejected(bank + "halt(a_1)", "Undeclared variable 'a_1'");
   rejected(bank + "if 0 { __typo++ }\nhalt(b)", "Undeclared variable '__typo'");
   rejected("halt(__mkpro_call_1)", "Undeclared variable '__mkpro_call_1'");
@@ -997,7 +1011,8 @@ void emulator_display_field_order() {
 
 void compiler_bounded_values() {
   const auto formula = [](const std::string& expr) {
-    return compile_probe("program Range {\nstate { a: counter 0..99 = 6 }\nhalt(" + expr + ")\n}");
+    // check_display supplies a different register value on each run.
+    return compile_probe("program Range {\nstate { a: counter 0..99 }\nhalt(" + expr + ")\n}");
   };
   const auto same_codes = [&](const std::string& expected,
                               std::initializer_list<std::string> expressions) {
@@ -1017,7 +1032,7 @@ void compiler_bounded_values() {
   require(formula("min(a+1, 100)").steps.size() == formula("a+1").steps.size(),
           "the shifted counter stays in range");
   const auto branch = [](const std::string& test) {
-    return compile_probe("program Range {\nstate { a: counter 0..99 = 6 }\nif " + test +
+    return compile_probe("program Range {\nstate { a: counter 0..99 }\nif " + test +
                          " { halt(1) }\nhalt(0)\n}");
   };
   for (const std::string test : {"a <= 99", "a > 99", "a == a"}) {
@@ -1046,7 +1061,7 @@ void compiler_bounded_values() {
     check_display(clamp, {{"a", input}}, std::min(input, 98), "partial clamp");
   }
   for (const std::string dividend : {"a", "int(a)"}) {
-    const auto wrapped = compile_probe("program Wrap {\nstate { a: counter 0..9 = 8 }\n"
+    const auto wrapped = compile_probe("program Wrap {\nstate { a: counter 0..9 }\n"
                                        "a = frac(" +
                                        dividend +
                                        " / 4) * 4\n"
@@ -1135,6 +1150,11 @@ void emulator_expression_and_board_composition() {
     screens(copy + "pause(a > 1)\n}", {"1,"}, {"4"});
     screens(copy + "pause(a % 10)\n}", {"4,"}, {"4"});
     const std::string read = "state { x: packed }\nx = read()\n";
+    // input_number replays key presses. Enter each sign after its digits.
+    screens(bank + "halt(read() ^ a[i])", {"-8,"}, {"2-"});
+    screens(read + "halt(sign(-(x / 1E50)))", {"-1,"}, {"1E50-"});
+    screens(read + "halt(sign(min(sqr(x), 2)))", {"1,"}, {"1E50-"});
+    screens(read + "halt(min(2, x * x))", {"2,"}, {"3-"});
     screens(read + "halt(min(x, 10) - x)", {"0,"}, {"2"});
     screens(read + "halt(max(10, x) - x)", {"8,"}, {"2"});
     screens(bank + "halt(read() ^ a[1])", {"-8,"}, {"2-"});
@@ -1729,6 +1749,21 @@ void emulator_input_operands_and_stops() {
     check("state { n: packed = 1 }\nfn inc() {\nn++\nreturn n\n}\n"
           "fn pick(t) {\nif t { return inc() }\nreturn n\n}\nhalt(pick(read()))", {1}, {2});
     check("state { x: packed = 2 }\npause(42)\nhalt(x + !read())", {0}, {3});
+    check("state { x: packed = 0 }\nfn id(n) { return n }\npause(7)\nhalt(id(!x) + read())",
+          {3}, {4});
+    check("state { x: packed = 0 }\nfn fill() { x = bit_set(8.02, 7) }\n"
+          "fn equal(p, q) { return p == q }\nif read() { fill() } else { halt(3) }\n"
+          "halt(equal(x, 8.1))", {1}, {0});
+    check("state { x: packed = 0 }\nfn fill(m) { x = m }\n"
+          "fn compare() { return x == 8.1 }\nfill(bit_set(8.02, 7))\nhalt(compare())",
+          {}, {0});
+    check("state { x: packed = 0 }\nfn finish() { halt(3) }\n"
+          "if read() { x = bit_set(8.02, 7) } else { finish() }\nhalt(x == 8.1)", {1}, {0});
+    check("state { x: packed = 0 }\nloop {\nx = bit_set(8.02, 7)\nbreak\n}\nhalt(x == 8.1)",
+          {}, {0});
+    check("state { x: packed }\npause(3)\nx = !1\nx += 0\npause(x)\nhalt(x)", {}, {3, 0, 0});
+    check("state {\nx: packed = 1\ny: packed\n}\ny = read()\nx += y\nx -= 0\npause(x)\nhalt(x)",
+          {3}, {4, 4});
     check("state { x: packed }\nfn ask() { return read() }\nx = read()\n"
           "if x { pause(1) } else { pause(2) }\nhalt(ask())", {0, 3}, {3});
     check("state {\na: packed\nn: packed\n}\nfn roll() { return random(1..9) }\n"

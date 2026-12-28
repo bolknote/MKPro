@@ -439,6 +439,20 @@ halt(a, ".", b)''', fields='a: counter 0..23 = 9\nb: counter 0..99 = 5')
             **{i: [1] for i in range(300074, 300081)},
             300081: [11, 1], 300082: [3], 300083: [3], 300084: [3],
             **{i: [0] for i in range(300085, 300092)},
+            310000: [7, 4], 310001: [-8], 310002: [-8], 310003: [D('-0.125')],
+            310004: [16], 310005: [-8], 310006: [118], 310007: [111],
+            310008: [D('1.02')], 310009: [D('1.02')], 310010: [12],
+            **{i: [0] for i in range(310011, 310022)},
+            310022: [-1], 310023: [1], 310024: [1], 310025: [D('1E-50')],
+            310026: [7, 4], 310027: [7, 3], 310028: [7, 4], 310029: [7, 3],
+            310030: [102], 310031: [1004], 310032: [104],
+            310033: [0, 1003, 0], 310034: [3, 0, 0],
+            310035: [2], 310036: [D('0.25')], 310037: [0],
+            310038: [1], 310039: [D('1.5625')],
+            **{i: [0] for i in range(310040, 310045)},
+            310057: [3, 3, 4, 3], 310058: [D('3.125'), 3], 310059: [2, 4, 4],
+            310060: [0], 310061: [0], 310062: [0], 310063: [7, 4], 310064: [0],
+            310065: [1], 310066: [0], 310067: [0], 310068: [0],
         }
         cases = [case for case in read_cases(REGRESSIONS) if not case.diagnostic]
         self.assertCountEqual([c.index for c in cases], expected.keys())
@@ -518,6 +532,11 @@ class ROMTest(unittest.TestCase):
         for name, inputs, expected in [('SlotRoll', [], [4, 6, 9, 1, 8, 9, 4, 6]),
                                        ('AddAnswer', [3], [7, 5]),
                                        ('AnswerChain', [3, 3], [7, 5, 7, None, 5]),
+                                       ('Widths', [], [111, D('1.02')]),
+                                       ('FlagAnswer', [3], [7, 4]),
+                                       ('FixedPower', [-2], [None, -8]),
+                                       ('MaskExit', [1], [None, 0]),
+                                       ('MaskExit', [0], [None, 3]),
                                        ('MaskChoice', [1], [None, 7, 0]),
                                        ('MaskChoice', [0], [None, 7, 1]),
                                        ('DecimalFields', [], [D('1.2'), D('1.1'), 'L,0']),
@@ -616,15 +635,55 @@ class ROMTest(unittest.TestCase):
                   '994146446946169177764146416944764793939761161747')
         worker = Worker(Path(os.environ['MKPRO_SEMANTIC_RUNNER']).resolve())
         self.addCleanup(worker.close)
-        for store, expression in [('x = 2', 'int(n)'), ('x = n', 'int(n)'),
-                                  ('x = n', 'int(x)'), ('', '!!(n % 2)')]:
+        rolls = list(map(int, stream))
+        odd = [n % 2 for n in rolls]
+        even = [1 - n for n in odd]
+        for store, expression, expected in [
+                ('n = random(1..9)\nx = 2', 'int(n)', rolls),
+                ('n = random(1..9)\nx = n', 'int(n)', rolls),
+                ('n = random(1..9)\nx = n', 'int(x)', rolls),
+                ('n = random(1..9)', '!!(n % 2)', odd),
+                ('n = roll()', '!!(n % 2)', odd),
+                ('n = random(1..9)', '1 - (n % 2)', even),
+                ('n = roll()', '1 - (n % 2)', even)]:
             source = ('program Series {\nstate {\nx: packed\nn: packed\n}\n'
-                      f'loop {{\nn = random(1..9)\n{store}\npause({expression})\n}}\n}}')
-            expected = [int(x) % 2 if '%' in expression else int(x) for x in stream]
+                      'fn roll() { return random(1..9) }\n'
+                      f'loop {{\n{store}\npause({expression})\n}}\n}}')
             events = [Stop('pause', D(n), draws=i + 1) for i, n in enumerate(expected)]
             for mode in (False, True):
                 with self.subTest(store=store, expression=expression, no_search=mode):
                     self.assertIsNone(check(events, worker.run(source, events, mode)))
+
+    def test_mask_arguments_and_exit_paths(self):
+        worker = Worker(Path(os.environ['MKPRO_SEMANTIC_RUNNER']).resolve())
+        self.addCleanup(worker.close)
+        value = 'bit_set(8.02, 7)'
+        store = 'fn fill(m) { x = m }\n'
+        compare = 'fn same() { return x == 8.1 }\n'
+        for body, inputs, expected in [
+                (store + f'fill({value})\nhalt(x == 8.1)', [], [0]),
+                (store + f'fn put() {{ fill({value}) }}\nput()\nhalt(x == 8.1)', [], [0]),
+                (compare + f'x = {value}\nhalt(same())', [], [0]),
+                (compare + 'x = 8.1\npause(same())\nx = 0.1\nhalt(same())', [], [1, 0]),
+                (store + compare + f'fill({value})\nhalt(same())', [], [0]),
+                ('fn finish() { halt(3) }\n'
+                 f'if read() {{ x = {value} }} else {{ finish() }}\nhalt(x == 8.1)', [1], [0])]:
+            with self.subTest(body=body):
+                source = 'program Transfer {\nstate { x: packed = 0 }\n' + body + '\n}'
+                case = Case(0, source, inputs, [], [])
+                self.assertEqual([s.display for s in case.execute().stops
+                                  if s.display is not None], expected)
+                result = trial(worker, case)
+                self.assertFalse(result['errors'], result)
+
+    def test_prompt_answer_precedes_flag_argument(self):
+        worker = Worker(Path(os.environ['MKPRO_SEMANTIC_RUNNER']).resolve())
+        self.addCleanup(worker.close)
+        source = ('program Input {\nstate { x: packed = 0 }\nfn id(n) { return n }\n'
+                  'pause(7)\nhalt(id(!x) + read())\n}')
+        events = [Stop('pause', D(7), D(3)), Stop('halt', D(4))]
+        for mode in (False, True):
+            self.assertIsNone(check(events, worker.run(source, events, mode)))
 
     def test_static_diagnostics(self):
         worker = Worker(Path(os.environ['MKPRO_SEMANTIC_RUNNER']).resolve())
