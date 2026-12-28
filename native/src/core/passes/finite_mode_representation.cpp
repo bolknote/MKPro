@@ -3867,7 +3867,9 @@ static std::vector<Plan> discover_preloaded_inline_carriers(
       for(auto p:predecessors[s]){if(!spend())return reject("control normalization exhausted");before=before&&out[p];}
       normalized[s]=before;
       const bool after=before||normalized_stores.contains(flow.execution_states[s].item_index);
-      if(after==out[s])continue;out[s]=after;
+      if (after == out[s])
+        continue;
+      out[s] = after;
       for(auto n:flow.execution_successors[s])if(!queued[n]){queued[n]=true;pending.push_back(n);}
     }
     for(auto read:control_reads){

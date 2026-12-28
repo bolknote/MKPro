@@ -2165,7 +2165,10 @@ std::optional<ConstrainedRepresentation> zero_underflow_conditional_return(
     const auto* target=std::get_if<std::string>(&ops[branch].target);
     if(!target || !labels.contains(*target))continue;
     auto store=labels.at(*target);while(store<ops.size() && ops[store].kind==IrKind::Label)++store;
-    if(store>=ops.size())continue;const auto recall=next(store);const auto ret=next(recall);
+    if (store >= ops.size())
+      continue;
+    const auto recall = next(store);
+    const auto ret = next(recall);
     if(ret>=ops.size() || ops[store].kind!=IrKind::Store || ops[store].opcode!=0x43 ||
         ops[recall].kind!=IrKind::IndirectRecall || ops[recall].opcode!=0xd3 ||
         ops[ret].kind!=IrKind::Return || ops[ret].opcode!=0x52 ||
@@ -3907,8 +3910,7 @@ TransactionSearchResult<LayoutSearchArtifact> search_joint_representation_constr
       auto partition_limits = limits;
       --partition_limits.maximum_depth; // Pay for this root's enabling edge.
       if (cells(*child) > origin_cells)
-        partition_limits.maximum_growth_cells -=
-            static_cast<std::size_t>(cells(*child) - origin_cells);
+        partition_limits.maximum_growth_cells -= cells(*child) - origin_cells;
       const auto partitioned = search_joint_representation_constraints_impl(
           *child, options, finalize, partition_limits, preload_environment_complete,
           ProloguePartitionLane::Disabled, proof_counts, finalize_intermediate);
@@ -4208,7 +4210,9 @@ std::vector<ConstrainedRepresentation> deferred_recolored_copy_stores(
     for(std::size_t s=0;s<flow.execution_states.size();++s){
       for(const auto& edge:flow.execution_edges[s]){
         const auto& target=flow.execution_states[edge.target_state];
-        if(target.item_index!=store)continue;rooted=true;
+        if (target.item_index != store)
+          continue;
+        rooted = true;
         if(flow.execution_states[s].item_index!=recall || edge.kind!=PostLayoutExecutionEdgeKind::Fallthrough ||
             flow.execution_states[s].return_stack!=target.return_stack ||
             flow.execution_states[s].formal_return_stack!=target.formal_return_stack)closed=false;
@@ -5052,10 +5056,16 @@ contextual_copy_transport_layout_transactions_impl(const LayoutSearchArtifact& a
         if(!flow.proved || prepare_shared_helper_dual_mode_layout(root.artifact.items,flow,control.address_space_model).applied<=0)continue;
         const auto accept_entry=[&](const std::vector<IrOp>& recolored){
               if(entry_prologues.size()>=8U)return;
-              for(auto& proposal:passes::deferred_idempotent_entry_prologue_candidates(recolored,root.artifact.preloads,control,root.targets)){
-                auto child=apply(root.artifact,std::move(proposal));if(!child)continue;
-                auto next=root;next.artifact=std::move(*child);
-                if(!refresh_constraint_targets(next))continue;retire_moved_initializers(next);
+              for (auto& prologue : passes::deferred_idempotent_entry_prologue_candidates(
+                       recolored, root.artifact.preloads, control, root.targets)) {
+                auto child = apply(root.artifact, std::move(prologue));
+                if (!child)
+                  continue;
+                auto next = root;
+                next.artifact = std::move(*child);
+                if (!refresh_constraint_targets(next))
+                  continue;
+                retire_moved_initializers(next);
                 const auto same=[&](const auto& old){return same_layout_search_artifact(old.artifact,next.artifact);};
                 if(std::none_of(entry_prologues.begin(),entry_prologues.end(),same))entry_prologues.push_back(std::move(next));
                 if(entry_prologues.size()>=8U)break;
@@ -6264,7 +6274,10 @@ nullable_callback_projection_layout_transactions(const LayoutSearchArtifact& roo
       value=role.substr(std::string("selector-sunk-literal-value:").size());
     if(!value)return result;
     const auto opened=reopen_order_reduction_input(source,i,*value,control);
-    if(!opened)return result;source=*opened;break;
+    if (!opened)
+      return result;
+    source = *opened;
+    break;
   }
   const auto reopened=reopen_shared_helper_dual_mode_layout(source.artifact.items,control);
   if(reopened.applied>0){

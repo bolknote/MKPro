@@ -215,12 +215,16 @@ bool helper_entry_after_dead_padding(const std::vector<MachineItem>& items,
   if(!flow.proved || flow.execution_states.size()!=flow.execution_edges.size())return false;
   bool reached=false;
   for(std::size_t to=0;to<flow.execution_states.size();++to){
-    if(flow.execution_states[to].item_index!=command)continue;reached=true;
+    if (flow.execution_states[to].item_index != command)
+      continue;
+    reached = true;
     for(const auto& entry:flow.external_entries)
       if(post_layout_execution_matches_external_entry(flow.execution_states[to],entry))return false;
     bool incoming=false;
     for(std::size_t from=0;from<flow.execution_edges.size();++from)for(const auto& edge:flow.execution_edges[from]){
-      if(edge.target_state!=to)continue;incoming=true;
+      if (edge.target_state != to)
+        continue;
+      incoming = true;
       const auto source=flow.execution_states[from].item_index;if(source>=items.size())return false;
       const int opcode=items[source].opcode;
       if(std::none_of(calls.begin(),calls.end(),[&](const auto& call){return call.call_item_index==source;}))return false;

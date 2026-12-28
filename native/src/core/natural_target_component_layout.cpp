@@ -3762,6 +3762,7 @@ bool visit_trace_graph_rows(
         break;
       case PostLayoutExecutionEdgeKind::Return: kind = TraceEdgeKind::Next; break;
       case PostLayoutExecutionEdgeKind::Resume: kind = TraceEdgeKind::Resume; break;
+      default: return false;
       }
       edges.push_back({.kind = kind, .target = *target});
     }

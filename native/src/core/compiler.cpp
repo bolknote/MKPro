@@ -626,7 +626,8 @@ int read_occurrences(const V2Statement& s, const std::string& name, bool skip_si
       count += text_mentions_identifier(input.slot, name);
     for (const auto& output : s.outputs)
       count += text_mentions_identifier(output.slot, name) || text_mentions_identifier(output.target, name);
-    count += std::ranges::count(s.clobbers, name);
+    for (const auto& clobber : s.clobbers)
+      count += clobber == name;
     for (const auto& line : s.lines)
       count += text_mentions_identifier(line.text, name);
   } else if (access.barrier) {

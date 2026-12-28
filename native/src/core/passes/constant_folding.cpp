@@ -216,20 +216,15 @@ PassResult constant_folding(const std::vector<IrOp>& ops, const PassContext& con
     result.push_back(op);
   }
 
-  return PassResult{
-      .ops = std::move(result),
-      .applied = applied,
-      .optimizations =
-          applied > 0
-              ? std::vector<AppliedOptimization>{
-                    AppliedOptimization{
-                        .name = "constant-folding",
-                        .detail = "Dropped " + std::to_string(applied) +
-                                  " identity arithmetic operation(s) (0+ or 1*).",
-                    },
-                }
-              : std::vector<AppliedOptimization>{},
-  };
+  PassResult pass{.ops = std::move(result), .applied = applied};
+  if (applied > 0) {
+    pass.optimizations.push_back({
+        .name = "constant-folding",
+        .detail = "Dropped " + std::to_string(applied) +
+                  " identity arithmetic operation(s) (0+ or 1*).",
+    });
+  }
+  return pass;
 }
 
 IrPass constant_folding_pass() {
@@ -291,19 +286,16 @@ PassResult bounded_symbolic_superoptimizer(const std::vector<IrOp>& ops,
     index += choice.consumed;
   }
 
-  return PassResult{
-      .ops = std::move(result),
-      .applied = applied,
-      .optimizations =
-          applied > 0
-              ? std::vector<AppliedOptimization>{AppliedOptimization{
-                    .name = "bounded-symbolic-superoptimizer",
-                    .detail = "Replaced " + std::to_string(applied) +
-                              " straight-line stack/X1/X2 region(s), saving " +
-                              std::to_string(saved_cells) + " cell(s).",
-                }}
-              : std::vector<AppliedOptimization>{},
-  };
+  PassResult pass{.ops = std::move(result), .applied = applied};
+  if (applied > 0) {
+    pass.optimizations.push_back({
+        .name = "bounded-symbolic-superoptimizer",
+        .detail = "Replaced " + std::to_string(applied) +
+                  " straight-line stack/X1/X2 region(s), saving " +
+                  std::to_string(saved_cells) + " cell(s).",
+    });
+  }
+  return pass;
 }
 
 IrPass bounded_symbolic_superoptimizer_pass() {

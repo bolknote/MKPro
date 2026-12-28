@@ -1355,7 +1355,9 @@ std::vector<ContextualCopyTransportCandidate> contextual_finite_return_selector_
       for(const auto previous:m.predecessors[state])before_word=before_word&&out[previous];
       normalized[state]=before_word;
       const bool after_word=before_word||stores.contains(m.instruction[state]);
-      if(after_word==out[state])continue;out[state]=after_word;
+      if (after_word == out[state])
+        continue;
+      out[state] = after_word;
       for(const auto next:m.flow().execution_successors[state])if(!queued[next]){queued[next]=true;pending.push_back(next);}
     }
     const auto lift=analyze_post_layout_automatic_entry_lift_with_indirect_store_facts(
@@ -1440,7 +1442,9 @@ std::map<std::string, OrdinaryNumericRange> readonly_completion_constants(
   std::map<std::string, OrdinaryNumericRange> result;
   std::set<std::string> owners;
   for (const auto& word : preloads) {
-    if(work>=maximum_work)return {};++work;
+    if (work >= maximum_work)
+      return {};
+    ++work;
     if (!physical_word_register(word.register_name) ||
         !owners.insert(word.register_name).second) return {};
     const auto range = bound_ordinary_decimal(word.value);
@@ -1450,7 +1454,9 @@ std::map<std::string, OrdinaryNumericRange> readonly_completion_constants(
     const int reg = register_index(word.register_name);
     bool valid = true;
     for (Id i = 0; i < m.ops.size() && valid; ++i) {
-      if(work>=maximum_work)return {};++work;
+      if (work >= maximum_work)
+        return {};
+      ++work;
       const auto& op = m.ops[i];
       const auto& effect = m.effects[i];
       if (effect.may_define_any_register) {valid=false;break;}
@@ -1486,7 +1492,9 @@ bool total_readonly_completion(const Model& m, const std::vector<Id>& body,
   };
   bool fresh = true;
   for (Id n=0;n+1U<body.size();++n) {
-    if(work>=maximum_work)return false;++work;
+    if (work >= maximum_work)
+      return false;
+    ++work;
     const auto& op=m.ops[body[n]];const int code=op.opcode;
     if (op.kind==IrKind::Recall) {
       const auto word=constants.find(op.register_name);if(word==constants.end())return false;
@@ -1524,7 +1532,11 @@ bool total_readonly_completion(const Model& m, const std::vector<Id>& body,
       // numerator. Decimal underflow is admitted only as a numeric value;
       // no canonical stored-word or selector fact is manufactured.
       if(code==0x13&&x.range&&(x.range->lower>=1||x.range->upper<=-1))total=true;
-      if(!total)return false;drop({range,true});fresh=true;continue;
+      if (!total)
+        return false;
+      drop({range, true});
+      fresh = true;
+      continue;
     }
     const auto x=values[0];if(!x.ordinary)return false;
     std::optional<OrdinaryNumericRange> range;
@@ -1533,7 +1545,10 @@ bool total_readonly_completion(const Model& m, const std::vector<Id>& body,
     bool total=code==0x31||code==0x32||code==0x34||code==0x35;
     if(code==0x15)total=x.range&&x.range->lower>=-99&&x.range->upper<=7&&range.has_value();
     if(code==0x22)total=range.has_value();
-    if(!total)return false;values[0]={range,true};fresh=selector_charge_entry_closer_opcode(code);
+    if (!total)
+      return false;
+    values[0] = {range, true};
+    fresh = selector_charge_entry_closer_opcode(code);
   }
   return true;
 }
@@ -2277,7 +2292,9 @@ std::optional<LazySignPlan> lazy_sign_plan(const Model& m, Id projection,
           std::find(aliases->second.begin(),aliases->second.end(),reg)!=aliases->second.end())return std::nullopt;
     }
     if(here.kind==IrKind::Recall && here.register_name==m.ops[store].register_name){
-      if(!unit[s].value_or(false))return std::nullopt;plan.reads.insert(i);
+      if (!unit[s].value_or(false))
+        return std::nullopt;
+      plan.reads.insert(i);
     }else if(m.effects[i].uses_all_registers || m.effects[i].uses.contains(m.ops[store].register_name)){
       if(here.kind!=IrKind::IndirectStore && here.kind!=IrKind::IndirectRecall)return std::nullopt;
     }
@@ -2322,7 +2339,9 @@ bool zero_return_entry(const Model& m,Id ret) {
             m.ops[m.instruction[r]].opcode!=0x11||m.ops[m.instruction[r]].meta.raw)return false;
       }
       bool edge=false;for(const auto& e:m.flow().execution_edges[p])if(e.target_state==s){
-        if(e.kind!=PostLayoutExecutionEdgeKind::IndirectTarget)return false;edge=true;
+        if (e.kind != PostLayoutExecutionEdgeKind::IndirectTarget)
+          return false;
+        edge = true;
       }
       if(!edge)return false;
     }
@@ -2392,7 +2411,11 @@ NullableBodyProof total_nullable_body(const Model& m,Id start,int selector,
     if(op.kind==IrKind::Return){if(returns.empty()){result.proved=true;return result;}pc=returns.back();returns.pop_back();fresh=true;continue;}
     if(op.kind!=IrKind::Plain)return result;
     if(code>=0&&code<=9){
-      if(!fresh)return result;std::string spelling;bool point=false;Id end=pc;
+      if (!fresh)
+        return result;
+      std::string spelling;
+      bool point = false;
+      Id end = pc;
       while(end<m.ops.size()&&m.ops[end].kind==IrKind::Plain){const int digit=m.ops[end].opcode;
         if(digit>=0&&digit<=9)spelling.push_back(static_cast<char>('0'+digit));
         else if(digit==0x0a&&!point){point=true;spelling.push_back('.');}else break;
@@ -2410,13 +2433,22 @@ NullableBodyProof total_nullable_body(const Model& m,Id start,int selector,
       std::optional<OrdinaryNumericRange> range;if(x.range&&y.range)range=bound_ordinary_binary(code,*y.range,*x.range);
       bool total=range.has_value();if((code==0x10||code==0x11)&&x.range)total=true;
       if(code==0x13&&x.range&&(x.range->lower>=1||x.range->upper<=-1))total=true;
-      if(!total)return result;drop({range,true});
+      if (!total)
+        return result;
+      drop({range, true});
     }else{
       const auto x=values[0];if(!x.ordinary)return result;std::optional<OrdinaryNumericRange> range;
-      if(x.range)range=bound_ordinary_unary(code,*x.range,x.excludes_pow10_faults);if(code==0x35&&!range)range=OrdinaryNumericRange{-1,1,false};
+      if (x.range)
+        range = bound_ordinary_unary(code, *x.range, x.excludes_pow10_faults);
+      if (code == 0x35 && !range)
+        range = OrdinaryNumericRange{-1, 1, false};
       bool total=code==0x31||code==0x32||code==0x34||code==0x35;
       if(code==0x15)total=x.range&&x.range->lower>=-99&&x.range->upper<=7&&range.has_value();
-      if(code==0x22)total=range.has_value();if(!total)return result;values[0]={range,true};
+      if (code == 0x22)
+        total = range.has_value();
+      if (!total)
+        return result;
+      values[0] = {range, true};
     }
     fresh=selector_charge_entry_closer_opcode(code);pc=next(pc);
   }

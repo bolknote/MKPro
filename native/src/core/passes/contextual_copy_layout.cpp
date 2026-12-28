@@ -436,10 +436,10 @@ void erase_copies(const std::vector<IrOp>& ops, const PassContext& context,
     const auto entry_lift = analyze_post_layout_automatic_entry_lift(
         model.items, model.flow, remaining);
     if (!entry_lift) continue;
-    bool closed = true;
+    bool entry_closed = true;
     for (Id state = 0; state < model.instruction.size(); ++state)
-      if (model.instruction[state] == store - 1U && !entry_lift->at(state)) closed = false;
-    if (!closed) continue;
+      if (model.instruction[state] == store - 1U && !entry_lift->at(state)) entry_closed = false;
+    if (!entry_closed) continue;
     std::vector<Id> continuations;
     for (Id state = 0; state < model.instruction.size(); ++state)
       if (model.instruction[state] == store)

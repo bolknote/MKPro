@@ -398,7 +398,7 @@ static PassResult process_register_webs(
   }
   for (std::size_t i = 0; i < ops.size(); ++i)
     for (const auto& name : effects[i].must_defs)
-      must_define[i] |= std::uint16_t{1} << *physical(name);
+      must_define[i] |= static_cast<std::uint16_t>(1U << *physical(name));
   std::vector<Reaching> incoming(sites.size());
   std::vector<bool> queued(sites.size(), false);
   std::deque<std::size_t> pending{0};
