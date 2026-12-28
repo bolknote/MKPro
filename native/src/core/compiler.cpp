@@ -4487,6 +4487,7 @@ enum class ResidualTempAvailability {
 // Block exits are real continuation points, not an assumption that state dies
 // at a closing brace. Unknown effects conservatively read the whole universe.
 struct SourceLifetimeProjection {
+  bool link_value_calls;
   std::vector<IrOp> ops;
   std::map<const std::vector<V2Statement>*, std::size_t> block_exits;
   std::map<const V2Statement*, std::size_t> statement_exits;
@@ -4530,24 +4531,20 @@ struct SourceLifetimeProjection {
       effect(IrKind::Recall, name);
   }
 
-  bool expression_calls_rule(const Expression& expression) const {
-    if (expression.kind == "call" && rules.contains(expression.callee))
-      return true;
-    for (const auto* child : {expression.index.get(), expression.expr.get(),
-                             expression.left.get(), expression.right.get()}) {
-      if (child != nullptr && expression_calls_rule(*child))
-        return true;
-    }
-    return std::any_of(expression.args.begin(), expression.args.end(),
-                       [&](const Expression& arg) { return expression_calls_rule(arg); });
-  }
-
-  void expression_call_barrier(const std::optional<std::string>& text, int line) {
-    if (!text.has_value() || text->empty())
+  // A value call returns to the containing statement just like a standalone
+  // invocation. A read barrier alone does not connect the callee's return
+  // to the caller's live-out set (in particular the final F L decrement).
+  void expression_call_barrier(const std::string& text, int line) {
+    if (rules.empty() || text.find('(') == std::string::npos)
       return;
     try {
-      if (expression_calls_rule(parse_expression(*text, line)))
-        opaque_reads();
+      core::visit_expression_nodes(parse_expression(text, line), [&](const Expression& node) {
+        if (node.kind == "call" && rules.contains(node.callee)) {
+          opaque_reads();
+          if (link_value_calls)
+            flow(IrKind::Call, "source_proc_" + node.callee);
+        }
+      });
     } catch (const std::exception&) {
       opaque_reads();
     }
@@ -4584,14 +4581,24 @@ struct SourceLifetimeProjection {
       if (statement_reads_identifier(local, name, false))
         effect(IrKind::Recall, name);
     }
-    expression_call_barrier(local.expr, local.line);
-    expression_call_barrier(local.target, local.line);
-    for (const std::string& arg : local.args)
-      expression_call_barrier(arg, local.line);
-    if (local.predicate.has_value()) {
-      for (const std::string* text : {&local.predicate->left, &local.predicate->right,
-                                      &local.predicate->collection, &local.predicate->item})
-        expression_call_barrier(*text, local.line);
+    // Call-site liveness needs the continuation after a value call, even
+    // in a display or label. Allocation already models those through its
+    // own explicit result uses and must not reserve all registers for them.
+    if (link_value_calls)
+      core::visit_statement_expressions(local, [&](const std::string& text, int line) {
+        expression_call_barrier(text, line);
+      });
+    else {
+      if (local.expr)
+        expression_call_barrier(*local.expr, local.line);
+      if (local.target)
+        expression_call_barrier(*local.target, local.line);
+      for (const auto& arg : local.args)
+        expression_call_barrier(arg, local.line);
+      if (local.predicate)
+        for (const auto* text : {&local.predicate->left, &local.predicate->right,
+                                 &local.predicate->collection, &local.predicate->item})
+          expression_call_barrier(*text, local.line);
     }
 
     if (statement.kind == "v2_assign" || statement.kind == "v2_update" ||
@@ -4677,8 +4684,8 @@ struct SourceLifetimeProjection {
     label(fresh_label());
   }
 
-  explicit SourceLifetimeProjection(const V2Program& program)
-      : rules(rule_map_for_program(program)) {
+  explicit SourceLifetimeProjection(const V2Program& program, bool link_calls = false)
+      : link_value_calls(link_calls), rules(rule_map_for_program(program)) {
     for (const V2StateField& field : program.state) {
       names.insert(field.name);
       if (!field.bank && (field.type == "flag" || field.type == "counter"))
@@ -18868,7 +18875,7 @@ bool lower_literal_display_body(LoweringContext& context, const std::string& dis
   if (literal.size() > 1 &&
       (literal.starts_with('0') ||
        (literal.find(' ') != std::string::npos &&
-        literal.find_first_not_of("0123456789 ") == std::string::npos) ||
+        literal.find_first_not_of("0123456789., ") == std::string::npos) ||
        (literal.ends_with('0') && literal.find_first_of(".,") != std::string::npos &&
         literal.find_first_not_of("0123456789.,") == std::string::npos))) {
     auto api = display_emit_api(context);
@@ -30972,8 +30979,12 @@ bool hardware_minmax_equivalent(const LoweringContext& context, const Expression
            (minimum ? other->min.has_value() && *other->min >= 0
                     : other->max.has_value() && *other->max <= 0);
   };
-  return (excludes_zero(left_range) || zero_is_correct_extreme(right_range)) &&
-         (excludes_zero(right_range) || zero_is_correct_extreme(left_range));
+  if (!(excludes_zero(left_range) || zero_is_correct_extreme(right_range)) ||
+      !(excludes_zero(right_range) || zero_is_correct_extreme(left_range)))
+    return false;
+  // The ROM compares the two-digit orders modulo 100. A zero proof
+  // alone cannot justify К max when nonzero operands may be 100 orders apart.
+  return core::compact_minmax_order(context, left, right);
 }
 
 // Only use integer bounds whose arithmetic fits the MK-61's eight digits.
@@ -39412,6 +39423,8 @@ bool lower_show_read_stack_stop_risk_result(LoweringContext& context, const V2St
 // final pause. Only reuse a stop reached on every path back to the caller.
 bool lower_input_prompt(LoweringContext& context, const V2Statement& show,
                         const V2Statement& input) {
+  if (input.prompt_barrier)
+    return false;
   if (show.kind == "v2_show")
     return show.target ? lower_pause_statement(context, show) : lower_display_statement(context, show);
   return show.kind == "v2_invoke" && core::ends_in_prompt(context.program, show) &&
@@ -39420,7 +39433,7 @@ bool lower_input_prompt(LoweringContext& context, const V2Statement& show,
 
 bool lower_show_read_fusion(LoweringContext& context, const V2Statement& show,
                             const V2Statement& read) {
-  if (read.kind != "v2_read" || !read.target.has_value())
+  if (read.kind != "v2_read" || !read.target.has_value() || read.prompt_barrier)
     return false;
   if (context.constants.contains(*read.target) ||
       context.scaled_coord_cell_names.contains(*read.target)) {
@@ -39594,7 +39607,7 @@ bool lower_show_sequence_read(LoweringContext& context, const std::vector<V2Stat
   const V2Statement& first = statements.at(index);
   const V2Statement& second = statements.at(index + 1U);
   const V2Statement& read = statements.at(index + 2U);
-  if (read.kind != "v2_read" || !read.target.has_value())
+  if (read.kind != "v2_read" || !read.target.has_value() || read.prompt_barrier)
     return false;
   if (context.constants.contains(*read.target) ||
       context.scaled_coord_cell_names.contains(*read.target)) {
@@ -41303,7 +41316,7 @@ bool counted_exit_is_observable(LoweringContext& context, const V2Statement& loo
       count_identifier_reads_in_statement(loop, counter))
     return false;
 
-  const SourceLifetimeProjection projection(program);
+  const SourceLifetimeProjection projection(program, true);
   const auto liveness =
       core::passes::compute_liveness(projection.ops, {.include_physical_register_universe = false});
   if (const auto it = projection.statement_exits.find(&loop);
@@ -45541,7 +45554,7 @@ bool lower_statement_block(LoweringContext& context, const std::vector<V2Stateme
     // A previous run may already have emitted the prompt as part of a
     // branch or a computed display. Check source ownership even when the
     // normal two-statement fusion never saw the pair together.
-    if (index && current_statement.target &&
+    if (index && current_statement.target && !current_statement.prompt_barrier &&
         (current_statement.kind == "v2_read" ||
          (current_statement.kind == "v2_assign" && current_statement.expr &&
           current_statement.expr->find("read") != std::string::npos)) &&
@@ -55186,12 +55199,19 @@ CompileResult compile_source_once(std::string source, const CompileOptions& requ
   ProgramAst ast;
   try {
     trace_stage("parse");
-    ast = parse_program(
-        source, ParseOptions{
-                    .signed_abs_match_pairs = options.signed_abs_match_pairs,
-                    .synthesize_parametric_siblings = options.synthesize_parametric_siblings,
-                    .segmented_bitplanes = options.segmented_bitplanes,
-                });
+    const auto check = [&](const V2Program& program) {
+      if (options.strict) {
+        validate_strict_calls(program, result.diagnostics);
+        warn_undeclared_allocations(program, true, {}, result.diagnostics);
+      }
+    };
+    ast = parse_program(source,
+                        ParseOptions{
+                            .signed_abs_match_pairs = options.signed_abs_match_pairs,
+                            .synthesize_parametric_siblings = options.synthesize_parametric_siblings,
+                            .segmented_bitplanes = options.segmented_bitplanes,
+                        },
+                        check);
   } catch (const ParseError& error) {
     result.implemented = false;
     result.diagnostics.push_back(
@@ -55229,15 +55249,6 @@ CompileResult compile_source_once(std::string source, const CompileOptions& requ
   if (has_errors(result.diagnostics)) {
     result.implemented = false;
     return result;
-  }
-  // Check source scopes before pruning branches or creating parameter storage.
-  if (options.strict) {
-    validate_strict_calls(*ast.v2, result.diagnostics);
-    warn_undeclared_allocations(*ast.v2, true, {}, result.diagnostics);
-    if (has_errors(result.diagnostics)) {
-      result.implemented = false;
-      return result;
-    }
   }
   (void)core::fold_top_level_constant_choices(*ast.v2);
   lower_small_case_matches(*ast.v2);

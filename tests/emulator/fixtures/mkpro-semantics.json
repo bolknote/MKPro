@@ -572,5 +572,244 @@
     "inputs": [],
     "draws": ["0.4", "0.6", "0.9"],
     "features": ["roll-sequence"]
+  },
+  {
+    "index": 61,
+    "source": "program Probe {\n  state {\n    x: packed\n  }\n  halt(acos(1))\n}\n",
+    "inputs": [],
+    "draws": [],
+    "features": ["angle-identity"]
+  },
+  {
+    "index": 62,
+    "source": "program Probe {\n  state {\n    i: packed\n    r: packed = 0\n  }\n  fn go() {\n    for i in 3..1 step -1 {\n      r += i\n    }\n    return 7\n  }\n  pause(go())\n  pause(r)\n  halt(i)\n}\n",
+    "inputs": [],
+    "draws": [],
+    "features": ["return-counter"]
+  },
+  {
+    "index": 63,
+    "source": "program Probe {\n  state {\n    x: packed\n  }\n  halt(min(1E-99, 10))\n}\n",
+    "inputs": [],
+    "draws": [],
+    "features": ["min-order"]
+  },
+  {
+    "index": 64,
+    "source": "program Probe {\n  state {\n    x: packed\n  }\n  halt(max(-0.1, -1E99))\n}\n",
+    "inputs": [],
+    "draws": [],
+    "features": ["max-order"]
+  },
+  {
+    "index": 65,
+    "source": "program Probe {\n  state {\n    a: packed\n    b: packed\n  }\n  a = read()\n  b = read()\n  halt(min(a, b))\n}\n",
+    "inputs": ["1E-50", "1E50"],
+    "draws": [],
+    "features": ["min-input"]
+  },
+  {
+    "index": 66,
+    "source": "program Probe {\n  state {\n    x: packed = 2\n    y: packed = 1\n  }\n  pause(7)\n  y = 2\n  halt(read())\n}\n",
+    "inputs": [3],
+    "draws": [],
+    "features": ["delayed-input"]
+  },
+  {
+    "index": 67,
+    "source": "program Probe {\n  state {\n    x: packed = 2\n  }\n  pause(7)\n  halt(!x + read())\n}\n",
+    "inputs": [3],
+    "draws": [],
+    "features": ["logical-input"]
+  },
+  {
+    "index": 68,
+    "source": "program Probe {\n  state {\n    x: packed\n  }\n  fn inc(u) { return u + 1 }\n  fn f(p) { return read() + inc(p) }\n  pause(7)\n  halt(f(2))\n}\n",
+    "inputs": [3],
+    "draws": [],
+    "features": ["nested-input"]
+  },
+  {
+    "index": 69,
+    "source": "program Probe {\n  state {\n    x: packed = 1\n  }\n  fn ask() { return read() }\n  if x { pause(8) }\n  halt(ask())\n}\n",
+    "inputs": [3],
+    "draws": [],
+    "features": ["wrapped-input"]
+  },
+  {
+    "index": 70,
+    "source": "program Probe {\n  state {\n    x: packed = bit_set(8.02, 7) == bit_mask(0)\n  }\n  halt(x)\n}\n",
+    "inputs": [],
+    "draws": [],
+    "features": ["mask-setup"]
+  },
+  {
+    "index": 71,
+    "source": "program Probe {\n  state {\n    x: packed = 0\n  }\n  x = bit_set(8.02, 7)\n  halt(x == bit_mask(0))\n}\n",
+    "inputs": [],
+    "draws": [],
+    "features": ["mask-write"]
+  },
+  {
+    "index": 72,
+    "source": "program Probe {\n  state {\n    a: packed[1..2]\n  }\n  a[2] = 0\n  a[1] = bit_set(8.02, 7)\n  halt(a[1] == 8.1)\n}\n",
+    "inputs": [],
+    "draws": [],
+    "features": ["mask-slot"]
+  },
+  {
+    "index": 73,
+    "source": "program Probe {\n  state {\n    x: packed\n  }\n  fn equal(p, q) { return p == q }\n  halt(equal(bit_set(8.02, 7), bit_mask(0)))\n}\n",
+    "inputs": [],
+    "draws": [],
+    "features": ["mask-parameters"]
+  },
+  {
+    "index": 74,
+    "source": "program Probe {\n  state {\n    x: packed\n  }\n  match bit_set(8.02, 7) {\n    8 + 0.1 => halt(1)\n    otherwise => halt(0)\n  }\n}\n",
+    "inputs": [],
+    "draws": [],
+    "features": ["mask-label"]
+  },
+  {
+    "index": 75,
+    "source": "program Probe {\n  state {\n    x: packed\n  }\n  halt(\"1 2.3\")\n}\n",
+    "inputs": [],
+    "draws": [],
+    "features": ["point-space"]
+  },
+  {
+    "index": 76,
+    "source": "program Probe {\n  state {\n    x: packed\n  }\n  halt(\".\", 5)\n}\n",
+    "inputs": [],
+    "draws": [],
+    "features": ["leading-point"]
+  },
+  {
+    "index": 77,
+    "source": "program Probe {\n  state {\n    x: packed\n  }\n  halt(\".5\")\n}\n",
+    "inputs": [],
+    "draws": [],
+    "features": ["leading-point"]
+  },
+  {
+    "index": 78,
+    "source": "program Probe {\n  state {\n    x: packed\n  }\n  x = read()\n  halt(grid_norm(x, 9))\n}\n",
+    "inputs": ["99999998"],
+    "draws": [],
+    "features": ["grid-limit"]
+  },
+  {
+    "index": 79,
+    "source": "program Probe {\n  state {\n    a: packed[1..2] = [1, 2]\n    x: packed = 3\n  }\n  a[acos(1)] = 9\n  halt(x)\n}\n",
+    "inputs": [],
+    "draws": [],
+    "features": ["constant-index"],
+    "diagnostic": "Index 'acos(1)' for 'a' must be an integer in 1..2"
+  },
+  {
+    "index": 80,
+    "source": "program Probe {\n  state {\n    x: packed\n  }\n  fn ask(p) { return read() }\n  halt(ask(missing))\n}\n",
+    "inputs": [],
+    "draws": [],
+    "features": ["unused-argument"],
+    "diagnostic": "strict-allocation Undeclared variable 'missing'"
+  },
+  {
+    "index": 81,
+    "source": "program Probe {\n  state {\n    x: packed\n  }\n  fn ask(p) { return read() }\n  halt(ask(cos(2, 1)))\n}\n",
+    "inputs": [],
+    "draws": [],
+    "features": ["unused-argument"],
+    "diagnostic": "strict-call Function 'cos' expects 1 argument"
+  },
+  {
+    "index": 82,
+    "source": "program Probe {\n  state {\n    x: packed = 0\n  }\n  match x {\n    0 => halt(1)\n    packed_score(0, 1, 0) => halt(2)\n    otherwise => halt(3)\n  }\n}\n",
+    "inputs": [],
+    "draws": [],
+    "features": ["duplicate-label"],
+    "diagnostic": "parse-error Duplicate match value"
+  },
+  {
+    "index": 83,
+    "source": "program Probe {\n  state {\n    x: packed\n  }\n  halt(\"1.2.3\")\n}\n",
+    "inputs": [],
+    "draws": [],
+    "features": ["duplicate-point"],
+    "diagnostic": "parse-error A display can have only one decimal point"
+  },
+  {
+    "index": 84,
+    "source": "program Probe {\n  state {\n    x: packed\n  }\n  halt(digit_at(12345, 1.5))\n}\n",
+    "inputs": [],
+    "draws": [],
+    "features": ["digit-position"],
+    "diagnostic": "Digit position for 'digit_at' must be an integer"
+  },
+  {
+    "index": 85,
+    "source": "program Probe {\n  state {\n    x: packed\n  }\n  halt(digit_set(12345, 1.5, 9))\n}\n",
+    "inputs": [],
+    "draws": [],
+    "features": ["digit-position"],
+    "diagnostic": "Digit position for 'digit_set' must be an integer"
+  },
+  {
+    "index": 86,
+    "source": "program Rolls {\nstate {\ni: packed = 2\na: packed[1..3]\nn: packed\n}\na[i] = random(1..9)\npause(int(a[i]))\na[i] = random(1..9)\npause(int(a[i]))\na[i] = random(1..9)\nhalt(int(a[i]))\n}\n",
+    "inputs": [],
+    "draws": ["0.4", "0.6", "0.9"],
+    "features": ["indexed-roll"]
+  },
+  {
+    "index": 87,
+    "source": "program Rolls {\nstate {\ni: packed = 2\na: packed[1..3]\nn: packed\n}\npause(abs(-random(1..9)))\npause(abs(-random(1..9)))\nhalt(abs(-random(1..9)))\n}\n",
+    "inputs": [],
+    "draws": ["0.4", "0.6", "0.9"],
+    "features": ["absolute-roll"]
+  },
+  {
+    "index": 88,
+    "source": "program Rolls {\nstate {\ni: packed = 2\na: packed[1..3]\nn: packed\n}\nn = random(1..9)\npause((n ^ 1) % 2)\nn = random(1..9)\npause((n ^ 1) % 2)\nn = random(1..9)\nhalt((n ^ 1) % 2)\n}\n",
+    "inputs": [],
+    "draws": ["0.4", "0.6", "0.9"],
+    "features": ["identity-parity"]
+  },
+  {
+    "index": 89,
+    "source": "program Rolls {\nstate {\ni: packed = 2\na: packed[1..3]\nn: packed\n}\npause(min(random(1..9), 9))\npause(min(random(1..9), 9))\nhalt(min(random(1..9), 9))\n}\n",
+    "inputs": [],
+    "draws": ["0.4", "0.6", "0.9"],
+    "features": ["min-roll"]
+  },
+  {
+    "index": 90,
+    "source": "program Probe {\n  state { x: packed = 2 }\n  fn ask(p) { return read() }\n  pause(7)\n  halt(ask(x + 1))\n}\n",
+    "inputs": [3],
+    "draws": [],
+    "features": ["unused-input"]
+  },
+  {
+    "index": 91,
+    "source": "program Probe {\n  state { a: packed[1..2] = [0, 2] }\n  a[1] = bit_set(8.02, 7)\n  match a[1] {\n    8 + 0.1 => halt(1)\n    otherwise => halt(0)\n  }\n}\n",
+    "inputs": [],
+    "draws": [],
+    "features": ["mask-slot", "mask-label"]
+  },
+  {
+    "index": 92,
+    "source": "program Rolls {\nstate {\ni: counter 1..3 = 2\na: packed[1..3]\nn: packed\n}\na[i] = random(1..9)\npause(int(a[i]))\na[i] = random(1..9)\npause(int(a[i]))\na[i] = random(1..9)\nhalt(int(a[i]))\n}\n",
+    "inputs": [],
+    "draws": ["0.4", "0.6", "0.9"],
+    "features": ["indexed-roll"]
+  },
+  {
+    "index": 93,
+    "source": "program Probe {\n  state {\n    x: packed\n  }\n  halt(digit_add(12345, 3 / 2, 1))\n}\n",
+    "inputs": [],
+    "draws": [],
+    "features": ["digit-position"],
+    "diagnostic": "Digit position for 'digit_add' must be an integer"
   }
 ]

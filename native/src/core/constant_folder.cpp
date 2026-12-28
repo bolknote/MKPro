@@ -1201,6 +1201,15 @@ std::optional<Expression> fold_pure_constant_call(const std::string& callee,
                                                   bool grd_angle_mode,
                                                   int& grd_assumptions, bool validate) {
   const std::string name = lower_ascii(callee);
+  // Selecting a literal requires no decimal alignment. In particular a
+  // difference of 100 orders exceeds both Int128 and the ROM's К max.
+  // Eight-digit input words are strictly ordered by their double values.
+  if ((name == "min" || name == "max") && args.size() == 2) {
+    const auto a = numeric_literal_value(args[0]);
+    const auto b = numeric_literal_value(args[1]);
+    if (a && b)
+      return args[(name == "min" ? *a <= *b : *a >= *b) ? 0 : 1];
+  }
   // Keep the compact calculator instructions in emitted code. Diagnostics
   // use the eight digits returned by F π and 1 F e^x, not host constants.
   if (validate && args.empty() && (name == "pi" || name == "e"))
@@ -2007,7 +2016,7 @@ class ConstantFolder {
         if (callee == "int" && arg.kind == "call" && lower_ascii(arg.callee) == "random" &&
             arg.args.empty())
           return folded(number_expression("0"));
-        if (is_numeric_value(arg, 1) && (callee == "ln" || callee == "lg"))
+        if (is_numeric_value(arg, 1) && (callee == "ln" || callee == "lg" || callee == "acos"))
           return folded(number_expression("0"));
         if (is_numeric_value(arg, 0)) {
           if (callee == "cos" || callee == "exp")
@@ -2055,6 +2064,32 @@ class ConstantFolder {
                   .right = std::make_shared<Expression>(number_expression(std::to_string(d)))};
               return folded(std::move(expression));
             }
+          }
+        }
+      }
+      // Normalize identities before a consumer chooses its lowering. Keep
+      // effectful operands exactly once (including a singleton К СЧ).
+      if (mode_ == ConstantFoldMode::Full && !validating_ && !evaluating_constant_) {
+        const auto& args = expression.args;
+        if (callee == "pow" && args.size() == 2 && is_numeric_value(args[1], 1))
+          return folded(args[0]);
+        if (callee == "abs" && args.size() == 1 && args[0].op == "-" && args[0].expr &&
+            !expression_calls_any(*args[0].expr, functions_)) {
+          const auto bounds = integer_bounds(*args[0].expr, constants_, ranges_);
+          if (bounds && bounds->first >= 0)
+            return folded(*args[0].expr);
+        }
+        if ((callee == "min" || callee == "max") && args.size() == 2) {
+          for (std::size_t n = 0; n < 2; ++n) {
+            const auto& value = args[n];
+            const auto& limit = args[1 - n];
+            if (limit.kind != "number" || expression_calls_any(value, functions_))
+              continue;
+            const auto bounds = integer_bounds(value, constants_, ranges_);
+            const auto bound = integer_bounds(limit, constants_, ranges_);
+            if (bounds && bound && (callee == "min" ? bounds->second <= bound->first
+                                                     : bounds->first >= bound->second))
+              return folded(value);
           }
         }
       }
@@ -2533,8 +2568,13 @@ class ConstantFolder {
           const auto location = parse_expression(*prev.target, prev.line);
           const bool scalar = fields_.contains(*prev.target) &&
                               fields_.at(*prev.target)->type == "packed";
+          // Equality of two successive subscripts needs stability, not a
+          // literal value. This applies to counters as well as packed indices.
           const bool element = location.kind == "indexed" && location.index &&
-                               numeric_index_value(*location.index) &&
+                               (numeric_index_value(*location.index) ||
+                                (location.index->kind == "identifier" &&
+                                 fields_.contains(location.index->name) &&
+                                 !written_.contains(location.index->name))) &&
                                !call_writes_.contains(location.base);
           // Lowering a constant bank slot gives it a scalar name even
           // when its declaration still lives on the parent bank.

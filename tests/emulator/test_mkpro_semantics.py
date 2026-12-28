@@ -11,8 +11,9 @@ import unittest
 from mkpro_reference import Interpreter
 from mkpro_reference.runtime import Stop
 from mkpro_reference.decimal61 import Unsupported, binary, from_display, number
-from mkpro_reference.fuzz import check, read_cases, trial, Worker
-from mkpro_reference.generator import Case, alternate_inputs, corpus, generate, shape
+from mkpro_reference.fuzz import check, phase_cases, read_cases, trial, Worker
+from mkpro_reference.generator import (Case, REQUIRED_RELATIONS, alternate_inputs, corpus, generate,
+                                        required_pairs, shape)
 from mkpro_reference.syntax import SourceError, parse
 
 
@@ -251,6 +252,50 @@ halt(a, ".", b)''', fields='a: counter 0..23 = 9\nb: counter 0..99 = 5')
                     {'lost-stop': 'program P {\npause(1)\nhalt(1)\n}'})
         self.assertIn('lost-stop: source traces differ', trial(None, case, modes=())['errors'])
 
+    def test_required_coverage_and_alternate_inputs(self):
+        from collections import Counter
+        cases = list(required_pairs(26123207, 3))
+        self.assertEqual(Counter(name for c in cases for name in c.variants),
+                         Counter({k: 3 for k in REQUIRED_RELATIONS}))
+        for case in cases:
+            self.assertFalse(trial(None, case, modes=())['errors'])
+            if case.inputs:
+                alt = alternate_inputs(case)
+                self.assertNotEqual(case.inputs, alt.inputs)
+                self.assertEqual(alt.variants, case.variants)
+                self.assertFalse(trial(None, alt, modes=())['errors'])
+
+    def test_exclusions_cannot_hide_mandatory_checks(self):
+        from types import SimpleNamespace
+        args = SimpleNamespace(seed=42, count=12, quota=1, exclude=[])
+        mandatory = [phase_cases(args, name) for name in ('regressions', 'metamorphic')]
+        seen = phase_cases(args, 'fresh') + mandatory[0] + mandatory[1]
+        with tempfile.TemporaryDirectory() as directory:
+            saved = Path(directory) / 'cases.jsonl'
+            saved.write_text(''.join(json.dumps(asdict(c)) + '\n' for c in seen))
+            args.exclude = [saved]
+            for name, expected in zip(('regressions', 'metamorphic'), mandatory):
+                self.assertEqual(phase_cases(args, name), expected)
+            fresh = {shape(c.source) for c in phase_cases(args, 'fresh')}
+            self.assertEqual(len(fresh), args.count)
+            self.assertTrue(fresh.isdisjoint(shape(c.source) for c in seen))
+
+    def test_diagnostics_require_both_modes(self):
+        class BrokenRunner:
+            def run(self, source, events, fast):
+                return {'error': 'worker exited' if fast else 'parse-error duplicate'}
+
+        case = Case(0, 'program P {}', [], [], [], diagnostic='duplicate')
+        self.assertEqual(trial(BrokenRunner(), case)['errors'],
+                         ["noSearch: expected diagnostic 'duplicate'"])
+
+    def test_unsupported_numeric_domains(self):
+        for expression in ['grid_norm(1E8, 9)', 'grid_wrap(-1E8, 7)',
+                           'digit_add(0, 1.5, 1)', 'digit_at(1, 0.9)', 'digit_set(1, 1.5, 2)']:
+            with self.subTest(expression=expression), self.assertRaises(Unsupported):
+                run(f'halt({expression})')
+        self.assertEqual(run('halt(grid_norm(99999998, 9))').stops[-1].display, 8)
+
     def test_bad_variant_in_one_rom_mode_fails_the_pair(self):
         class MutatedRunner:
             def run(self, source, events, fast):
@@ -340,8 +385,15 @@ halt(a, ".", b)''', fields='a: counter 0..23 = 9\nb: counter 0..99 = 5')
             58: [99999999, 0],
             59: [1],
             60: [2, 6, 1],
+            61: [0], 62: [7, 6, 0],
+            63: [D('1E-99')], 64: [D('-0.1')], 65: [D('1E-50')],
+            66: [7, 3], 67: [7, 3], 68: [7, 6], 69: [8, 3],
+            70: [0], 71: [0], 72: [0], 73: [0], 74: [0],
+            75: ['1 2,3'], 76: [D('.5')], 77: ['0,5'], 78: [8],
+            86: [4, 6, 9], 87: [4, 6, 9], 88: [0, 0, 1], 89: [4, 6, 9],
+            90: [7, 3], 91: [0], 92: [4, 6, 9],
         }
-        cases = read_cases(REGRESSIONS)
+        cases = [case for case in read_cases(REGRESSIONS) if not case.diagnostic]
         self.assertCountEqual([c.index for c in cases], expected.keys())
         for case in cases:
             with self.subTest(index=case.index):
@@ -416,6 +468,11 @@ class ROMTest(unittest.TestCase):
         self.addCleanup(worker.close)
         for name, inputs, expected in [('SlotRoll', [], [4, 6, 9, 1, 8, 9, 4, 6]),
                                        ('AddAnswer', [3], [7, 5]),
+                                       ('NestedAnswer', [3], [7, 6]),
+                                       ('SeparateAnswer', [3], [7, None, 3]),
+                                       ('LastStep', [], [7, 6, 0]),
+                                       ('MaskLocations', [], [0, 0, 0]),
+                                       ('PointCells', [], ['1 2,3', D('0.5')]),
                                        ('SmallWord', ['1E-50'], [None, 0, D('1E-50')]),
                                        ('CompareMasks', [], [0]),
                                        ('LiteralCells', [], ['1Е2', '01', '1'])]:
@@ -447,6 +504,29 @@ class ROMTest(unittest.TestCase):
             with self.subTest(body=body):
                 case = Case(0, source, inputs, draws, [])
                 self.assertEqual([s.display for s in case.execute().stops], displays)
+                row = trial(worker, case)
+                self.assertFalse(row['errors'], row)
+
+    def test_extrema_through_parameters(self):
+        worker = Worker(Path(os.environ['MKPRO_SEMANTIC_RUNNER']).resolve())
+        self.addCleanup(worker.close)
+        # Both repeated and nested integer calls must fit the stock window.
+        # A previous call with an integer must not constrain a later decimal.
+        for initial, body, inputs, visible in [
+                (4, 'fn f(t) { return t - x }\nx = read()\ny = read()\nr -= sum(x, r)\n'
+                 'r -= f(min(f(r), f(r)))\npause(grid_norm(x, 2))\npause(r)\n'
+                 'halt(min(f(r), f(r)) == sqr(3))', [3, 3], [1, 6, 0]),
+                (1, 'fn f(t) { return t + t }\nx = read()\ny = read()\nr = sqr(x)\n'
+                 'match x {\n1, 3 => r += max(y, r)\notherwise => r -= r\n}\n'
+                 'r += f(r * f(x))\nhalt(r == abs((x % 4) < f(x)))', [4, 4], [0]),
+                (1, 'fn f(t) { return t }\npause(f(2))\nr = read()\nhalt(min(f(r), 10))',
+                 ['1E-99'], [2, D('1E-99')])]:
+            with self.subTest(body=body):
+                fields = f'x: counter 1..5\ny: counter 1..5\nr: packed = {initial}'
+                source = f'program Probe {{\nstate {{\n{fields}\n}}\n{body}\n}}'
+                case = Case(0, source, inputs, [], [])
+                self.assertEqual([s.display for s in case.execute().stops
+                                  if s.display is not None], visible)
                 row = trial(worker, case)
                 self.assertFalse(row['errors'], row)
 

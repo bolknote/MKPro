@@ -51,8 +51,25 @@ cmake --build --preset release --target mkpro_semantic_runner
 runner="$PWD/build/release/native/mkpro_semantic_runner"
 MKPRO_SEMANTIC_RUNNER="$runner" python3 -B tests/emulator/test_mkpro_semantics.py
 python3 tests/emulator/mkpro-semantics.py fuzz --runner "$runner" \
-  --count 20000 --seed 26122762 --jobs 8 --out build/check-semantics
+  --count 20000 --quota 8 --seed 26123207 --jobs 8 --out build/check-semantics
 ```
+
+The default run writes a summary to `build/check-semantics/statistics.json`
+and gives each phase its own directory.
+
+| Phase | Input | Coverage |
+|---|---|---|
+| `regressions` | Saved sources, keys and expected diagnostics | All pinned cases in both modes |
+| `metamorphic` | Equivalent program variants | At least `--quota` pairs per relation (default 8) |
+| `fresh` | Random programs with distinct shapes | Exactly `--count` new shapes after exclusions |
+
+Only the third phase uses `--exclude`. A reused template still receives
+its mandatory checks. Any failure or shortfall in `under_quota` makes
+the combined run fail. To run one phase, add `--phase regressions`,
+`--phase metamorphic` or `--phase fresh`. Single phases, replay, alternate
+inputs and specific generator indices write directly into `--out`.
+Use the seed and index for fresh cases. Replay the saved JSON for other
+phases because their indices are local to the corpus.
 
 For a custom build directory, pass the corresponding runner path. Omit
 `MKPRO_SEMANTIC_RUNNER` to test only the interpreter and generator. To replay
@@ -62,19 +79,21 @@ a failure, supply its generator index or the saved source corpus.
 python3 tests/emulator/mkpro-semantics.py fuzz --runner "$runner" \
   --seed 26122917 --index 1599 --out build/one-case
 python3 tests/emulator/mkpro-semantics.py fuzz --runner "$runner" \
-  --replay build/check-semantics/cases.jsonl --out build/recheck
+  --replay build/check-semantics/fresh/cases.jsonl --out build/recheck
 python3 tests/emulator/mkpro-semantics.py fuzz --runner "$runner" \
   --replay tests/emulator/fixtures/mkpro-semantics.json --out build/regressions
 python3 tests/emulator/mkpro-semantics.py fuzz --runner "$runner" \
-  --vary-inputs build/check-semantics/cases.jsonl --out build/other-inputs
+  --vary-inputs build/check-semantics/fresh/cases.jsonl --out build/other-inputs
 python3 tests/emulator/mkpro-semantics.py fuzz --runner "$runner" \
-  --exclude build/check-semantics/cases.jsonl --seed 26122917 --count 20000 --out build/fresh
+  --phase fresh --exclude build/check-semantics/fresh/cases.jsonl --seed 26122917 --count 20000 --out build/fresh
 ```
 
 The [regression corpus](fixtures/mkpro-semantics.json) stores exact sources
 and inputs across generator changes. The unit tests check their expected
-answers even when the ROM runner is unavailable. Replay always derives
-expectations from the source again.
+answers even when the ROM runner is unavailable. Replay derives expected
+observations from the source again. A negative case carries a `diagnostic`
+substring that must occur in both compiler errors. A crash or an unrelated
+error fails the case.
 
 Each row of `cases.jsonl` contains source, keyboard inputs, draws, the
 independently calculated observations and both ROM results. The index is

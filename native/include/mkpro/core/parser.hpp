@@ -2,6 +2,7 @@
 
 #include "mkpro/core/ast.hpp"
 
+#include <functional>
 #include <stdexcept>
 #include <string>
 
@@ -23,7 +24,11 @@ struct ParseOptions {
   bool segmented_bitplanes = false;
 };
 
+// Inspect the bound source before value lowering can drop an argument,
+// inline a function or create compiler-owned temporaries.
+using SourceCheck = std::function<void(const V2Program&)>;
 ProgramAst parse_program(const std::string& source, ParseOptions options = {});
+ProgramAst parse_program(const std::string& source, ParseOptions options, const SourceCheck& check);
 Expression parse_expression(const std::string& text, int line = 0);
 std::string normalize_v2_expression_text(const std::string& text);
 

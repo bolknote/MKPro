@@ -205,6 +205,12 @@ have eight positions. A decimal point takes no position. A fractional field
 with an explicit width retains trailing zeroes (`1,20`) and needs one
 spare position after the fraction.
 
+A composed display accepts one decimal point or comma across all fields.
+A leading point supplies a zero. Both `halt(".5")` and `halt(".", 5)` show
+`0,5`. Internal spaces occupy cells even next to a point. Both
+`halt("1 2.3")` and `halt(1, " ", 2, ".", 3)` show `1 2,3`. The parser
+rejects `"1.2.3"`.
+
 The MK-61 cannot reliably preserve an initial zero on a screen with letters,
 separators, embedded spaces or fixed fractional digits. For example, replace
 `pause(a:02, "-", b:02)` with `pause("L", a:02, "-", b:02)` for `L01-02`
@@ -307,6 +313,17 @@ The rule applies to the source even when the branch is constant. With
 `x: packed = 1`, `if x { pause(8) }` lacks an `else`. Press `С/П` without
 typing at 8, then answer the separate stop for `halt(read())`. With a
 prompt on both arms, even `y = int(read())` accepts the answer immediately.
+
+The same rule applies to a `read()` inside `fn ask() { return read() }`.
+An assignment between `pause(7)` and `halt(ask())` separates display and
+input even for `x = x` or a result that is never used again.
+
+Pure calculations in a formula preserve an answer to a mandatory input
+immediately following a pause. With `x = 2`, entering `3` at `pause(7)`
+gives `3` for `halt(!x + read())`. With `fn inc(u) { return u + 1 }`
+and `fn f(p) { return read() + inc(p) }`, `halt(f(2))` gives `6`.
+In `--strict` mode the compiler checks names and arity even inside
+arguments passed to unused parameters.
 
 With `x = 2`, enter `3` at `pause(7)`. Both `halt(x ^ 2 + read())` and
 `halt(x * x + read())` go straight to `7`. With
@@ -485,6 +502,10 @@ The same checks apply to computed indices and `match` labels. For
 the index is `-1`. Each of `sum(1, 1)`, `grid_norm(2)` and
 `digit_at(42, 1)` is `2`. Any pair in the same `match` produces a
 duplicate label, including when a `const` names one of the expressions.
+
+`acos(1)` is zero in every angular mode, so `a[acos(1)]` is out of
+bounds for `a: packed[1..2]`. Duplicate label checks include expanded
+formulas. For example, `packed_score(0, 1, 0)` and `0` denote the same label.
 
 The range belongs to the declared variable. With `a: flag = 1` and
 `x: packed`, the assignment `x = a + 0.5` stores `1.5` in `x`.
@@ -924,6 +945,10 @@ The counter is an ordinary variable. Declare it in `state` when using
 `i <= last` and a negative step tests `i >= last`. On normal exit the
 counter holds the first value outside the range. Include that value in
 the declared range of a `counter` field.
+
+After `for i in 3..1 step -1 { r += i }`, `i` is zero. If a function
+runs this loop and then executes `return 7`, its caller receives `7`
+and observes the same zero in `i`.
 
 - `break` immediately exits the innermost loop. A `for` counter keeps its
   current value.
@@ -1486,6 +1511,12 @@ The same holds for `abs(random(1..9))` and `grid_norm(random(1..9), 10)`.
 Storing the draw in `n` and immediately using `pause(int(n))` also
 preserves the next draw.
 
+For a game the whole sequence of rolls matters. `abs(-random(1..9))`
+and `min(random(1..9), 9)` preserve the sequence from `random(1..9)`.
+With a fixed `i`, `int(a[i])` needs no truncation immediately after
+`a[i] = random(1..9)`. For a roll `n`, `(n ^ 1) % 2` and `n % 2` produce
+the same parity sequence. Each turn still consumes one draw.
+
 For `n = random(1..9)`, `n % 10` is just `n`. Displaying `n % 2` on
 each iteration gives `0, 0, 1, 1, 0, 1, 0, 0` after a reset. The compiler
 can use subtraction for this small range because extracting the fractional
@@ -1599,6 +1630,13 @@ while `bit_mask(0)` starts with `10`. These differ even though MK-61
 decimal subtraction gives zero. `bit_xor(a, b) == 8` compares the digits
 without a carry.
 
+The same comparison works in `state` and in the program body. After
+`x = bit_set(8.02, 7)`, `x == bit_mask(0)` gives zero even if `x` used
+to hold a number. For a constant index the compiler tracks the individual
+array element. If every call to `fn equal(p, q) { return p == q }`
+passes two masks, it compares their bits. As a `match` label, `8 + 0.1`
+has the same meaning as `8.1`.
+
 The compiler can evaluate masks with constant indices at compile time.
 In an initializer or in the main program, `bit_or(bit_mask(0), bit_mask(1))`
 gives `8.3`. The comparison `2 < bit_mask(1)` gives 1 and
@@ -1634,6 +1672,10 @@ low digits. In [4×4 tic-tac-toe](../examples/tic-tac-toe-4x4.mkpro) the
 local function `wrap` uses `frac` to reproduce the original program's
 quotient rounding. It returns `0.8` for `9999997`.
 
+The reference interpreter enforces the same limit for both functions.
+It expects `8` from `grid_norm(99999998, 9)` and reports `Unsupported`
+for `grid_norm(1E8, 9)`. An exact result is outside the contract there.
+
 `sum(a, b, c)` adds from left to right, like `a + b + c`.
 With `a: counter 0..9 = 7`, the compiler reduces `sum(a, 12, 12)` to
 `a + 24`. When the intermediate sum could round, it keeps both additions.
@@ -1644,6 +1686,12 @@ For example, with `a: packed` set to `99999991`, the result is `100000010`.
 
 `max(a, b)` returns the greater number and `min(a, b)` the lesser. Both
 evaluate each argument once and compare zero in the usual way.
+
+Swapping two numbers preserves the result even when their decimal
+exponents differ by 100. For example, `min(1E-99, 10)` gives `1E-99` and
+`max(-0.1, -1E99)` gives `-0.1`. The ROM's `К max` can misorder these
+pairs. The compiler checks the exponent gap as well as zero handling
+when choosing a shorter sequence.
 
 `max0(a, b)` follows the MK-61 `К max` instruction. Its companion
 `min0(a, b)` computes `-max0(-a, -b)`. Both return zero if either argument
@@ -1701,6 +1749,11 @@ Packed digit helpers use one-based indexes from the right: `digit_at(value, 1)`
 is the units digit, `digit_at(value, 2)` is the tens digit. `digit_add` adds a
 digit at that position, while `digit_set` first removes the old digit at that
 position and then inserts the new one.
+
+The position in `digit_at`, `digit_add` and `digit_set` must be an
+integer. The compiler rejects a provably fractional position such as
+`3 / 2`. If the position depends on input, the program must ensure it
+is integral.
 
 `digit_set`, `eq_any` and `near_any` evaluate each argument once, from
 left to right. In `digit_set(1234, read(), 7)`, entering `2` at the

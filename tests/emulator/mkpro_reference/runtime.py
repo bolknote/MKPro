@@ -438,7 +438,10 @@ class Interpreter:
             if isinstance(value, tuple) and len(value) == 7:
                 return mask_display(value)
             if isinstance(value, str):
-                return value.translate(DISPLAY_CHARACTERS).strip()
+                line = value.translate(DISPLAY_CHARACTERS).strip()
+                if line.count(',') > 1:
+                    raise Unsupported('multiple display points')
+                return '0' + line if line.startswith(',') else line
             if isinstance(value, D) and value and value.adjusted() < -99:
                 return D(0)  # Only the screen loses the hidden order.
             return value
@@ -462,6 +465,10 @@ class Interpreter:
                 width = 1
             parts.append(str(int(x)).rjust(width, ' ' if spec and not spec.startswith('0') else '0'))
         line = ''.join(parts).strip()
+        if line.count(',') > 1:
+            raise Unsupported('multiple display points')
+        if line.startswith(','):
+            line = '0' + line
         first = fields[0]
         if first[0] != 'string' and not (first[0] == 'width' and first[2].startswith('0')):
             line = line.lstrip('0 ') or '0'

@@ -12,7 +12,12 @@ import threading
 import time
 
 from .decimal61 import from_display
-from .generator import Case, alternate_inputs, corpus, generate, shape
+from .generator import (Case, REQUIRED_RELATIONS, alternate_inputs, corpus, generate,
+                        required_pairs, shape)
+from .runtime import Stop
+
+REGRESSIONS = Path(__file__).resolve().parents[1] / 'fixtures' / 'mkpro-semantics.json'
+PHASES = ('regressions', 'metamorphic', 'fresh')
 
 
 class Worker:
@@ -125,6 +130,14 @@ def observed(result, stops):
 def run_one(worker, case, modes):
     row = asdict(case)
     row['errors'] = []
+    if case.diagnostic:
+        # A compiler crash, timeout or unrelated rejection is not a pass.
+        for fast in modes:
+            name = 'noSearch' if fast else 'normal'
+            result = row[name] = worker.run(case.source, [Stop('halt', None)], fast)
+            if case.diagnostic not in result.get('error', ''):
+                row['errors'].append(f'{name}: expected diagnostic {case.diagnostic!r}')
+        return row
     try:
         oracle = case.execute()
         row['expected'] = [asdict(stop) for stop in oracle.stops]
@@ -152,29 +165,40 @@ def read_cases(path):
     with path.open() as stream:
         rows = (json.loads(line) for line in stream) if path.suffix == '.jsonl' else json.load(stream)
         return [Case(row['index'], row['source'], row['inputs'], row['draws'], row['features'],
-                     row.get('variants', {}))
+                     row.get('variants', {}), row.get('diagnostic'))
                 for row in rows]
 
 
-def fuzz(args):
-    out = Path(args.out)
+def phase_cases(args, phase):
+    if phase == 'replay':
+        return read_cases(args.replay)
+    if phase == 'vary_inputs':
+        return [alt for case in read_cases(args.vary_inputs)
+                if (alt := alternate_inputs(case)) is not None]
+    if phase == 'index':
+        return [generate(args.seed, i) for i in args.index]
+    if phase == 'regressions':
+        return read_cases(REGRESSIONS)
+    if phase == 'metamorphic':
+        return list(required_pairs(args.seed, args.quota))
+    if phase != 'fresh':
+        raise ValueError(f'unknown phase {phase}')
+    # Exclusions only apply to exploration. A finite template disappearing
+    # here must never suppress either of the mandatory phases.
+    excluded = {shape(c.source) for path in args.exclude or () for c in read_cases(path)}
+    return list(corpus(args.seed, args.count, excluded))
+
+
+def run_phase(args, phase, out):
+    cases = phase_cases(args, phase)
     out.mkdir(parents=True, exist_ok=True)
     jobs = queue.Queue()
-    if args.replay:
-        cases = read_cases(args.replay)
-    elif args.vary_inputs:
-        cases = [alt for case in read_cases(args.vary_inputs)
-                 if (alt := alternate_inputs(case)) is not None]
-    elif args.index:
-        cases = [generate(args.seed, i) for i in args.index]
-    else:
-        excluded = {shape(c.source) for path in args.exclude or () for c in read_cases(path)}
-        cases = list(corpus(args.seed, args.count, excluded))
     shapes = len({shape(c.source) for c in cases})
     if not cases or len({c.index for c in cases}) != len(cases):
         raise ValueError('expected a nonempty corpus with distinct case indices')
-    if not args.replay and not args.vary_inputs and not args.index and shapes != args.count:
+    if phase == 'fresh' and shapes != args.count:
         raise ValueError('insufficient distinct program shapes')
+    print(phase, len(cases), 'programs', flush=True)
     for c in cases:
         jobs.put(c)
     results, lock = [], threading.Lock()
@@ -204,7 +228,8 @@ def fuzz(args):
         raise RuntimeError('missing results from worker')
     results.sort(key=lambda row: row['index'])
     failed = [r for r in results if r['errors']]
-    stats = {'seed': None if args.replay or args.vary_inputs else args.seed,
+    stats = {'phase': phase, 'seed': args.seed if phase in ('fresh', 'metamorphic', 'index') else None,
+             'diagnostics': sum(bool(c.diagnostic) for c in cases),
              'total': len(results), 'failed': len(failed),
              'passed': len(results) - len(failed),
              'features': Counter(x for c in cases for x in c.features),
@@ -212,6 +237,11 @@ def fuzz(args):
              'metamorphic': Counter(name for c in cases for name in c.variants),
              'pairs': sum(len(c.variants) for c in cases),
              'stops': sum(len(r.get('expected', [])) for r in results)}
+    if phase == 'metamorphic':
+        counts = stats['metamorphic']
+        stats['quota'] = args.quota
+        stats['under_quota'] = {name: counts[name] for name in REQUIRED_RELATIONS
+                                if counts[name] < args.quota}
     inputs = [Decimal(x) for c in cases for x in c.inputs]
     stats['inputs'] = {'total': len(inputs), 'zero': inputs.count(0),
                        'negative': sum(x < 0 for x in inputs),
@@ -224,4 +254,21 @@ def fuzz(args):
     (out / 'statistics.json').write_text(json.dumps(stats, indent=2) + '\n')
     (out / 'failures.json').write_text(json.dumps(failed, default=str, indent=2) + '\n')
     print(json.dumps(stats))
-    return bool(failed)
+    return stats
+
+
+def fuzz(args):
+    # Explicit replay is exact: do not mix a saved run with newly generated cases.
+    mode = next((name for name in ('replay', 'vary_inputs', 'index') if getattr(args, name)), None)
+    phases = (mode,) if mode else PHASES if args.phase == 'all' else (args.phase,)
+    root = Path(args.out)
+    runs = {}
+    for phase in phases:
+        runs[phase] = run_phase(args, phase, root / phase if len(phases) > 1 else root)
+    failed = any(r['failed'] or r.get('under_quota') for r in runs.values())
+    if len(phases) > 1:
+        summary = {k: sum(r[k] for r in runs.values())
+                   for k in ('total', 'pairs', 'passed', 'failed', 'diagnostics')}
+        summary.update(ok=not failed, phases=runs)
+        (root / 'statistics.json').write_text(json.dumps(summary, indent=2) + '\n')
+    return failed

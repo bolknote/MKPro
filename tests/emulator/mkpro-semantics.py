@@ -5,7 +5,7 @@ from dataclasses import asdict
 import json
 from pathlib import Path
 
-from mkpro_reference.fuzz import fuzz
+from mkpro_reference.fuzz import PHASES, fuzz
 from mkpro_reference.runtime import Interpreter
 
 
@@ -20,7 +20,9 @@ def main():
     ref.add_argument('--stops', type=int)
     gen = modes.add_parser('fuzz')
     gen.add_argument('--seed', type=int, default=26122762)
-    gen.add_argument('--count', type=int, default=100)
+    gen.add_argument('--count', type=int, default=100, help='number of new program shapes')
+    gen.add_argument('--phase', choices=['all', *PHASES], default='all')
+    gen.add_argument('--quota', type=int, default=8, help='minimum checks per metamorphic relation')
     replay = gen.add_mutually_exclusive_group()
     replay.add_argument('--index', type=int, action='append')
     replay.add_argument('--replay', type=Path, help='saved cases.jsonl or failures.json')
@@ -33,10 +35,17 @@ def main():
     gen.add_argument('--out', default='build/semantics-fuzz')
     args = parser.parse_args()
     if args.mode == 'fuzz':
-        if args.jobs < 1 or args.count < 1:
-            parser.error('jobs and count must be positive')
+        if min(args.jobs, args.count, args.quota) < 1:
+            parser.error('jobs, count and quota must be positive')
+        if args.phase != 'all' and (args.index or args.replay or args.vary_inputs):
+            parser.error('replay and explicit indices run only the selected cases')
+        if args.exclude and args.phase not in ('all', 'fresh'):
+            parser.error('exclusions apply only to the fresh phase')
         sources = [args.replay, args.vary_inputs, *(args.exclude or [])]
-        if any(p and p.resolve().parent == Path(args.out).resolve() for p in sources):
+        outputs = {Path(args.out).resolve()}
+        if args.phase == 'all' and not (args.index or args.replay or args.vary_inputs):
+            outputs.update((Path(args.out) / phase).resolve() for phase in PHASES)
+        if any(p and p.resolve().parent in outputs for p in sources):
             parser.error('choose a new output directory to keep the original corpus')
         return fuzz(args)
     machine = Interpreter(args.source.read_text(), args.inputs, draws=args.draws,

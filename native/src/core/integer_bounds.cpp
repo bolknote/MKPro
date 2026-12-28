@@ -541,6 +541,118 @@ bool exact_integer_order(const LoweringContext& context, const Expression& left,
   return safe && small(infer(left)) && small(infer(right));
 }
 
+// К max compares two-digit exponents. A nonzero integer has order 0..99,
+// so two integers cannot alias. A one-digit integer also cannot alias
+// any ordinary input word (-99..99). Keep the signed-zero checks separate.
+bool compact_minmax_order(const LoweringContext& context, const Expression& left,
+                          const Expression& right) {
+  const auto a = runtime_integer_bounds(left, context);
+  const auto b = runtime_integer_bounds(right, context);
+  const auto digit = [](const auto& bounds) {
+    return bounds && bounds->first >= -9 && bounds->second <= 9;
+  };
+  if (digit(a) || digit(b) || (a && b))
+    return true;
+  if (!context.program)
+    return false;
+
+  // A range can be lost at a read, a clamp or a loop back edge without
+  // losing integrality. Compute the inductive set over *all* stores, including
+  // lifted results. Never infer it just from the initializer or the last arm.
+  std::set<std::string> integral;
+  std::vector<std::pair<std::string, Expression>> stores;
+  for (const auto& field : context.program->state) {
+    if (field.bank || field.initial_stack)
+      continue;
+    if (field.initial) {
+      integral.insert(field.name);
+      stores.emplace_back(field.name, parse_expression(*field.initial, field.line));
+    } else if (field.type == "counter" || field.type == "flag") {
+      integral.insert(field.name);
+    }
+  }
+  std::set<std::string> invalid;
+  const auto collect = [&](const V2Statement& s) {
+    for (const auto& output : s.outputs)
+      invalid.insert(output.target);
+    invalid.insert(s.clobbers.begin(), s.clobbers.end());
+    if (!s.target)
+      return;
+    const auto& name = *s.target;
+    if (s.kind == "v2_read") {
+      const auto it = context.state_fields.find(name);
+      if (it == context.state_fields.end() || it->second->type != "counter")
+        invalid.insert(name);
+    } else if (s.kind == "v2_assign" || s.kind == "v2_update") {
+      if (!s.expr || (s.op && s.op != "+=" && s.op != "-=" && s.op != "*=")) {
+        invalid.insert(name);
+        return;
+      }
+      if (name.starts_with("__mkpro_call_"))
+        integral.insert(name);
+      stores.emplace_back(name, parse_expression(*s.expr, s.line));
+    }
+  };
+  visit_statements(context.program->body, collect);
+  for (const auto& rule : context.program->rules)
+    visit_statements(rule.body, collect);
+  for (const auto& name : invalid)
+    integral.erase(name);
+
+  // A leaf formula inherits facts from the actual arguments at this
+  // call. Keep those facts local: another call may pass a fractional word.
+  using Parameters = std::map<std::string, bool>;
+  const auto integer = [&](const Expression& e, const auto& self,
+                           const Parameters& params = {}) -> bool {
+    if (e.kind == "identifier" && params.contains(e.name))
+      return params.at(e.name);
+    if (e.kind == "identifier" && integral.contains(e.name))
+      return true;
+    if (e.kind == "unary" && e.expr)
+      return e.op == "!" || (e.op == "-" && self(*e.expr, self, params));
+    if (e.kind == "binary" && e.left && e.right)
+      return is_comparison_operator(e.op) || e.op == "&&" || e.op == "||" ||
+             ((e.op == "+" || e.op == "-" || e.op == "*" || e.op == "%") &&
+              self(*e.left, self, params) && self(*e.right, self, params));
+    if (e.kind == "call") {
+      if (const auto it = context.rules.find(e.callee); it != context.rules.end()) {
+        // Only leaf returns. A comparison is integral even when its
+        // parameters are unknown. Do not follow recursive calls.
+        const auto& rule = *it->second;
+        if (rule.params.size() != e.args.size())
+          return false;
+        Parameters actual;
+        for (std::size_t i = 0; i < e.args.size(); ++i)
+          actual[rule.params[i]] = rule.body.size() == 1 && self(e.args[i], self, params);
+        bool valid = true, found = false;
+        visit_statements(rule.body, [&](const V2Statement& s) {
+          if (s.kind == "v2_return" && s.expr) {
+            found = true;
+            const auto v = parse_expression(*s.expr, s.line);
+            valid &= !expression_calls_any(v, context.rules) && self(v, self, actual);
+          }
+        });
+        return found && valid;
+      }
+      if (e.callee == "int" || e.callee == "sign" || e.callee == "bit_has" ||
+          e.callee == "digit_at" || e.callee == "grid_norm" || e.callee == "grid_wrap")
+        return true;
+      if (e.callee == "min" || e.callee == "max" || e.callee == "min0" ||
+          e.callee == "max0" || e.callee == "abs" || e.callee == "sqr" || e.callee == "sum")
+        return std::ranges::all_of(e.args, [&](const auto& arg) { return self(arg, self, params); });
+    }
+    return runtime_integer_bounds(e, context).has_value();
+  };
+  std::size_t before;
+  do {
+    before = integral.size();
+    for (const auto& [name, value] : stores)
+      if (integral.contains(name) && !integer(value, integer))
+        integral.erase(name);
+  } while (integral.size() != before);
+  return (a || integer(left, integer)) && (b || integer(right, integer));
+}
+
 // An out-of-range counter can still be integral. In particular incrementing
 // past 9 invalidates the upper bound but doesn't introduce fractional digits.
 bool integral_steps_only(const LoweringContext& context, const Expression& e) {

@@ -45,7 +45,7 @@ inline void normalize_max_operand(MachineEmitter& emitter, bool maximum) {
 // in one cell. Save other left operands once, including random draws.
 template <typename LowerRight, typename SaveLeft>
 bool emit_minmax_selection(MachineEmitter& emitter, bool minimum, std::size_t start,
-                           bool stable_registers, bool isolate_right, bool integral,
+                           bool stable_registers, bool isolate_right, bool integral, bool compact,
                            LowerRight lower_right, SaveLeft save_left) {
   std::function<void()> recall;
   if (emitter.items.size() == start + 1U) {
@@ -58,7 +58,7 @@ bool emit_minmax_selection(MachineEmitter& emitter, bool minimum, std::size_t st
       };
     }
   }
-  if (!integral) {
+  if (!integral && compact) {
     // Decimal subtraction can round 9.9999995 - 10 to zero on the MK-61.
     // К max compares the original operands, but returns zero if either
     // operand is zero. In that case Y and X1 still hold the two inputs.
@@ -94,18 +94,59 @@ bool emit_minmax_selection(MachineEmitter& emitter, bool minimum, std::size_t st
       emitter.emit_op(0x0b, "/-/", "restore minimum sign");
     return true;
   }
+  if (!integral)
+    normalize_max_operand(emitter, true);
   if (!recall)
     recall = save_left();
   if (!recall || !(isolate_right ? lower_right()
                                  : lower_preserving_x_before_random(emitter, lower_right)))
     return false;
+  if (!integral)
+    normalize_max_operand(emitter, true);
   if (isolate_right) {
     recall();
     emitter.emit_op(0x14, "<->", "restore min/max operand order");
   }
   const auto right = emitter.fresh_label("minmax_right");
   const auto done = emitter.fresh_label("minmax_done");
+  const auto swapped = emitter.fresh_label("minmax_swap");
+  if (!integral) {
+    // Separate opposite signs without subtracting (9E99 - -9E99 would
+    // overflow). At each sign decision after the swap, X holds the left
+    // value, Y the right one. Select one of them without arithmetic.
+    const auto negative = emitter.fresh_label("minmax_negative");
+    const auto same = emitter.fresh_label("minmax_same_sign");
+    emitter.emit_jump(0x59, "F x>=0", negative, "right operand negative");
+    emitter.emit_op(0x14, "<->", "test left sign");
+    emitter.emit_jump(0x59, "F x>=0", minimum ? done : swapped, "opposite signs");
+    emitter.emit_jump(0x51, "БП", same, "nonnegative operands");
+    emitter.emit_label(negative, {.hidden = true});
+    emitter.emit_op(0x14, "<->", "test left sign");
+    emitter.emit_jump(0x5c, "F x<0", minimum ? swapped : done, "opposite signs");
+    emitter.emit_label(same, {.hidden = true});
+    emitter.emit_op(0x14, "<->", "restore operand order");
+  }
   emitter.emit_op(0x11, "-", "min/max difference");
+  if (!integral) {
+    // К max aliases orders separated by 100. Use it only to break a
+    // rounded tie (e.g. 9.9999995 - 10), where the orders are adjacent.
+    const auto distinct = emitter.fresh_label("minmax_distinct");
+    emitter.emit_jump(0x5e, "F x=0", distinct, "nonzero difference");
+    emitter.emit_op(0x0f, "F Вx", "restore right operand at tie");
+    if (minimum)
+      emitter.emit_op(0x0b, "/-/", "negate min operand");
+    recall();
+    if (minimum)
+      emitter.emit_op(0x0b, "/-/", "negate min operand");
+    emitter.emit_op(0x36, "К max", "resolve rounded tie");
+    if (minimum)
+      emitter.emit_op(0x0b, "/-/", "restore minimum sign");
+    emitter.emit_jump(0x51, "БП", done, "keep tie result");
+    emitter.emit_label(swapped, {.hidden = true});
+    emitter.emit_op(0x14, "<->", "select right operand");
+    emitter.emit_jump(0x51, "БП", done, "keep opposite sign result");
+    emitter.emit_label(distinct, {.hidden = true});
+  }
   emitter.emit_jump(minimum ? 0x5c : 0x59, minimum ? "F x<0" : "F x>=0", right,
                     "select min/max operand");
   recall();

@@ -139,6 +139,8 @@ def mask(index):
 
 def builtin(name, args):
     a = args[0] if args else None
+    if a == 1 and name == 'acos':
+        return D(0)
     if a == 0 and name in ('sin', 'cos', 'tan'):
         return D(int(name == 'cos'))  # independent of the angle mode
     if name == 'abs':
@@ -166,6 +168,8 @@ def builtin(name, args):
     if name == 'pow10':
         return binary('^', D(10), a)
     if name in ('grid_norm', 'grid_wrap'):
+        if abs(int(a)) > 99999999:
+            raise Unsupported('grid coordinate exceeds the exact eight-digit range')
         width = int(args[1]) if len(args) > 1 else 4
         return D((int(a) - 1) % width + 1)
     if name in ('diag_left_index', 'diag_right_index'):
@@ -179,6 +183,8 @@ def builtin(name, args):
     if name == 'near_any':
         return add(args[1], -min(abs(add(a, -b)) for b in args[2:]))
     if name in ('digit_at', 'digit_set', 'digit_add'):
+        if args[1] != int(args[1]):
+            raise Unsupported('digit position must be an integer')
         unit = D(10) ** (int(args[1]) - 1)
         digit = D(int(a / unit)) % 10
         if name == 'digit_at':

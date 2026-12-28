@@ -1929,7 +1929,7 @@ bool lower_setup_expression_to_x(MachineEmitter& setup, const Expression& expres
         return [&, name] { emit_setup_recall(setup, name, "restore min/max operand"); };
       };
       return emit_minmax_selection(setup, callee == "min", start, true,
-          BuiltinStackEffects().clobbers_pending_operands(right), false,
+          BuiltinStackEffects().clobbers_pending_operands(right), false, false,
           [&] { return lower_setup_expression_to_x(setup, right, preloads, nested); }, save_left);
     }
     if (callee == "pow" && expression.args.size() == 2) {

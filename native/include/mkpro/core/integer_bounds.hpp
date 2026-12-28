@@ -31,6 +31,8 @@ std::set<std::string> unstable_scalar_ranges(const V2Program& program,
 // with its own all-sites proofs.
 std::optional<IntegerBounds> runtime_integer_bounds(const Expression& expression,
                                                     const LoweringContext& context);
+bool compact_minmax_order(const LoweringContext& context, const Expression& left,
+                          const Expression& right);
 bool exact_integer_order(const LoweringContext& context, const Expression& left,
                          const Expression& right);
 bool integral_steps_only(const LoweringContext& context, const Expression& expression);

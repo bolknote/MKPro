@@ -2268,7 +2268,7 @@ std::optional<bool> lower_calculator_builtin_call_to_x(ExpressionEmitApi& api,
       };
       if (!emit_minmax_selection(
               api.emitter, callee == "min", start, stable, isolate,
-              exact_integer_order(context, left, right),
+              exact_integer_order(context, left, right), compact_minmax_order(context, left, right),
               [&] {
                 return isolate ? api.lower_expression_to_x(right)
                                : lower_binary_operand_above_x(api, context, right);

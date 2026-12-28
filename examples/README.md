@@ -55,6 +55,7 @@ Restart the program for each replacement of the `pause` line.
 
 | Expression | First eight displays |
 |---|---|
+| `(n ^ 1) % 2` | 0, 0, 1, 1, 0, 1, 0, 0 |
 | `n % 2 != 1` | 1, 1, 0, 0, 1, 0, 1, 1 |
 | `grid_norm(n, 2)` | 2, 2, 1, 1, 2, 1, 2, 2 |
 | `int(n / 2)` | 2, 3, 4, 0, 4, 4, 2, 3 |
@@ -68,13 +69,20 @@ This version keeps the roll in the second bank slot. From reset it shows
 
 ```mkpro
 program SlotRoll {
-  state { a: packed[1..2] }
+  state {
+    a: packed[1..2]
+    i: counter 1..2 = 2
+  }
   loop {
-    a[2] = random(1..9)
-    pause(int(a[2]))
+    a[i] = random(1..9)
+    pause(int(a[i]))
   }
 }
 ```
+
+To check the whole sequence, replace the loop body with
+`pause(abs(-random(1..9)))` or `pause(min(random(1..9), 9))`.
+Restart before each run. Each version consumes one draw per turn.
 
 The series of halves also survives a function call and a copy. From reset this
 program displays `2, 3, 4, 0, 4, 4, 2, 3`. Replace `int(n / 2)` with
@@ -702,6 +710,35 @@ program AddAnswer {
 }
 ```
 
+### When to enter the answer
+
+Enter `3` at `7` and press `С/П` once. The result is `6`. The call
+to `inc` inside `ask` leaves the answer intact.
+
+```mkpro
+program NestedAnswer {
+  state { x: packed = 2 }
+  fn inc(t) { return t + 1 }
+  fn ask(p) { return read() + inc(p) }
+  pause(7)
+  halt(ask(x))
+}
+```
+
+Here the assignment separates the two stops. Press `С/П` without
+typing at `7`, then enter `3`. The result is `3` even if the compiler
+removes the unused store. Removing the assignment from the source
+instead lets you enter `3` directly at `7`.
+
+```mkpro
+program SeparateAnswer {
+  state { x: packed }
+  pause(7)
+  x = 2
+  halt(read())
+}
+```
+
 ### Conditional input after a pause
 
 Enter 3 at the first prompt. When 3 appears, press `С/П` without entering
@@ -786,6 +823,27 @@ program CompareMasks {
   a[1] = bit_set(8.02, 7)
   match a[1] {
     bit_mask(0) => halt(1)
+    otherwise => halt(0)
+  }
+}
+```
+
+The following program compares the same masks in the installer, in a
+function and in a computed label. Expect three zeroes. The old value
+of `a[1]` and the number in `a[2]` have no bearing on the comparison.
+
+```mkpro
+program MaskLocations {
+  state {
+    a: packed[1..2] = [0, 2]
+    initial: packed = bit_set(8.02, 7) == bit_mask(0)
+  }
+  fn equal(p, q) { return p == q }
+  pause(initial)
+  pause(equal(bit_set(8.02, 7), bit_mask(0)))
+  a[1] = bit_set(8.02, 7)
+  match a[1] {
+    8 + 0.1 => halt(1)
     otherwise => halt(0)
   }
 }
@@ -1148,6 +1206,20 @@ program LiteralCells {
 }
 ```
 
+### Spaces and the decimal point
+
+The two displays read `1 2,3` and `0,5`. The point shares the preceding
+cell. You can also write `pause("1 2.3")` and `halt(".5")`. A second
+point would be ambiguous and is rejected.
+
+```mkpro
+program PointCells {
+  state { x: packed }
+  pause(1, " ", 2, ".", 3)
+  halt(".", 5)
+}
+```
+
 ### Literal cells and inferred widths
 
 Enter `2` at the `1 2` prompt. The middle position stays blank.
@@ -1173,6 +1245,25 @@ program LabelledFraction {
   groups the detection checks with parentheses.
 
 ## Loops
+
+The caller sees the return value `7`, the sum `6` and the final loop
+counter `0`. The last decrement remains observable after the return.
+
+```mkpro
+program LastStep {
+  state {
+    i: counter 0..3
+    r: packed = 0
+  }
+  fn total() {
+    for i in 3..1 step -1 { r += i }
+    return 7
+  }
+  pause(total())
+  pause(r)
+  halt(i)
+}
+```
 
 - [E to 94 digits](e-94-digits.mkpro) counts down with `for n in 66..1 step -1`.
   The precision declaration `precision 94` requests the finite recurrence, not
