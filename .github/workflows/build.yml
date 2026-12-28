@@ -154,8 +154,8 @@ jobs:
         run: strip build/native/mkpro-native
       - name: Packaged smoke check
         run: |
-          lipo -verify_arch x86_64 build/native/mkpro-native
-          lipo -verify_arch arm64 build/native/mkpro-native
+          lipo build/native/mkpro-native -verify_arch x86_64
+          lipo build/native/mkpro-native -verify_arch arm64
           ./build/native/mkpro-native compile examples/basic.mkpro --out hex
       - name: Stage binary
         run: cp build/native/mkpro-native mkpro-native-macos-universal
