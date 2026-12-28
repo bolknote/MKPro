@@ -7,6 +7,7 @@
 #include "mkpro/core/passes/finite_mode_representation.hpp"
 #include "mkpro/core/post_layout_numeric_ranges.hpp"
 #include "mkpro/core/post_layout_progress_bounds.hpp"
+#include "../src/core/numeric_progress_reuse.hpp"
 #include "mkpro/core/post_layout_packed_sign.hpp"
 #include "mkpro/emulator/mk61.hpp"
 
@@ -181,6 +182,76 @@ void shared_progress_numeric_proofs() {
   (void)run();
   require(detail::post_layout_proof_cache_stats(*fresh).numeric_builds == 1,
           "independent compilations must not inherit another owner's numeric proof");
+}
+
+void relocated_progress_numeric_proofs() {
+  auto memo = detail::make_progress_reuse();
+  constexpr auto ordinary = NumericRangeInputPolicy::ValidatedOrdinaryDecimalInput;
+  constexpr auto transport = NumericRangeInputPolicy::ValidatedRegisterTransport;
+  const auto run = [&](const Fixture& f, NumericRangeInputPolicy policy, bool expect_hit,
+                       std::size_t budget, bool reject) {
+    const auto flow = build_post_layout_control_flow(f.items);
+    const auto lift = analyze_post_layout_automatic_entry_lift(f.items, flow, 100000);
+    require(flow.proved && lift.has_value(), "relocated input needs a valid CFG");
+    std::vector<std::size_t> queries;
+    for (std::size_t i = 0; i < f.items.size(); ++i)
+      if (f.items[i].kind == MachineItemKind::Op) queries.push_back(i);
+    bool visited = false;
+    const auto actual = detail::bounded_stack_unless_rejected(
+        f.items, flow, *lift, queries, f.preloads, budget, policy,
+        [&](const auto&) { visited = true; return reject; }, memo.get());
+    if (reject) {
+      require(visited && !actual, "an early rejection must not publish a fixed point");
+      return std::size_t{0};
+    }
+    const auto ref = bounded_numeric_uncached_for_testing(
+        f.items, flow, *lift, queries, f.preloads, budget, policy);
+    require(actual && actual->work == ref.work && actual->exhausted == ref.exhausted &&
+                actual->x_before == ref.x_before && actual->x_before_state == ref.x_before_state &&
+                actual->stack_before_state.size() == ref.stack_before_state.size() &&
+                actual->memory_selector_before_state.size() == ref.memory_selector_before_state.size(),
+            "replay must preserve local positions, matched contexts and logical work");
+    require(ref.exhausted || (visited != expect_hit), "unexpected progress memo hit or miss");
+    for (const auto& [state, slots] : ref.stack_before_state) {
+      const auto& row = actual->stack_before_state.at(state);
+      for (std::size_t slot = 0; slot < slots.size(); ++slot)
+        require(slots[slot].range == row[slot].range && slots[slot].ordinary == row[slot].ordinary &&
+                    slots[slot].enclosure == row[slot].enclosure &&
+                    slots[slot].excludes_pow10_faults == row[slot].excludes_pow10_faults,
+                "replay cannot borrow another context's stack");
+    }
+    return ref.work;
+  };
+  constexpr std::size_t budget = 2000000;
+  auto original = fixture(false);
+  // An uncompressed product exceeds the key budget here. The visits to
+  // any one origin are separated by the intervening loop instructions.
+  const auto body = std::find_if(original.items.begin(), original.items.end(), [](const auto& op) {
+    return op.kind == MachineItemKind::Label && op.name == "body";
+  });
+  require(body != original.items.end(), "missing progress loop");
+  original.items.insert(std::next(body), 112, MachineItem::op(0x54, "neutral loop work"));
+  run(original, transport, false, budget, true);
+  run(original, transport, false, budget, false);
+  auto moved = original;
+  moved.items.insert(moved.items.begin(), MachineItem::label("new_entry"));
+  const auto exit = std::find_if(moved.items.begin(), moved.items.end(), [](const auto& op) {
+    return op.kind == MachineItemKind::Label && op.name == "changed";
+  });
+  require(exit != moved.items.end(), "missing progress target");
+  moved.items.insert(exit, MachineItem::op(0x54, "unreachable padding"));
+  const auto work = run(moved, transport, true, budget, false);
+  require(work > 1U, "fixed point must have a nontrivial work charge");
+  run(moved, transport, false, work - 1U, false);
+  run(moved, ordinary, false, budget, false);
+  moved.preloads.front().value = "6";
+  run(moved, transport, false, budget, false);
+  const auto increment = std::find_if(moved.items.begin(), moved.items.end(), [](const auto& op) {
+    return op.kind == MachineItemKind::Op && op.opcode == 0x10;
+  });
+  require(increment != moved.items.end(), "missing numeric consumer");
+  increment->opcode = 0x11;
+  run(moved, transport, false, budget, false);
 }
 
 void dense_progress_numeric_equivalence() {
@@ -716,6 +787,7 @@ void expansion_limit_preserves_direct_facts() {
 int main() {
   try {
     shared_progress_numeric_proofs();
+    relocated_progress_numeric_proofs();
     dense_progress_numeric_equivalence();
     expansion_limit_preserves_direct_facts();
     native_rank_facts();

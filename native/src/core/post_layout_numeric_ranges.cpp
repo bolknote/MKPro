@@ -5,6 +5,7 @@
 #include "mkpro/core/detail/dense_ordered_worklist.hpp"
 #include "numeric_proof_cache.hpp"
 #include "numeric_progress_screen.hpp"
+#include "numeric_progress_reuse.hpp"
 #include "mkpro/core/opcodes.hpp"
 #include "mkpro/core/int128.hpp"
 #include "mkpro/core/indirect_addressing.hpp"
@@ -1130,7 +1131,9 @@ GuardedRecallRanges guarded_recall_ranges(
 
 struct NumericProgressScreen {
   const detail::RejectProgressPrefix& reject;
+  detail::ProgressReuse* reuse = nullptr;
   bool rejected = false;
+  bool replayed = false;
 };
 
 // A progress-expanded proof exports only its original contexts. Aggregate
@@ -1183,6 +1186,209 @@ struct NumericProgressProjection {
     }
   }
 };
+
+namespace {
+
+// Canonicalize command identities, but NOT execution states. In particular
+// the same command under two caller stacks still has two rows. Keeping the
+// row order also preserves worklist order and widening points.
+struct ProgressReplay {
+  detail::ProgressTransferKey key;
+  std::vector<std::size_t> ordinal;
+  std::vector<std::size_t> item;
+  std::size_t initial_work = 0;
+};
+
+// At this point all control edges, entry effects, stable words and selector
+// write-backs have been proved for THIS layout. An indirect control transfer
+// can differ from its direct form on the selector lane. Only erase that
+// distinction when every read of the lane has an independent word invariant.
+int numeric_transfer_opcode(int op, const std::map<int, std::string>& invariants) {
+  if (op < 0x70 || op > 0xee || !invariants.contains(op & 15)) return op;
+  switch (op & 0xf0) {
+    case 0x70: return 0x57;
+    case 0x80: return 0x51;
+    case 0x90: return 0x59;
+    case 0xa0: return 0x53;
+    case 0xc0: return 0x5c;
+    case 0xe0: return 0x5e;
+    default: return op; // indirect loads and stores are never transparent
+  }
+}
+
+// The product can be stored by visit rather than by origin. Two successive
+// copies of a state may be a whole loop body apart. Every successor must
+// move by the same stride as the source, including labelled alternatives.
+bool parallel_progress_edges(const AuthoritativePostLayoutControlFlow& flow,
+                             std::size_t previous, std::size_t state) {
+  const auto stride = state - previous;
+  const auto& a = flow.execution_successors[previous];
+  const auto& b = flow.execution_successors[state];
+  const auto& x = flow.execution_edges[previous];
+  const auto& y = flow.execution_edges[state];
+  if (a.size() != b.size() || x.size() != y.size()) return false;
+  for (std::size_t i = 0; i < a.size(); ++i)
+    if (a[i] + stride != b[i]) return false;
+  for (std::size_t i = 0; i < x.size(); ++i)
+    if (x[i].target_state + stride != y[i].target_state || x[i].kind != y[i].kind) return false;
+  return true;
+}
+
+std::optional<ProgressReplay> progress_replay_input(
+    const std::vector<MachineItem>& items, const AuthoritativePostLayoutControlFlow& flow,
+    const std::vector<PreloadReport>& preloads, NumericRangeInputPolicy policy,
+    const std::vector<std::size_t>& queries, const std::vector<std::size_t>& ranks,
+    const NumericProgressProjection& projection, const std::vector<bool>& lift,
+    const std::vector<bool>& recall_lift, const std::vector<bool>& main,
+    const PostLayoutInputBoundaryProof& boundaries, const std::map<std::size_t, bool>& external,
+    const StableRegisterValueFlow& stable, const std::map<int, std::string>& invariants,
+    const std::vector<std::size_t>& literal_at, const std::map<std::size_t, int>& signs,
+    const std::map<std::size_t, std::vector<std::string>>& toggles, std::size_t initial_work) {
+  const auto count = flow.execution_states.size();
+  if (flow.execution_edges.size() != count || projection.origins.size() != count ||
+      projection.stack.size() > 2048U || items.size() > 512U) return std::nullopt;
+  ProgressReplay lookup;
+  lookup.initial_work = initial_work;
+  lookup.ordinal.assign(items.size(), items.size());
+  std::vector<bool> requested(items.size());
+  for (const auto at : queries) if (at < items.size()) requested[at] = true;
+  for (const auto& state : flow.execution_states) {
+    const auto at = state.item_index;
+    if (at >= items.size() || !requested[at] || items[at].kind != MachineItemKind::Op ||
+        items[at].raw) return std::nullopt;
+    if (lookup.ordinal[at] == items.size()) {
+      lookup.ordinal[at] = lookup.item.size();
+      lookup.item.push_back(at);
+    }
+  }
+  auto& key = lookup.key;
+  key.preloads = preloads;
+  key.put(flow.address_space_model);
+  key.put(policy);
+  key.put(projection.stack.size());
+  key.put(stable.proved);
+  key.put(invariants.size());
+  for (const auto& [reg, value] : invariants) { key.put(reg); key.word(value); }
+  key.put(lookup.item.size());
+  std::vector<int> opcodes(items.size());
+  for (const auto at : lookup.item) {
+    const auto& op = items[at];
+    opcodes[at] = numeric_transfer_opcode(op.opcode, invariants);
+    key.put(opcodes[at]);
+    key.put(external.contains(at));
+    key.put(op.manual_interaction.has_value());
+    if (op.manual_interaction) key.put(op.manual_interaction->kind);
+    // Decimal runs are the only physical adjacency consulted after entry
+    // and toggle analysis. Preserve their endpoints and each adjacent pair,
+    // including the difference between adjacent and label-separated digits.
+    key.put(literal_at[at] != items.size());
+    const auto decimal = [](const MachineItem& cell) {
+      return cell.kind == MachineItemKind::Op && !cell.raw && !cell.manual_interaction &&
+          cell.opcode >= 0 && cell.opcode <= 0x0b;
+    };
+    if (at && decimal(op) && decimal(items[at - 1U])) {
+      if (lookup.ordinal[at - 1U] == items.size()) return std::nullopt;
+      key.put(lookup.ordinal[at - 1U] + 1U);
+    } else key.put(0);
+    const auto aliases = flow.indirect_memory_targets.find(at);
+    key.put(aliases != flow.indirect_memory_targets.end());
+    if (aliases != flow.indirect_memory_targets.end()) {
+      key.put(aliases->second.size());
+      for (const int reg : aliases->second) key.put(reg);
+    }
+    if (stable.proved) {
+      const auto words = stable.before_item.find(at);
+      key.put(words != stable.before_item.end());
+      if (words != stable.before_item.end())
+        for (const auto& word : words->second) key.optional_word(word);
+    }
+  }
+  // Keep the latest run for each original execution context, not just for
+  // each opcode or command. Absolute starts and the stride/length directory
+  // recover the exact interleaving; no solver row is reordered or merged.
+  struct Run {
+    std::size_t last;
+    unsigned flags;
+    std::size_t stride = 0;
+    std::size_t length = 1;
+  };
+  constexpr std::size_t max_bytes = 256U * 1024U;
+  std::vector<Run> runs;
+  runs.reserve(projection.stack.size());
+  std::vector<std::size_t> latest(projection.stack.size(), count);
+  const auto same_annotation = [](const auto& facts, auto here, std::size_t previous) {
+    if (facts.empty()) return true;
+    const auto prior = facts.find(previous);
+    if (prior == facts.end() || here == facts.end()) return prior == here;
+    return prior->second == here->second;
+  };
+  for (std::size_t state = 0; state < count; ++state) {
+    const auto& row = flow.execution_states[state];
+    const auto at = row.item_index;
+    const unsigned flags = (main[state] ? 1U : 0U) |
+        (boundaries.input_boundary_states[state] ? 2U : 0U) |
+        (lift[state] ? 4U : 0U) | (recall_lift[state] ? 8U : 0U) |
+        (row.return_stack.empty() ? 16U : 0U);
+    const auto sign = signs.find(state);
+    const auto toggle = toggles.find(state);
+    const auto origin = projection.origins[state];
+    if (origin >= latest.size()) return std::nullopt;
+    if (latest[origin] != count) {
+      auto& run = runs[latest[origin]];
+      const auto previous = run.last;
+      const auto stride = state - previous;
+      if ((!run.stride || run.stride == stride) && flags == run.flags &&
+          at == flow.execution_states[previous].item_index &&
+          ranks[state] == ranks[previous] + 1U &&
+          same_annotation(signs, sign, previous) && same_annotation(toggles, toggle, previous) &&
+          (!stable.proved || (stable.x_before_state[state] == stable.x_before_state[previous] &&
+                              stable.x_after_state[state] == stable.x_after_state[previous])) &&
+          parallel_progress_edges(flow, previous, state)) {
+        run.last = state;
+        run.stride = stride;
+        ++run.length;
+        continue;
+      }
+    }
+    if (key.equations.size() > max_bytes) return std::nullopt;
+    latest[origin] = runs.size();
+    runs.push_back({state, flags});
+    key.put(state);
+    key.put(origin);
+    key.put(lookup.ordinal[at]);
+    key.put(ranks[state]);
+    key.put(flags);
+    if (stable.proved) {
+      key.optional_word(stable.x_before_state[state]);
+      key.optional_word(stable.x_after_state[state]);
+    }
+    key.put(sign != signs.end());
+    if (sign != signs.end()) key.put(sign->second);
+    key.put(toggle != toggles.end());
+    if (toggle != toggles.end()) {
+      key.put(toggle->second.size());
+      for (const auto& word : toggle->second) key.word(word);
+    }
+    key.put(flow.execution_successors[state].size());
+    for (const auto next : flow.execution_successors[state]) key.put(next);
+    key.put(flow.execution_edges[state].size());
+    for (const auto& edge : flow.execution_edges[state]) {
+      key.put(edge.target_state);
+      key.put(opcodes[at] != items[at].opcode && edge.kind == PostLayoutExecutionEdgeKind::IndirectTarget
+                  ? PostLayoutExecutionEdgeKind::DirectTarget : edge.kind);
+    }
+  }
+  if (key.equations.size() + (2U * runs.size() + 1U) * sizeof(std::uint64_t) > max_bytes)
+    return std::nullopt;
+  for (const auto& run : runs) {
+    key.put(run.stride);
+    key.put(run.length);
+  }
+  key.put(runs.size());
+  return lookup;
+}
+
+} // namespace
 
 // Keep the dense worklist's key order and fan-out, but don't construct a
 // vector object for every possible (state, slot) pair. Most have no users
@@ -1677,6 +1883,29 @@ static PostLayoutNumericRangeProof prove_numeric_ranges_on_graph(
                                  ? 20U : 19U;
   const std::size_t dense_slots = dense ? count * stride : 0U;
   const bool ordered_dense = dense && analysis_order != nullptr;
+  std::optional<ProgressReplay> replay;
+  if (ordered_dense && screen && screen->reuse && projection && preloads && transport &&
+      precise_memory_values && imported_signs && !register_queries && !widened_queries &&
+      !recalled_states && !register_results) {
+    replay = progress_replay_input(items, flow, *preloads, input_policy, requested_items,
+        *analysis_order, *projection, automatic_entry_lift, recall_entry_lift, main_states,
+        boundaries, external, stable, invariant_high_preloads, literal_at, *imported_signs,
+        toggle_numeric_values, result.work);
+    if (replay) {
+      const auto hit = screen->reuse->find(replay->key);
+      if (hit && result.work <= maximum_work && hit->work <= maximum_work - result.work) {
+        // This layout paid for its own entry, sign and toggle proofs. Charge
+        // the cached fixed point as well, just as on a fresh traversal.
+        result.work += hit->work;
+        projection->stack = hit->stack;
+        projection->selectors = hit->selectors;
+        for (const auto& [slot, range] : hit->ranges)
+          result.x_before.emplace(replay->item.at(slot), range);
+        screen->replayed = true;
+        return result;
+      }
+    }
+  }
   detail::DenseOrderedWorklist dense_work(ordered_dense ? dense_slots : 0U);
   std::vector<std::size_t> state_by_rank, rank_by_state;
   if (ordered_dense) {
@@ -2362,6 +2591,13 @@ static PostLayoutNumericRangeProof prove_numeric_ranges_on_graph(
       break;
     }
   }
+  if (replay && !result.exhausted) {
+    detail::ProgressFixedPoint completed{result.work - replay->initial_work,
+                                         projection->stack, projection->selectors, {}};
+    for (const auto& [at, range] : result.x_before)
+      completed.ranges.emplace_back(replay->ordinal.at(at), range);
+    screen->reuse->publish(std::move(replay->key), std::move(completed));
+  }
   return result;
 }
 
@@ -2513,14 +2749,15 @@ std::optional<PostLayoutNumericRangeProof> detail::bounded_stack_unless_rejected
     const std::vector<MachineItem>& items, const AuthoritativePostLayoutControlFlow& flow,
     const std::vector<bool>& lift, const std::vector<std::size_t>& queries,
     const std::vector<PreloadReport>& preloads, std::size_t maximum_work,
-    NumericRangeInputPolicy policy, const RejectProgressPrefix& reject) {
-  // Screening is consumer-specific. Only the enclosing relational memo can
-  // share this decision; a concurrent numeric client must never observe it.
-  NumericProgressScreen screen{reject};
+    NumericRangeInputPolicy policy, const RejectProgressPrefix& reject, ProgressReuse* reuse) {
+  // A complete fixed point can be shared. Screening stays consumer-specific
+  // and a partial calculation never enters the transfer memo.
+  NumericProgressScreen screen{reject, reuse};
   auto proof = prove_bounded_stack_numeric_values_uncached(
       items, flow, lift, queries, preloads, maximum_work, policy, &screen);
   if (std::getenv("MKPRO_NATIVE_TRACE_NUMERIC_PROOF_CACHE"))
-    std::cerr << (std::string("[numeric-progress] ") + (screen.rejected ? "rejected" : "full") +
+    std::cerr << (std::string("[numeric-progress] ") +
+                  (screen.rejected ? "rejected" : screen.replayed ? "replayed" : "full") +
                   " work=" + std::to_string(proof.work) + "\n");
   if (screen.rejected) return std::nullopt;
   return proof;

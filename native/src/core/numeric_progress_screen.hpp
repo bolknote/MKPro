@@ -14,6 +14,7 @@ namespace mkpro::core::detail {
 // cannot be used to approve a transformation or to restrict CFG edges.
 using ProgressStackRows = std::vector<std::optional<std::array<OrdinaryStackValue, 4>>>;
 using RejectProgressPrefix = std::function<bool(const ProgressStackRows&)>;
+class ProgressReuse;
 
 // nullopt means the caller supplied a conclusive counterexample. Otherwise
 // return the ordinary complete proof (including its usual exhaustion flag).
@@ -21,7 +22,8 @@ std::optional<PostLayoutNumericRangeProof> bounded_stack_unless_rejected(
     const std::vector<MachineItem>& items, const AuthoritativePostLayoutControlFlow& flow,
     const std::vector<bool>& lift, const std::vector<std::size_t>& queries,
     const std::vector<PreloadReport>& preloads, std::size_t maximum_work,
-    NumericRangeInputPolicy policy, const RejectProgressPrefix& reject);
+    NumericRangeInputPolicy policy, const RejectProgressPrefix& reject,
+    ProgressReuse* reuse = nullptr);
 
 bool order_reduction_prefix_crosses_band(
     const std::vector<MachineItem>& items, const AuthoritativePostLayoutControlFlow& flow,

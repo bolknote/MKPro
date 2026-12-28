@@ -9,6 +9,7 @@
 #include "mkpro/core/post_layout_packed_sign.hpp"
 #include "mkpro/core/order_reduction_translation.hpp"
 #include "numeric_progress_screen.hpp"
+#include "numeric_progress_reuse.hpp"
 #include "mkpro/core/reduction_payload_guard.hpp"
 #include "mkpro/core/reduction_payload_schedule.hpp"
 
@@ -807,7 +808,32 @@ bool same_order_proof_items(const std::vector<MachineItem>& a,
 
 namespace detail {
 
+// One bounded memo per joint search. Never wait for a worker running a
+// consumer-specific prefix screen, and never cache its early rejection.
+class JointProgressReuse final : public ProgressReuse {
+ public:
+  std::shared_ptr<const ProgressFixedPoint> find(const ProgressTransferKey& key) override {
+    return completed_.find_completed(std::hash<std::string>{}(key.equations),
+        [&](const ProgressTransferKey& stored) { return stored == key; });
+  }
+
+  void publish(ProgressTransferKey key, ProgressFixedPoint value) override {
+    const auto hash = std::hash<std::string>{}(key.equations);
+    completed_.publish_completed(hash,
+        [&](const ProgressTransferKey& stored) { return stored == key; },
+        [&] { return std::move(key); }, std::move(value));
+  }
+
+ private:
+  JointWorkMemo<ProgressTransferKey, ProgressFixedPoint> completed_{16};
+};
+
+std::unique_ptr<ProgressReuse> make_progress_reuse() {
+  return std::make_unique<JointProgressReuse>();
+}
+
 struct JointLayoutWork {
+  JointProgressReuse numeric_progress;
   using Edges = std::vector<ProvedSearchTransition<ConstrainedRepresentation>>;
   JointWorkMemo<JointVariantsKey, Edges> expansions{16};
   JointWorkMemo<JointVariantsKey, std::vector<ConstrainedRepresentation>> variants{96};
@@ -2301,7 +2327,7 @@ std::shared_ptr<const std::optional<OrderReductionTranslationProof>> prove_order
           input, flow, *lift, queries, environment, 2000000, policy,
           [&](const detail::ProgressStackRows& rows) {
             return detail::order_reduction_prefix_crosses_band(input, flow, *lift, first, last, rows);
-          });
+          }, share ? &work->numeric_progress : nullptr);
       if (!bounds)
         return OrderReductionTranslationProof{.reasons = {"sum crosses an exponent boundary on a closed visit"}};
       return prove_order_reduction_translation(input, flow, *lift, *bounds, first, last);
