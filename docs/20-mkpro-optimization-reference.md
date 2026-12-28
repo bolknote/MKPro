@@ -5633,8 +5633,23 @@ descending update takes the low bit first. The update must use the previous
 history for every weight. Only after the last weight can it discard the oldest
 digit and prepend the saved input. When the input register also serves as the
 ascending selector, the loop resets it together with the prediction.
+
+The one-hot update recognizes both `bit_and(delta, sin(delta))` and
+`bit_and(delta, cos(delta))` when the two operands read the same private
+correction. It keeps the correction in X, duplicates it and emits the
+selected trigonometric opcode in the program's angle mode. A user-defined
+function with the same name retains its own semantics.
+
+For three bit planes, an explicit `d = entered(0, 9)` followed by `d %= 8`
+can use `bit_and(10 + d, 7.7777777)`. The leading digit anchors the word,
+and the first payload digit holds the three low bits. This requires all uses
+of the input to belong to the matched score, update and history operations.
+An adjacent copy of the prediction for the preceding display can be stored
+when the prediction is loaded for comparison, before it is encoded.
+
 `emulator_zagaday_tsifru_corrected_revision_preserves_history_and_ui` compares
-the compiled program with the handwritten listing after each move.
+the display, score, next prediction, history and all three weights with the
+handwritten listing after each move.
 
 ### Independent post-layout deletion candidates
 

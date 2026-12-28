@@ -1180,6 +1180,9 @@ program LabelledFraction {
 - [Guess the digit](zagaday-tsifru.mkpro) predicts from the high bit down
   with `for neuron_index in 1..3` and trains from the low bit up with
   `for neuron_index in 3..1 step -1`. Both loops use the same seven moves.
+  Set the calculator to radians for `cos(correction)`. At each stop X shows
+  the preceding prediction and Y holds the score. Enter one digit and press
+  `С/П` once. The game treats 8 and 9 as 0 and 1.
 - [Lunar Lander](lunar.mkpro) uses `break` to leave the flight loop before
   checking the landing speed.
 - [Clock](clock.mkpro) uses `continue` to skip the hour update until the
@@ -1317,4 +1320,4 @@ compiled size minus reference size. A dash means no measured reference.
 | [tiny-game.mkpro](tiny-game.mkpro) | 23 | - | - |
 | [treasure-hunter-2.mkpro](treasure-hunter-2.mkpro) | 103 | 105 | -2 |
 | [wumpus.mkpro](wumpus.mkpro) | 105 | - | - |
-| [zagaday-tsifru.mkpro](zagaday-tsifru.mkpro) | 104 | 105 | -1 |
+| [zagaday-tsifru.mkpro](zagaday-tsifru.mkpro) | 105 | 105 | 0 |

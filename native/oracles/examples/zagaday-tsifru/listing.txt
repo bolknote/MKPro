@@ -1,19 +1,19 @@
 # Setup Listing
  Step | Code | Command                 | Comment
 ------+------+-------------------------+----------------
-   00 |  09  | 9                       |
-   01 |  01  | 1                       |
-   02 |  1D  | F cos                   | expected_mode("grd") cosine
-   03 |  18  | F ln                    | expected_mode("grd") domain guard
+   00 |  02  | 2                       |
+   01 |  15  | F 10ˣ                   | expected_mode("rad") probe
+   02 |  1D  | F cos                   | expected_mode("rad") cosine
+   03 |  18  | F ln                    | expected_mode("rad") domain guard
    04 |  08  | 8                       |
    05 |  45  | X→П 5                   | setup R5
    06 |  00  | 0                       |
-   07 |  46  | X→П 6                   | setup R6
+   07 |  48  | X→П 8                   | setup R8
    08 |  47  | X→П 7                   | setup R7
-   09 |  44  | X→П 4                   | setup R4
-   10 |  4E  | X→П e                   | setup Re
-   11 |  49  | X→П 9                   | setup R9
-   12 |  4A  | X→П a                   | setup Ra
+   09 |  46  | X→П 6                   | setup R6
+   10 |  44  | X→П 4                   | setup R4
+   11 |  4E  | X→П e                   | setup Re
+   12 |  49  | X→П 9                   | setup R9
    13 |  41  | X→П 1                   | setup R1
    14 |  42  | X→П 2                   | setup R2
    15 |  43  | X→П 3                   | setup R3
@@ -22,128 +22,135 @@
    18 |  01  | 1                       |
    19 |  00  | 0                       |
    20 |  4B  | X→П b                   | setup Rb
-   21 |  01  | 1                       |
-   22 |  09  | 9                       |
-   23 |  4C  | X→П c                   | setup Rc
+   21 |  07  | 7                       |
+   22 |  0A  | .                       |
+   23 |  07  | 7                       |
    24 |  07  | 7                       |
-   25 |  0A  | .                       |
+   25 |  07  | 7                       |
    26 |  07  | 7                       |
    27 |  07  | 7                       |
    28 |  07  | 7                       |
    29 |  07  | 7                       |
-   30 |  07  | 7                       |
-   31 |  07  | 7                       |
-   32 |  07  | 7                       |
-   33 |  4D  | X→П d                   | setup Rd
-   34 |  09  | 9                       |
+   30 |  4D  | X→П d                   | setup Rd
+   31 |  01  | 1                       |
+   32 |  01  | 1                       |
+   33 |  01  | 1                       |
+   34 |  01  | 1                       |
    35 |  01  | 1                       |
-   36 |  48  | X→П 8                   | setup R8
-   37 |  50  | С/П                     | setup complete
+   36 |  01  | 1                       |
+   37 |  01  | 1                       |
+   38 |  0A  | .                       |
+   39 |  01  | 1                       |
+   40 |  4C  | X→П c                   | setup Rc
+   41 |  09  | 9                       |
+   42 |  03  | 3                       |
+   43 |  4A  | X→П a                   | setup Ra
+   44 |  50  | С/П                     | setup complete
 
 # Main Listing
- Step | Code | Command                 | Comment
-------+------+-------------------------+----------------
-   00 |  03  | 3                       |
-   01 |  40  | X→П 0                   | packed BCD Horner counter
-   02 |  D4  | К П→X 4                 | packed BCD indexed value; indirect-memory-targets=1,2,3
-   03 |  65  | П→X 5                   | recall history
-   04 |  39  | К ⊕                     | packed BCD difference
-   05 |  A8  | К ПП 8                  | packed BCD first split; preloaded R8=91 indirect-target=91 shifted-forward indirect flow
-   06 |  A8  | К ПП 8                  | packed BCD second split; preloaded R8=91 indirect-target=91 shifted-forward indirect flow
-   07 |  35  | К {x}                   | packed BCD high bit plane
-   08 |  10  | +                       | packed BCD add middle bit plane
-   09 |  35  | К {x}                   | packed BCD merged high planes
-   10 |  10  | +                       | packed BCD add low bit plane
-   11 |  34  | К [x]                   | packed BCD horizontal pair
-   12 |  0F  | F Вx                    | packed BCD expose remaining pairs
-   13 |  35  | К {x}                   | packed BCD remaining pairs
-   14 |  6B  | П→X b                   | packed BCD decimal scale
-   15 |  12  | ×                       | packed BCD shift next pair
-   16 |  EB  | К x=0 b                 | packed BCD horizontal fold; preloaded Rb=10 indirect-target=10 shifted-forward indirect flow
-   17 |  10  | +                       | packed BCD finish horizontal sum
-   18 |  6C  | П→X c                   | preload const 19
-   19 |  13  | ÷                       | packed BCD threshold quotient
-   20 |  34  | К [x]                   | packed BCD threshold bit
-   21 |  02  | 2                       |
-   22 |  67  | П→X 7                   | recall prediction
-   23 |  12  | ×                       | packed BCD Horner shift
-   24 |  10  | +                       | packed BCD Horner append
-   25 |  47  | X→П 7                   | packed BCD Horner accumulator
-   26 |  5D  | F L0                    | packed BCD Horner loop
-   27 |  02  | 02                      | packed BCD Horner loop
-   28 |  66  | П→X 6                   | display __inline_show_66_0 source
-   29 |  50  | С/П                     | show __inline_show_66_0
-   30 |  44  | X→П 4                   | set player
-   31 |  67  | П→X 7                   | display __inline_show_68_1 source
-   32 |  50  | С/П                     | show __inline_show_68_1
-   33 |  64  | П→X 4                   | recall player
-   34 |  6B  | П→X b                   | preload const 10
-   35 |  10  | +                       | encode packed binary value
-   36 |  49  | X→П 9                   | packed binary value
-   37 |  44  | X→П 4                   | retain encoded input for history
-   38 |  67  | П→X 7                   | recall prediction
-   39 |  6B  | П→X b                   | preload const 10
-   40 |  10  | +                       | encode packed binary prediction
-   41 |  39  | К ⊕                     | packed binary mismatch
-   42 |  4A  | X→П a                   | packed binary mismatch
-   43 |  35  | К {x}                   | packed mismatch nonzero fraction
-   44 |  08  | 8                       |
-   45 |  36  | К max                   | packed mismatch binary delta
-   46 |  07  | 7                       |
-   47 |  11  | −                       | packed mismatch score delta
-   48 |  66  | П→X 6                   | recall score
-   49 |  10  | +                       | packed mismatch score update
-   50 |  46  | X→П 6                   | packed mismatch score
-   51 |  03  | 3                       |
-   52 |  40  | X→П 0                   | packed one-hot counter
-   53 |  60  | П→X 0                   | recall neuron_index
-   54 |  4E  | X→П e                   | packed BCD indexed bank selector
-   55 |  DE  | К П→X e                 | packed BCD current indexed value; indirect-memory-targets=1,2,3
-   56 |  65  | П→X 5                   | recall history
-   57 |  39  | К ⊕                     | packed BCD input/value difference
-   58 |  69  | П→X 9                   | recall digit
-   59 |  A8  | К ПП 8                  | packed BCD split; preloaded R8=91 indirect-target=91 shifted-forward indirect flow
-   60 |  49  | X→П 9                   | retain shifted packed word
-   61 |  53  | ПП                      | broadcast packed bit
-   62 |  99  | 99                      | broadcast packed bit
-   63 |  39  | К ⊕                     | apply packed desired bit
-   64 |  6A  | П→X a                   | recall half
-   65 |  A8  | К ПП 8                  | packed BCD split; preloaded R8=91 indirect-target=91 shifted-forward indirect flow
-   66 |  4A  | X→П a                   | retain shifted packed word
-   67 |  53  | ПП                      | broadcast packed bit
-   68 |  99  | 99                      | broadcast packed bit
-   69 |  37  | К ∧                     | gate packed mismatch
-   70 |  0E  | В↑                      | preserve packed correction
-   71 |  1C  | F sin                   | packed deterministic update
-   72 |  37  | К ∧                     | apply packed correction mask
-   73 |  DE  | К П→X e                 | packed BCD current indexed value; indirect-memory-targets=1,2,3
-   74 |  39  | К ⊕                     | update packed indexed value
-   75 |  BE  | К X→П e                 | store packed indexed value; indirect-memory-targets=1,2,3
-   76 |  5D  | F L0                    | packed one-hot loop
-   77 |  53  | 53                      | packed one-hot loop
-   78 |  65  | П→X 5                   | recall history
-   79 |  6D  | П→X d                   | preload const 7.7777777
-   80 |  35  | К {x}                   | packed history digit mask
-   81 |  37  | К ∧                     | drop oldest packed history digit
-   82 |  02  | 2                       |
-   83 |  10  | +                       | packed history anchor
-   84 |  64  | П→X 4                   | recall player
-   85 |  38  | К ∨                     | prepend packed history digit
-   86 |  45  | X→П 5                   | packed history
-   87 |  00  | 0                       |
-   88 |  44  | X→П 4                   | reset packed bank selector
-   89 |  47  | X→П 7                   | rotate packed loop zero initialization
-   90 |  87  | К БП 7                  | proved loop-rotated zero-address back edge
-   91 |  09  | 9                       |
-   92 |  23  | F 1/x                   | packed BCD repeated-one mask
-   93 |  37  | К ∧                     | packed BCD low bit plane
-   94 |  14  | X↔Y                     | packed BCD preserve low bit plane
-   95 |  39  | К ⊕                     | packed BCD clear low bit plane
-   96 |  02  | 2                       |
-   97 |  13  | ÷                       | packed BCD shift right
-   98 |  52  | В/О                     | packed BCD split return
-   99 |  25  | F reverse               | expose packed BCD low bit plane
-   A0 |  35  | К {x}                   | isolate packed BCD low bit
-   A1 |  6D  | П→X d                   | preload const 7.7777777
-   A2 |  12  | ×                       | broadcast packed BCD bit
-   A3 |  52  | В/О                     | packed BCD broadcast return
+ Step | Code  | Command                 | Comment
+------+-------+-------------------------+----------------
+   00 | 03    | 3                       |
+   01 | 40    | X→П 0                   | packed BCD Horner counter
+   02 | D4    | К П→X 4                 | packed BCD indexed value; indirect-memory-targets=1,2,3
+   03 | 65    | П→X 5                   | recall history
+   04 | 39    | К ⊕                     | packed BCD difference
+   05 | AA    | К ПП a                  | packed BCD first split; preloaded Ra=93 indirect-target=93 shifted-forward indirect flow
+   06 | AA    | К ПП a                  | packed BCD second split; preloaded Ra=93 indirect-target=93 shifted-forward indirect flow
+   07 | 35    | К {x}                   | packed BCD high bit plane
+   08 | 10    | +                       | packed BCD add middle bit plane
+   09 | 35    | К {x}                   | packed BCD merged high planes
+   10 | 10    | +                       | packed BCD add low bit plane
+   11 | 34    | К [x]                   | packed BCD horizontal pair
+   12 | 0F    | F Вx                    | packed BCD expose remaining pairs
+   13 | 35    | К {x}                   | packed BCD remaining pairs
+   14 | 6B    | П→X b                   | packed BCD decimal scale
+   15 | 12    | ×                       | packed BCD shift next pair
+   16 | EB    | К x=0 b                 | packed BCD horizontal fold; preloaded Rb=10 indirect-target=10 shifted-forward indirect flow
+   17 | 10    | +                       | packed BCD finish horizontal sum
+   18 | 01 09 | 19                      |
+   20 | 13    | ÷                       | packed BCD threshold quotient
+   21 | 34    | К [x]                   | packed BCD threshold bit
+   22 | 02    | 2                       |
+   23 | 67    | П→X 7                   | recall prediction
+   24 | 12    | ×                       | packed BCD Horner shift
+   25 | 10    | +                       | packed BCD Horner append
+   26 | 47    | X→П 7                   | packed BCD Horner accumulator
+   27 | 5D    | F L0                    | packed BCD Horner loop
+   28 | 02    | 02                      | packed BCD Horner loop
+   29 | 68    | П→X 8                   | recall score
+   30 | 66    | П→X 6                   | display __inline_show_67_0 source
+   31 | 50    | С/П                     | show __inline_show_67_0
+   32 | 44    | X→П 4                   | set player
+   33 | 6B    | П→X b                   | preload const 10
+   34 | 10    | +                       | encode packed binary value
+   35 | 6D    | П→X d                   | preload const 7.7777777
+   36 | 37    | К ∧                     | keep low three bits of entered digit
+   37 | 49    | X→П 9                   | packed binary value
+   38 | 44    | X→П 4                   | retain encoded input for history
+   39 | 67    | П→X 7                   | recall prediction
+   40 | 46    | X→П 6                   | save prediction before encoding
+   41 | 6B    | П→X b                   | preload const 10
+   42 | 10    | +                       | encode packed binary prediction
+   43 | 39    | К ⊕                     | packed binary mismatch
+   44 | 47    | X→П 7                   | packed binary mismatch
+   45 | 35    | К {x}                   | packed mismatch nonzero fraction
+   46 | 08    | 8                       |
+   47 | 36    | К max                   | packed mismatch binary delta
+   48 | 07    | 7                       |
+   49 | 11    | −                       | packed mismatch score delta
+   50 | 68    | П→X 8                   | recall score
+   51 | 10    | +                       | packed mismatch score update
+   52 | 48    | X→П 8                   | packed mismatch score
+   53 | 03    | 3                       |
+   54 | 40    | X→П 0                   | packed one-hot counter
+   55 | 60    | П→X 0                   | recall neuron_index
+   56 | 4E    | X→П e                   | packed BCD indexed bank selector
+   57 | DE    | К П→X e                 | packed BCD current indexed value; indirect-memory-targets=1,2,3
+   58 | 65    | П→X 5                   | recall history
+   59 | 39    | К ⊕                     | packed BCD input/value difference
+   60 | 69    | П→X 9                   | recall digit
+   61 | AA    | К ПП a                  | packed BCD split; preloaded Ra=93 indirect-target=93 shifted-forward indirect flow
+   62 | 49    | X→П 9                   | retain shifted packed word
+   63 | 53    | ПП                      | broadcast packed bit
+   64 | A0    | A0                      | broadcast packed bit
+   65 | 39    | К ⊕                     | apply packed desired bit
+   66 | 67    | П→X 7                   | recall half
+   67 | AA    | К ПП a                  | packed BCD split; preloaded Ra=93 indirect-target=93 shifted-forward indirect flow
+   68 | 47    | X→П 7                   | retain shifted packed word
+   69 | 53    | ПП                      | broadcast packed bit
+   70 | A0    | A0                      | broadcast packed bit
+   71 | 37    | К ∧                     | gate packed mismatch
+   72 | 0E    | В↑                      | preserve packed correction
+   73 | 1D    | F cos                   | packed deterministic update
+   74 | 37    | К ∧                     | apply packed correction mask
+   75 | DE    | К П→X e                 | packed BCD current indexed value; indirect-memory-targets=1,2,3
+   76 | 39    | К ⊕                     | update packed indexed value
+   77 | BE    | К X→П e                 | store packed indexed value; indirect-memory-targets=1,2,3
+   78 | 5D    | F L0                    | packed one-hot loop
+   79 | 55    | 55                      | packed one-hot loop
+   80 | 65    | П→X 5                   | recall history
+   81 | 6D    | П→X d                   | preload const 7.7777777
+   82 | 35    | К {x}                   | packed history digit mask
+   83 | 37    | К ∧                     | drop oldest packed history digit
+   84 | 02    | 2                       |
+   85 | 10    | +                       | packed history anchor
+   86 | 64    | П→X 4                   | recall player
+   87 | 38    | К ∨                     | prepend packed history digit
+   88 | 45    | X→П 5                   | packed history
+   89 | 00    | 0                       |
+   90 | 44    | X→П 4                   | reset packed bank selector
+   91 | 47    | X→П 7                   | rotate packed loop zero initialization
+   92 | 87    | К БП 7                  | proved loop-rotated zero-address back edge
+   93 | 6C    | П→X c                   | preload const 1111111.1
+   94 | 37    | К ∧                     | packed BCD low bit plane
+   95 | 14    | X↔Y                     | packed BCD preserve low bit plane
+   96 | 39    | К ⊕                     | packed BCD clear low bit plane
+   97 | 02    | 2                       |
+   98 | 13    | ÷                       | packed BCD shift right
+   99 | 52    | В/О                     | packed BCD split return
+   A0 | 25    | F reverse               | expose packed BCD low bit plane
+   A1 | 35    | К {x}                   | isolate packed BCD low bit
+   A2 | 6D    | П→X d                   | preload const 7.7777777
+   A3 | 12    | ×                       | broadcast packed BCD bit
+   A4 | 52    | В/О                     | packed BCD broadcast return

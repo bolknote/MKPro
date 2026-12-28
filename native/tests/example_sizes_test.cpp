@@ -460,7 +460,7 @@ void example_sizes_match_typescript_baselines() {
       {"tiny-game", 23},
       {"treasure-hunter-2", 103},
       {"wumpus", 105},
-      {"zagaday-tsifru", 104},
+      {"zagaday-tsifru", 105},
   };
   const std::filesystem::path root = std::filesystem::current_path();
   const std::filesystem::path examples_root = root / "examples";
@@ -659,19 +659,18 @@ void example_sizes_match_typescript_baselines() {
       continue;
     if (name == "zagaday-tsifru") {
       const CompileResult result = compile_example(path, /*analysis_budgeted=*/true);
-      require(result.steps.size() == 104U,
-              "corrected zagaday-tsifru semantic source should fit in addresses 00..A4");
+      require(result.steps.size() == 105U,
+              "the cosine revision of zagaday-tsifru should fit in addresses 00..A4");
       require(!has_optimization(result, "borrowed-entry-phase-selector"),
               "zagaday-tsifru must not borrow R9 only for its first iteration: input overwrites "
               "R9 before the program loops back to the same branch");
       require(has_optimization(result, "packed-bcd-horner-threshold-loop"),
               "zagaday-tsifru should select the proved packed-BCD majority threshold");
-      require(std::any_of(result.steps.begin(), result.steps.end(), [](const ResolvedStep& step) {
-                return step.opcode == 0x1c;
-              }) &&
-                  std::none_of(result.steps.begin(), result.steps.end(),
-                               [](const ResolvedStep& step) { return step.opcode == 0x3b; }),
-              "final zagaday-tsifru learning should contain F sin and no K random command");
+      require(has_optimization(result, "packed-bcd-one-hot-bitplane-loop") &&
+                  std::ranges::count(result.steps, 0x1d, &ResolvedStep::opcode) == 1 &&
+                  std::ranges::count(result.steps, 0x1c, &ResolvedStep::opcode) == 0 &&
+                  std::ranges::count(result.steps, 0x3b, &ResolvedStep::opcode) == 0,
+              "the packed learning mask should use F cos");
       require(std::none_of(result.steps.begin(), result.steps.end(), [](const ResolvedStep& step) {
                 return step.comment == "set correction" || step.comment == "recall correction";
               }),
@@ -710,26 +709,24 @@ void example_sizes_match_typescript_baselines() {
           break;
         }
       }
-      // Check the score/input/prediction sequence independently of source line numbers.
-      const std::array<int, 5> expected_ui{
-          0x60 + register_index(result.registers.at("score")), 0x50,
-          0x40 + register_index(result.registers.at("player")),
-          0x60 + register_index(result.registers.at("prediction")), 0x50};
+      const std::array<int, 4> expected_ui{
+          0x60 + register_index(result.registers.at("score")),
+          0x60 + register_index(result.registers.at("previous")), 0x50,
+          0x40 + register_index(result.registers.at("player"))};
       const bool expected_ui_sequence =
           std::search(result.steps.begin(), result.steps.end(), expected_ui.begin(),
                       expected_ui.end(), [](const ResolvedStep& step, int opcode) {
                         return step.opcode == opcode;
                       }) != result.steps.end();
-      require(resumable_stops == 2 && prompt_anchors == 1 && single_step_anchors == 0 &&
+      require(resumable_stops == 1 && prompt_anchors == 1 && single_step_anchors == 0 &&
                   continuous_resume_anchors == 1 && expected_ui_sequence &&
                   result.interaction_protocols.size() == 1U &&
                   result.interaction_protocols.front().phases.size() == 1U &&
                   result.interaction_protocols.front().phases.front().admitted_domain.minimum ==
                       0 &&
                   result.interaction_protocols.front().phases.front().admitted_domain.maximum ==
-                      7,
-              "zagaday-tsifru semantic source should show a positive octal prediction after "
-              "bounded input");
+                      9,
+              "one stop should show the preceding prediction and score and accept digits 0..9");
 
       std::string unsafe_source = read_file(path);
       const std::string proved_threshold = "return int((ones + 8) / 19)";

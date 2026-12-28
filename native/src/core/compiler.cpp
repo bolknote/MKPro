@@ -36199,11 +36199,18 @@ bool lower_packed_bcd_binary_prepare(LoweringContext& context,
     return false;
   emit_number_or_preload(context, anchor);
   context.emitter.emit_op(0x10, "+", "encode packed binary value", statement.line);
+  if (statement.expr) {
+    if (!lower_packed_bcd_argument(context, *statement.expr, statement.line))
+      return false;
+    context.emitter.emit_op(0x37, "К ∧", "keep low three bits of entered digit", statement.line);
+  }
   emit_store(context, work_value, "packed binary value");
   if (statement.op == "retain")
     emit_store(context, left, "retain encoded input for history");
   if (!lower_packed_bcd_argument(context, right, statement.line))
     return false;
+  if (statement.name)
+    emit_store(context, *statement.name, "save prediction before encoding");
   emit_number_or_preload(context, anchor);
   context.emitter.emit_op(0x10, "+", "encode packed binary prediction", statement.line);
   context.emitter.emit_op(0x39, "К ⊕", "packed binary mismatch", statement.line);
@@ -36283,12 +36290,16 @@ bool lower_packed_bcd_one_hot_update(LoweringContext& context,
   if (statement.expr) {
     if (!lower_packed_bcd_argument(context, *statement.expr, statement.line))
       return false;
-  } else if (statement.op == "sin") {
-    context.emitter.emit_op(0x1c, "F sin", "packed deterministic update", statement.line);
-  } else {
+  } else if (statement.op == "random") {
     context.emitter.emit_op(0x3b, "К СЧ", "packed stochastic update", statement.line);
     context.emitter.emit_number("8");
     context.emitter.emit_op(0x10, "+", "packed random mask anchor", statement.line);
+  } else {
+    const auto opcode = x_transform_unary_opcode(statement.op.value_or(""));
+    if (!opcode)
+      return false;
+    context.emitter.emit_op(opcode->first, opcode->second, "packed deterministic update",
+                            statement.line);
   }
   context.emitter.emit_op(0x37, "К ∧", "apply packed correction mask", statement.line);
   emit_packed_bcd_indirect_recall(context, bank_selector, statement.line,

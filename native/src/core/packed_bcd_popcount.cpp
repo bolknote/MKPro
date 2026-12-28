@@ -716,8 +716,8 @@ struct OneHotUpdateMatch {
   std::string desired;
   std::string observed;
   std::string full;
+  std::string mask_op;
   std::optional<std::string> literal_mask;
-  bool sine = false;
   int iterations = 0;
 };
 
@@ -766,7 +766,6 @@ std::optional<OneHotUpdateMatch> match_one_hot_update(const V2Program& program,
     }
   }
   if (!indexed_store || !advance || !decremented) return std::nullopt;
-  const bool sine = materialized != nullptr;
   const auto& selector_update = *advance;
   if (selector_update.kind != "v2_update" || identifier_target(selector_update) != selector ||
       selector_update.op != "*=" || !selector_update.expr)
@@ -794,9 +793,10 @@ std::optional<OneHotUpdateMatch> match_one_hot_update(const V2Program& program,
     return std::nullopt;
 
   std::optional<Expression> correction;
+  std::string mask_op = "random";
   std::optional<std::string> literal_mask;
   const Expression* gated = nullptr;
-  if (sine) {
+  if (materialized) {
     const V2Statement& assign = *materialized;
     const auto temp = identifier_target(assign);
     if (assign.kind != "v2_assign" || !temp || !assign.expr || !state_is_packed(program, *temp) ||
@@ -808,7 +808,9 @@ std::optional<OneHotUpdateMatch> match_one_hot_update(const V2Program& program,
          !expression_is_identifier(args.back(), *temp)) ||
         !call_has_identifier_arg(mask, mask.callee, *temp))
       return std::nullopt;
-    if (mask.callee != "sin") {
+    if (mask.callee == "sin" || mask.callee == "cos") {
+      mask_op = mask.callee;
+    } else {
       // The argument is a plain read. A unary function consisting solely of
       // a literal return supplies a fixed mask, even if it shadows a builtin.
       const auto rule = std::find_if(program.rules.begin(), program.rules.end(),
@@ -819,6 +821,7 @@ std::optional<OneHotUpdateMatch> match_one_hot_update(const V2Program& program,
       const auto value = parse_expression_safe(*rule->body.front().expr, rule->line);
       if (!value || !number_value(*value))
         return std::nullopt;
+      mask_op = "literal";
       literal_mask = expression_source(*value);
     }
     correction = parse_expression_safe(*assign.expr, assign.line);
@@ -864,11 +867,9 @@ std::optional<OneHotUpdateMatch> match_one_hot_update(const V2Program& program,
     return std::nullopt;
   const Expression* wanted = scalar_bit_value(*wanted_bit, *selector);
   const Expression* observed = scalar_bit_value(*observed_bit, *selector);
-  const int max_value = (1 << *iterations) - 1;
   if (!full || !full_text || !wanted || !observed ||
       !expression_is_number(*full, repeated_seven_mask_value(kPackedBcdPayloadDigits, true)) ||
-      !state_range_is(program, wanted->name, 0, max_value) ||
-      !state_range_is(program, observed->name, 0, max_value))
+      !state_range_is(program, observed->name, 0, (1 << *iterations) - 1))
     return std::nullopt;
   std::set<std::string> operands{wanted->name, observed->name, *index, *selector, kernel.counter,
                                  kernel.digit, kernel.half, kernel.sample};
@@ -883,8 +884,8 @@ std::optional<OneHotUpdateMatch> match_one_hot_update(const V2Program& program,
       .desired = wanted->name,
       .observed = observed->name,
       .full = *full_text,
+      .mask_op = mask_op,
       .literal_mask = literal_mask,
-      .sine = sine,
       .iterations = *iterations,
   };
 }
@@ -1064,26 +1065,64 @@ bool packed_program_mentions_identifier_outside(
   });
 }
 
-std::optional<std::size_t> encoded_input_site(const V2Program& program,
-                                              const std::vector<V2Statement>& statements,
-                                              std::size_t index, const OneHotUpdateMatch& update) {
+struct EncodedInputSite {
+  std::size_t position;
+  std::optional<std::string> saved_observation;
+};
+
+std::optional<EncodedInputSite> encoded_input_site(
+    const V2Program& program, const std::vector<V2Statement>& statements,
+    std::size_t index, const OneHotUpdateMatch& update, bool reduce_digit) {
   if (index < 2U) return std::nullopt;
   std::size_t pos = index - 1U;
-  while (pos && statements.at(pos - 1U).kind == "v2_show") --pos;
+  // An adjacent copy can be made while the observed value is in X, before
+  // adding the anchor. Its only reader must be the preceding display.
+  std::optional<std::string> saved;
+  const auto& copy = statements.at(pos - 1U);
+  if (copy.kind == "v2_assign" && copy.expr == update.observed) {
+    saved = identifier_target(copy);
+    if (!saved || !state_range_is(program, *saved, 0, (1 << update.iterations) - 1))
+      return std::nullopt;
+    --pos;
+  }
+  const V2Statement* reduction = nullptr;
+  if (reduce_digit) {
+    if (!pos) return std::nullopt;
+    reduction = &statements.at(--pos);
+    if (reduction->kind != "v2_assign" || identifier_target(*reduction) != update.desired ||
+        !reduction->expr)
+      return std::nullopt;
+    const auto expr = parse_expression_safe(*reduction->expr, reduction->line);
+    if (!expr || !binary_named(*expr, "%") ||
+        !expression_is_identifier(*expr->left, update.desired) ||
+        !expression_is_number(*expr->right, 8))
+      return std::nullopt;
+  }
+  if (!saved && !reduction) {
+    while (pos && statements.at(pos - 1U).kind == "v2_show") --pos;
+  }
   if (pos == 0) return std::nullopt;
   const auto& entered = statements.at(--pos);
   if (entered.kind != "v2_assign" || identifier_target(entered) != update.desired || !entered.expr)
     return std::nullopt;
+  if (saved) {
+    if (!pos) return std::nullopt;
+    const auto& show = statements.at(pos - 1U);
+    if (show.kind != "v2_show" || !show.items || show.items->size() != 1U ||
+        show.items->front().name != *saved || show.items->front().expr ||
+        packed_program_mentions_identifier_outside(program, *saved, {&copy, &show}))
+      return std::nullopt;
+  }
   const auto input = parse_expression_safe(*entered.expr, entered.line);
   if (!input || !call_named(*input, "entered", 2U) ||
       !expression_is_number(input->args.front(), 0) ||
-      !expression_is_number(input->args.back(), (1 << update.iterations) - 1))
+      !expression_is_number(input->args.back(), reduce_digit ? 9 : (1 << update.iterations) - 1))
     return std::nullopt;
   if (packed_program_mentions_identifier_outside(
-          program, update.desired, {&entered, &statements.at(index - 1U), &statements.at(index + 2U),
-                                    &statements.at(index + 3U)}))
+          program, update.desired, {&entered, reduction, &statements.at(index - 1U),
+                                    &statements.at(index + 2U), &statements.at(index + 3U)}))
     return std::nullopt;
-  return pos;
+  return EncodedInputSite{pos, saved};
 }
 
 bool initialized_to(const V2Program& program, const std::optional<std::string>& initial, int value) {
@@ -1127,10 +1166,18 @@ bool rewrite_one_hot_block(V2Program& program, std::vector<V2Statement>& stateme
         BinaryScoreTerms terms;
         const auto score = index > 0 ? match_binary_score(statements.at(index - 1U), *update, terms)
                                      : std::nullopt;
+        // For a decimal digit d, (10 + d) AND 7.7777777 encodes 8.(d % 8).
+        // The wider domain requires an explicit reduction and no other uses.
+        const bool reduce_digit = update->iterations == kPackedBcdLaneBits &&
+                                  state_range_is(program, update->desired, 0, 9);
         const auto input_site = score && index + 3U < statements.size() &&
                                         match_history_prepend(statements.at(index + 3U), *update)
-                                    ? encoded_input_site(program, statements, index, *update)
+                                    ? encoded_input_site(program, statements, index, *update,
+                                                         reduce_digit)
                                     : std::nullopt;
+        if (!state_range_is(program, update->desired, 0, (1 << update->iterations) - 1) &&
+            !(reduce_digit && input_site))
+          continue;
         const bool keep_encoded = input_site.has_value();
         const auto* desired = state_field(program, update->desired);
         const auto* observed = state_field(program, update->observed);
@@ -1141,7 +1188,7 @@ bool rewrite_one_hot_block(V2Program& program, std::vector<V2Statement>& stateme
         // iteration separately from the reset performed on every backedge.
         // A continue before input could skip that reset.
         const bool rotate =
-            keep_encoded && *input_site > 0 && index + 4U == statements.size() &&
+            keep_encoded && input_site->position > 0 && index + 4U == statements.size() &&
             program.body.size() == 1U && program.body.front().kind == "v2_loop" &&
             &statements == &program.body.front().body &&
             first.kind == kPackedBcdHornerThresholdStatement && first.op == "ascending" &&
@@ -1149,8 +1196,12 @@ bool rewrite_one_hot_block(V2Program& program, std::vector<V2Statement>& stateme
             desired && initialized_to(program, desired->initial, 0) && observed &&
             initialized_to(program, observed->initial, 0) &&
             std::all_of(statements.begin() + 1,
-                        statements.begin() + static_cast<std::ptrdiff_t>(*input_site),
-                        [](const auto& item) { return item.kind == "v2_show"; });
+                        statements.begin() + static_cast<std::ptrdiff_t>(input_site->position),
+                        [&](const auto& item) {
+                          return item.kind == "v2_show" ||
+                                 (item.kind == "v2_preview" && item.expr &&
+                                  state_field(program, *item.expr));
+                        });
         if (rotate) {
           first.args.at(9) = update->desired;
           first.args.at(10) = "1";
@@ -1170,7 +1221,9 @@ bool rewrite_one_hot_block(V2Program& program, std::vector<V2Statement>& stateme
         V2Statement prepare{
             .kind = kPackedBcdBinaryPrepareStatement,
             .target = kernel.half,
+            .expr = reduce_digit ? std::optional{update->full} : std::nullopt,
             .op = keep_encoded ? "retain" : "temporary",
+            .name = input_site ? input_site->saved_observation : std::nullopt,
             .args = {kernel.digit, kernel.half, update->desired, update->observed, "10"},
             .line = statements.at(index).line,
         };
@@ -1178,7 +1231,7 @@ bool rewrite_one_hot_block(V2Program& program, std::vector<V2Statement>& stateme
             .kind = kPackedBcdOneHotUpdateStatement,
             .target = indexed_text(update->bank, update->index),
             .expr = update->literal_mask,
-            .op = update->sine ? "sin" : "random",
+            .op = update->mask_op,
             .args = {indexed_text(update->bank, update->index), update->index,
                      update->sample, kernel.digit, kernel.half, update->full,
                      kernel.counter, packed_bcd_plane_mask(), std::to_string(update->iterations)},
@@ -1218,6 +1271,12 @@ bool rewrite_one_hot_block(V2Program& program, std::vector<V2Statement>& stateme
             };
           } else {
             statements.erase(statements.begin() + static_cast<std::ptrdiff_t>(index + 3U));
+          }
+          if (reduce_digit || input_site->saved_observation) {
+            const auto start = input_site->position + 1U;
+            statements.erase(statements.begin() + static_cast<std::ptrdiff_t>(start),
+                             statements.begin() + static_cast<std::ptrdiff_t>(begin));
+            index -= begin - start;
           }
           optimizations.push_back(OptimizationReport{
               .name = "packed-bcd-history-prepend",

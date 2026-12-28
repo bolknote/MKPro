@@ -1,7 +1,7 @@
 // Neural number-guessing game published by Hs On in the Telegram chat
 // "МК61 / МК52 / МК85" on 2026-07-14.
 //
-// Semantic counterpart of Sergey Anvarov's corrected 105-cell handwritten
+// Semantic counterpart of Sergey Anvarov's 105-cell handwritten cosine
 // revision in games/logic/zagaday-tsifru-hs-on-modern.txt. Seven previous octal digits
 // form 21 binary inputs. Three binary threshold neurons predict bits 4, 2, and 1.
 
@@ -10,14 +10,15 @@ program ZagadayTsifru {
   const PUBLISHED_THRESHOLD_FACTOR = 0.054000098
 
   state {
-    expected_mode_only("grd")
+    expected_mode_only("rad")
 
     weights: packed[1..3] = 0
     history: packed = 8
 
     score: counter -999..999 = 0
     prediction: counter 0..7 = 0
-    player: counter 0..7 = 0
+    previous: counter 0..7 = 0
+    player: counter 0..9 = 0
 
     ones: counter 0..21 = 0
     remaining: counter 0..7 = 0
@@ -60,19 +61,21 @@ program ZagadayTsifru {
       prediction = prediction * 2 + hamming_distance(weights[neuron_index])
     }
 
-    // The semantic source uses two ordinary resumable screens. The handwritten
-    // listing packs the score and preceding prediction into X and Y at one stop,
-    // accepts the next digit with С/П, and keeps the next prediction hidden.
-    pause(score)
-    player = entered(0, 7)
-    pause(prediction)
+    // At the single stop X shows the last prediction, Y the running score.
+    // Reveal the current prediction only after the next digit is entered.
+    preview(score)
+    pause(previous)
+    player = entered(0, 9)
+    player %= 8
+    previous = prediction
 
     // A miss earns one point. A correct prediction costs seven.
     score += (player != prediction) * 8 - 7
 
     // Learn from the low bit up (weights 3, 2, 1). Extract the scalar
     // bits arithmetically. MK-61 bit_and skips the leading mantissa digit.
-    // Only differing bits enable the deterministic sin(correction) update.
+    // Only differing bits enable the deterministic cos(correction) update.
+    // The counted loop replaces the listing's second cosine (index test).
     place = 1
     for neuron_index in 3..1 step -1 {
       player_bit = int(player / place) % 2
@@ -82,7 +85,7 @@ program ZagadayTsifru {
         FULL_BITS * (player_bit != predicted_bit)
       )
       weights[neuron_index] = bit_xor(
-        bit_and(correction, sin(correction)),
+        bit_and(correction, cos(correction)),
         weights[neuron_index]
       )
       place *= 2

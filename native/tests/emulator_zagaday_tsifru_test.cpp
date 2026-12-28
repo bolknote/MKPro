@@ -1,5 +1,7 @@
 #include "mkpro/compiler.hpp"
 #include "mkpro/core/opcodes.hpp"
+#include "mkpro/core/packed_bcd_popcount.hpp"
+#include "mkpro/core/parser.hpp"
 #include "mkpro/emulator/mk61.hpp"
 
 #include "test_support.hpp"
@@ -161,7 +163,9 @@ std::vector<int> setup_program() {
       0x01,
       0x0b,
       0x4a,
-      // R4 = -7.7777777. The sign is the prediction-loop sentinel.
+      // Form Ra before assigning R0. Its key sequence uses R0 as scratch.
+      0x03, 0x40, // R0 = 3, prediction counter
+      // R3 = 7.7777777.
       0x07,
       0x0a,
       0x07,
@@ -171,8 +175,8 @@ std::vector<int> setup_program() {
       0x07,
       0x07,
       0x07,
-      0x0b,
-      0x44,
+      0x43,
+      0x04, 0x44, // R4 = 4, advancing weight selector
       // R9 = 9.9999999-02: bit mask, approximate 1/10, and target 99.
       0x09,
       0x0a,
@@ -188,17 +192,18 @@ std::vector<int> setup_program() {
       0x02,
       0x0b,
       0x49,
-      // Rb = 11: duplicated player digit and return target 11.
+      // Rb = 11: duplicate the player digit.
       0x01,
       0x01,
       0x4b,
+      0x01, 0x07, 0x4d, // Rd = 17, digit mask and horizontal fold address
       // Reproducible cold start: clear weights, history, and previous prediction.
       0x0d,
-      0x41,
-      0x42,
-      0x43,
+      0x45,
+      0x46,
+      0x47,
       0x48,
-      0x4e,
+      0x42,
       0x50,
   };
 }
@@ -424,110 +429,36 @@ program IndependentPackedThreshold {
           "a non-majority bias must not acquire the packed threshold proof");
 }
 
-
 void emulator_zagaday_tsifru_corrected_revision_preserves_history_and_ui() {
   const std::filesystem::path root = fixture_root();
   const std::vector<int> listing =
       parse_final_listing(root / "games" / "logic" / "zagaday-tsifru-hs-on-modern.txt");
 
-  require(listing.at(0) == 0x52 && listing.at(1) == 0x00 && listing.at(2) == 0x4c,
-          "corrected listing should start with V/O, 0, X->Rc");
-  require(listing.at(23) == 0x13 && listing.at(28) == 0x12,
-          "R9 should replace multiplication by ten, then Ra should multiply by the threshold");
-  require(listing.at(37) == 0x6e && listing.at(38) == 0x6c && listing.at(39) == 0x50,
-          "the stop should expose score in X and the preceding prediction in Y");
-  require(listing.at(47) == 0x67 && listing.at(48) == 0x4e,
-          "the calculated R7 prediction must be copied into Re before comparison");
-  require(listing.at(77) == 0x1c && std::count(listing.begin(), listing.end(), 0x1c) == 1 &&
-              std::count(listing.begin(), listing.end(), 0x3b) == 0,
-          "corrected listing should retain deterministic F sin learning and no K random");
-  require(listing.at(87) == 0x68 && listing.at(88) == 0x64 && listing.at(89) == 0x35 &&
-              listing.at(90) == 0x37 && listing.at(91) == 0x02 && listing.at(92) == 0x10 &&
-              listing.at(93) == 0x60 && listing.at(94) == 0x38 && listing.at(95) == 0x48,
-          "addresses 87..95 should mask, shift, and merge history without 1.9999996");
-  require(listing.at(96) == 0x80 && listing.at(97) == 0x00 && listing.at(98) == 0x00 &&
+  require(listing.at(9) == 0xd4 && listing.at(23) == 0xed && listing.at(33) == 0x5d &&
+              listing.at(34) == 0x09,
+          "prediction must visit R5..R7 and use Rd for the horizontal fold");
+  require(listing.at(35) == 0x6c && listing.at(36) == 0x62 && listing.at(37) == 0x50 &&
+              listing.at(44) == 0x6e && listing.at(45) == 0x42,
+          "the single stop should show the preceding prediction in X and score in Y");
+  require(listing.at(73) == 0x1d && listing.at(82) == 0x1d && listing.at(83) == 0x5c &&
+              listing.at(84) == 0x59 && std::ranges::count(listing, 0x1d) == 2,
+          "the two cosines select the weight mask and terminate the descending index loop");
+  require(listing.at(94) == 0x80 &&
+              std::count(listing.begin() + 95, listing.begin() + 99, 0) == 4 &&
               listing.at(99) == 0x69 && listing.at(104) == 0x13,
-          "addresses 97 and 98 should be free before the 99..A4 helper tail");
-  const std::vector<int> r6_operations{0x46, 0x66, 0x76, 0x86, 0x96, 0xa6, 0xb6, 0xc6, 0xd6, 0xe6};
-  require(std::none_of(listing.begin(), listing.end(),
-                       [&](int opcode) {
-                         return std::find(r6_operations.begin(), r6_operations.end(), opcode) !=
-                                r6_operations.end();
-                       }),
-          "R6 should remain completely free");
-
-  emulator::MK61 calculator({.extended = true, .angle_mode = "grad"});
-  const emulator::ProgramLoadResult setup_loaded = calculator.load_program(setup_program());
-  require(setup_loaded.diagnostics.empty(), "Zagaday Tsifru setup should load");
-  calculator.press_sequence({"В/О", "С/П"});
-  require_stop(calculator, "corrected setup", 20000);
-  const std::string dark_ra = trim_ascii(calculator.read_register("a"));
-  const std::string mask_r9 = trim_ascii(calculator.read_register("9"));
-  require(trim_ascii(calculator.read_register("4")) == "-7,7777777" &&
-              dark_ra.starts_with("5,40000-8") && dark_ra.ends_with("-2") &&
-              mask_r9.starts_with("9,9999999") && mask_r9.ends_with("-2") &&
-              trim_ascii(calculator.read_register("b")).ends_with("11,"),
-          "corrected setup should preserve signed R4 and the exact dark Ra/R9/Rb values");
-  calculator.set_register("6", "6.1234567");
-  const std::string free_r6 = trim_ascii(calculator.read_register("6"));
-
-  const emulator::ProgramLoadResult loaded = calculator.load_program(listing);
-  require(loaded.diagnostics.empty(), "105-cell corrected listing should load without truncation");
-  calculator.press_sequence({"В/О", "С/П"});
-  require_stop(calculator, "initial score and preceding prediction");
-  require(trim_ascii(calculator.display_text()) == "0," &&
-              trim_ascii(calculator.read_register("y")) == "0," &&
-              calculator.program_counter() == "40",
-          "corrected listing should stop with score in X and preceding prediction in Y");
-
-  for (int turn = 1; turn <= 9; ++turn) {
-    calculator.input_number("0", true);
-    calculator.press("С/П");
-    require_stop(calculator, "all-zero turn " + std::to_string(turn));
-    const std::string expected_score = std::to_string(-7 * turn) + ",";
-    require(trim_ascii(calculator.display_text()) == expected_score &&
-                trim_ascii(calculator.read_register("c")) == expected_score &&
-                trim_ascii(calculator.read_register("y")) == "0," &&
-                trim_ascii(calculator.read_register("e")) == "0," &&
-                trim_ascii(calculator.read_register("8")) == "8,",
-            "an all-zero history must stay exactly zero and score each matching prediction");
-  }
-
-  const std::vector<std::string> shifted_histories{"8,1",     "8,21",     "8,321",    "8,4321",
-                                                   "8,54321", "8,654321", "8,7654321"};
-  for (int digit = 1; digit <= 7; ++digit) {
-    calculator.input_number(std::to_string(digit), true);
-    calculator.press("С/П");
-    require_stop(calculator, "mixed-history turn " + std::to_string(digit));
-    require(trim_ascii(calculator.read_register("8")) ==
-                shifted_histories.at(static_cast<std::size_t>(digit - 1)),
-            "new history digits should be inserted from the left");
-    require(trim_ascii(calculator.display_text()) == trim_ascii(calculator.read_register("c")) &&
-                trim_ascii(calculator.read_register("y")) ==
-                    trim_ascii(calculator.read_register("e")),
-            "each stop should expose score in X and the used prediction in Y");
-  }
-  const std::vector<std::pair<std::string, std::string>> aliased_inputs{
-      {"8", "8,0765432"}, {"9", "8,1076543"}};
-  for (const auto& [input, expected_history] : aliased_inputs) {
-    calculator.input_number(input, true);
-    calculator.press("С/П");
-    require_stop(calculator, "aliased input " + input);
-    require(trim_ascii(calculator.read_register("8")) == expected_history,
-            "inputs 8 and 9 should be treated as 0 and 1 respectively");
-  }
-  require(trim_ascii(calculator.read_register("6")) == free_r6,
-          "gameplay must leave the free R6 register untouched");
+          "addresses 95..98 should be free before the 99..A4 helper tail");
 
   const std::string semantic_source = read_text(root / "examples" / "zagaday-tsifru.mkpro");
   const CompileResult semantic = compile_source(semantic_source);
-  require(semantic.implemented && semantic.diagnostics.empty() && semantic.steps.size() == 104U,
-          "corrected Zagaday Tsifru semantic source should compile into the MK-61 window");
+  require(semantic.implemented && semantic.diagnostics.empty() && semantic.setup_program &&
+              semantic.steps.size() <= 105U,
+          "the semantic game must fit in the MK-61 window");
   const std::vector<int> semantic_opcodes = step_opcodes(semantic);
-  require(std::count(semantic_opcodes.begin(), semantic_opcodes.end(), 0x1c) == 1 &&
-              std::count(semantic_opcodes.begin(), semantic_opcodes.end(), 0x3b) == 0,
-          "semantic source should retain deterministic learning");
-  require(semantic.setup_program.has_value(), "semantic source should provide a setup program");
+  require(std::ranges::count(semantic_opcodes, 0x1d) == 1 &&
+              std::ranges::count(semantic_opcodes, 0x1c) == 0 &&
+              std::ranges::count(semantic_opcodes, 0x3b) == 0 &&
+              std::ranges::count(semantic_opcodes, 0x50) == 1,
+          "the compiled game needs one stop, cosine learning and a counted index loop");
 
   const auto start = [](emulator::MK61& machine, const std::vector<int>& program,
                         const std::string& phase) {
@@ -535,76 +466,130 @@ void emulator_zagaday_tsifru_corrected_revision_preserves_history_and_ui() {
     machine.press_sequence({"В/О", "С/П"});
     require_stop(machine, phase);
   };
-  const std::vector<std::pair<std::string, std::string>> reference_registers{
-      {"prediction", "7"}, {"history", "8"}, {"weights_1", "1"},
-      {"weights_2", "2"}, {"weights_3", "3"}};
-  const auto compare_turns = [&](const std::string& moves) {
-    emulator::MK61 reference({.extended = true, .angle_mode = "grad"});
-    emulator::MK61 port({.extended = true, .angle_mode = "grad"});
-    start(reference, setup_program(), "reference setup");
-    start(reference, listing, "reference initial score");
-    start(port, step_opcodes(semantic.setup_program->steps), "semantic setup");
-    start(port, semantic_opcodes, "semantic initial score");
-    require(trim_ascii(port.display_text()) == "0,", "a new game should start at zero");
+  const auto reg = [](emulator::MK61& machine, const std::string& name) {
+    return trim_ascii(machine.read_register(name));
+  };
+  emulator::MK61 original({.extended = true, .angle_mode = "rad"});
+  emulator::MK61 compiled({.extended = true, .angle_mode = "rad"});
+  start(original, setup_program(), "reference setup");
+  const auto ra = reg(original, "a");
+  const auto r9 = reg(original, "9");
+  require(reg(original, "0") == "3," && reg(original, "3") == "7,7777777" &&
+              reg(original, "4") == "4," && reg(original, "b").ends_with("11,") &&
+              reg(original, "d").ends_with("17,") && ra.starts_with("5,40000-8") &&
+              ra.ends_with("-2") && r9.starts_with("9,9999999") && r9.ends_with("-2"),
+          "setup must build dark Ra before initializing R0 and use the positive R3 mask");
+  start(original, listing, "reference start");
+  start(compiled, step_opcodes(semantic.setup_program->steps), "semantic setup");
+  start(compiled, semantic_opcodes, "semantic start");
+  require(original.program_counter() == "38", "the reference must stop at 37");
+  for (auto* machine : {&original, &compiled})
+    require(reg(*machine, "x") == "0," && reg(*machine, "y") == "0,",
+            "cold start must display a zero prediction and a zero score");
 
+  const std::vector<std::pair<std::string, std::string>> reference_registers{
+      {"previous", "2"}, {"score", "c"}, {"prediction", "e"}, {"history", "8"},
+      {"weights_1", "5"}, {"weights_2", "6"}, {"weights_3", "7"}};
+  const auto compare_turns = [&](const std::string& moves) {
+    auto reference = original.fork();
+    auto port = compiled.fork();
+    int score = 0;
+    std::string history;
     std::string played;
     for (const char digit : moves) {
       played += digit;
-      const auto compare = [&](const std::string& name, const std::string& actual,
-                               const std::string& reg) {
-        const auto expected = trim_ascii(reference.read_register(reg));
-        require(trim_ascii(actual) == expected, name + " after " + played + " expected " +
-                    expected + ", got " + trim_ascii(actual));
-      };
+      const int move = (digit - '0') % 8;
+      const auto predicted = reg(reference, "e");
+      score += std::stoi(predicted) == move ? -7 : 1;
+      history.insert(history.begin(), static_cast<char>('0' + move));
+      if (history.size() > 7U) history.pop_back();
+      while (history.ends_with('0')) history.pop_back();
+
       for (auto* machine : {&reference, &port}) {
-        machine->input_number(std::string(1, digit), true);
-        machine->press("С/П");
+        machine->press_sequence({std::string(1, digit), "С/П"});
         require_stop(*machine, "input " + played);
+        require(reg(*machine, "x") == predicted &&
+                    reg(*machine, "y") == std::to_string(score) + ",",
+                "one resume must reveal the used prediction and updated score after " + played);
       }
-      // The reference combines both screens and keeps the used prediction
-      // in Y. The port displays it separately before updating the weights.
-      compare("used prediction", port.display_text(), "y");
-      port.press("С/П");
-      require_stop(port, "semantic score " + played);
-      compare("score", port.display_text(), "x");
-      for (const auto& [name, reg] : reference_registers) {
-        compare(name, port.read_register(semantic.registers.at(name)), reg);
+      require(reg(reference, "8") == "8," + history,
+              "history should hold the last seven octal digits, newest first, after " + played);
+      for (const auto& [name, address] : reference_registers) {
+        const auto expected = reg(reference, address);
+        const auto actual = reg(port, semantic.registers.at(name));
+        require(actual == expected, name + " after " + played + " expected " + expected +
+                                        ", got " + actual);
       }
       if (played == "1") {
-        require(trim_ascii(port.read_register(semantic.registers.at("weights_3"))) ==
-                    "8,3744453",
-                "a first one must train the low bit");
+        require(reg(reference, "7") == "8,1701572" && reg(reference, "e") == "0,",
+                "a first one must train the low bit with cosine in radians");
       } else if (played == "11") {
-        require(trim_ascii(port.display_text()) == "-6,",
-                "the learned prediction should cost seven points on the second one");
+        require(reg(reference, "7") == "8,4767773" && reg(reference, "e") == "1," && score == 2,
+                "after two ones the next prediction must be one");
       }
     }
   };
   compare_turns("1111");
-  compare_turns("000000000123456701234567");
+  compare_turns("00000000012345670123456789");
   compare_turns("7744112255663300");
+  compare_turns("89890987");
+
+  // The wider input domain is safe only when the explicit reduction and
+  // every use of its result are accounted for by the same transformation.
+  const auto folds_update = [](const std::string& source) {
+    auto program = parse_program(source).v2.value();
+    std::vector<OptimizationReport> reports;
+    core::fold_proved_packed_bcd_popcount_loops(program, reports);
+    return std::ranges::any_of(reports, [](const auto& report) {
+      return report.name == "packed-bcd-one-hot-bitplane-loop";
+    });
+  };
+  require(folds_update(semantic_source), "expected the reduced digit to use the packed update");
+  for (const auto* replacement : {"", "player %= 7", "player %= 8\n    pause(player)"}) {
+    auto unsafe = semantic_source;
+    const std::string reduction = "player %= 8";
+    unsafe.replace(unsafe.find(reduction), reduction.size(), replacement);
+    require(!folds_update(unsafe), std::string("unsafe digit reduction: ") + replacement);
+  }
+  auto unrelated = semantic_source;
+  const std::string mask = "cos(correction)";
+  unrelated.replace(unrelated.rfind(mask), mask.size(), "cos(history)");
+  require(!folds_update(unrelated), "a different cosine argument cannot reuse the correction");
+
+  auto sine = semantic_source;
+  sine.replace(sine.find("\"rad\""), 5U, "\"grd\"");
+  sine.replace(sine.rfind(mask), mask.size(), "sin(correction)");
+  const auto legacy = compile_source(sine);
+  require(legacy.implemented && legacy.diagnostics.empty() && legacy.setup_program &&
+              std::ranges::count(step_opcodes(legacy), 0x1c) == 1,
+          "the packed sine variant must still emit F sin");
+  emulator::MK61 grad({.extended = true, .angle_mode = "grad"});
+  start(grad, step_opcodes(legacy.setup_program->steps), "sine setup");
+  start(grad, step_opcodes(legacy), "sine start");
+  for (int turn = 1; turn <= 2; ++turn) {
+    grad.press_sequence({"1", "С/П"});
+    require_stop(grad, "sine turn");
+  }
+  require(reg(grad, "x") == "1," && reg(grad, "y") == "-6,",
+          "sine in grads should predict the second one");
 
   auto custom = semantic_source;
-  custom.insert(custom.find("  loop {"), "  fn sin(x) { return 0 }\n");
+  custom.insert(custom.find("  loop {"), "  fn cos(x) { return 0 }\n");
   const auto frozen = compile_source(custom);
   require(frozen.implemented && frozen.diagnostics.empty() && frozen.setup_program &&
-              frozen.steps.size() <= semantic.steps.size(),
-          "constant user mask should fit without a sine instruction");
+              frozen.steps.size() <= 105U,
+          "a constant user mask should fit without a cosine instruction");
   const auto frozen_codes = step_opcodes(frozen);
-  require(std::ranges::count(frozen_codes, 0x1c) == 0,
-          "a user-defined sin must not emit hardware sine");
-  emulator::MK61 machine({.extended = true, .angle_mode = "grad"});
+  require(std::ranges::count(frozen_codes, 0x1d) == 0,
+          "a user-defined cos must not emit hardware cosine");
+  emulator::MK61 machine({.extended = true, .angle_mode = "rad"});
   start(machine, step_opcodes(frozen.setup_program->steps), "constant mask setup");
-  start(machine, frozen_codes, "constant mask score");
-  for (int turn = 1; turn <= 2; ++turn) {
-    machine.input_number("1", true);
-    machine.press("С/П");
-    require_stop(machine, "constant mask prediction");
-    require(trim_ascii(machine.display_text()) == "0,", "a zero mask cannot train a bit");
-    machine.press("С/П");
-    require_stop(machine, "constant mask score");
-    require(trim_ascii(machine.display_text()) == std::to_string(turn) + ",",
-            "an untrained predictor should miss both ones");
+  start(machine, frozen_codes, "constant mask start");
+  for (int turn = 1; turn <= 3; ++turn) {
+    machine.press_sequence({"1", "С/П"});
+    require_stop(machine, "constant mask turn");
+    require(reg(machine, "x") == "0," && reg(machine, "y") == std::to_string(turn) + ",",
+            "an untrained predictor should miss all three ones");
   }
 
   for (int ones = 0; ones <= 21; ++ones) {
