@@ -3,6 +3,7 @@ import concurrent.futures
 from collections import Counter
 from dataclasses import asdict, replace
 from decimal import Decimal
+from itertools import combinations
 import json
 import os
 from pathlib import Path
@@ -13,7 +14,7 @@ import time
 
 from .decimal61 import from_display
 from .generator import (Case, REQUIRED_RELATIONS, alternate_inputs, corpus, generate,
-                        required_pairs, shape)
+                        pair_key, required_pairs, shape)
 from .runtime import Stop
 
 REGRESSIONS = Path(__file__).resolve().parents[1] / 'fixtures' / 'mkpro-semantics.json'
@@ -21,8 +22,9 @@ PHASES = ('regressions', 'metamorphic', 'fresh')
 
 
 class Worker:
-    def __init__(self, path):
+    def __init__(self, path, *flags):
         self.path = path
+        self.flags = flags
         self.proc = None
 
     def close(self):
@@ -35,7 +37,7 @@ class Worker:
     def run(self, source, events, no_search):
         if not self.proc:
             self.proc = subprocess.Popen(
-                [str(self.path)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+                [str(self.path), *self.flags], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
                 env={**os.environ, 'MKPRO_NATIVE_LAYOUT_JOBS': '1'})
         source = source.rstrip() + '\n'
         request = f'{len(source.splitlines())} {int(no_search)} ' + ' '.join(s.key() for s in events)
@@ -48,10 +50,11 @@ class Worker:
         fields = line.rstrip('\n').split('\t')
         if fields[0] != 'ok':
             return {'error': ' '.join(fields[1:])}
+        coverage = fields.pop().split(',')[1:] if fields[-1].split(',')[0] == 'coverage' else []
         stops = [item.split(':', 2) for item in fields[3:]]
         if any(len(s) != 3 or s[0] not in ('P', 'H', '?') or not s[1].isdigit() for s in stops):
             return {'error': 'missing ROM stop metadata, rebuild mkpro_semantic_runner'}
-        return {'size': int(fields[1]), 'setup': int(fields[2]),
+        return {'size': int(fields[1]), 'setup': int(fields[2]), 'coverage': coverage,
                 'screens': [s[2] for s in stops], 'kinds': [s[0] for s in stops],
                 'draws': [int(s[1]) for s in stops]}
 
@@ -159,17 +162,20 @@ def run_one(worker, case, modes):
     return row
 
 
+def saved_case(row):
+    return Case(row['index'], row['source'], row['inputs'], row['draws'], row['features'],
+                row.get('variants', {}), row.get('diagnostic'))
+
+
 def read_cases(path):
     # Never trust a previous oracle, generated listing or pass/fail flag.
     # Re-evaluate the exact sources even if the generator has changed.
     with path.open() as stream:
         rows = (json.loads(line) for line in stream) if path.suffix == '.jsonl' else json.load(stream)
-        return [Case(row['index'], row['source'], row['inputs'], row['draws'], row['features'],
-                     row.get('variants', {}), row.get('diagnostic'))
-                for row in rows]
+        return [saved_case(row) for row in rows]
 
 
-def phase_cases(args, phase):
+def phase_cases(args, phase, attempts=None):
     if phase == 'replay':
         return read_cases(args.replay)
     if phase == 'vary_inputs':
@@ -180,7 +186,7 @@ def phase_cases(args, phase):
     if phase == 'regressions':
         return read_cases(REGRESSIONS)
     if phase == 'metamorphic':
-        return list(required_pairs(args.seed, args.quota))
+        return list(required_pairs(args.seed, args.quota, attempts))
     if phase != 'fresh':
         raise ValueError(f'unknown phase {phase}')
     # Exclusions only apply to exploration. A finite template disappearing
@@ -189,8 +195,65 @@ def phase_cases(args, phase):
     return list(corpus(args.seed, args.count, excluded))
 
 
+def minimize(worker, case, failure, budget=48):
+    """Delete statements while preserving the original failure and dialogue."""
+    if case.diagnostic or not failure.get('expected'):
+        return failure
+    best = failure
+    # Delete a line shared by both spellings in a metamorphic test.
+    # Require the full traces, including keyboard use and draws, to match.
+    for field in ('source', *case.variants):
+        lines = (case.source if field == 'source' else case.variants[field]).splitlines(True)
+        for line in reversed(lines):
+            if budget <= 0:
+                return best
+            if not line.strip() or '{' in line or '}' in line or line.strip().startswith('fn '):
+                continue
+            if line not in case.source or any(line not in v for v in case.variants.values()):
+                continue
+            smaller = replace(case, source=case.source.replace(line, '', 1),
+                              variants={k: v.replace(line, '', 1) for k, v in case.variants.items()})
+            if trial(None, smaller, modes=()).get('expected') != failure['expected']:
+                continue
+            budget -= 1
+            result = trial(worker, smaller)
+            if result['errors'] == failure['errors'] and result.get('expected') == failure['expected']:
+                case, best = smaller, result
+    return best
+
+
+def isolate(runner, failures):
+    """Report controls on a reduced failure without changing the verdict."""
+    for flag in ('interprocedural', 'return-suffix', 'return-stack', 'aggressive-layout'):
+        worker = Worker(runner, '--without-' + flag)
+        try:
+            for row in failures:
+                if not row.get('expected'):
+                    continue
+                probe = trial(worker, saved_case(row))
+                row.setdefault('without', {})[flag] = {
+                    k: probe[k] for k in ('normal', 'noSearch', 'relations', 'errors') if k in probe}
+        finally:
+            worker.close()
+
+
+def coverage_pairs(rows):
+    """Index real combinations of compiler passes and machine instructions."""
+    coverage = {}
+    for row in rows:
+        for relation, trace in [('', row), *row.get('relations', {}).items()]:
+            for mode in ('normal', 'noSearch'):
+                active = sorted(set(trace.get(mode, {}).get('coverage', ())))
+                for first, second in combinations(active, 2):
+                    key = f'{first} + {second}'
+                    if key not in coverage:
+                        coverage[key] = dict(index=row['index'], variant=relation, mode=mode)
+    return coverage
+
+
 def run_phase(args, phase, out):
-    cases = phase_cases(args, phase)
+    attempts = Counter()
+    cases = phase_cases(args, phase, attempts)
     out.mkdir(parents=True, exist_ok=True)
     jobs = queue.Queue()
     shapes = len({shape(c.source) for c in cases})
@@ -238,7 +301,11 @@ def run_phase(args, phase, out):
              'pairs': sum(len(c.variants) for c in cases),
              'stops': sum(len(r.get('expected', [])) for r in results)}
     if phase == 'metamorphic':
-        counts = stats['metamorphic']
+        counts = Counter(name for name, _ in
+                         {(name, pair_key(c, variant)) for c in cases
+                          for name, variant in c.variants.items()})
+        stats['attempts'] = attempts
+        stats['distinct'] = counts
         stats['quota'] = args.quota
         stats['under_quota'] = {name: counts[name] for name in REQUIRED_RELATIONS
                                 if counts[name] < args.quota}
@@ -251,8 +318,20 @@ def run_phase(args, phase, out):
         sizes = [r[mode]['size'] for r in results if 'size' in r.get(mode, {})]
         stats[mode] = {'compiled': len(sizes), 'max': max(sizes, default=0), 'total': sum(sizes),
                        'screens': sum(len(r.get(mode, {}).get('screens', [])) for r in results)}
+    coverage = coverage_pairs(results)
+    stats['coverage_pairs'] = len(coverage)
+    (out / 'coverage.json').write_text(json.dumps(coverage, indent=2, sort_keys=True) + '\n')
     (out / 'statistics.json').write_text(json.dumps(stats, indent=2) + '\n')
     (out / 'failures.json').write_text(json.dumps(failed, default=str, indent=2) + '\n')
+    if failed:
+        worker = Worker(runner)
+        try:
+            by_index = {c.index: c for c in cases}
+            reduced = [minimize(worker, by_index[row['index']], row) for row in failed]
+            isolate(runner, reduced)
+            (out / 'reduced.json').write_text(json.dumps(reduced, default=str, indent=2) + '\n')
+        finally:
+            worker.close()
     print(json.dumps(stats))
     return stats
 

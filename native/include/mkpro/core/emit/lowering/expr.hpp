@@ -15,6 +15,8 @@ namespace mkpro::core::emit {
 // A missing bound gives no guarantee that a pending stack operand survives.
 std::optional<unsigned> pure_numeric_stack_peak(const Expression& expression);
 bool preserves_pending_x(const Expression& expression);
+bool can_share_binary_operand(const LoweringContext& context, const Expression& operand,
+                              std::string_view op);
 
 struct ExpressionEmitApi {
   MachineEmitter& emitter;

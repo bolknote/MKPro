@@ -107,7 +107,12 @@ class Parser:
             left = ('number', atom)
         elif atom.isidentifier():
             if self.eat('('):
-                left = ('call', atom, self.items(')', self.argument))
+                args = self.items(')', self.argument)
+                # The range spelling binds before ordinary function lookup.
+                if atom == 'random' and len(args) == 1 and args[0][:2] == ('binary', '..'):
+                    left = ('range_draw', args[0])
+                else:
+                    left = ('call', atom, args)
             else:
                 left = ('name', atom)
                 while self.token in ('.', '['):

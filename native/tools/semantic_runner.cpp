@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <iostream>
+#include <set>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -15,8 +16,7 @@
 namespace {
 
 std::string run(const std::string& source, bool no_search,
-                const std::vector<std::string>& keyboard) {
-  mkpro::CompileOptions opts;
+                const std::vector<std::string>& keyboard, mkpro::CompileOptions opts) {
   opts.strict = true;
   opts.disable_candidate_search = no_search;
   const auto compiled = mkpro::compile_source(source, opts);
@@ -84,12 +84,51 @@ std::string run(const std::string& source, bool no_search,
     if (token != "_")
       calc.input_number(token, true);
   }
+  // Coverage is reported separately from the execution trace. No
+  // optimizer decision participates in computing reference answers.
+  std::set<std::string> coverage;
+  for (const auto& opt : compiled.optimizations)
+    coverage.insert(opt.name);
+  for (const auto& step : compiled.steps) {
+    switch (step.opcode) {
+    case 0x0b: coverage.insert("@sign-key"); break;
+    case 0x0e: coverage.insert("@lift"); break;
+    case 0x22: coverage.insert("@square"); break;
+    case 0x34: coverage.insert("@truncate"); break;
+    case 0x35: coverage.insert("@fraction"); break;
+    case 0x39: coverage.insert("@xor"); break;
+    case 0x3b: coverage.insert("@draw"); break;
+    case 0x52: coverage.insert("@return"); break;
+    case 0x53: coverage.insert("@call"); break;
+    }
+  }
+  result << "\tcoverage";
+  for (const auto& feature : coverage)
+    result << ',' << feature;
   return result.str();
 }
 
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
+  // One independent control per process. None of these settings changes
+  // a regular trial or the pass/fail decision for the original source.
+  mkpro::CompileOptions options;
+  if (argc > 2)
+    return 2;
+  if (argc == 2) {
+    const std::string flag = argv[1];
+    if (flag == "--without-interprocedural")
+      options.disable_interprocedural_opts = true;
+    else if (flag == "--without-return-suffix")
+      options.disable_return_suffix_gadget = true;
+    else if (flag == "--without-return-stack")
+      options.disable_return_stack_script = true;
+    else if (flag == "--without-aggressive-layout")
+      options.disable_aggressive_post_layout = true;
+    else
+      return 2;
+  }
   std::ios::sync_with_stdio(false);
   std::string header;
   // Each header gives a source line count, the search mode and one input
@@ -112,7 +151,7 @@ int main() {
     }
     std::string reply;
     try {
-      reply = run(source, no_search, keyboard);
+      reply = run(source, no_search, keyboard, options);
     } catch (const std::exception& e) {
       reply = "error\t" + std::string(e.what());
     }

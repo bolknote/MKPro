@@ -3,6 +3,7 @@
 
 #include "mkpro/core/builtin_stack_effects.hpp"
 #include "mkpro/core/emit/integer_power.hpp"
+#include "mkpro/core/integer_bounds.hpp"
 #include "mkpro/core/emit/lowering_helpers.hpp"
 #include "mkpro/core/expression_operators.hpp"
 #include "mkpro/core/rules.hpp"
@@ -1284,6 +1285,19 @@ std::optional<Expression> packed_grid_expression_macro_impl(const std::string& n
 
 } // namespace
 
+bool can_share_binary_operand(const LoweringContext& context, const Expression& operand,
+                              std::string_view op) {
+  if (!is_pure_expression(operand))
+    return false;
+  // F x² consumes the word directly. В↑ pushes the complete word into Y
+  // but rounds X to zero for a square of 1E-50. Recompute both operands
+  // unless the lifted value is known to fit the ordinary input range.
+  if (op == "*" || operand.kind == "number" || operand.kind == "identifier" ||
+      operand.kind == "indexed")
+    return true;
+  return runtime_integer_bounds(operand, context).has_value();
+}
+
 bool preserves_pending_x(const Expression& expression) {
   // Planner and emitter must agree on both the shape of the result
   // (old X in Y) and the peak stack use during its evaluation.
@@ -1676,7 +1690,7 @@ bool lower_binary_expression_to_x(ExpressionEmitApi& api, LoweringContext& conte
   }
 
   if (expression.op == "*" && expression_equals(*expression.left, *expression.right) &&
-      is_pure_expression(*expression.left)) {
+      can_share_binary_operand(context, *expression.left, expression.op)) {
     if (!api.lower_expression_to_x(*expression.left))
       return false;
     api.emitter.emit_op(0x22, "F x^2", "square repeated operand");
@@ -1690,7 +1704,7 @@ bool lower_binary_expression_to_x(ExpressionEmitApi& api, LoweringContext& conte
   const auto duplicated_opcode_it = arithmetic_opcodes.find(expression.op);
   if (duplicated_opcode_it != arithmetic_opcodes.end() &&
       expression_equals(*expression.left, *expression.right) &&
-      is_pure_expression(*expression.left)) {
+      can_share_binary_operand(context, *expression.left, expression.op)) {
     if (!api.lower_expression_to_x(*expression.left))
       return false;
     api.emitter.emit_op(0x0e, "В↑", "duplicate repeated operand through stack");

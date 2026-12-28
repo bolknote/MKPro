@@ -7,6 +7,7 @@
 #include "mkpro/core/integer_bounds.hpp"
 #include "mkpro/core/parser.hpp"
 #include "mkpro/core/prompt.hpp"
+#include "mkpro/core/reaching_values.hpp"
 #include "mkpro/core/rule_cfg.hpp"
 #include "mkpro/core/state_banks.hpp"
 #include "mkpro/core/statement_expressions.hpp"
@@ -1271,8 +1272,18 @@ std::optional<Expression> fold_pure_constant_call(const std::string& callee,
     result = divide_decimal(decimal(1), values.front(), validate);
   else if (name == "pow10" && values.size() == 1U)
     result = pow10_decimal(values.front());
-  else if (name == "pow" && values.size() == 2U)
-    result = pow_decimal_integer(values.at(0), values.at(1));
+  else if (name == "pow" && values.size() == 2U) {
+    // Only the integer chain accepts a negative base on this machine.
+    // Keep the emitted F x^y domain and the cost model unchanged.
+    const auto exponent = emit::integer_power_exponent(numeric_literal_value(args[1]));
+    if (validate && decimal_sign(values[0]) < 0 && exponent) {
+      result = pow_decimal_integer(negate_decimal(values[0]), values[1]);
+      if (result && *exponent % 2 != 0)
+        result = negate_decimal(*result);
+    } else {
+      result = pow_decimal_integer(values[0], values[1]);
+    }
+  }
   else if (name == "max0" && values.size() == 2U)
     result = (is_decimal_zero(values.at(0)) || is_decimal_zero(values.at(1)))
                  ? decimal(0)
@@ -1425,9 +1436,14 @@ class ConstantFolder {
   bool recognize_centered_packed_scores_ = false;
   bool evaluating_constant_ = false;
   bool validating_ = false;
-  // A range proof for one stable storage location, valid only during the
-  // immediately following consumer. An indexed element is not its whole bank.
-  std::optional<std::pair<std::string, IntegerBounds>> recent_roll_;
+  ReachingValues<IntegerBounds> rolls_;
+  static std::string roll_key(const Expression& e) {
+    if (e.kind == "identifier")
+      return e.name;
+    if (e.kind == "indexed" && e.index)
+      return bank_member_key(e.base, e.field) + "[" + expression_key(*e.index) + "]";
+    return {};
+  }
   const V2Program* program_ = nullptr;
   std::set<std::string> functions_;
   std::set<std::string> scalar_predicates_;
@@ -1524,6 +1540,19 @@ class ConstantFolder {
     return std::nullopt;
   }
 
+  // Only identities that keep the base evaluation count unchanged are
+  // allowed. All three source spellings use the same hardware square.
+  const Expression* square_base(const Expression& e) const {
+    if (e.kind == "binary" && e.op == "*" && e.left && e.right &&
+        scalar_read(*e.left) && expression_key(*e.left) == expression_key(*e.right))
+      return e.left.get();
+    if (e.kind == "call" && !functions_.contains(e.callee) &&
+        ((e.callee == "sqr" && e.args.size() == 1) ||
+         (e.callee == "pow" && e.args.size() == 2 && is_numeric_value(e.args[1], 2))))
+      return &e.args.front();
+    return nullptr;
+  }
+
   bool scalar_read(const Expression& e) const {
     return e.kind == "number" || (e.kind == "identifier" && fields_.contains(e.name));
   }
@@ -1533,8 +1562,9 @@ class ConstantFolder {
   std::optional<IntegerBounds> scalar_bounds(const Expression& e) const {
     // All range-based rewrites must see the same fact, whether the draw
     // lives in a scalar, a fixed bank slot or that slot's lowered name.
-    if (recent_roll_ && expression_key(e) == recent_roll_->first)
-      return recent_roll_->second;
+    if (!rolls_.empty())
+      if (const auto* fact = rolls_.find(roll_key(e)))
+        return *fact;
     if (ranges_.empty())
       return std::nullopt;
     if (scalar_read(e))
@@ -1993,6 +2023,14 @@ class ConstantFolder {
       }
       if (inner.kind == "unary" && inner.op == "-" && inner.expr != nullptr)
         return folded(*inner.expr);
+      // В↑ and /-/ both lose the exponent of an extended square. An
+      // arithmetic change of sign consumes the complete word in Y. Choose
+      // it here so stack scheduling includes the extra literal operand.
+      if (!validating_ && !evaluating_constant_) {
+        if (const auto* base = square_base(inner);
+            base && !integer_bounds(*base, constants_, ranges_))
+          return folded(binary_expression(std::move(inner), "*", number_expression("-1")));
+      }
       expression.expr = std::make_shared<Expression>(std::move(inner));
       return expression;
     }
@@ -2000,6 +2038,20 @@ class ConstantFolder {
       if (!expression_calls_any(expression, functions_)) {
         if (const auto score = centered_packed_score(expression))
           return *score;
+      }
+      // Resolve these sign identities before choosing a representation
+      // for the negation. They cost less and avoid a stack transfer.
+      if (mode_ == ConstantFoldMode::Full && !validating_ && !evaluating_constant_ &&
+          !functions_.contains(expression.callee) && expression.args.size() == 1 &&
+          (expression.callee == "abs" || expression.callee == "sign")) {
+        const auto& input = expression.args.front();
+        if (input.op == "-" && input.expr && square_base(*input.expr)) {
+          auto square = fold_expression(*input.expr);
+          if (expression.callee == "abs")
+            return folded(std::move(square));
+          return folded(unary_expression("-", Expression{.kind = "call", .callee = "sign",
+                                                         .args = {std::move(square)}}));
+        }
       }
       for (Expression& arg : expression.args)
         arg = fold_expression(arg);
@@ -2013,6 +2065,14 @@ class ConstantFolder {
       // not drop its observable К СЧ when emitting executable code.
       if (validating_ && expression.args.size() == 1) {
         const auto& arg = expression.args.front();
+        // The intermediate complement may contain A..F. For a canonical
+        // mask the two complements preserve every payload bit and prefix.
+        if (callee == "bit_not" && arg.kind == "call" &&
+            lower_ascii(arg.callee) == "bit_not" && arg.args.size() == 1) {
+          const auto value = numeric_literal_value(arg.args.front());
+          if (value && *value >= 8 && *value < 9)
+            return folded(arg.args.front());
+        }
         if (callee == "int" && arg.kind == "call" && lower_ascii(arg.callee) == "random" &&
             arg.args.empty())
           return folded(number_expression("0"));
@@ -2045,19 +2105,17 @@ class ConstantFolder {
           ++result_.applied;
         }
       }
-      if (recent_roll_ && expression.args.size() == 1) {
+      if (!rolls_.empty() && callee == "int" && expression.args.size() == 1) {
         const auto& input = expression.args.front();
-        const auto& [key, range] = *recent_roll_;
-        // Share the ROM-safe integer quotient with int(n/d). For a small
-        // integral roll these finite reciprocal products are exact in BCD.
-        if (callee == "int" && input.op == "*" && input.left && input.right &&
-            range.first >= 0 && range.second <= 99) {
-          const bool left = expression_key(*input.left) == key;
+        // These finite reciprocal products are exact in BCD for small rolls.
+        if (input.op == "*" && input.left && input.right) {
+          const bool left = input.right->kind == "number";
           const auto& value = left ? input.left : input.right;
           const auto& factor = left ? input.right : input.left;
-          if (expression_key(*value) == key && factor->kind == "number") {
+          const auto* range = rolls_.find(roll_key(*value));
+          if (range && range->first >= 0 && range->second <= 99 && factor->kind == "number") {
             for (int d : {2, 4, 5, 8, 10}) {
-              if (range.second >= 10 * d || !is_numeric_value(*factor, 1.0 / d))
+              if (range->second >= 10 * d || !is_numeric_value(*factor, 1.0 / d))
                 continue;
               expression.args.front() = Expression{
                   .kind = "binary", .op = "/", .left = value,
@@ -2073,6 +2131,21 @@ class ConstantFolder {
         const auto& args = expression.args;
         if (callee == "pow" && args.size() == 2 && is_numeric_value(args[1], 1))
           return folded(args[0]);
+        // К max can order a hidden negative square as a large value.
+        // Clamp the magnitude of the base before squaring for a unit bound.
+        if (callee == "min" && args.size() == 2 && !functions_.contains("abs") &&
+            !functions_.contains("sqr")) {
+          for (std::size_t i = 0; i < 2; ++i) {
+            const auto* base = square_base(args[i]);
+            if (base && scalar_read(*base) && is_numeric_value(args[1 - i], 1) &&
+                !scalar_bounds(*base)) {
+              Expression magnitude{.kind = "call", .callee = "abs", .args = {*base}};
+              Expression clamp{.kind = "call", .callee = "min",
+                               .args = {std::move(magnitude), args[1 - i]}};
+              return folded(Expression{.kind = "call", .callee = "sqr", .args = {std::move(clamp)}});
+            }
+          }
+        }
         if (callee == "abs" && args.size() == 1 && args[0].op == "-" && args[0].expr &&
             !expression_calls_any(*args[0].expr, functions_)) {
           const auto bounds = integer_bounds(*args[0].expr, constants_, ranges_);
@@ -2138,7 +2211,7 @@ class ConstantFolder {
         result_.grd_angle_assumptions += grd_assumptions;
         return folded(*constant);
       }
-      if (mode_ == ConstantFoldMode::Full && (recent_roll_ || !fields_.empty()))
+      if (mode_ == ConstantFoldMode::Full && (!rolls_.empty() || !fields_.empty()))
         if (auto simplified = fold_bounded_call(callee, expression.args))
           return folded(*simplified);
       return expression;
@@ -2236,6 +2309,11 @@ class ConstantFolder {
     }
     if (is_comparison_operator(op))
       return fold_bounded_comparison(op, left, right);
+    if ((op == "*" || op == "/") && left.op == "*" && left.left && left.right &&
+        is_numeric_value(*left.right, -1) && square_base(*left.left) && right.kind == "number") {
+      if (const auto negated = negate_number_expression(right))
+        return binary_expression(*left.left, op, *negated);
+    }
     if (auto value = fold_fixed_expression(op, left, right))
       return value;
     // Leave the |value| < |divisor| shortcut to lower_remainder.
@@ -2552,14 +2630,16 @@ class ConstantFolder {
   }
 
   void fold_statements(std::vector<V2Statement>& statements) {
+    if (statements.empty())
+      return;
+    auto outer = std::move(rolls_);
+    rolls_.clear();
     for (auto it = statements.begin(); it != statements.end(); ++it) {
       const bool conditional = it->kind == "v2_if" || it->kind == "v2_logical_if";
-      // Propagate an integral assignment to the immediately following
-      // straight-line consumer. In particular int(n) must not perturb
-      // the next draw when n already holds an integer random result.
+      // Retain every independent draw until its slot is overwritten. A
+      // scalar copy gets its own fact and survives writes to the original.
       V2StateField inferred;
-      if (it != statements.begin() && (it->kind == "v2_show" || it->kind == "v2_stop" ||
-                                       it->kind == "v2_assign" || it->kind == "v2_preview")) {
+      if (it != statements.begin()) {
         const auto& prev = *std::prev(it);
         if (prev.kind == "v2_assign" && prev.target && prev.expr &&
             !call_writes_.contains(*prev.target)) {
@@ -2578,11 +2658,15 @@ class ConstantFolder {
                                !call_writes_.contains(location.base);
           // Lowering a constant bank slot gives it a scalar name even
           // when its declaration still lives on the parent bank.
-          if (roll && (location.kind == "identifier" || element) && !expression_calls_any(*roll, functions_)) {
-            if (const auto bounds = integer_bounds(*roll, constants_, ranges_))
-              recent_roll_ = std::pair{expression_key(location), *bounds};
-          }
           const auto rhs = roll ? *roll : parse_expression(*prev.expr, prev.line);
+          if ((location.kind == "identifier" || element) && !expression_calls_any(rhs, functions_)) {
+            std::optional<IntegerBounds> range;
+            if (roll)
+              range = integer_bounds(rhs, constants_, ranges_);
+            else if (const auto* source = rolls_.find(roll_key(rhs)))
+              range = *source;
+            rolls_.define(roll_key(location), range);
+          }
           if (scalar && !expression_calls_any(rhs, functions_)) {
             if (const auto range = integer_bounds(rhs, constants_, ranges_);
                 range && range->first >= -99999999 && range->second <= 99999999) {
@@ -2594,12 +2678,22 @@ class ConstantFolder {
           }
         }
       }
+      if (it->kind != "v2_show" && it->kind != "v2_stop" &&
+          it->kind != "v2_assign" && it->kind != "v2_preview") {
+        rolls_.clear();
+        if (!inferred.name.empty())
+          ranges_.erase(inferred.name);
+      }
       const bool join = conditional || it->kind == "v2_match";
       const bool barrier = join && !ends_in_prompt(program_, *it);
       fold_statement(*it);
       if (barrier && it->kind == "v2_block")
         it->prompt_barrier = true;
-      recent_roll_.reset();
+      if (it->kind == "v2_assign" && it->target) {
+        const auto target = parse_expression(*it->target, it->line);
+        rolls_.invalidate(target.kind == "indexed" ? bank_member_key(target.base, target.field)
+                                                  : *it->target);
+      }
       if (!inferred.name.empty())
         ranges_.erase(inferred.name);
       visit_writes(*it, [&](const auto& name) {
@@ -2618,6 +2712,7 @@ class ConstantFolder {
         break;
       }
     }
+    rolls_ = std::move(outer);
   }
 
   void fold_statement(V2Statement& statement) {

@@ -262,6 +262,9 @@ class Interpreter:
                     raise Unsupported('encoded board membership')
                 return D(int(left in right.marked))
             return self.operation(op, left, right, rhs)
+        if kind == 'range_draw':
+            self.tick()
+            return self.random([self.value(node[1])])
         if kind == 'call':
             return self.call(node[1], node[2])
         raise Unsupported(kind)
@@ -385,6 +388,9 @@ class Interpreter:
                 if e[1] in ('^', '**') and a[0] < 0 < a[1]:
                     corners.append(D(0))
                 return min(corners), max(corners)
+        if e[0] == 'range_draw':
+            lo, hi = (self.bounds_of(node, env) for node in e[1][2:])
+            return (lo[0], hi[1]) if lo and hi else None
         if e[0] == 'call':
             if e[1] in self.p.functions:
                 params, body = self.p.functions[e[1]]

@@ -4182,6 +4182,7 @@ std::vector<V2Statement> prune_dead_state_statements(const V2Program& program,
 
 void eliminate_unobserved_state(V2Program& program,
                                 std::vector<OptimizationReport>& optimizations,
+                                const std::set<std::string>& stored_inputs,
                                 const std::set<std::string>* candidates = nullptr) {
   const bool trace = std::getenv("MKPRO_NATIVE_TRACE_DEAD_STATE") != nullptr;
   auto trace_set = [&](const char* name, const std::set<std::string>& values) {
@@ -4201,7 +4202,9 @@ void eliminate_unobserved_state(V2Program& program,
   if (state_names.empty())
     return;
 
-  const std::set<std::string> ephemeral_inputs = collect_ephemeral_input_targets(program);
+  auto ephemeral_inputs = collect_ephemeral_input_targets(program);
+  for (const auto& name : stored_inputs)
+    ephemeral_inputs.erase(name);
   std::set<std::string> externally_read;
   std::set<std::string> input_targets;
   std::map<std::string, std::vector<Expression>> assignments;
@@ -11832,7 +11835,8 @@ core::BoundedUpdateOptions bounded_update_options(const V2Program& program,
   return result;
 }
 
-void collect_registers(LoweringContext& context, const V2Program& program) {
+void collect_registers(LoweringContext& context, const V2Program& program,
+                       const std::set<std::string>& stored_inputs) {
   context.uses_formatted_coord_report = core::emit::program_uses_formatted_coord_report(program);
   const int packed_score_calls = count_expression_calls_in_program(program, "packed_score");
   const int accumulator_packed_score_calls =
@@ -11869,7 +11873,11 @@ void collect_registers(LoweringContext& context, const V2Program& program) {
     if (context.segmented_cells.empty())
       context.ephemeral_input_targets.insert(input);
   }
+  for (const auto& input : stored_inputs)
+    context.ephemeral_input_targets.erase(input);
   context.stack_only_state_fields = collect_stack_only_state_fields(context, program);
+  for (const auto& input : stored_inputs)
+    context.stack_only_state_fields.erase(input);
 
   const bool has_random_unique_coord_list =
       std::any_of(program.state.begin(), program.state.end(), [](const V2StateField& field) {
@@ -12044,6 +12052,8 @@ void index_rules(LoweringContext& context, const V2Program& program) {
 int register_index_for(LoweringContext& context, const std::string& name) {
   const auto it = context.register_index_by_name.find(name);
   if (it == context.register_index_by_name.end()) {
+    if (context.ephemeral_input_targets.contains(name))
+      context.required_input_storage.insert(name);
     if (!has_register_allocation_failure(context.diagnostics)) {
       context.diagnostics.push_back(diagnostic(DiagnosticSeverity::Error, "native-unsupported",
                                                "No native register allocated for '" + name + "'"));
@@ -22439,7 +22449,8 @@ bool lower_packed_score_sum_current_x_accumulator_to_x(LoweringContext& context,
   return emit_current_x_packed_score_accumulator_plan_to_x(context, *plan, target);
 }
 
-bool expression_duplicates_current_x_identifier(const Expression& expression,
+bool expression_duplicates_current_x_identifier(const LoweringContext& context,
+                                               const Expression& expression,
                                                 const std::string& target) {
   if (expression.kind != "binary" ||
       (expression.op != "+" && expression.op != "*" && expression.op != "-" &&
@@ -22451,8 +22462,10 @@ bool expression_duplicates_current_x_identifier(const Expression& expression,
     return false;
   if (count_identifier_reads(*expression.left, target) != 1)
     return false;
+  // Use the very same duplication plan as instruction selection. A pure
+  // second evaluation may still need to recall the original input.
   return expression_derives_current_x_identifier(*expression.left, target) &&
-         expression_pure_for_substitution(*expression.left);
+         core::emit::can_share_binary_operand(context, *expression.left, expression.op);
 }
 
 bool expression_consumes_current_x_identifier(const LoweringContext& context,
@@ -22471,7 +22484,7 @@ bool expression_consumes_current_x_identifier(const LoweringContext& context,
       return expression_consumes_current_x_identifier(context, expression.args.front(), target);
   }
   const int target_reads = count_identifier_reads(expression, target);
-  if (target_reads == 2 && expression_duplicates_current_x_identifier(expression, target))
+  if (target_reads == 2 && expression_duplicates_current_x_identifier(context, expression, target))
     return true;
   if (target_reads != 1)
     return false;
@@ -40826,10 +40839,19 @@ void validate_strict_calls(const V2Program& program, std::vector<Diagnostic>& di
     diagnostics.push_back(diagnostic(DiagnosticSeverity::Error, "strict-call",
                                      message + " at line " + std::to_string(line)));
   };
-  const auto inspect = [&](const std::string& text, int line, bool preview) {
-    if (text.find('(') == std::string::npos)
+  const auto declared = declared_allocation_names(program, true);
+  std::set<std::string> seen;
+  const auto inspect = [&](const std::string& text, int line, bool preview, bool initial = false) {
+    // A stack slot is installer syntax, both alone and inside a bank.
+    if (initial ? text.starts_with("stack.") : text.find('(') == std::string::npos)
       return;
     const auto root = parse_expression(text, line);
+    if (initial) {
+      core::visit_variable_names(root, [&](const std::string& name) {
+        if (!declared.contains(name))
+          report_undeclared_allocation(name, line, true, declared, seen, diagnostics);
+      });
+    }
     const bool frame = preview && root.kind == "call" && root.callee == "frame";
     core::visit_expression_nodes(root, [&](const Expression& node) {
       if (node.kind != "call" || routines.contains(node.callee))
@@ -40837,7 +40859,7 @@ void validate_strict_calls(const V2Program& program, std::vector<Diagnostic>& di
       const auto name = lower_ascii(node.callee);
       const auto n = node.args.size();
       std::string expected;
-      if (name == "sum")
+      if (name == "sum" || (initial && name == "random_unique" && &node == &root))
         return;
       if (is_small_set_macro_name(name)) {
         if (!small_set_macro_arity_ok(name, n))
@@ -40876,6 +40898,22 @@ void validate_strict_calls(const V2Program& program, std::vector<Diagnostic>& di
               line);
     });
   };
+  // Validate source initializers before substitutions or DCE can discard
+  // an operand. The installer and the main body use the same call contract.
+  for (const auto& c : program.consts)
+    inspect(c.expr, c.line, false, true);
+  for (const auto& field : program.state) {
+    if (!field.initial)
+      continue;
+    if (field.bank && field.initial->starts_with('[')) {
+      if (auto list = indexed_initializer_list_values(
+              *field.initial, field.bank->max - field.bank->min + 1))
+        for (const auto& item : *list)
+          inspect(item, field.line, false, true);
+    } else {
+      inspect(*field.initial, field.line, false, true);
+    }
+  }
   const auto scan = [&](const auto& body) {
     core::visit_statements(body, [&](const V2Statement& s) {
       if (s.kind == "v2_invoke" && s.name && !routines.contains(*s.name))
@@ -43201,6 +43239,8 @@ bool lower_stack_resident_expression_to_x(LoweringContext& context, const Expres
     return false;
 
   if (left_refs && right_refs && expression_equals(*expression.left, *expression.right)) {
+    if (!core::emit::can_share_binary_operand(context, *expression.left, expression.op))
+      return false;
     if (!lower_stack_resident_expression_to_x(context, *expression.left, temps, line,
                                               temps_materialized))
       return false;
@@ -54578,20 +54618,28 @@ inline_single_use_procedures(std::vector<MachineItem> items) {
           terminal_return = index;
         }
       }
-      // Inlining drops the caller's return address. Every branch (including
-      // an inverted tail call) must stay inside the procedure. Only ПП
-      // supplies a new return address for an external destination.
+      // Removing the final В/О is safe only when it belongs exclusively to
+      // the outer call. A local ПП into a shared suffix creates a second
+      // continuation even when there is just one reference to the entry.
+      // Check the graph as it stands *after* outlining, including indirect
+      // edges. Unknown destinations cannot prove ownership of the return.
       for (std::size_t index = start + 1U; body_safe && index < end; ++index) {
         const auto& item = result.items[index];
-        const auto local = [&](const IrTarget& target) {
+        const auto valid_edge = [&](const IrTarget& target, bool call) {
           const auto* label = std::get_if<std::string>(&target);
-          return label && *label != entry && local_labels.contains(*label) &&
-                 *label != result.items[end].name;
+          if (!label || *label == entry || *label == result.items[end].name)
+            return false;
+          return local_labels.contains(*label) != call;
         };
-        if (item.kind == MachineItemKind::Address && result.items[index - 1].opcode != 0x53)
-          body_safe = local(item.target);
-        if (item.indirect_flow_targets && (item.opcode & 0xf0) != 0xa0)
-          body_safe = body_safe && std::ranges::all_of(*item.indirect_flow_targets, local);
+        if (item.kind == MachineItemKind::Address)
+          body_safe = valid_edge(item.target, result.items[index - 1].opcode == 0x53);
+        if (item.indirect_flow_targets)
+          body_safe = body_safe && !item.indirect_flow_targets->empty() &&
+              std::ranges::all_of(*item.indirect_flow_targets, [&](const IrTarget& dest) {
+                return valid_edge(dest, (item.opcode & 0xf0) == 0xa0);
+              });
+        else if (item.kind == MachineItemKind::Op && (item.opcode & 0xf0) == 0xa0)
+          body_safe = false;
       }
       if (!body_safe || !terminal_return.has_value())
         continue;
@@ -55184,6 +55232,13 @@ int inline_scalar_returns(V2Program& program, bool inline_formulas) {
   return inlined;
 }
 
+static CompileResult compile_with_input_storage(
+    const std::set<std::string>& stored_inputs, std::set<std::string>& required_storage,
+    std::string source, const CompileOptions& requested_options, bool source_has_entered,
+    bool apply_final_layout_size_rescue, bool apply_atomic_absolute_dark_rescue,
+    std::string* final_layout_input_fingerprint,
+    std::vector<core::HardwareAllocationOpportunity>* hardware_opportunities);
+
 CompileResult compile_source_once(std::string source, const CompileOptions& requested_options,
                                   bool source_has_entered,
                                   bool apply_final_layout_size_rescue = false,
@@ -55191,6 +55246,29 @@ CompileResult compile_source_once(std::string source, const CompileOptions& requ
                                   std::string* final_layout_input_fingerprint = nullptr,
                                   std::vector<core::HardwareAllocationOpportunity>*
                                       hardware_opportunities = nullptr) {
+  // Whether X is sufficient depends on the selected predicate and board
+  // representation. Replay allocation only if lowering actually needs a
+  // recall. The constraint set grows strictly, once per keyboard binding.
+  std::set<std::string> stored;
+  for (;;) {
+    std::set<std::string> needed;
+    auto result = compile_with_input_storage(
+        stored, needed, source, requested_options, source_has_entered,
+        apply_final_layout_size_rescue, apply_atomic_absolute_dark_rescue,
+        final_layout_input_fingerprint, hardware_opportunities);
+    const auto previous = stored.size();
+    stored.merge(needed);
+    if (previous == stored.size())
+      return result;
+  }
+}
+
+static CompileResult compile_with_input_storage(
+    const std::set<std::string>& stored_inputs, std::set<std::string>& required_storage,
+    std::string source, const CompileOptions& requested_options, bool source_has_entered,
+    bool apply_final_layout_size_rescue, bool apply_atomic_absolute_dark_rescue,
+    std::string* final_layout_input_fingerprint,
+    std::vector<core::HardwareAllocationOpportunity>* hardware_opportunities) {
   core::detail::CompilationMemo lowering_memo;
   if (final_layout_input_fingerprint != nullptr)
     final_layout_input_fingerprint->clear();
@@ -55566,7 +55644,7 @@ CompileResult compile_source_once(std::string source, const CompileOptions& requ
         update_options.input_sites = &finite_plan.input_sites;
       }
       core::fold_bounded_updates(*ast.v2, context.optimizations, update_options);
-      eliminate_unobserved_state(*ast.v2, context.optimizations);
+      eliminate_unobserved_state(*ast.v2, context.optimizations, stored_inputs);
       eliminate_identity_assignments(*ast.v2, context.optimizations);
       run_interprocedural_ast_passes(options, *ast.v2, context.optimizations);
       if (options.alternating_sign_toggle_args)
@@ -55626,7 +55704,7 @@ CompileResult compile_source_once(std::string source, const CompileOptions& requ
           for (const auto& param : rule.params)
             retired_parameters.erase(param);
         if (!retired_parameters.empty())
-          eliminate_unobserved_state(*ast.v2, context.optimizations, &retired_parameters);
+          eliminate_unobserved_state(*ast.v2, context.optimizations, stored_inputs, &retired_parameters);
       }
       if (options.canonicalize_repeated_unary_update_args) {
         canonicalize_repeated_unary_update_args(*ast.v2, context.optimizations);
@@ -55688,7 +55766,7 @@ CompileResult compile_source_once(std::string source, const CompileOptions& requ
           context.register_allocation_profile.reset();
           context.standard_rf_overflow_allocation = true;
         }
-        collect_registers(context, *ast.v2);
+        collect_registers(context, *ast.v2, stored_inputs);
         trace_stage("metadata-forced-shares-preloads");
         context.preloaded_indirect_flow =
             context.preloaded_indirect_flow ||
@@ -55758,6 +55836,9 @@ CompileResult compile_source_once(std::string source, const CompileOptions& requ
     context.diagnostics.push_back(
         diagnostic(DiagnosticSeverity::Error, "native-unsupported", error.what()));
   }
+
+  if (has_errors(context.diagnostics) && !context.required_input_storage.empty())
+    required_storage = std::move(context.required_input_storage);
 
   if (context.constant_indexed_state_resolutions > 0) {
     context.optimizations.push_back(OptimizationReport{

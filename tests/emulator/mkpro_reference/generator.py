@@ -37,8 +37,12 @@ FLOW_RELATIONS = ('return-counter', 'swap-extrema', 'delayed-input', 'logical-in
                   'nested-input', 'wrapped-input', 'mask-setup', 'mask-write',
                   'mask-slot', 'mask-parameters', 'mask-label', 'indexed-roll',
                   'absolute-roll', 'identity-parity', 'point-space', 'leading-point')
+INTERACTIONS = ('tail-order', 'comparison-store', 'prompt-chain', 'prompt-argument',
+                'mask-through-stop', 'mask-merge', 'mask-other-slot', 'mask-constant',
+                'decimal-repeat', 'literal-zero', 'roll-copy', 'parity-bool',
+                'sign-square', 'repeat-square', 'cell-input', 'shadow-range')
 # bank-roll contributes a second independent variant.
-REQUIRED_RELATIONS = (*RANDOM_RELATIONS, 'bank-absolute', *FLOW_RELATIONS)
+REQUIRED_RELATIONS = (*RANDOM_RELATIONS, 'bank-absolute', *FLOW_RELATIONS, *INTERACTIONS)
 
 
 class Builder:
@@ -487,7 +491,7 @@ class Builder:
         # The control must preserve the whole dialogue, not just its last value.
         self.use('metamorphic')
         self.use(relation)
-        a, b = self.digit(), self.digit()
+        a, b = self.r.randint(1, 8), self.digit()
         self.fields = {'x': f'packed = {a}'}
         pause = f'pause({b})\n'
         if relation == 'return-counter':
@@ -546,7 +550,7 @@ class Builder:
                 self.body = [original]
         elif relation in ('indexed-roll', 'absolute-roll', 'identity-parity'):
             self.draws = ['0.4', '0.6', '0.9']
-            self.fields['bank'] = 'packed[1..5]'
+            self.fields['bank'] = 'packed[1..8]'
             def steps(target, expression):
                 return '\n'.join(f'{target} = random(1..9)\n{stop}({expression})'
                                  for stop in ['pause', 'pause', 'halt'])
@@ -567,6 +571,95 @@ class Builder:
             else:
                 raise ValueError(f'unknown relation {relation}')
             self.body = [f'halt({original})']
+        case = self.finish()
+        assert case.source.count(original) == 1
+        case.variants[relation] = case.source.replace(original, other, 1)
+        return case
+
+    def interaction_pair(self, relation):
+        """Check the same value at two different transformation boundaries."""
+        self.features.update(('metamorphic', 'interaction', relation))
+        a, b = self.r.randint(1, 8), self.digit()
+        self.fields = {'x': f'packed = {a}'}
+        if relation == 'tail-order':
+            self.fields.update(i='packed = 0', r='packed = 0')
+            original, other = f'i + {b}', f'{b} + i'
+            self.functions['go'] = (f'fn go() {{\n for i in 1..{a} {{ r += i }}\n'
+                                    f' return {original}\n}}')
+            self.body = ['pause(go())', 'pause(r)', 'halt(i)']
+        elif relation == 'comparison-store':
+            self.fields['y'] = 'packed'
+            self.inputs = [self.r.randrange(2), b]
+            op = self.pick(['<', '>', '=='])
+            original, other = f'(y {op} {a}) == x', f'x == (y {op} {a})'
+            self.body = ['x = read()', 'y = read()', f'halt({original})']
+        elif relation in ('prompt-chain', 'prompt-argument'):
+            self.inputs = [self.pick([-1, 0, 3])]
+            self.functions.update(ask='fn ask() { return read() }',
+                                  echo='fn echo() { return ask() }')
+            self.body = [f'pause({b})']
+            if relation == 'prompt-chain':
+                self.body.append(f'x = {a}')
+                original, other = 'echo()', 'read()'
+            else:
+                self.functions['plus'] = 'fn plus(t) { return echo() + t }'
+                original, other = f'plus({a})', f'read() + {a}'
+            original, other = f'halt({original})', f'halt({other})'
+            self.body.append(original)
+        elif relation.startswith('mask-'):
+            mask, label = f'bit_set(8.{a - 1}2, 7)', f'8.{a}'
+            slot = 'x'
+            if relation == 'mask-through-stop':
+                self.body = [f'x = {mask}', self.pick(['pause', 'preview']) + f'({b})']
+            elif relation == 'mask-merge':
+                self.inputs = [self.r.randrange(2)]
+                self.body = [f'if read() {{ x = {mask} }} else {{ x = bit_mask(0) }}']
+            elif relation == 'mask-other-slot':
+                slot = 'bank[1]'
+                self.fields['bank'] = f'packed[1..2] = [{mask}, {b}]'
+            else:
+                slot = mask
+                label = self.pick([f'sum(8, 0.{a})', f'-(-8.{a})'])
+            original, other = f'{slot} == {label}', f'bit_xor({slot}, {label}) == 8'
+            self.body = [*self.body, f'halt({original})']
+        elif relation == 'decimal-repeat':
+            self.fields['y'] = f'packed = {b}'
+            part = self.pick(['x', 'y', 'x + 0', 'y + 0'])
+            original, other = f'x, ".", {part}', f'x + {part[0]} / 10'
+            self.body = [f'halt({original})']
+        elif relation == 'literal-zero':
+            original, other = f'"L{a}.0"', f'"L{a}", ".", 0:01'
+            self.body = [f'halt({original})']
+        elif relation in ('roll-copy', 'parity-bool'):
+            self.fields['n'] = 'packed'
+            self.draws = ['0.4', '0.6', '0.9']
+            def stream(expr):
+                return '\n'.join(f'n = random(1..9)\nx = {a}\n{stop}({expr})'
+                                 for stop in ('pause', 'pause', 'halt'))
+            lhs, rhs = ('int(n)', 'n') if relation == 'roll-copy' else ('!!(n % 2)', 'n % 2')
+            original, other = stream(lhs), stream(rhs)
+            self.body = [original]
+        elif relation in ('sign-square', 'repeat-square'):
+            self.inputs = [self.pick(['1E-50', '2E-50', '-1E-51', '1E-60'])]
+            sq = self.pick(['sqr(x)', '(x ^ 2)', '(x * x)'])
+            if relation == 'sign-square':
+                original, other = f'sign(-{sq})', f'-sign({sq})'
+            else:
+                original, other = f'{sq} == {sq}', 'x == x'
+            self.body = ['x = read()', f'halt({original})']
+        elif relation == 'cell-input':
+            self.boards = ['board f(1..2, 1..2)']
+            self.fields['m'] = 'cells(f) = 0'
+            self.inputs = [self.pick([11, 12, 21, 22])]
+            original, other = 'halt(x in m)', 'if x in m { halt(1) } else { halt(0) }'
+            self.body = ['m += 11', 'x = read()', original]
+        elif relation == 'shadow-range':
+            original, other = f'fn random(t) {{ return {b} }}', f'fn spare(t) {{ return {b} }}'
+            self.functions['random'] = original
+            self.draws = ['0.4']
+            self.body = [f'halt(random({a}..{a}))']
+        else:
+            raise ValueError(relation)
         case = self.finish()
         assert case.source.count(original) == 1
         case.variants[relation] = case.source.replace(original, other, 1)
@@ -633,6 +726,10 @@ def alternate_inputs(case):
     if case.variants and case.inputs:
         # Keep the preconditions of the relation (e.g. k == x in a
         # partial prompt, or the literal copy of the position y).
+        if 'cell-input' in tags:
+            return replace(case, inputs=[11 if case.inputs[0] != 11 else 22])
+        if tags & {'sign-square', 'repeat-square'}:
+            return replace(case, inputs=['1E-52'])
         slot = 0 if tags & {'digit-position', 'tiny-square', 'power-entry'} else -1
         inputs = list(case.inputs)
         inputs[slot] = 0 if Decimal(inputs[slot]) else 3
@@ -679,14 +776,30 @@ def alternate_inputs(case):
     return replace(case, inputs=inputs, draws=draws)
 
 
-def required_pairs(seed, quota):
-    """Cover every transformation, even when all its shapes were seen before."""
-    index = 0
+def pair_key(case, variant):
+    return case.source, variant, tuple(case.inputs), tuple(case.draws)
+
+
+def required_pairs(seed, quota, attempts=None):
+    """Count distinct dialogues, including the variant and actual inputs."""
+    index, seen = 0, set()
     for _ in range(quota):
-        for name in (*RANDOM_RELATIONS, *FLOW_RELATIONS):
-            builder = Builder(seed, index)
-            yield (builder.paired(name) if name in RANDOM_RELATIONS else builder.flow_pair(name))
-            index += 1
+        for name in (*RANDOM_RELATIONS, *FLOW_RELATIONS, *INTERACTIONS):
+            for attempt in range(max(256, 8 * quota)):
+                builder = Builder(seed, index)
+                index += 1
+                case = (builder.paired(name) if name in RANDOM_RELATIONS else
+                        builder.flow_pair(name) if name in FLOW_RELATIONS else
+                        builder.interaction_pair(name))
+                if attempts is not None:
+                    attempts.update(case.variants.keys())
+                keys = {(rule, pair_key(case, variant)) for rule, variant in case.variants.items()}
+                if seen.isdisjoint(keys):
+                    seen.update(keys)
+                    yield case
+                    break
+            else:
+                raise ValueError(f'{name}: exhausted distinct cases before quota {quota}')
 
 
 def corpus(seed, count, exclude=()):

@@ -367,6 +367,63 @@ program Offsets {
 }
 ```
 
+### Reading through two functions
+
+Enter 3 at the first 7. The next screen shows 5. Continue to the second
+7 and press `С/П` without entering a number. The assignment separates
+the second prompt from the read, so wait for the next stop to enter 3.
+The last screen shows 5 again.
+
+```mkpro
+program AnswerChain {
+  state { x: packed }
+  fn ask() { return read() }
+  fn plus(t) { return ask() + t }
+  pause(7)
+  pause(plus(2))
+  pause(7)
+  x = 2
+  halt(plus(x))
+}
+```
+
+### A decimal field and a literal zero
+
+Both `packed` fields represent ordinary digits here. The first screen
+shows `1,2` and the second shows `1,1`. The last screen keeps the zero
+in `L,0` because it belongs to the label.
+
+```mkpro
+program DecimalFields {
+  state {
+    a: packed = 1
+    b: packed = 2
+  }
+  pause(a, ".", b + 0)
+  pause(a, ".", a)
+  halt("L.0")
+}
+```
+
+### Checking a mask after a choice
+
+Enter 1 to set a bit in the first mask or 0 to use the second mask.
+At 7, press `С/П`. The final screen shows 0 for the first choice and
+1 for the second. Both branches leave a mask in `x`.
+
+```mkpro
+program MaskChoice {
+  state { x: packed = 0 }
+  if read() {
+    x = bit_set(8.02, 7)
+  } else {
+    x = bit_mask(0)
+  }
+  pause(7)
+  halt(x == sum(8, 0.1))
+}
+```
+
 ### A zero on the display
 
 Enter `1E-50` using `ВП`. The first result looks like zero. Continue with

@@ -124,6 +124,12 @@ Strict mode checks function names and argument counts before removing
 unreachable branches. Both `if 0 { halt(typo(1)) }` and
 `if 0 { halt(abs(1, 2)) }` report errors on the line of the call.
 
+Strict checks also cover state initializers and individual bank elements.
+Given `a: packed[1..2]` and `fn zero() { return 0 }`, the index in `a[zero()]`
+is out of range. Constant `match` labels `0` and `(-1) ^ 2 - 1` are duplicates.
+A known value still has its effects. Even in the presence of
+`fn random(t) { return 7 }`, `random(3..3)` draws once and returns 3.
+
 A field can have the spelling of a keyword. Both `board=7` and `board = 7`
 assign 7 to an existing field. This also applies to `const` and `fn`. In
 `fn f(a) { return a }` the parameter is local even if a bank is named `a`
@@ -181,6 +187,13 @@ also uses constants and simple integer arithmetic to infer widths. When
 An unknown field in a packed number defaults to one digit. Specify an
 explicit width for a multi-digit `packed` value. A single expression without
 a width uses the calculator's ordinary numeric display.
+
+For `packed` fields `a = 1` and `b = 2`, `halt(a, ".", b)` and
+`halt(a + 0, ".", b)` display `1,2`. Repeating `a` displays `1,1`.
+A bitwise row such as `bit_not(5 / 9)` after the point uses its video
+digits. The `packed` declaration alone does not select that format.
+Both `halt("L.0")` and `halt("L", ".", "0")` display `L,0` because
+the zero is part of the text.
 
 For a function with a single `return`, the compiler can infer the width from
 the arguments at the call site. With `x: counter 0..99` and
@@ -317,6 +330,10 @@ prompt on both arms, even `y = int(read())` accepts the answer immediately.
 The same rule applies to a `read()` inside `fn ask() { return read() }`.
 An assignment between `pause(7)` and `halt(ask())` separates display and
 input even for `x = x` or a result that is never used again.
+
+With `fn plus(t) { return ask() + t }`, type 3 at `pause(7)`.
+The following `halt(plus(2))` displays 5. An intervening assignment
+requires a separate stop for the answer, even through nested calls.
 
 Pure calculations in a formula preserve an answer to a mandatory input
 immediately following a pause. With `x = 2`, entering `3` at `pause(7)`
@@ -1511,6 +1528,10 @@ The same holds for `abs(random(1..9))` and `grid_norm(random(1..9), 10)`.
 Storing the draw in `n` and immediately using `pause(int(n))` also
 preserves the next draw.
 
+Inserting `x = 2` or `x = n` before `pause(int(n))` preserves that
+sequence. For `n = random(1..9)`, both `!!(n % 2)` and `n % 2` give
+`0, 0, 1, 1, 0, 1, 0, 0` on the first eight turns after reset.
+
 For a game the whole sequence of rolls matters. `abs(-random(1..9))`
 and `min(random(1..9), 9)` preserve the sequence from `random(1..9)`.
 With a fixed `i`, `int(a[i])` needs no truncation immediately after
@@ -1636,6 +1657,12 @@ to hold a number. For a constant index the compiler tracks the individual
 array element. If every call to `fn equal(p, q) { return p == q }`
 passes two masks, it compares their bits. As a `match` label, `8 + 0.1`
 has the same meaning as `8.1`.
+
+A stored mask retains its representation across `pause` and `preview`.
+A bit comparison also applies when both branches assign a mask. Writing
+an ordinary number changes the next comparison. A parameter with the same
+name in another function has no effect. Both `sum(8, 0.1)` and `-(-8.1)`
+also denote the mask `8.1`.
 
 The compiler can evaluate masks with constant indices at compile time.
 In an initializer or in the main program, `bit_or(bit_mask(0), bit_mask(1))`
@@ -1797,6 +1824,11 @@ intermediate result can retain an order outside the range of the display.
 Keep the original input and recompute the square after the pause. Storing
 the square in a register and recalling it after the stop yields zero.
 Entering `1E-8` with `ВП` and evaluating `-sqr(x)` gives `-1E-16`.
+
+For `x = 1E-50`, `sign(-sqr(x))` gives −1, `sign(min(sqr(x), 1))` gives 1,
+and `abs(-sqr(x)) * 1E50` recovers `1E-50` within one expression. Both
+`(x ^ 2) == (x ^ 2)` and `sqr(x) / sqr(x)` give 1 on this input.
+For `x = 0` the quotient still involves division by zero.
 
 Rounding also matters for `digit_set`. The calculator clears the old digit
 before adding the new one. For example, `digit_set(-99999999, 8, 2)` gives

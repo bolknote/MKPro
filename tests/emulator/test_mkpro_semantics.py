@@ -11,9 +11,10 @@ import unittest
 from mkpro_reference import Interpreter
 from mkpro_reference.runtime import Stop
 from mkpro_reference.decimal61 import Unsupported, binary, from_display, number
-from mkpro_reference.fuzz import check, phase_cases, read_cases, trial, Worker
+from mkpro_reference.fuzz import (Worker, check, coverage_pairs, minimize, phase_cases, read_cases,
+                                  trial)
 from mkpro_reference.generator import (Case, REQUIRED_RELATIONS, alternate_inputs, corpus, generate,
-                                        required_pairs, shape)
+                                        pair_key, required_pairs, shape)
 from mkpro_reference.syntax import SourceError, parse
 
 
@@ -265,6 +266,33 @@ halt(a, ".", b)''', fields='a: counter 0..23 = 9\nb: counter 0..99 = 5')
                 self.assertEqual(alt.variants, case.variants)
                 self.assertFalse(trial(None, alt, modes=())['errors'])
 
+    def test_distinct_pairs_and_coverage(self):
+        cases = list(required_pairs(26123401, 8))
+        keys = {(name, pair_key(case, variant)) for case in cases
+                for name, variant in case.variants.items()}
+        self.assertEqual(len(keys), 8 * len(REQUIRED_RELATIONS))
+        coverage = coverage_pairs([{'index': 7, 'normal': {'coverage': ['a']},
+                                    'relations': {'swap': {'noSearch': {'coverage': ['b', 'c']}}}}])
+        self.assertEqual(coverage, {'b + c': dict(index=7, variant='swap', mode='noSearch')})
+
+    def test_reduction_preserves_the_reason_and_trace(self):
+        class Fault:
+            def run(self, source, events, no_search):
+                return dict(size=2, setup=0, screens=['0,'] * len(events), kinds=['H'] * len(events),
+                            draws=[0] * len(events))
+
+        case = Case(1, 'program P {\nstate { x: packed }\nx = 3\nhalt(2)\n}', [], [], [])
+        result = trial(Fault(), case)
+        reduced = minimize(Fault(), case, result)
+        self.assertNotIn('x = 3', reduced['source'])
+        self.assertEqual(reduced['errors'], result['errors'])
+        self.assertEqual(reduced['expected'], result['expected'])
+
+    def test_range_spelling_owns_the_draw(self):
+        vm = run('fn random(t) { return 7 }\npause(random(3))\nhalt(random(3..3))',
+                 draws=['0.4'])
+        self.assertEqual([(s.display, s.draws) for s in vm.stops], [(7, 0), (3, 1)])
+
     def test_exclusions_cannot_hide_mandatory_checks(self):
         from types import SimpleNamespace
         args = SimpleNamespace(seed=42, count=12, quota=1, exclude=[])
@@ -392,6 +420,25 @@ halt(a, ".", b)''', fields='a: counter 0..23 = 9\nb: counter 0..99 = 5')
             75: ['1 2,3'], 76: [D('.5')], 77: ['0,5'], 78: [8],
             86: [4, 6, 9], 87: [4, 6, 9], 88: [0, 0, 1], 89: [4, 6, 9],
             90: [7, 3], 91: [0], 92: [4, 6, 9],
+            300000: [4], 300001: [6, 10, 5], 300002: [6, 10, 5],
+            300003: [15, 10, 5], 300004: [15, 10, 5],
+            300008: [3], 300011: [3], 300013: [1], 300014: [0, 0],
+            300015: [1], 300016: [1], 300027: [0],
+            **{i: [7, 3] for i in range(300028, 300032)},
+            300032: [7, 5], 300033: [7, 5], 300034: [0], 300035: [7, 0],
+            300036: [0], 300037: [0], 300038: [1], 300039: [0],
+            300040: [3, 0], 300041: [3, 0],
+            **{i: [0] for i in range(300042, 300049)},
+            **{i: [D('1.2')] for i in range(300049, 300053)},
+            300053: [D('1.1')], 300054: ['1,2'], 300055: ['L,1'],
+            300056: ['L,0'], 300057: ['L,0'], 300058: ['L,0'],
+            **{i: [4, 6, 9] for i in range(300059, 300064)},
+            **{i: [0, 0, 1] for i in range(300064, 300067)},
+            300067: [D('1E-50')], 300068: [-1], 300069: [1], 300070: [-1],
+            300071: [1], 300072: [D('1E-50')], 300073: [D('1E-50')],
+            **{i: [1] for i in range(300074, 300081)},
+            300081: [11, 1], 300082: [3], 300083: [3], 300084: [3],
+            **{i: [0] for i in range(300085, 300092)},
         }
         cases = [case for case in read_cases(REGRESSIONS) if not case.diagnostic]
         self.assertCountEqual([c.index for c in cases], expected.keys())
@@ -436,6 +483,8 @@ class ROMTest(unittest.TestCase):
                 ('fn bits() { return bit_set(8.02, 7) }\n'
                  'match bits() {\n bit_mask(0) => halt(1)\n otherwise => halt(0)\n}', [], [0]),
                 ('halt(-sqr(read()))', ['1E-8'], [None, D('-1E-16')]),
+                ('x = read()\nhalt(-sqr(x) * 1E50)', ['1E-50'], [None, D('-1E-50')]),
+                ('x = read()\nhalt((-sqr(x)) / 1E-50)', ['1E-50'], [None, D('-1E-50')]),
                 ('halt(-abs(read()))', ['-1E-8'], [None, D('-1E-8')]),
                 ('x = read()\nif x { halt(9) }\nx = read()\nhalt(2)', [0, 3], [None, None, 2]),
                 ('if x { pause(8) }\nhalt(read())', [3], [8, None, 3]),
@@ -468,6 +517,10 @@ class ROMTest(unittest.TestCase):
         self.addCleanup(worker.close)
         for name, inputs, expected in [('SlotRoll', [], [4, 6, 9, 1, 8, 9, 4, 6]),
                                        ('AddAnswer', [3], [7, 5]),
+                                       ('AnswerChain', [3, 3], [7, 5, 7, None, 5]),
+                                       ('MaskChoice', [1], [None, 7, 0]),
+                                       ('MaskChoice', [0], [None, 7, 1]),
+                                       ('DecimalFields', [], [D('1.2'), D('1.1'), 'L,0']),
                                        ('NestedAnswer', [3], [7, 6]),
                                        ('SeparateAnswer', [3], [7, None, 3]),
                                        ('LastStep', [], [7, 6, 0]),
@@ -555,6 +608,23 @@ class ROMTest(unittest.TestCase):
                     with self.subTest(init=init, expression=expression, no_search=mode):
                         result = worker.run(source, events, mode)
                         self.assertIsNone(check(events, result), str(result))
+
+    def test_roll_stream_after_an_unrelated_store(self):
+        # Recorded on a reset ROM with pause(n) right after random(1..9).
+        # A redundant fraction instruction can change every subsequent draw.
+        stream = ('469189464167449179393976116174779463999177771971'
+                  '994146446946169177764146416944764793939761161747')
+        worker = Worker(Path(os.environ['MKPRO_SEMANTIC_RUNNER']).resolve())
+        self.addCleanup(worker.close)
+        for store, expression in [('x = 2', 'int(n)'), ('x = n', 'int(n)'),
+                                  ('x = n', 'int(x)'), ('', '!!(n % 2)')]:
+            source = ('program Series {\nstate {\nx: packed\nn: packed\n}\n'
+                      f'loop {{\nn = random(1..9)\n{store}\npause({expression})\n}}\n}}')
+            expected = [int(x) % 2 if '%' in expression else int(x) for x in stream]
+            events = [Stop('pause', D(n), draws=i + 1) for i, n in enumerate(expected)]
+            for mode in (False, True):
+                with self.subTest(store=store, expression=expression, no_search=mode):
+                    self.assertIsNone(check(events, worker.run(source, events, mode)))
 
     def test_static_diagnostics(self):
         worker = Worker(Path(os.environ['MKPRO_SEMANTIC_RUNNER']).resolve())

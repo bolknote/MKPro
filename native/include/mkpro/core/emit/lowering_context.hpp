@@ -252,6 +252,7 @@ struct LoweringContext {
   const std::vector<V2Statement>* deferred_value_block = nullptr;
   std::size_t deferred_value_region_end = 0;
   std::set<std::string> ephemeral_input_targets;
+  std::set<std::string> required_input_storage;
   std::map<std::string, Expression> loop_prompt_initials;
   std::map<int, std::string> loop_prompt_by_line;
   std::map<std::string, std::string> loop_prompt_inputs;

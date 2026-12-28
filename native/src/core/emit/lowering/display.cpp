@@ -800,6 +800,11 @@ std::optional<std::string> literal_only_display_text(const std::vector<DisplayIt
       return std::nullopt;
     literal += item.text;
   }
+  // The ROM trims trailing fractional zeroes from a numeric preload.
+  // Literal text needs the same invisible last cell as a fixed field.
+  if (literal.ends_with('0') && literal.find_first_of(".,") != std::string::npos &&
+      literal.find_first_not_of("0123456789.,") != std::string::npos)
+    return std::nullopt;
   return literal;
 }
 
@@ -1949,7 +1954,7 @@ bool lower_decimal_point_display_statement(DisplayEmitApi& api, LoweringContext&
       dot_index = static_cast<int>(index);
       continue;
     }
-    if (item.kind != "source" || item.expr.has_value())
+    if (item.kind != "source" || (item.expr && !item.width))
       return false;
   }
   if (dot_index <= 0 || dot_index == static_cast<int>(items.size()) - 1)
@@ -1984,8 +1989,9 @@ bool lower_decimal_point_display_statement(DisplayEmitApi& api, LoweringContext&
       return false;
     api.emit_display_scale(std::to_string(decimal_power10(fractional_width)), source_line);
     api.emitter.emit_op(0x13, "/", "display " + display_name + " decimal point", source_line);
-    api.emit_recall(integer_fields.front().item->name);
-    api.emitter.items.back().comment = "display " + display_name + " integer part";
+    if (!api.lower_display_item_to_x(*integer_fields.front().item,
+                                     "display " + display_name + " integer part"))
+      return false;
     const std::string append_comment = display_name == "decimal-point display"
                                            ? "decimal-point display append"
                                            : "display " + display_name + " integer append";
