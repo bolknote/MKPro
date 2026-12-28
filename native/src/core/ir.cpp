@@ -674,6 +674,16 @@ std::vector<IrOp> raise_machine_to_ir(const std::vector<MachineItem>& items,
 
 std::vector<MachineItem> lower_ir_to_machine(const std::vector<IrOp>& ops) {
   std::vector<MachineItem> result;
+  // Every op emits one item (including a label), plus any address word.
+  // Moving partially built vectors is costly for metadata-rich items.
+  std::size_t count = ops.size();
+  for (const auto& op : ops) {
+    if (op.kind == IrKind::Jump || op.kind == IrKind::CondJump ||
+        op.kind == IrKind::Call || op.kind == IrKind::Loop ||
+        plain_addressed_opcode_with_label_target(op))
+      ++count;
+  }
+  result.reserve(count);
   for (const IrOp& op : ops) {
     if (plain_addressed_opcode_with_label_target(op)) {
       result.push_back(machine_op_from_meta(op.opcode, op.meta));

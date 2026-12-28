@@ -1,4 +1,5 @@
 #include "mkpro/core/passes/contextual_copy_transport.hpp"
+#include "ir_analysis.hpp"
 #include "mkpro/core/callee_hole_boundary_normalization.hpp"
 #include "mkpro/core/detail/cell_provenance.hpp"
 #include "mkpro/core/opcodes.hpp"
@@ -22,8 +23,67 @@
 #include <string_view>
 
 namespace mkpro::core::passes {
+
+// Only the lowering and the instruction effects belong to the immutable IR
+// revision. Entry contexts, selectors, preloads and budgets are per request.
+struct ContextualCopyIndex {
+  std::vector<MachineItem> items;
+  std::vector<std::size_t> offsets, instruction_at;
+  std::vector<RegisterEffects> effects;
+  std::map<std::string, int> positions;
+  bool formal = false;
+  bool valid = false;
+};
+
 namespace {
 using Id = std::size_t;
+
+// These transactions reject orphan operands. Each other IR op starts at
+// exactly one non-address item, even a Plain with a symbolic address. The
+// sentinel also gives the width of the final op without lowering it again.
+std::vector<Id> command_offsets(const std::vector<MachineItem>& image) {
+  std::vector<Id> offsets;
+  offsets.reserve(image.size() + 1U);
+  for (Id i = 0; i < image.size(); ++i)
+    if (image[i].kind != MachineItemKind::Address) offsets.push_back(i);
+  offsets.push_back(image.size());
+  return offsets;
+}
+
+std::shared_ptr<const ContextualCopyIndex> copy_index(const std::vector<IrOp>& ops) {
+  const auto facts = IrAnalysisScope::for_input(ops);
+  if (facts->copy_index) return facts->copy_index;
+  auto index = std::make_shared<ContextualCopyIndex>();
+  index->items = lower_ir_to_machine(ops);
+  index->offsets = command_offsets(index->items);
+  if (index->offsets.size() != ops.size() + 1U) return index;
+  index->instruction_at.assign(index->items.size(), ops.size());
+  index->effects.reserve(ops.size());
+  int pc = 0;
+  for (Id i = 0; i < ops.size(); ++i) {
+    const auto& op = ops[i];
+    if (op.meta.raw || op.meta.logical_register_analysis || op.kind == IrKind::OrphanAddress ||
+        op.meta.indirect_flow_formal_targets) {
+      if (std::getenv("MKPRO_NATIVE_TRACE_COPY_TRANSPORT"))
+        std::cerr << "[copy-transport] unsupported IR " << i << " opcode=" << op.opcode << '\n';
+      return index;
+    }
+    if ((op.kind == IrKind::Store || op.kind == IrKind::Recall) &&
+        (op.register_name.size() != 1U ||
+         std::string_view("0123456789abcde").find(op.register_name[0]) == std::string_view::npos ||
+         op.opcode != (op.kind == IrKind::Store ? 0x40 : 0x60) + register_index(op.register_name)))
+      return index;
+    if (op.target_meta.formal_opcode.has_value()) index->formal = true;
+    if (op.kind == IrKind::Label) index->positions.emplace(op.name, pc);
+    else index->instruction_at[index->offsets[i]] = i;
+    index->effects.push_back(register_effects(op));
+    pc += cells_per_op(op);
+  }
+  index->valid = true;
+  facts->copy_index = index;
+  return index;
+}
+
 bool descriptive(const std::vector<CellRole>& roles) {
   return std::all_of(roles.begin(), roles.end(), detail::is_cell_origin_provenance);
 }
@@ -38,53 +98,34 @@ bool direct(const IrOp& op) {
 }
 struct Model {
   const std::vector<IrOp>& ops;
-  std::vector<MachineItem> items;
+  const std::shared_ptr<const ContextualCopyIndex> index_data;
+  const std::vector<MachineItem>& items;
   std::shared_ptr<const AuthoritativePostLayoutControlFlow> original_cfg, projected_cfg;
   const AuthoritativePostLayoutControlFlow& original() const { return *original_cfg; }
   const AuthoritativePostLayoutControlFlow& flow() const { return *projected_cfg; }
   PostLayoutControlFlowOptions control;
   PostLayoutExternalEntryContexts entries;
-  std::vector<Id> item, instruction;
-  std::vector<RegisterEffects> effects;
+  const std::vector<Id>& item;
+  const std::vector<RegisterEffects>& effects;
+  std::vector<Id> instruction;
   std::vector<std::vector<Id>> predecessors;
   bool valid = false;
   Model(const std::vector<IrOp>& code, const PassContext& context,
-        const ContextualCopyTransportOptions& limits) : ops(code), items(lower_ir_to_machine(code)) {
+        const ContextualCopyTransportOptions& limits)
+      : ops(code), index_data(copy_index(code)), items(index_data->items),
+        item(index_data->offsets), effects(index_data->effects) {
+    if (!index_data->valid || (index_data->formal && !limits.preserve_formal_execution_frames)) return;
     const auto model=address_space_model_for_feature_profile(effective_optimizer_feature_profile(context.options));
     if(limits.encoded_target_origins && !limits.control) return;
     if(limits.preserve_formal_execution_frames && (!limits.control || !limits.encoded_target_origins)) return;
     if(limits.control){control=*limits.control;if(control.address_space_model!=model)return;}
     else{control.empty_return_target=1;control.address_space_model=model;}
-    if(limits.encoded_target_origins){
-      std::set<std::string> labels;
-      for(const auto& op:ops)if(op.kind==IrKind::Label)labels.insert(op.name);
-      for(const auto& [label,origin]:*limits.encoded_target_origins)
-        if(origin<0 || !labels.contains(label))return;
-    }
-    std::map<Id,Id> at;
-    Id machine = 0;
-    for (Id i = 0; i < ops.size(); ++i) {
-      const auto& op = ops[i];
-      // Formal-PC edits need their own placement theorem. Do not turn an
-      // ordinary physical destination into permission to move a dark alias.
-      if (op.meta.raw || op.meta.logical_register_analysis || op.kind == IrKind::OrphanAddress ||
-          (op.target_meta.formal_opcode && !limits.preserve_formal_execution_frames) ||
-          op.meta.indirect_flow_formal_targets) {
-        if(std::getenv("MKPRO_NATIVE_TRACE_COPY_TRANSPORT"))std::cerr<<"[copy-transport] unsupported IR "<<i<<" opcode="<<op.opcode<<" formal="<<op.target_meta.formal_opcode.has_value()<<"\n";
-        return;
-      }
-      if((op.kind==IrKind::Store || op.kind==IrKind::Recall) &&
-          (op.register_name.size()!=1U || std::string_view("0123456789abcde").find(op.register_name[0])==std::string_view::npos ||
-           op.opcode!=(op.kind==IrKind::Store?0x40:0x60)+register_index(op.register_name)))return;
-      item.push_back(machine);
-      if (op.kind != IrKind::Label) at.emplace(machine, i);
-      effects.push_back(register_effects(op));
-      machine += lower_ir_to_machine({op}).size();
-    }
+    const auto& positions = index_data->positions;
+    if (limits.encoded_target_origins)
+      for (const auto& [label, origin] : *limits.encoded_target_origins)
+        if (origin < 0 || !positions.contains(label)) return;
     original_cfg = shared_post_layout_control_flow(items, control);
     if (!original_cfg->proved || !prove_post_layout_input_boundaries(items, original()).proved) return;
-    std::map<std::string,int> positions;int pc=0;
-    for(const auto& op:ops){if(op.kind==IrKind::Label)positions.emplace(op.name,pc);pc+=cells_per_op(op);}
     const bool closed_geometry=!limits.encoded_target_origins ||
         (limits.preserve_formal_execution_frames && std::all_of(limits.encoded_target_origins->begin(),limits.encoded_target_origins->end(),
             [&](const auto& entry){return positions.contains(entry.first) && positions.at(entry.first)==entry.second;}));
@@ -98,10 +139,11 @@ struct Model {
     if (!external) return;
     entries = *external;
     predecessors.resize(flow().execution_states.size());
+    instruction.reserve(flow().execution_states.size());
     for (Id state = 0; state < flow().execution_states.size(); ++state) {
-      const auto found = at.find(flow().execution_states[state].item_index);
-      if (found == at.end()) return;
-      instruction.push_back(found->second);
+      const auto at = flow().execution_states[state].item_index;
+      if (at >= index_data->instruction_at.size() || index_data->instruction_at[at] >= ops.size()) return;
+      instruction.push_back(index_data->instruction_at[at]);
       for (const auto next : flow().execution_successors[state]) {
         if (next >= predecessors.size()) return;
         predecessors[next].push_back(state);
@@ -280,7 +322,7 @@ struct ContextWordProof {
   std::vector<WordPartition> before;
   std::set<Id> canonical_inputs,canonical_memory_loads,unreachable;
 };
-ContextWordProof prove_context_words(const Model& m,const std::vector<PreloadReport>& preloads,Id maximum_work){
+ContextWordProof compute_context_words(const Model& m,const std::vector<PreloadReport>& preloads,Id maximum_work){
   namespace terms=detail::exact_terms;
   ContextWordProof result;
   const auto count=m.instruction.size();
@@ -507,6 +549,30 @@ ContextWordProof prove_context_words(const Model& m,const std::vector<PreloadRep
   }
   result.proved=true;return result;
 }
+
+ContextWordProof prove_context_words(const Model& m, const std::vector<PreloadReport>& preloads,
+                                     Id maximum_work) {
+  // Adjacent candidate families can ask for precisely the same fixed point.
+  // Never identify a revision by the address of the caller's mutable vector.
+  // Both weak owners must still exist; the graph includes the entry contexts.
+  struct Memo {
+    std::weak_ptr<const ContextualCopyIndex> index;
+    std::weak_ptr<const AuthoritativePostLayoutControlFlow> graph;
+    std::vector<PreloadReport> preloads;
+    Id budget;
+    ContextWordProof proof;
+  };
+  static thread_local std::optional<Memo> last;
+  if (last && last->budget == maximum_work && last->index.lock() == m.index_data &&
+      last->graph.lock() == m.projected_cfg && last->preloads == preloads)
+    return last->proof;
+
+  auto proof = compute_context_words(m, preloads, maximum_work);
+  if (proof.proved && !proof.exhausted)
+    last = Memo{m.index_data, m.projected_cfg, preloads, maximum_work, proof};
+  return proof;
+}
+
 Plan redundant_copy_plan(const Model& m,const ContextWordProof& equality,Id store,Id budget,
     const std::vector<PreloadReport>& preloads){
   Plan plan;plan.store=store;
@@ -611,11 +677,11 @@ PassResult rewrite(const Model& m,const Plan& plan,std::vector<Id>& materialized
     out.ops.push_back(std::move(op));
   }
   const auto image=lower_ir_to_machine(out.ops);
-  std::vector<Id> item(out.ops.size());Id machine=0;
-  for(Id i=0;i<out.ops.size();++i){item[i]=machine;machine+=lower_ir_to_machine({out.ops[i]}).size();}
+  const auto item = command_offsets(image);
+  if (item.size() != out.ops.size() + 1U) return {};
   std::vector<std::optional<Id>> mapping(m.items.size());
   for(Id i=0;i<m.ops.size();++i) if(operation[i])
-    for(Id k=0;k<lower_ir_to_machine({m.ops[i]}).size();++k) mapping[m.item[i]+k]=item[*operation[i]]+k;
+    for(Id k=0;k<m.item[i+1U]-m.item[i];++k) mapping[m.item[i]+k]=item[*operation[i]]+k;
   auto next=plan.store+1U;
   while(next<m.ops.size() && m.ops[next].kind==IrKind::Label)++next;
   if(next==m.ops.size() || !operation[next]) return {};
@@ -1064,8 +1130,10 @@ std::vector<ContextualCopyTransportCandidate> contextual_anticipatory_copy_store
       auto changed=ops;changed.insert(changed.begin()+static_cast<std::ptrdiff_t>(producer+1U),std::move(store));
       const auto image=lower_ir_to_machine(changed);const auto flow=build_post_layout_control_flow(image,m.control);
       std::vector<std::optional<Id>> backward(image.size());Id from=0,to=0,inserted=0;
+      const auto offsets = command_offsets(image);
+      if (offsets.size() != changed.size() + 1U) continue;
       for(Id i=0;i<changed.size();++i){
-        const auto length=lower_ir_to_machine({changed[i]}).size();
+        const auto length=offsets[i+1U]-offsets[i];
         if(i==producer+1U)inserted=from;
         else{for(Id cell=0;cell<length;++cell)backward[from+cell]=to+cell;to+=length;}
         from+=length;
@@ -1325,17 +1393,18 @@ std::vector<ContextualCopyTransportCandidate> contextual_finite_return_selector_
       }
       transformed.ops.push_back(std::move(op));
     }
-    std::vector<Id> item(transformed.ops.size());Id index=0;
-    for(Id i=0;i<transformed.ops.size();++i){item[i]=index;index+=lower_ir_to_machine({transformed.ops[i]}).size();}
+    const auto image=lower_ir_to_machine(transformed.ops);
+    const auto item=command_offsets(image);
+    if(item.size()!=transformed.ops.size()+1U)continue;
     std::vector<std::optional<Id>> mapping(m.items.size());
     for(Id i=0;i<ops.size();++i){
-      const auto length=branches.contains(i)?1U:lower_ir_to_machine({ops[i]}).size();
+      const auto length=branches.contains(i)?1U:m.item[i+1U]-m.item[i];
       for(Id cell=0;cell<length;++cell)mapping[m.item[i]+cell]=item[relocated[i]]+cell;
     }
     PostLayoutExecutionRelocationOptions transport;
     for(const auto branch:branches)transport.direct_to_indirect_flow_items.push_back(m.item[branch]);
     for(const auto ret:returns)transport.equivalent_return_items.emplace_back(m.item[ret],item[relocated[zero]]);
-    const auto image=lower_ir_to_machine(transformed.ops);const auto flow=build_post_layout_control_flow(image,m.control);
+    const auto flow=build_post_layout_control_flow(image,m.control);
     const auto proof=prove_post_layout_execution_relocation(m.items,image,m.original(),flow,mapping,transport);
     if(!proof.proved)continue;
     // A second converted condition must not invalidate the first site's X2
@@ -1605,19 +1674,20 @@ static std::vector<ContextualCopyTransportCandidate> contextual_return_completio
         }else if((i>=body.begin&&i<=body.end)||(i>=source_labels&&i<source))continue;
         else append(i);
       }
-      std::vector<Id> item(transformed.ops.size());Id index=0;
-      for(Id i=0;i<transformed.ops.size();++i){item[i]=index;index+=lower_ir_to_machine({transformed.ops[i]}).size();}
+      const auto image=lower_ir_to_machine(transformed.ops);
+      const auto item=command_offsets(image);
+      if(item.size()!=transformed.ops.size()+1U)continue;
       std::vector<std::optional<Id>> mapping(m.items.size());bool mapped=true;
       for(Id i=0;i<ops.size();++i){
         if(!relocated[i]){mapped=false;break;}
-        for(Id cell=0;cell<lower_ir_to_machine({ops[i]}).size();++cell)mapping[m.item[i]+cell]=item[*relocated[i]]+cell;
+        for(Id cell=0;cell<m.item[i+1U]-m.item[i];++cell)mapping[m.item[i]+cell]=item[*relocated[i]]+cell;
       }
       if(!mapped)continue;
       PostLayoutExecutionRelocationOptions transport;PostLayoutReturnCompletion completion;
       completion.old_return_item=m.item[source];
       for(const auto command:body.commands)completion.body_items.push_back(item[*relocated[command]]);
       transport.pure_return_completions.push_back(std::move(completion));
-      const auto image=lower_ir_to_machine(transformed.ops);const auto flow=build_post_layout_control_flow(image,m.control);
+      const auto flow=build_post_layout_control_flow(image,m.control);
       const auto proof=prove_post_layout_execution_relocation(m.items,image,m.original(),flow,mapping,transport);
       if(!proof.proved)continue;
       transformed.applied=1;

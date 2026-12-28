@@ -17,6 +17,7 @@
 #include "mkpro/core/passes/register_coalesce.hpp"
 #include "mkpro/core/passes/idempotent_entry_prologue.hpp"
 #include "mkpro/core/post_layout_numeric_ranges.hpp"
+#include "mkpro/core/post_layout_progress_bounds.hpp"
 #include "mkpro/core/detail/cell_provenance.hpp"
 #include "mkpro/core/passes/contextual_copy_transport.hpp"
 #include "mkpro/core/passes/zero_underflow_constant.hpp"
@@ -30,6 +31,8 @@
 #include <fstream>
 #include <iostream>
 #include <iterator>
+#include <map>
+#include <set>
 #include <string>
 #include <vector>
 namespace mkpro {
@@ -1668,6 +1671,19 @@ void contextual_word_identity(){
     const auto ops=raise_machine_to_ir(e.items);
     const auto candidates=passes::contextual_redundant_copy_store_candidates(
         ops,{options},{.runtime_preloads=&words});
+    if (kind == 4) {
+      // Reuse the same input objects, changing one proof dependency at a time.
+      const auto run = [&](std::size_t budget) {
+        return passes::contextual_redundant_copy_store_candidates(
+            ops, {options}, {.maximum_work=budget, .runtime_preloads=&words});
+      };
+      require(!run(200000).empty() && run(1).empty(),
+              "a completed copy proof cannot bypass a smaller budget");
+      words.at(3).value = "AE-2";
+      require(run(200000).empty(), "a changed initial word invalidates the caller identity");
+      words.at(3).value = "30E-1";
+      require(!run(200000).empty(), "an independent proof survives restoring the initializer");
+    }
     const bool positive=kind==0 || kind==4 || kind==7 || kind==8;
     require(!candidates.empty()==positive,
         "shared store erasure composes dead callers, total finite identities and normalized recall views; "
@@ -2541,7 +2557,146 @@ void shared_call_prologues(){
     } else require(!result.applied,"reject unknown BCD, raw cells, live X2 or a displaced preload target");
   }
 }
+void indexed_copy_and_deadness_contract() {
+  CompileOptions options;
+  options.analysis = true;
+  auto ops = raise_machine_to_ir(fixture().items);
+  const auto candidates = [&](const PostLayoutControlFlowOptions* control) {
+    return passes::contextual_copy_transport_candidates(ops, {options}, {.control=control});
+  };
+  require(!candidates(nullptr).empty(), "copy proof starts with an admissible image");
+  PostLayoutControlFlowOptions limited;
+  limited.maximum_execution_states = 1;
+  require(candidates(&limited).empty(), "a shared lowering does not certify a different CFG");
+  ops = raise_machine_to_ir(fixture(Kind::Raw).items);
+  require(candidates(nullptr).empty(), "metadata changes invalidate a borrowed lowering");
+  ops = raise_machine_to_ir(fixture().items);
+  require(!candidates(nullptr).empty(), "invalid inputs are not cached as permanent failures");
+
+  for (const int reg : {0, 7, 14}) {
+    for (const bool observe : {false, true}) {
+      MachineEmitter e;
+      e.emit_op(0x61);
+      e.emit_jump(0x59, "alternative", "alternative");
+      e.emit_op(0x40 + reg);
+      e.emit_jump(0x51, "join", "join");
+      e.emit_label("alternative");
+      e.emit_op((observe ? 0x60 : 0x40) + reg);
+      e.emit_label("join");
+      e.emit_op(0x60 + reg);
+      e.emit_stop(StopDisposition::Terminal);
+      const auto code = raise_machine_to_ir(e.items);
+      const auto graph = build_post_layout_control_flow(e.items);
+      const auto full = passes::prove_post_layout_register_deadness(code, graph);
+      const std::string name(1, "0123456789abcde"[reg]);
+      require(full.proved && full.work > 0U &&
+              full.before_state.at(0).contains(name) == !observe,
+              "an old register is dead only if overwritten on both incoming arms");
+      const auto exact = passes::prove_post_layout_register_deadness(code, graph, full.work);
+      const auto short_run = passes::prove_post_layout_register_deadness(code, graph, full.work - 1U);
+      require(exact.proved && exact.before_state == full.before_state &&
+              !short_run.proved && short_run.exhausted && short_run.before_state.empty(),
+              "the last unit of work is mandatory; no partial bit sets escape");
+    }
+  }
+}
+
+void repeated_progress_frontier_contract() {
+  // A branch enters the middle of the loop. The head can see an exit at
+  // every rank, but the back edge's target need not exist in layer zero.
+  for (const bool skip_first : {false, true}) {
+    MachineEmitter e;
+    e.emit_op(0x61);
+    if (skip_first) e.emit_jump(0x51, "initial entry", "head");
+    e.emit_label("back");
+    e.emit_op(0x62);
+    e.emit_label("head");
+    e.emit_op(0x63);
+    e.emit_jump(0x59, "progress", "back");
+    e.emit_op(0x64);
+    e.emit_stop(StopDisposition::Terminal);
+    const auto flow = build_post_layout_control_flow(e.items);
+    const auto n = flow.execution_states.size();
+    require(flow.proved && n > 0U, "progress fixture has a closed graph");
+    std::vector<bool> lift(n);
+    std::vector<bool> loop(n);
+    MonotoneProgressWitness edge;
+    edge.maximum_traversals = 29;
+    std::size_t cap = n;
+    bool found = false;
+    for (std::size_t s = 0; s < n; ++s) {
+      const auto op = e.items[flow.execution_states[s].item_index].opcode;
+      lift[s] = s % 2U != 0;
+      loop[s] = op == 0x62 || op == 0x63 || op == 0x59;
+      if (loop[s]) cap += edge.maximum_traversals;
+      if (op != 0x59) continue;
+      for (const auto& arc : flow.execution_edges[s]) {
+        if (e.items[flow.execution_states[arc.target_state].item_index].opcode != 0x62) continue;
+        edge.source_state = s;
+        edge.target_state = arc.target_state;
+        edge.edge_kind = arc.kind;
+        found = true;
+      }
+    }
+    require(found, "fixture has a unique counter-advancing edge");
+    const auto product = expand_post_layout_progress(e.items, flow, lift, edge, cap);
+    require(product.has_value() && !expand_post_layout_progress(e.items, flow, lift, edge, cap - 1U),
+            "capacity applies before pruning the first layer");
+
+    // Independent exhaustive traversal in (visit count, original state).
+    using Row = std::pair<std::size_t, std::size_t>;
+    const auto edges = [&](const Row& row, auto emit) {
+      const auto [visit, s] = row;
+      for (auto arc : flow.execution_edges[s]) {
+        const auto target = arc.target_state;
+        const bool inc = s == edge.source_state && target == edge.target_state &&
+                         arc.kind == edge.edge_kind;
+        if (inc && visit == edge.maximum_traversals) continue;
+        emit(arc, Row{loop[target] ? visit + (inc ? 1U : 0U) : 0U, target});
+      }
+    };
+    std::vector<Row> queue{{0, 0}};
+    std::set<Row> seen{queue.front()};
+    for (std::size_t i = 0; i < queue.size(); ++i)
+      edges(queue[i], [&](const auto&, Row dst) {
+        if (seen.insert(dst).second) queue.push_back(dst);
+      });
+    const auto rank = [&](Row row) -> std::size_t {
+      if (loop[row.second]) return row.first + 1U;
+      const auto op = e.items[flow.execution_states[row.second].item_index].opcode;
+      return op == 0x64 || op == 0x50 ? edge.maximum_traversals + 2U : 0U;
+    };
+    std::sort(queue.begin(), queue.end(), [&](Row a, Row b) {
+      return Row{rank(a), a.second} < Row{rank(b), b.second};
+    });
+    require(queue.size() == product->control.execution_states.size(),
+            "product contains exactly the reachable counter copies");
+    std::map<Row, std::size_t> ids;
+    for (std::size_t i = 0; i < queue.size(); ++i) ids.emplace(queue[i], i);
+    for (std::size_t i = 0; i < queue.size(); ++i) {
+      const auto s = queue[i].second;
+      require(product->original_states.at(i) == s && product->analysis_order.at(i) == rank(queue[i]) &&
+              product->automatic_entry_lift.at(i) == lift[s] &&
+              product->control.execution_states.at(i) == flow.execution_states[s],
+              "the stable order preserves every state, lift and origin");
+      decltype(flow.execution_edges)::value_type expected;
+      std::set<std::size_t> targets;
+      edges(queue[i], [&](auto arc, Row dst) {
+        arc.target_state = ids.at(dst);
+        targets.insert(arc.target_state);
+        expected.push_back(arc);
+      });
+      const auto& actual = product->control.execution_successors.at(i);
+      require(product->control.execution_edges.at(i) == expected &&
+              std::equal(actual.begin(), actual.end(), targets.begin(), targets.end()),
+              "every edge, reset, exit and final cutoff matches direct exploration");
+    }
+  }
+}
+
 void data_and_rom(){
+  repeated_progress_frontier_contract();
+  indexed_copy_and_deadness_contract();
   padded_decimal_placement_is_not_a_size_bound();
   shared_call_prologues();
   selector_product_identity_returns();

@@ -24,10 +24,12 @@ struct ExposureIndexes {
 
 struct LivenessInfo;
 struct RegisterInterferenceGraph;
+struct ContextualCopyIndex;
 
 // Only pure facts of one immutable IR revision. Pass-local deletion sets,
 // scheduling decisions and provisional answers inside a DFS never live here.
 struct IrAnalysisFacts {
+  std::shared_ptr<const ContextualCopyIndex> copy_index;
   std::shared_ptr<const LivenessInfo> default_liveness;
   std::shared_ptr<const RegisterInterferenceGraph> default_interference;
   std::array<std::shared_ptr<const X2Values>, 2> values;

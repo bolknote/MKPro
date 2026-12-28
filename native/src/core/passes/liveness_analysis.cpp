@@ -24,6 +24,7 @@
 #include <optional>
 #include <set>
 #include <string>
+#include <string_view>
 #include <tuple>
 #include <vector>
 
@@ -58,12 +59,12 @@ void add_indirect_selector_definition(RegisterEffects& effects, const IrOp& op) 
     effects.must_defs.insert(op.register_name);
 }
 
+constexpr std::string_view physical_names = "0123456789abcde";
+
 RegisterValueSet physical_register_universe() {
   RegisterValueSet registers;
-  for (int index = 0; index <= 9; ++index)
-    registers.insert(std::to_string(index));
-  for (char name = 'a'; name <= 'e'; ++name)
-    registers.insert(std::string(1, name));
+  for (const char name : physical_names)
+    registers.emplace_hint(registers.end(), 1U, name);
   return registers;
 }
 
@@ -1265,14 +1266,18 @@ PostLayoutRegisterDeadnessProof prove_post_layout_register_deadness(
 
   std::map<std::size_t, RegisterEffects> effects;
   std::size_t machine = 0;
-  for (auto op : ops) {
+  for (const auto& op : ops) {
     if (op.kind == IrKind::Label) {
       ++machine;
       continue;
     }
     // A discarded source value may still reach the physical stack.
-    op.meta.discarded_indirect_recall_value = false;
-    auto effect = register_effects(op);
+    auto effect = [&] {
+      if (!op.meta.discarded_indirect_recall_value) return register_effects(op);
+      auto observed = op;
+      observed.meta.discarded_indirect_recall_value = false;
+      return register_effects(observed);
+    }();
     const bool opaque = op.meta.raw || op.meta.logical_register_analysis ||
         op.kind == IrKind::OrphanAddress || op.opcode == 0x4f || op.opcode == 0x6f ||
         (op.opcode >= 0x70 && (op.opcode & 15) == 15) ||
@@ -1289,9 +1294,24 @@ PostLayoutRegisterDeadnessProof prove_post_layout_register_deadness(
   if (machine != items.size())
     return fail("register lifetime proof has an inconsistent command mapping");
 
-  const auto universe = physical_register_universe();
+  // The meet starts at the physical universe on every edge. A non-bank
+  // definition can therefore appear locally but never propagate. Keep one
+  // change bit for it so even the queue order and work budget are identical.
+  using Mask = std::uint32_t;
+  constexpr Mask local = Mask{1} << physical_names.size();
+  constexpr Mask bank = local - 1U;
+  const auto bit = [](const std::string& reg) -> Mask {
+    if (reg.size() != 1U) return 0;
+    const auto i = physical_names.find(reg[0]);
+    return i == std::string_view::npos ? 0U : Mask{1} << i;
+  };
+  struct Transfer {
+    Mask uses = 0, defs = 0;
+    bool barrier = false;
+    const RegisterEffects* extra = nullptr;
+  };
   const auto count = flow.execution_states.size();
-  std::vector<RegisterEffects> transfers;
+  std::vector<Transfer> transfers;
   std::vector<std::vector<std::size_t>> predecessors(count);
   transfers.reserve(count);
   for (std::size_t state = 0; state < count; ++state) {
@@ -1299,19 +1319,29 @@ PostLayoutRegisterDeadnessProof prove_post_layout_register_deadness(
     const auto found = effects.find(item_index);
     if (found == effects.end())
       return fail("register lifetime context does not reference a typed instruction");
-    auto effect = found->second;
+    const auto& effect = found->second;
+    Transfer transfer;
+    transfer.barrier = effect.uses_all_registers || effect.may_define_any_register;
     const auto& item = items[item_index];
     if (item.manual_interaction) {
       const auto& anchor = *item.manual_interaction;
       if (!typed_protocols.contains(anchor.protocol_id) ||
           (anchor.kind != ManualInteractionAnchorKind::PromptStop &&
            !inputs.input_boundary_states[state]))
-        effect.uses_all_registers = true;
+        transfer.barrier = true;
     } else if (item.opcode == 0x50 || item.opcode == 0x29) {
       // Do not leave private memory unequal at arbitrary stops or exits.
-      effect.uses_all_registers = true;
+      transfer.barrier = true;
     }
-    transfers.push_back(std::move(effect));
+    for (const auto& reg : effect.uses) transfer.uses |= bit(reg);
+    for (const auto& reg : effect.must_defs) {
+      if (const auto physical = bit(reg)) transfer.defs |= physical;
+      else if (!effect.uses.contains(reg)) {
+        transfer.defs |= local;
+        transfer.extra = &effect;
+      }
+    }
+    transfers.push_back(transfer);
     for (const auto next : flow.execution_successors[state])
       predecessors[next].push_back(state);
   }
@@ -1319,7 +1349,7 @@ PostLayoutRegisterDeadnessProof prove_post_layout_register_deadness(
   // Greatest safety fixed point: a word can remain dead around a cycle.
   // Reads and untyped exits remove facts backwards; definite writes cut
   // the demand. A cycle with ANY path to an old-word observation is rejected.
-  result.before_state.assign(count, universe);
+  std::vector<Mask> before(count, bank);
   std::deque<std::size_t> work;
   std::vector<bool> queued(count, true);
   for (std::size_t state = count; state-- > 0;)
@@ -1333,35 +1363,41 @@ PostLayoutRegisterDeadnessProof prove_post_layout_register_deadness(
     work.pop_front();
     queued[state] = false;
     const auto& effect = transfers[state];
-    RegisterValueSet next;
-    if (!effect.uses_all_registers && !effect.may_define_any_register) {
+    Mask next = 0;
+    if (!effect.barrier) {
       const auto& successors = flow.execution_successors[state];
       if (!successors.empty()) {
-        next = universe;
+        next = bank;
         for (const auto successor : successors) {
           if (++result.work > maximum_work) {
             result.exhausted = true;
             return fail("register lifetime proof budget exhausted");
           }
-          RegisterValueSet common;
-          const auto& suffix = result.before_state[successor];
-          std::set_intersection(next.begin(), next.end(), suffix.begin(), suffix.end(),
-                                std::inserter(common, common.end()));
-          next = std::move(common);
+          next &= before[successor];
         }
       }
-      next.insert(effect.must_defs.begin(), effect.must_defs.end());
-      for (const auto& used : effect.uses)
-        next.erase(used);
+      next = (next | effect.defs) & ~effect.uses;
     }
-    if (next == result.before_state[state])
-      continue;
-    result.before_state[state] = std::move(next);
+    if (next == before[state]) continue;
+    before[state] = next;
     for (const auto predecessor : predecessors[state])
       if (!queued[predecessor]) {
         queued[predecessor] = true;
         work.push_back(predecessor);
       }
+  }
+  result.before_state.resize(count);
+  for (std::size_t state = 0; state < count; ++state) {
+    auto& names = result.before_state[state];
+    for (Mask mask = before[state] & bank; mask; mask &= mask - 1U) {
+      const auto index = static_cast<std::size_t>(std::countr_zero(mask));
+      names.emplace_hint(names.end(), 1U, physical_names[index]);
+    }
+    if (before[state] & local) {
+      const auto& extra = *transfers[state].extra;
+      for (const auto& reg : extra.must_defs)
+        if (!bit(reg) && !extra.uses.contains(reg)) names.insert(reg);
+    }
   }
   result.proved = true;
   return result;

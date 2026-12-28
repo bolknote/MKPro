@@ -329,54 +329,69 @@ std::optional<ProgressExpandedControlFlow> expand_post_layout_progress(
     return std::nullopt;
   const auto boundaries = prove_post_layout_input_boundaries(items, flow);
   if (!boundaries.proved) return std::nullopt;
-  // Use contiguous copies per source only for reachability. Materialize
-  // the reachable product once, in the order used by range propagation.
-  struct Copies { std::size_t first, count; };
-  std::vector<Copies> copies;
-  copies.reserve(size);
-  std::size_t expanded_count = 0;
-  for (std::size_t state = 0; state < size; ++state) {
-    const auto count = forward[state] && backward[state] ? witness.maximum_traversals + 1U : 1U;
-    if (count > maximum_states || expanded_count > maximum_states - count)
-      return std::nullopt;
-    copies.push_back({expanded_count, count});
-    expanded_count += count;
-  }
-  std::vector<std::size_t> origins;
-  origins.reserve(expanded_count);
-  for (std::size_t state = 0; state < size; ++state)
-    origins.insert(origins.end(), copies[state].count, state);
-  const auto visit_edges = [&](std::size_t row, const auto& visit_target) {
-    const auto source = origins[row];
-    const auto visit = row - copies[source].first;
-    for (const auto& edge : flow.execution_edges[source]) {
-      const bool growth = source == witness.source_state && edge.target_state == witness.target_state &&
-                          edge.kind == witness.edge_kind;
-      if (growth && visit == witness.maximum_traversals) continue;
-      const auto& target = copies.at(edge.target_state);
-      const auto next_visit = target.count == 1U ? 0U : visit + (growth ? 1U : 0U);
-      if (next_visit >= target.count) return false;
-      visit_target(edge, target.first + next_visit);
-    }
-    return true;
+  // Only the witnessed edge increases the visit number, and it has a
+  // single target. Layer zero starts at the real entries. All positive
+  // layers start at that same target and have identical ordinary edges.
+  // Explore the two frontiers once. A reachable second crossing certifies
+  // that this frontier repeats up to the bound. Exiting the SCC resets the
+  // visit number; no other edge can start a positive layer.
+  using Id = std::size_t;
+  const auto in_cycle = [&](Id s) { return forward[s] && backward[s]; };
+  const auto advances = [&](Id s, const auto& edge) {
+    return s == witness.source_state && edge.target_state == witness.target_state &&
+           edge.kind == witness.edge_kind;
   };
-  // Do not export unreachable counter copies: a bottom fact at such a copy
-  // is not an unknown real path and must not poison a joined item query.
-  std::vector<bool> live(expanded_count, false);
-  std::vector<std::size_t> pending;
-  pending.reserve(expanded_count);
-  const auto enqueue = [&](std::size_t row) {
-    if (!live[row]) {
-      live[row] = true;
-      pending.push_back(row);
+  // Preserve the original pre-pruning capacity contract.
+  Id capacity = 0;
+  for (Id s = 0; s < size; ++s) {
+    const Id n = in_cycle(s) ? witness.maximum_traversals + 1U : 1U;
+    if (n > maximum_states - capacity) return std::nullopt;
+    capacity += n;
+  }
+  std::vector<std::array<bool, 2>> seen(size);
+  std::vector<std::pair<Id, bool>> pending;
+  pending.reserve(size * 2U);
+  const auto enqueue = [&](Id s, bool positive) {
+    if (!seen[s][positive]) {
+      seen[s][positive] = true;
+      pending.emplace_back(s, positive);
     }
   };
-  for (const auto state : boundaries.main_states) enqueue(copies[state].first);
-  for (std::size_t at = 0; at < pending.size(); ++at) {
-    if (!visit_edges(pending[at], [&](const auto&, auto target) { enqueue(target); }))
-      return std::nullopt;
+  for (const auto entry : boundaries.main_states) {
+    if (entry >= size) return std::nullopt;
+    enqueue(entry, false);
   }
-  std::vector<std::size_t> remap(live.size(), 0);
+  bool repeats = false;
+  for (Id at = 0; at < pending.size(); ++at) {
+    const auto [s, positive] = pending[at];
+    for (const auto& edge : flow.execution_edges[s]) {
+      if (edge.target_state >= size) return std::nullopt;
+      const bool growth = advances(s, edge);
+      if (growth && positive) repeats = true;
+      enqueue(edge.target_state, in_cycle(edge.target_state) && (positive || growth));
+    }
+  }
+
+  // The numerical solver observes a stable (rank, original state) order.
+  // Assign ranks directly instead of sorting every copy of every vertex.
+  std::vector<Id> prefix, initial, repeated, suffix;
+  for (Id s = 0; s < size; ++s) {
+    if (seen[s][0]) {
+      if (in_cycle(s)) initial.push_back(s);
+      else if (backward[s]) prefix.push_back(s);
+      else suffix.push_back(s);
+    }
+    if (seen[s][1]) repeated.push_back(s);
+  }
+  const Id layers = repeats ? witness.maximum_traversals : 1U;
+  const Id total = prefix.size() + initial.size() + layers * repeated.size() + suffix.size();
+  std::vector<std::array<Id, 2>> base(size);
+  for (Id i = 0; i < repeated.size(); ++i)
+    base[repeated[i]][1] = prefix.size() + initial.size() + i;
+  for (Id i = 0; i < prefix.size(); ++i) base[prefix[i]][0] = i;
+  for (Id i = 0; i < initial.size(); ++i) base[initial[i]][0] = prefix.size() + i;
+  for (Id i = 0; i < suffix.size(); ++i) base[suffix[i]][0] = total - suffix.size() + i;
+
   ProgressExpandedControlFlow pruned;
   auto& final = pruned.control;
   final.proved = flow.proved;
@@ -387,49 +402,37 @@ std::optional<ProgressExpandedControlFlow> expand_post_layout_progress(
   final.empty_return_target = flow.empty_return_target;
   final.maximum_observed_return_depth = flow.maximum_observed_return_depth;
   final.reasons = flow.reasons;
-  final.execution_states.reserve(pending.size());
-  final.execution_successors.resize(pending.size());
-  final.execution_edges.resize(pending.size());
-  pruned.automatic_entry_lift.reserve(pending.size());
-  pruned.analysis_order.reserve(pending.size());
-  pruned.original_states.reserve(pending.size());
-  // Stable counting sort by progress rank. The worklist breaks ties by
-  // source row, so this preserves priority while keeping adjacent facts
-  // close in memory. Reuse the now-complete reachability queue as the order.
-  const auto rank_of = [&](std::size_t row) -> std::size_t {
-    const auto source = origins[row];
-    if (copies[source].count > 1U) return row - copies[source].first + 1U;
-    return backward[source] ? 0U : witness.maximum_traversals + 2U;
+  final.execution_states.reserve(total);
+  final.execution_successors.resize(total);
+  final.execution_edges.resize(total);
+  pruned.automatic_entry_lift.reserve(total);
+  pruned.analysis_order.reserve(total);
+  pruned.original_states.reserve(total);
+  const auto emit = [&](const std::vector<Id>& group, Id visit, Id rank) {
+    for (const auto s : group) {
+      const auto row = final.execution_states.size();
+      final.execution_states.push_back(flow.execution_states[s]);
+      pruned.automatic_entry_lift.push_back(automatic_entry_lift[s]);
+      pruned.analysis_order.push_back(rank);
+      pruned.original_states.push_back(s);
+      auto& successors = final.execution_successors[row];
+      for (auto edge : flow.execution_edges[s]) {
+        const auto target = edge.target_state;
+        const bool growth = advances(s, edge);
+        if (growth && visit == witness.maximum_traversals) continue;
+        const Id next = in_cycle(target) ? visit + (growth ? 1U : 0U) : 0U;
+        edge.target_state = next == 0U ? base[target][0]
+                                      : base[target][1] + (next - 1U) * repeated.size();
+        final.execution_edges[row].push_back(edge);
+        successors.push_back(edge.target_state);
+      }
+      successors.sort_unique();
+    }
   };
-  std::vector<std::size_t> offsets(witness.maximum_traversals + 3U, 0);
-  for (const auto row : pending) ++offsets[rank_of(row)];
-  std::size_t cursor = 0;
-  for (auto& offset : offsets) {
-    const auto count = offset;
-    offset = cursor;
-    cursor += count;
-  }
-  for (std::size_t row = 0; row < live.size(); ++row) {
-    if (!live[row]) continue;
-    const auto destination = offsets[rank_of(row)]++;
-    pending[destination] = row;
-    remap[row] = destination;
-  }
-  for (const auto row : pending) {
-    const auto source = origins[row];
-    final.execution_states.push_back(flow.execution_states[source]);
-    pruned.automatic_entry_lift.push_back(automatic_entry_lift[source]);
-    pruned.analysis_order.push_back(rank_of(row));
-    pruned.original_states.push_back(source);
-    auto& successors = final.execution_successors[remap[row]];
-    auto& edges = final.execution_edges[remap[row]];
-    if (!visit_edges(row, [&](auto edge, auto target) {
-          edge.target_state = remap[target];
-          edges.push_back(edge);
-          successors.push_back(edge.target_state);
-        })) return std::nullopt;
-    successors.sort_unique();
-  }
+  emit(prefix, 0, 0);
+  emit(initial, 0, 1);
+  for (Id visit = 1; visit <= layers; ++visit) emit(repeated, visit, visit + 1U);
+  emit(suffix, 0, witness.maximum_traversals + 2U);
   final.explored_states = final.execution_states.size();
   return pruned;
 }
