@@ -55,6 +55,7 @@
 #include "mkpro/core/natural_target_component_layout.hpp"
 #include "mkpro/core/passes/finite_mode_representation.hpp"
 #include "mkpro/core/passes/finite_domain.hpp"
+#include "mkpro/core/passes/hardware_representations.hpp"
 #include "mkpro/core/selector_vacancy_layout.hpp"
 #include "mkpro/core/passes/zero_underflow_constant.hpp"
 #include "mkpro/core/opcodes.hpp"
@@ -36178,6 +36179,10 @@ bool lower_packed_bcd_horner_threshold(LoweringContext& context,
   emit_packed_bcd_sum(context, *bias, statement.line);
   emit_number_or_preload(context, statement.args.at(5));
   context.emitter.emit_op(0x13, "/", "packed BCD threshold quotient", statement.line);
+  context.emitter.items.back().roles.push_back(
+      std::string(core::kPackedThresholdRole) + std::to_string(*bias) + "," +
+      std::to_string(*bias + core::kPackedBcdLaneBits * *digits) + "," +
+      std::to_string(*divisor));
   context.emitter.emit_op(0x34, "К [x]", "packed BCD threshold bit", statement.line);
   clear_current_x_facts(context);
   context.emitter.emit_number("2");
@@ -46902,6 +46907,8 @@ bool lower_packed_bcd_helpers(LoweringContext& context) {
       });
     } else {
       emit_number_or_preload(context, *context.packed_bcd_low_mask);
+      if (low_mask == core::packed_bcd_plane_mask())
+        context.emitter.items.back().roles.push_back(core::kPackedLowMaskRole);
     }
     context.emitter.emit_op(0x37, "К ∧", "packed BCD low bit plane");
     context.emitter.emit_op(0x14, "X↔Y", "packed BCD preserve low bit plane");
@@ -55451,6 +55458,7 @@ CompileResult compile_source_once(std::string source, const CompileOptions& requ
         sign_pack_state(*ast.v2, context.optimizations, options.sign_packed_state_plans,
                         options.sign_packed_state_plans.size() >= 2U ? "sign-pack-state-tuple"
                                                                      : "sign-pack-state");
+        core::passes::reduce_sign_projections(*ast.v2, options.sign_packed_state_plans);
       }
       resolve_constant_indexed_state(*ast.v2, context.optimizations);
       fold_bank_entry_assignments(*ast.v2, context.optimizations);
@@ -85489,6 +85497,43 @@ static void consider_finite_display_layout(const std::string& source, const Comp
   result = std::move(*candidate);
 }
 
+// Bind data words to helper entry points only once placement is known.
+// Rebuild the installer and run the same publication checks as other layouts.
+static void consider_packed_bcd_layout(const std::string& source, const CompileOptions& options,
+                                       CompileResult& result) {
+  if (!result.implemented || options.disable_candidate_search ||
+      options.disable_aggressive_post_layout || result.manual_startup_sequence ||
+      result.feature_profile != FeatureProfile::Standard || !result.setup_program)
+    return;
+  auto plan = core::compact_packed_bcd_layout(result);
+  if (!plan) return;
+  const auto owner = result.layout_search_continuation &&
+          result.layout_search_continuation->completed_options
+      ? *result.layout_search_continuation->completed_options : options;
+  if (effective_optimizer_feature_profile(owner) != result.feature_profile) return;
+  SelectedAbsoluteDarkLayout layout{.items = std::move(plan->items),
+                                     .preloads = std::move(plan->preloads)};
+  for (const auto& report : plan->optimizations)
+    layout.optimizations.push_back({report.name, report.detail});
+  auto candidate = materialize_proved_layout_result(source, result, owner, layout);
+  if (!candidate || !candidate->implemented || !candidate->setup_program ||
+      candidate->steps.size() + plan->saved != result.steps.size()) return;
+  core::emit::lowering::compact_delivered_setup(*candidate, options);
+  if (candidate->preloads != layout.preloads ||
+      candidate->manual_setup_inputs.size() != result.manual_setup_inputs.size() ||
+      (candidate_needs_static_proof_gate(owner) &&
+       optimizer_static_gate_rejection_reason(owner, *candidate))) return;
+  candidate->runtime_cost = runtime_cost_for_result(*candidate);
+  candidate->candidates.push_back({.site = "packed-bcd-layout", .variant = "shared-selectors",
+      .steps = static_cast<int>(candidate->steps.size()), .selected = true,
+      .reason = "Saved " + std::to_string(plan->saved) + " cells after helper placement."});
+  candidate->layout_search_continuation.reset();
+  remember_completed_optimizer_context(*candidate, owner,
+      std::make_shared<const CompileResult>(std::move(result)));
+  result = std::move(*candidate);
+  refresh_rejection_dependent_reports(result, options);
+}
+
 // This is an edge out of the completed winner, not a pass inside each
 // register permutation. No program, budget or cache entry is modified until
 // the shorter image has passed the same final publication gate.
@@ -85553,12 +85598,52 @@ static void consider_finite_domain_arithmetic(const std::string& source,
   refresh_rejection_dependent_reports(result, options);
 }
 
+// These alternatives may change the entry contract. Never move a manual
+// bootstrap through another optimizer or share it with a different layout.
+static void consider_hardware_representations(const std::string& source,
+                                               const CompileOptions& options,
+                                               CompileResult& result) {
+  if (!result.implemented || options.disable_candidate_search ||
+      options.disable_aggressive_post_layout || result.manual_startup_sequence ||
+      result.feature_profile != FeatureProfile::Standard || result.items.empty()) return;
+  const auto owner = result.layout_search_continuation &&
+          result.layout_search_continuation->completed_options
+      ? *result.layout_search_continuation->completed_options : options;
+  if (effective_optimizer_feature_profile(owner) != result.feature_profile) return;
+  const auto before = result.steps.size();
+  for (auto& plan : core::passes::hardware_representations(result, options)) {
+    SelectedAbsoluteDarkLayout layout{.items = std::move(plan.items),
+        .preloads = result.preloads, .optimizations = {{plan.name, plan.detail}}};
+    auto candidate = materialize_proved_layout_result(source, result, owner, layout);
+    if (!candidate || !candidate->implemented || candidate->manual_startup_sequence ||
+        !plan.saved || candidate->steps.size() + plan.saved != before) continue;
+    core::emit::lowering::compact_delivered_setup(*candidate, options);
+    if (candidate->preloads != result.preloads || candidate->setup_hex != result.setup_hex ||
+        candidate->manual_setup_inputs.size() != result.manual_setup_inputs.size()) continue;
+    candidate->manual_startup_sequence = std::move(plan.startup);
+    if (candidate_needs_static_proof_gate(owner) &&
+        optimizer_static_gate_rejection_reason(owner, *candidate)) continue;
+    candidate->runtime_cost = runtime_cost_for_result(*candidate);
+    candidate->candidates.push_back({.site = plan.name, .variant = "hardware-representation",
+        .steps = static_cast<int>(candidate->steps.size()), .selected = true,
+        .reason = plan.detail + " Net saving: " + std::to_string(plan.saved) + " cell(s)."});
+    candidate->layout_search_continuation.reset();
+    remember_completed_optimizer_context(*candidate, owner,
+        std::make_shared<const CompileResult>(std::move(result)));
+    result = std::move(*candidate);
+    refresh_rejection_dependent_reports(result, options);
+    return;
+  }
+}
+
 CompileResult compile_source(std::string source, const CompileOptions& options) {
   // An intermediate layout may still shrink. Enforce the caller's budget
   // once, after all profile searches, including a cached winning layout.
   auto result = compile_source_for_layout(source, options);
+  consider_packed_bcd_layout(source, options, result);
   consider_finite_display_layout(source, options, result);
   consider_finite_domain_arithmetic(source, options, result);
+  consider_hardware_representations(source, options, result);
   // Layout replays can use a larger analysis budget. Report the same
   // caller budget that we enforce, including for a cached winning layout.
   result.budget = options.budget;

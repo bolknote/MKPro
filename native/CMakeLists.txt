@@ -77,6 +77,7 @@ add_library(mkpro_core STATIC
   src/core/mk61_trig.cpp
   src/core/opcodes.cpp
   src/core/packed_bcd_popcount.cpp
+  src/core/packed_bcd_layout.cpp
   src/core/finite_display_domain.cpp
   src/core/finite_display_layout.cpp
   src/core/ms_affine.cpp
@@ -92,6 +93,8 @@ add_library(mkpro_core STATIC
   src/core/passes/conditional_branch_trampoline.cpp
   src/core/passes/constant_folding.cpp
   src/core/passes/finite_domain.cpp
+  src/core/passes/hardware_representations.cpp
+  src/core/passes/sign_projection.cpp
   src/core/passes/exact_decimal_remainder.cpp
   src/core/passes/cse_display_block.cpp
   src/core/passes/dead_code_after_halt.cpp
@@ -851,6 +854,12 @@ target_link_libraries(mkpro_finite_mode_representation_tests PRIVATE mkpro_debug
 mkpro_configure_target(mkpro_finite_mode_representation_tests)
 add_test(NAME mkpro.finite_mode_representation_compiler_and_rom
   COMMAND mkpro_finite_mode_representation_tests)
+
+add_executable(mkpro_hardware_representations_tests tests/hardware_representations_test.cpp)
+target_link_libraries(mkpro_hardware_representations_tests PRIVATE mkpro_debug)
+mkpro_configure_target(mkpro_hardware_representations_tests)
+add_test(NAME mkpro.hardware_representations_compiler_and_rom
+  COMMAND mkpro_hardware_representations_tests)
 
 add_executable(mkpro_helper_entry_store_factoring_tests
   tests/helper_entry_store_factoring_test.cpp)

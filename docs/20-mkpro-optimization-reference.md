@@ -3916,6 +3916,13 @@ arithmetic thereafter, not displaced multiplication or division. A separate
 certificate allows the fused affine subtraction. Never select timed startup
 on a tie. See [the Ms startup contract](ms-affine.md).
 
+### Hardware representation alternatives
+
+See [hardware representations](27-hardware-representations.md) for the sign-carrier
+closure, T broadcast, signed FL, monotone guard and optional repeated Ms and
+exponent-selected entry protocols. The reciprocal entry uses the PC side effect,
+not the displayed return digits as an ordinary number.
+
 ### Finite-domain arithmetic after layout
 
 `finite-domain-arithmetic` runs once on the completed stock MK-61 listing.
