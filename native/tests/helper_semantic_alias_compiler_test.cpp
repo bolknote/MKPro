@@ -1,10 +1,12 @@
 #include "mkpro/compiler.hpp"
+#include "mkpro/emulator/mk61.hpp"
 
 #include "test_support.hpp"
 
 #include <algorithm>
 #include <optional>
 #include <string>
+#include <vector>
 
 namespace mkpro::tests {
 
@@ -77,7 +79,9 @@ program OpaqueDomainFixture {
                         options);
 }
 
-std::string alias_composition_fixture_source(const std::string& mutation) {
+enum class AliasStop { Halt, Pause };
+
+std::string alias_composition_fixture_source(const std::string& mutation, AliasStop stop) {
   return R"mkpro(
 program OpaqueAliasCompositionFixture {
   state {
@@ -118,7 +122,7 @@ program OpaqueAliasCompositionFixture {
     total += grid_norm(sample)
     total += grid_norm(sample)
     total += grid_norm(sample)
-    halt(total + seed0 + seed1 + seed2 + seed3 + seed4 + seed5 + seed6 + noise0 + noise1 + noise2 + noise3 + noise4)
+    )mkpro" + (stop == AliasStop::Halt ? "halt" : "pause") + R"mkpro((total + seed0 + seed1 + seed2 + seed3 + seed4 + seed5 + seed6 + noise0 + noise1 + noise2 + noise3 + noise4)
   }
 
   fn transform(value) {
@@ -128,22 +132,52 @@ program OpaqueAliasCompositionFixture {
 )mkpro";
 }
 
-CompileResult compile_alias_composition_fixture(const std::string& mutation) {
+CompileResult compile_alias_composition_fixture(const std::string& mutation,
+                                                AliasStop stop = AliasStop::Halt) {
   CompileOptions options;
   options.analysis = true;
   options.budget = 105;
   options.disable_candidate_search = true;
   options.x_param_value_functions = true;
   options.general_constant_preloads = true;
-  return compile_source(alias_composition_fixture_source(mutation), options);
+  return compile_source(alias_composition_fixture_source(mutation, stop), options);
 }
 
-CompileResult compile_alias_composition_with_candidates() {
+CompileResult compile_alias_composition_with_candidates(AliasStop stop = AliasStop::Halt) {
   CompileOptions options;
   options.analysis = true;
   options.budget = 999;
   options.fast_candidate_search = true;
-  return compile_source(alias_composition_fixture_source(""), options);
+  return compile_source(alias_composition_fixture_source("", stop), options);
+}
+
+void check_alias_composition_rom(const CompileResult& program, AliasStop stop,
+                                 const std::string& mode) {
+  require(program.implemented, mode + " must compile");
+  emulator::MK61 calc;
+  std::vector<int> codes;
+  for (const auto& step : program.steps)
+    codes.push_back(step.opcode);
+  require(calc.load_program(codes).diagnostics.empty(), mode + " must fit the stock MK-61");
+  for (const auto& preload : program.preloads)
+    calc.set_register(preload.register_name, preload.value);
+
+  // Both helpers map zero to four. Each round accumulates eight results
+  // and five increments of 80; the seven seeds (11..17) are read-only.
+  constexpr int seeds = 7 * (11 + 17) / 2;
+  constexpr int increment = 8 * 4 + 5 * 80;
+  // Only pause promises that the accumulator survives the displayed result.
+  const int rounds = stop == AliasStop::Halt ? 1 : 5;
+  calc.press_sequence({"В/О", "С/П"});
+  for (int round = 1; round <= rounds; ++round) {
+    if (round > 1)
+      calc.press_sequence({"С/П"});
+    const auto context = mode + " round " + std::to_string(round);
+    require(calc.run_until_stable(2000, 6).stopped, context + " did not stop");
+    const auto expected = std::to_string(seeds + round * increment) + ",";
+    const auto actual = calc.display_text();
+    require(actual == expected, context + " expected " + expected + " got " + actual);
+  }
 }
 
 } // namespace
@@ -151,8 +185,8 @@ CompileResult compile_alias_composition_with_candidates() {
 void helper_semantic_alias_compiler_composes_with_natural_target_layout() {
   const CompileResult safe = compile_alias_composition_fixture("");
   require(safe.implemented, "opaque helper-alias composition fixture should compile");
-  require(safe.steps.size() <= 105,
-          "the proved helper alias and downstream layout should fit the MK-61 window");
+  require(safe.steps.size() <= 90,
+          "the fixed helper composition should retain its 90-cell bound");
   require(has_optimization(safe, "helper-semantic-alias-domain-proof"),
           "the compiler should retain the generic typed helper-domain proof");
   const bool used_alias = has_optimization(safe, "helper-semantic-alias");
@@ -174,13 +208,25 @@ void helper_semantic_alias_compiler_composes_with_natural_target_layout() {
   const CompileResult selected = compile_alias_composition_with_candidates();
   require(selected.implemented,
           "candidate search should finalize the opaque helper-layout fixture successfully");
-  require(selected.steps.size() == safe.steps.size(),
-          "candidate search should retain the smallest proved helper composition");
+  require(selected.steps.size() <= safe.steps.size(),
+          "candidate search must not lose to the fixed helper composition");
+  require(selected.steps.size() <= 89,
+          "candidate search should retain the 89-cell helper composition or improve it");
   require(has_optimization(selected, "fast-candidate-search"),
           "candidate search should report its bounded proof-gated comparison");
   require(has_optimization(selected, "helper-semantic-alias") ||
               has_optimization(selected, "call-continuation-composition"),
           "the selected fixture should retain a proof for the removed helper continuation");
+
+  check_alias_composition_rom(safe, AliasStop::Halt, "fixed halt");
+  check_alias_composition_rom(selected, AliasStop::Halt, "searched halt");
+
+  const auto paused = compile_alias_composition_fixture("", AliasStop::Pause);
+  const auto paused_selected = compile_alias_composition_with_candidates(AliasStop::Pause);
+  check_alias_composition_rom(paused, AliasStop::Pause, "fixed pause");
+  check_alias_composition_rom(paused_selected, AliasStop::Pause, "searched pause");
+  require(paused_selected.steps.size() <= paused.steps.size(),
+          "candidate search must not lose the smaller resumable composition");
 
   const CompileResult unsafe = compile_alias_composition_fixture("    sample = random()\n");
   require(unsafe.implemented, "unknown-input helper-alias fixture should still compile");
