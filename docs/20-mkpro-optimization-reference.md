@@ -5654,9 +5654,34 @@ of the input to belong to the matched score, update and history operations.
 An adjacent copy of the prediction for the preceding display can be stored
 when the prediction is loaded for comparison, before it is encoded.
 
+### Sharing packed-loop registers and helper addresses
+
+The final layout can move a continuous resume from a dead store to the
+following recall. The input stays in X until the encoder consumes it.
+The pass checks that a direct overwrite precedes every read of the store
+destination. A single-step input command keeps its own store.
+
+For a bounded integer quotient followed by truncation, the compiler
+intersects the safe multiplier intervals for every possible numerator.
+It reserves a rounding margin and picks an eight-digit mantissa whose last
+two digits address the relocated split routine. The compiler checks the
+selector's exact writeback before sharing it between calls and arithmetic.
+It can start with either a direct call and a preloaded divisor or an
+indirect call and a two-digit divisor in the instruction stream.
+
+In a closed pair of loops, a shifted single octal digit can share R0 with
+the next Horner countdown. The compiler evaluates every admitted digit.
+After three shifts each leaves 4, so `F L0` takes the outer edge and leaves
+3. Setup supplies the first count. The descending loop decrements its own
+bank selector, freeing the former digit register for repeated calls.
+The low-plane mask can also address the horizontal fold when its payload
+and writeback survive the new use. Each candidate must reduce the total
+cell count after relocating the helper bodies and all their callers.
+
 `emulator_zagaday_tsifru_corrected_revision_preserves_history_and_ui` compares
 the display, score, next prediction, history and all three weights with the
-handwritten listing after each move.
+handwritten listing after each move. It also checks a different threshold
+and scoring expression that shift both helper addresses.
 
 ### Independent post-layout deletion candidates
 

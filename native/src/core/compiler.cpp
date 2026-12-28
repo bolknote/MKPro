@@ -36104,6 +36104,7 @@ void emit_packed_bcd_sum(LoweringContext& context, int bias, int line) {
   emit_number_or_preload(context, "10", "packed BCD decimal scale", line);
   context.emitter.emit_op(0x12, "*", "packed BCD shift next pair", line);
   context.emitter.emit_jump(0x5e, "F x=0", fold, "packed BCD horizontal fold", line);
+  context.emitter.items.at(context.emitter.items.size() - 2).roles.push_back(core::kPackedFoldEdge);
   context.emitter.emit_op(0x10, "+", "packed BCD finish horizontal sum", line);
   // The horizontal fold leaves ones + 8.  Apply the source numerator bias
   // relative to that built-in anchor before dividing.
@@ -36167,6 +36168,8 @@ bool lower_packed_bcd_horner_threshold(LoweringContext& context,
   }
   context.emitter.emit_number(std::to_string(*iterations));
   emit_store(context, counter, "packed BCD Horner counter");
+  if (ascending && statement.args.at(10) == "1")
+    context.emitter.items.back().roles.push_back(core::kPackedHornerSeed);
   const std::string loop = context.emitter.fresh_label("packed_bcd_horner_loop");
   context.emitter.emit_label(loop, {.hidden = true});
   // The backedge carries the computed output in X, not the FL counter.
@@ -36234,6 +36237,9 @@ bool lower_packed_bcd_binary_prepare(LoweringContext& context,
     context.emitter.emit_op(0x37, "К ∧", "keep low three bits of entered digit", statement.line);
   }
   emit_store(context, work_value, "packed binary value");
+  // With the explicit reduction the word is exactly 8.d for 0 <= d < 8.
+  if (statement.expr && statement.op == "retain")
+    context.emitter.items.back().roles.push_back(core::kPackedDigitStore);
   if (statement.op == "retain")
     emit_store(context, left, "retain encoded input for history");
   if (!lower_packed_bcd_argument(context, right, statement.line))
@@ -36293,6 +36299,7 @@ bool lower_packed_bcd_one_hot_update(LoweringContext& context,
 
   context.emitter.emit_number(std::to_string(*iterations));
   emit_store(context, counter, "packed one-hot counter");
+  context.emitter.items.back().roles.push_back(core::kPackedCountSeed);
   const std::string loop = context.emitter.fresh_label("packed_bcd_one_hot_loop");
   context.emitter.emit_label(loop, {.hidden = true});
   clear_current_x_facts(context);
@@ -36308,6 +36315,7 @@ bool lower_packed_bcd_one_hot_update(LoweringContext& context,
     context.emitter.emit_jump(0x53, "ПП", *context.packed_bcd_split_helper_label,
                               "packed BCD split", statement.line);
     emit_store(context, word, "retain shifted packed word");
+    context.emitter.items.back().roles.push_back(core::kPackedShiftStore);
     context.emitter.emit_jump(0x53, "ПП", *context.packed_bcd_full_helper_label,
                               "broadcast packed bit", statement.line);
   };
@@ -36507,6 +36515,7 @@ bool lower_statement(LoweringContext& context, const V2Statement& statement,
                               "К БП " + register_text_for(context, selector),
                               "proved loop-rotated zero-address back edge", statement.line);
       context.emitter.items.back().logical_register_name = selector;
+      context.emitter.items.back().roles.push_back(core::kPackedResetEdge);
       context.emitter.items.back().indirect_flow_targets =
           std::vector<IrTarget>{IrTarget{label}};
       return true;
@@ -85584,6 +85593,8 @@ static void consider_packed_bcd_layout(const std::string& source, const CompileO
                                        CompileResult& result) {
   if (!result.implemented || options.disable_candidate_search ||
       options.disable_aggressive_post_layout || result.manual_startup_sequence ||
+      !options.forced_register_shares.empty() || !options.forced_logical_register_assignments.empty() ||
+      !options.preloaded_constant_registers.empty() ||
       result.feature_profile != FeatureProfile::Standard || !result.setup_program)
     return;
   auto plan = core::compact_packed_bcd_layout(result);
@@ -85596,7 +85607,19 @@ static void consider_packed_bcd_layout(const std::string& source, const CompileO
                                      .preloads = std::move(plan->preloads)};
   for (const auto& report : plan->optimizations)
     layout.optimizations.push_back({report.name, report.detail});
-  auto candidate = materialize_proved_layout_result(source, result, owner, layout);
+  auto base = result;
+  if (plan->share) {
+    const auto& [from, to] = *plan->share;
+    for (auto& [name, reg] : base.registers)
+      if (reg == from) reg = to;
+    for (auto& assignment : base.logical_register_assignments)
+      if (assignment.register_name == from) {
+        assignment.register_name = to;
+        assignment.preload_owner = false;
+      }
+    base.coalesce_shares.push_back(*plan->share);
+  }
+  auto candidate = materialize_proved_layout_result(source, base, owner, layout);
   if (!candidate || !candidate->implemented || !candidate->setup_program ||
       candidate->steps.size() + plan->saved != result.steps.size()) return;
   core::emit::lowering::compact_delivered_setup(*candidate, options);

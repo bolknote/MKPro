@@ -1,4 +1,6 @@
 #include "mkpro/compiler.hpp"
+#include "mkpro/core/emit/machine_emitter.hpp"
+#include "mkpro/core/indirect_addressing.hpp"
 #include "mkpro/core/opcodes.hpp"
 #include "mkpro/core/packed_bcd_popcount.hpp"
 #include "mkpro/core/parser.hpp"
@@ -356,6 +358,34 @@ program IndependentPackedThreshold {
           "the test must exercise partial Horner folding without a companion update kernel");
   check_packed_threshold(compiled, {7U, 1U, 0U});
 
+  // Isolate placement from the other candidates. This classifier has no
+  // update loop, continuous input, score or second helper.
+  auto direct_options = options;
+  direct_options.disable_candidate_search = true;
+  auto direct = compile_source(source, direct_options);
+  const auto compact = core::compact_packed_bcd_layout(direct);
+  require(compact && !compact->share && compact->saved == 2,
+          "the divisor alone should recover both split call operands");
+  const auto resolved = resolve_machine_items(compact->items);
+  require(resolved.diagnostics.empty() && resolved.steps.size() + 2 == direct.steps.size(),
+          "the shortened classifier must resolve without other optimizations");
+  CompileResult standalone_layout;
+  standalone_layout.preloads = compact->preloads;
+  standalone_layout.steps = resolved.steps;
+  check_packed_threshold(standalone_layout, {7U, 1U, 0U});
+
+  // An additional data use through the bank invalidates the private
+  // divisor proof even when there is no second direct recall.
+  const auto divisor = std::ranges::find(direct.preloads, "19", &PreloadReport::value);
+  const auto indexed = std::ranges::find_if(direct.items, [](const auto& item) {
+    return item.indirect_memory_targets.has_value();
+  });
+  require(divisor != direct.preloads.end() && indexed != direct.items.end(),
+          "the independent loop must have an indexed read and a preloaded divisor");
+  indexed->indirect_memory_targets->push_back(register_index(divisor->register_name));
+  require(!core::compact_packed_bcd_layout(direct),
+          "a possible bank alias must keep the original divisor");
+
   const auto replace = [](std::string& text, std::string_view from, std::string_view to) {
     const auto offset = text.find(from);
     require(offset != std::string::npos, "missing fixture fragment " + std::string(from));
@@ -449,10 +479,12 @@ void emulator_zagaday_tsifru_corrected_revision_preserves_history_and_ui() {
           "addresses 95..98 should be free before the 99..A4 helper tail");
 
   const std::string semantic_source = read_text(root / "examples" / "zagaday-tsifru.mkpro");
-  const CompileResult semantic = compile_source(semantic_source);
+  CompileOptions tight;
+  tight.budget = 101;
+  const CompileResult semantic = compile_source(semantic_source, tight);
   require(semantic.implemented && semantic.diagnostics.empty() && semantic.setup_program &&
-              semantic.steps.size() <= 105U,
-          "the semantic game must fit in the MK-61 window");
+              semantic.steps.size() == 101U && semantic.budget == tight.budget,
+          "the semantic game must fit its 101-cell budget");
   const std::vector<int> semantic_opcodes = step_opcodes(semantic);
   require(std::ranges::count(semantic_opcodes, 0x1d) == 1 &&
               std::ranges::count(semantic_opcodes, 0x1c) == 0 &&
@@ -481,6 +513,8 @@ void emulator_zagaday_tsifru_corrected_revision_preserves_history_and_ui() {
           "setup must build dark Ra before initializing R0 and use the positive R3 mask");
   start(original, listing, "reference start");
   start(compiled, step_opcodes(semantic.setup_program->steps), "semantic setup");
+  require(reg(compiled, semantic.registers.at("neuron_index")) == "3,",
+          "the installer must seed the first countdown before any digit has been shifted");
   start(compiled, semantic_opcodes, "semantic start");
   require(original.program_counter() == "38", "the reference must stop at 37");
   for (auto* machine : {&original, &compiled})
@@ -533,6 +567,60 @@ void emulator_zagaday_tsifru_corrected_revision_preserves_history_and_ui() {
   compare_turns("00000000012345670123456789");
   compare_turns("7744112255663300");
   compare_turns("89890987");
+
+  // Change identifiers, the threshold and the size of the scoring expression.
+  // Both helper addresses have to follow the new placement.
+  auto alternate = semantic_source;
+  const auto replace_all = [&](std::string_view from, std::string_view to) {
+    std::size_t offset = 0;
+    while ((offset = alternate.find(from, offset)) != std::string::npos) {
+      alternate.replace(offset, from.size(), to);
+      offset += to.size();
+    }
+  };
+  replace_all("ZagadayTsifru", "LaneVotes");
+  replace_all("prediction", "vote");
+  replace_all("player", "sample");
+  replace_all("neuron_index", "lane");
+  replace_all("weights", "vectors");
+  replace_all("(ones + 8) / 19", "(ones + 8) / 20");
+  replace_all("* 8 - 7", "* 12 - 7");
+  const auto other = compile_source(alternate);
+  require(other.implemented && other.diagnostics.empty() && other.setup_program &&
+              other.steps.size() == semantic.steps.size() + 1 &&
+              std::ranges::any_of(other.optimizations, [](const auto& opt) {
+                return opt.name == "packed-bcd-countdown-reuse";
+              }), "a renamed, different-length recurrence must bind its own addresses");
+  emulator::MK61 shifted;
+  start(shifted, step_opcodes(other.setup_program->steps), "relocated setup");
+  start(shifted, step_opcodes(other), "relocated start");
+  int alternative_score = 0;
+  for (const char digit : std::string("10728943")) {
+    const auto predicted = reg(shifted, other.registers.at("vote"));
+    alternative_score += std::stoi(predicted) == (digit - '0') % 8 ? -7 : 5;
+    shifted.press_sequence({std::string(1, digit), "С/П"});
+    require_stop(shifted, "relocated turn");
+    require(reg(shifted, "x") == predicted &&
+                reg(shifted, "y") == std::to_string(alternative_score) + ",",
+            "a relocated call must preserve the input and scoring protocol");
+    // Recompute the new threshold directly from seven octal digits per word.
+    const auto payload = [&](const std::string& field) {
+      auto digits = reg(shifted, other.registers.at(field)).substr(2);
+      digits.resize(7, '0');
+      return digits;
+    };
+    const auto history = payload("history");
+    int vote = 0;
+    for (const auto* field : {"vectors_1", "vectors_2", "vectors_3"}) {
+      const auto weight = payload(field);
+      int ones = 0;
+      for (std::size_t i = 0; i < history.size(); ++i)
+        ones += std::popcount(static_cast<unsigned>(history[i] ^ weight[i]));
+      vote = vote * 2 + (ones + 8) / 20;
+    }
+    require(reg(shifted, other.registers.at("vote")) == std::to_string(vote) + ",",
+            "relocated multiplier must implement the new threshold");
+  }
 
   // The wider input domain is safe only when the explicit reduction and
   // every use of its result are accounted for by the same transformation.
@@ -597,6 +685,23 @@ void emulator_zagaday_tsifru_corrected_revision_preserves_history_and_ui() {
     require((ones + 8) / 19 == published,
             "semantic threshold should equal the published factor for every reachable popcount");
   }
+  for (const int divisor : {13, 19, 20, 27, 38}) {
+    for (const int address : {0, 7, 42, 89, 99}) {
+      const auto word = core::integer_quotient_multiplier(0, 42, divisor, address);
+      require(word.has_value(), "must find a safe multiplier for the bounded quotient");
+      const auto target = core::evaluate_indirect_address("a", *word, core::IndirectOperationKind::Flow);
+      require(target && target->actual_flow_target == address &&
+                  core::indirect_writeback_preserves_literal_word(*target, *word),
+              "the multiplier must survive repeated calls");
+      for (int n = 0; n <= 42; ++n)
+        require(static_cast<int>(n * std::stod(*word)) == n / divisor,
+                "every reachable integer must preserve the truncated quotient");
+    }
+  }
+  require(!core::integer_quotient_multiplier(0, 21, 10, 11) &&
+              !core::integer_quotient_multiplier(-1, 21, 19, 11) &&
+              !core::integer_quotient_multiplier(0, 21, 19, 100),
+          "reject uncovered bins, negative values and nondecimal targets");
 }
 
 } // namespace mkpro::tests

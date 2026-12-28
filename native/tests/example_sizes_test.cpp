@@ -2,6 +2,7 @@
 #include "example_input_contract.hpp"
 #include "mkpro/compiler.hpp"
 #include "mkpro/core/opcodes.hpp"
+#include "mkpro/core/post_layout_control_flow.hpp"
 #include "mkpro/emulator/mk61.hpp"
 
 #include "test_support.hpp"
@@ -460,7 +461,7 @@ void example_sizes_match_typescript_baselines() {
       {"tiny-game", 23},
       {"treasure-hunter-2", 103},
       {"wumpus", 105},
-      {"zagaday-tsifru", 105},
+      {"zagaday-tsifru", 101},
   };
   const std::filesystem::path root = std::filesystem::current_path();
   const std::filesystem::path examples_root = root / "examples";
@@ -659,11 +660,25 @@ void example_sizes_match_typescript_baselines() {
       continue;
     if (name == "zagaday-tsifru") {
       const CompileResult result = compile_example(path, /*analysis_budgeted=*/true);
-      require(result.steps.size() == 105U,
-              "the cosine revision of zagaday-tsifru should fit in addresses 00..A4");
+      require(result.steps.size() == 101U && result.steps.back().address == 100,
+              "the cosine revision should occupy 00..A0");
+      const auto flow = core::build_post_layout_control_flow(result.items, {.empty_return_target = 1});
+      require(flow.proved, "compact packed control flow must remain fully resolved");
+      std::vector<bool> used(result.items.size());
+      for (const auto& state : flow.execution_states) {
+        used.at(state.item_index) = true;
+        if (state.operand_item_index) used.at(*state.operand_item_index) = true;
+      }
+      for (std::size_t i = 0; i < result.items.size(); ++i)
+        require(result.items[i].kind == MachineItemKind::Label || used[i],
+                "every main-program cell must be an instruction or its address operand");
       require(!has_optimization(result, "borrowed-entry-phase-selector"),
-              "zagaday-tsifru must not borrow R9 only for its first iteration: input overwrites "
-              "R9 before the program loops back to the same branch");
+              "the helper address must be available on every iteration");
+      require(has_optimization(result, "packed-bcd-countdown-reuse") &&
+                  has_optimization(result, "bounded-quotient-selector") &&
+                  has_optimization(result, "continuous-input-forwarding") &&
+                  result.registers.at("digit") == result.registers.at("neuron_index"),
+              "the shifted digit and the next countdown must share their register");
       require(has_optimization(result, "packed-bcd-horner-threshold-loop"),
               "zagaday-tsifru should select the proved packed-BCD majority threshold");
       require(has_optimization(result, "packed-bcd-one-hot-bitplane-loop") &&
@@ -679,8 +694,7 @@ void example_sizes_match_typescript_baselines() {
                            [](const ResolvedStep& step) {
                              return step.comment == "packed BCD remove anchor";
                            }),
-              "biased threshold lowering should divide its anchored fold by 19 without an "
-              "extra anchor-removal pair");
+              "the majority threshold should keep the built-in anchor");
       require(std::any_of(result.items.begin(), result.items.end(), [](const MachineItem& item) {
                 return item.indirect_memory_targets == std::optional<std::vector<int>>{{1, 2, 3}};
               }),
@@ -706,13 +720,14 @@ void example_sizes_match_typescript_baselines() {
           break;
         case ManualInteractionAnchorKind::ContinuousResume:
           ++continuous_resume_anchors;
+          require(item.opcode >= 0x60 && item.opcode <= 0x6e,
+                  "continuous input should feed the encoding directly from X");
           break;
         }
       }
-      const std::array<int, 4> expected_ui{
+      const std::array<int, 3> expected_ui{
           0x60 + register_index(result.registers.at("score")),
-          0x60 + register_index(result.registers.at("previous")), 0x50,
-          0x40 + register_index(result.registers.at("player"))};
+          0x60 + register_index(result.registers.at("previous")), 0x50};
       const bool expected_ui_sequence =
           std::search(result.steps.begin(), result.steps.end(), expected_ui.begin(),
                       expected_ui.end(), [](const ResolvedStep& step, int opcode) {

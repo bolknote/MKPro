@@ -241,7 +241,7 @@ statement after the declarations. Entering −2 still gives −8.
 - [Guess the digit](zagaday-tsifru.mkpro) uses `score += (player != prediction) * 8 - 7`,
   scoring +1 for a miss and −7 for a correct prediction. Training extracts
   each bit with `int(player / place) % 2` for `place` equal to 1, 2 and 4.
-  On a fresh start in GRD mode, entering 1 twice gives scores 1 and −6.
+  On a fresh start in radians, entering 1 three times gives scores 1, 2 and −5.
 - [Labyrinth777](labyrinth777.mkpro) keeps the player inside the maze with
   `min(max(room + delta, 1), SIDE)`. The compiler uses the original five-operation
   correction because the move changes an integer coordinate by at most one.
@@ -1468,4 +1468,4 @@ compiled size minus reference size. A dash means no measured reference.
 | [tiny-game.mkpro](tiny-game.mkpro) | 23 | - | - |
 | [treasure-hunter-2.mkpro](treasure-hunter-2.mkpro) | 103 | 105 | -2 |
 | [wumpus.mkpro](wumpus.mkpro) | 105 | - | - |
-| [zagaday-tsifru.mkpro](zagaday-tsifru.mkpro) | 105 | 105 | 0 |
+| [zagaday-tsifru.mkpro](zagaday-tsifru.mkpro) | 101 | 105 | -4 |
