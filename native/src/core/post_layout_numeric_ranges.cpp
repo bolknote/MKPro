@@ -1263,12 +1263,45 @@ std::optional<ProgressReplay> progress_replay_input(
   }
   auto& key = lookup.key;
   key.preloads = preloads;
+  // An immutable high register used exclusively as a control selector
+  // supplies no numerical operand. Its target and write-back were proved
+  // for this layout; the edge list below records the target context. Do
+  // not erase any potential data read, even an indirect one. In particular
+  // this is not valid for an address that also supplies a coefficient.
+  std::array<bool, 15> data{};
+  for (const auto at : lookup.item) {
+    const int opcode = items[at].opcode;
+    if (opcode >= 0x60 && opcode < 0x6f) data[static_cast<std::size_t>(opcode & 15)] = true;
+    if ((opcode & 0xf0) == 0xb0 || (opcode & 0xf0) == 0xd0) {
+      if ((opcode & 15) == 15) return std::nullopt;
+      data[static_cast<std::size_t>(opcode & 15)] = true;
+      const auto aliases = flow.indirect_memory_targets.find(at);
+      if (aliases == flow.indirect_memory_targets.end()) return std::nullopt;
+      for (int reg : aliases->second) {
+        if (reg < 0 || reg >= 15) return std::nullopt;
+        data[static_cast<std::size_t>(reg)] = true;
+      }
+    }
+  }
+  const auto control_only = [&](int reg) {
+    return reg >= 7 && reg < 15 && !data[static_cast<std::size_t>(reg)] &&
+        invariants.contains(reg);
+  };
+  for (auto& preload : key.preloads) {
+    if (preload.register_name.size() != 1U) continue;
+    const int reg = register_index(preload.register_name);
+    if (control_only(reg)) preload.value.clear();
+  }
   key.put(flow.address_space_model);
   key.put(policy);
   key.put(projection.stack.size());
   key.put(stable.proved);
   key.put(invariants.size());
-  for (const auto& [reg, value] : invariants) { key.put(reg); key.word(value); }
+  for (const auto& [reg, value] : invariants) {
+    key.put(reg);
+    key.put(control_only(reg));
+    if (!control_only(reg)) key.word(value);
+  }
   key.put(lookup.item.size());
   std::vector<int> opcodes(items.size());
   for (const auto at : lookup.item) {
@@ -1300,7 +1333,8 @@ std::optional<ProgressReplay> progress_replay_input(
       const auto words = stable.before_item.find(at);
       key.put(words != stable.before_item.end());
       if (words != stable.before_item.end())
-        for (const auto& word : words->second) key.optional_word(word);
+        for (std::size_t i = 0; i < words->second.size(); ++i)
+          if (!control_only(7 + static_cast<int>(i))) key.optional_word(words->second[i]);
     }
   }
   // Keep the latest run for each original execution context, not just for
@@ -1385,6 +1419,7 @@ std::optional<ProgressReplay> progress_replay_input(
     key.put(run.length);
   }
   key.put(runs.size());
+  key.equations.push_back('C'); // complete transfer, never a screening snapshot
   return lookup;
 }
 
@@ -1904,6 +1939,17 @@ static PostLayoutNumericRangeProof prove_numeric_ranges_on_graph(
         screen->replayed = true;
         return result;
       }
+      // Keep counterexamples disjoint from completed proofs. A different
+      // consumer may accept these very same rows. Only its own rejection
+      // can short-circuit this run; on acceptance solve from scratch.
+      replay->key.equations.back() = 'P';
+      const auto prefix = screen->reuse->find(replay->key);
+      replay->key.equations.back() = 'C';
+      if (prefix && result.work <= maximum_work && prefix->work <= maximum_work - result.work &&
+          screen->reject(prefix->stack)) {
+        screen->rejected = true;
+        return {.work = result.work + prefix->work};
+      }
     }
   }
   detail::DenseOrderedWorklist dense_work(ordered_dense ? dense_slots : 0U);
@@ -1990,7 +2036,7 @@ static PostLayoutNumericRangeProof prove_numeric_ranges_on_graph(
       else work.push_back(key);
     }
   };
-  const auto before = [&](std::size_t state, int slot) {
+  const auto before = [&](std::size_t state, int slot) -> const Fact& {
     const Key key{state, slot};
     Fact* value = nullptr;
     bool inserted = false;
@@ -2370,6 +2416,60 @@ static PostLayoutNumericRangeProof prove_numeric_ranges_on_graph(
   // intervals, projecting each closed visit at most once. Never publish
   // these rows as a completed numeric proof.
   std::optional<NumericProgressProjection> prefix;
+  std::vector<bool> selected;
+  if (screen) {
+    selected.resize(items.size());
+    for (const auto at : requested_items)
+      if (at < items.size()) selected[at] = true;
+  }
+  // A visit-expanded graph repeats the same register transport hundreds
+  // of times. Compile pure copies once per opcode. Mixed memory effects,
+  // literal entry, selector mutation and guarded edges keep the full
+  // interpreter. We still insert the original dependency, pop the same
+  // keys in the same order, charge the same work and widen at the same
+  // instruction. In particular a copy is NOT an alias of a mutable fact.
+  using Transfer = std::array<std::int8_t, 20>;
+  std::vector<Transfer> copies;
+  if (ordered_dense && projection && transport && !guarded) {
+    copies.resize(items.size());
+    for (std::size_t at = 0; at < items.size(); ++at) {
+      auto& table = copies[at];
+      table.fill(-1);
+      if (!command_item(at)) continue;
+      const int code = items[at].opcode;
+      const int family = code & 0xf0;
+      if (family == 0xb0 || family == 0xd0 ||
+          (code != 0x50 && !transports_untouched_registers(code, flow.address_space_model)))
+        continue;
+      constexpr std::array<int, 4> fl{0x5d, 0x5b, 0x58, 0x5a};
+      for (std::size_t lane = 4; lane < stride; ++lane) {
+        const auto reg = lane - 4U;
+        if ((family == 0x40 && reg == static_cast<std::size_t>(code & 15)) ||
+            (family >= 0x70 && reg == static_cast<std::size_t>(code & 15)) ||
+            (reg < fl.size() && code == fl[reg])) continue;
+        table[lane] = static_cast<std::int8_t>(lane);
+      }
+      if (code == 0x50 || code == 0x29 || literal_at[at] != items.size()) continue;
+      for (int lane = 0; lane < 4; ++lane) {
+        int src = -1;
+        if (family == 0x40 || (code >= 0x51 && code <= 0x5e) || family >= 0x70)
+          src = lane;
+        else if (code == 0x14) src = lane < 2 ? 1 - lane : lane;
+        else if (code == 0x25) src = (lane + 1) % 4;
+        else if (code == 0x0e || code == 0x0f || family == 0x60)
+          src = lane || code != 0x0e ? lane - 1 : 0;
+        else if (lane && (code == 0x0d || code == 0x0b)) src = lane;
+        else if (lane && code > 0x0f) {
+          const auto effect = opcode_by_code(code).stack_effect;
+          if (effect == StackEffect::ConsumeYDrop || effect == StackEffect::Exposes)
+            src = std::min(lane + 1, 3);
+          if (effect == StackEffect::ConsumeYKeep || effect == StackEffect::Preserves) src = lane;
+          if (effect == StackEffect::Shifts) src = lane - 1;
+        }
+        table[static_cast<std::size_t>(lane)] = static_cast<std::int8_t>(src);
+      }
+    }
+  }
   std::size_t sampled = 0;
   std::size_t next_screen = 2;
   while (!work.empty() || !ordered_work.empty() || !dense_work.empty()) {
@@ -2391,10 +2491,16 @@ static PostLayoutNumericRangeProof prove_numeric_ranges_on_graph(
           if ((*analysis_order)[closed] >= level) break;
           ++sampled;
           const auto item = flow.execution_states[closed].item_index;
-          if (std::find(requested_items.begin(), requested_items.end(), item) != requested_items.end())
+          if (item < selected.size() && selected[item])
             prefix->add_stack(closed, stack_at(closed));
         }
         if (screen->reject(prefix->stack)) {
+          if (replay) {
+            replay->key.equations.back() = 'P';
+            screen->reuse->publish(std::move(replay->key),
+                detail::ProgressFixedPoint{result.work - replay->initial_work,
+                                           std::move(prefix->stack), {}, {}});
+          }
           screen->rejected = true;
           return {.work = result.work};
         }
@@ -2482,6 +2588,15 @@ static PostLayoutNumericRangeProof prove_numeric_ranges_on_graph(
     if (!exact_stable && !(input_boundary && slot < 4 &&
         input_policy == NumericRangeInputPolicy::ValidatedOrdinaryDecimalInput))
       for (const auto predecessor : predecessors[state]) {
+        if (!copies.empty() && !value.grounded && predecessors[state].size() == 1U &&
+            (slot || !stable.proved || !stable.x_after_state[predecessor])) {
+          const auto src = copies[flow.execution_states[predecessor].item_index]
+                                 [static_cast<std::size_t>(slot)];
+          if (src >= 0) {
+            value = before(predecessor, src);
+            break;
+          }
+        }
         value = merge(value, after(predecessor, slot, state));
         if (is_top(value))
           break;

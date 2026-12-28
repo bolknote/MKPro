@@ -56,6 +56,7 @@
 #include "mkpro/core/passes/finite_mode_representation.hpp"
 #include "mkpro/core/passes/finite_domain.hpp"
 #include "mkpro/core/passes/hardware_representations.hpp"
+#include "mkpro/core/passes/hardware_domains.hpp"
 #include "mkpro/core/selector_vacancy_layout.hpp"
 #include "mkpro/core/passes/zero_underflow_constant.hpp"
 #include "mkpro/core/opcodes.hpp"
@@ -19114,6 +19115,12 @@ bool lower_literal_terminal_stop(LoweringContext& context, const std::string& li
   }
 
   if (const std::optional<DisplayLiteralProgram> program = display_literal_program(literal)) {
+    if (program->kind == "terminal-word") {
+      if (!core::emit::emit_direct_display_literal_program(context.emitter, *program, line))
+        return false;
+      report_terminal_literal_stop(context, literal, line);
+      return true;
+    }
     if (program->kind == "error") {
       context.emitter.emit_error_stop(StopDisposition::Terminal, "К ÷",
                                       "halt literal ЕГГ0Г", line);
@@ -55547,6 +55554,13 @@ static CompileResult compile_with_input_storage(
                                                                      : "sign-pack-state");
         core::passes::reduce_sign_projections(*ast.v2, options.sign_packed_state_plans);
       }
+      if (options.normalize_private_countdowns) {
+        const auto count = core::passes::normalize_private_countdowns(*ast.v2);
+        if (count) context.optimizations.push_back({
+            .name = "private-countdown-scheduling",
+            .detail = "Proved positive seeds, independent updates and dead exit values for " +
+                std::to_string(count) + " countdown(s); scheduled the updates on the back edges."});
+      }
       resolve_constant_indexed_state(*ast.v2, context.optimizations);
       fold_bank_entry_assignments(*ast.v2, context.optimizations);
       materialize_display_expressions(*ast.v2, context.optimizations,
@@ -59948,6 +59962,7 @@ std::string reclaim_base_key(const CompileOptions& options) {
       << ";aggressive_post_layout_indirect_flow=" << options.aggressive_post_layout_indirect_flow
       << ";disable_aggressive_post_layout=" << options.disable_aggressive_post_layout
       << ";return_stack_script=" << options.return_stack_script
+      << ";private_countdowns=" << options.normalize_private_countdowns
       << ";disable_return_stack_script=" << options.disable_return_stack_script
       << ";disable_return_suffix_gadget=" << options.disable_return_suffix_gadget
       << ";defer_return_suffix_until_callee_hole="
@@ -85715,7 +85730,12 @@ static void consider_hardware_representations(const std::string& source,
       ? *result.layout_search_continuation->completed_options : options;
   if (effective_optimizer_feature_profile(owner) != result.feature_profile) return;
   const auto before = result.steps.size();
-  for (auto& plan : core::passes::hardware_representations(result, options)) {
+  auto plans = core::passes::hardware_representations(result, options);
+  core::passes::append_domain_representations(result, options, plans);
+  std::stable_sort(plans.begin(), plans.end(), [](const auto& a, const auto& b) {
+    return a.saved > b.saved;
+  });
+  for (auto& plan : plans) {
     SelectedAbsoluteDarkLayout layout{.items = std::move(plan.items),
         .preloads = result.preloads, .optimizations = {{plan.name, plan.detail}}};
     auto candidate = materialize_proved_layout_result(source, result, owner, layout);
@@ -85740,6 +85760,33 @@ static void consider_hardware_representations(const std::string& source,
   }
 }
 
+static void consider_private_countdowns(const std::string& source, const CompileOptions& options,
+                                        CompileResult& result) {
+  if (!result.implemented || !result.diagnostics.empty() || options.disable_candidate_search ||
+      options.normalize_private_countdowns || source.find("while") == std::string::npos) return;
+  // Do not pay for a second layout root solely because a program has loops.
+  try {
+    auto parsed = parse_program(source);
+    if (!parsed.v2 || !core::passes::normalize_private_countdowns(*parsed.v2)) return;
+  } catch (const ParseError&) {
+    return; // the selected profile may have used non-default parser options
+  }
+  auto choice = options;
+  choice.normalize_private_countdowns = true;
+  auto candidate = compile_source_for_layout(source, choice);
+  if (!candidate.implemented || !candidate.diagnostics.empty() ||
+      candidate.steps.size() >= result.steps.size() ||
+      candidate.feature_profile != result.feature_profile ||
+      candidate.manual_setup_inputs.size() != result.manual_setup_inputs.size() ||
+      candidate.manual_startup_sequence || result.manual_startup_sequence ||
+      (candidate.setup_program ? candidate.setup_program->steps.size() : 0U) >
+          (result.setup_program ? result.setup_program->steps.size() : 0U)) return;
+  candidate.candidates.push_back({.site = "private-countdown-scheduling",
+      .variant = "trailing-decrement", .steps = static_cast<int>(candidate.steps.size()),
+      .selected = true, .reason = "Smaller delivered layout with no increase in setup size."});
+  result = std::move(candidate);
+}
+
 CompileResult compile_source(std::string source, const CompileOptions& options) {
   // An intermediate layout may still shrink. Enforce the caller's budget
   // once, after all profile searches, including a cached winning layout.
@@ -85748,6 +85795,7 @@ CompileResult compile_source(std::string source, const CompileOptions& options) 
   consider_finite_display_layout(source, options, result);
   consider_finite_domain_arithmetic(source, options, result);
   consider_hardware_representations(source, options, result);
+  consider_private_countdowns(source, options, result);
   // Layout replays can use a larger analysis budget. Report the same
   // caller budget that we enforce, including for a cached winning layout.
   result.budget = options.budget;

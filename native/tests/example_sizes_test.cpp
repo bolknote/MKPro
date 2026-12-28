@@ -434,7 +434,7 @@ void example_sizes_match_typescript_baselines() {
       {"cave-sketch", 38},
       {"cave-treasure", 105},
       {"chet-nechet-3", 102},
-      {"clock", 33}, // The incremented counter needs a value recall after D0..D6.
+      {"clock", 29}, // Both private countdowns use trailing FL updates.
       {"dangerous-loading", 84},
       {"dungeon", 75},
       {"e-94-digits", 64},

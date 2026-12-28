@@ -1,4 +1,5 @@
 #include "mkpro/core/parser.hpp"
+#include "mkpro/core/passes/hardware_domains.hpp"
 #include "compilation_memo.hpp"
 #include "mkpro/core/constant_folder.hpp"
 #include "mkpro/core/emit/lowering/expr.hpp"
@@ -4377,6 +4378,16 @@ private:
     V2Statement statement;
     statement.kind = "v2_stop";
     statement.line = line;
+    // The full diagnostic screen has three punctuation marks. It is
+    // terminal, not a decimal literal or a resumable display fragment.
+    if (trimmed.size() == 17U && trimmed.front() == '"' && trimmed.back() == '"') {
+      const auto text = trimmed.substr(1, trimmed.size() - 2U);
+      if (core::passes::terminal_word_integer(text)) {
+        statement.items = std::vector<DisplayItem>{
+            DisplayItem{.kind = "literal", .text = text, .line = line}};
+        return statement;
+      }
+    }
     if (trimmed.empty()) {
       statement.target = "0";
       return statement;

@@ -232,6 +232,9 @@ void relocated_progress_numeric_proofs() {
   require(body != original.items.end(), "missing progress loop");
   original.items.insert(std::next(body), 112, MachineItem::op(0x54, "neutral loop work"));
   run(original, transport, false, budget, true);
+  // Replay only a counterexample. An independent consumer receives
+  // the closed rows and may disagree, forcing the complete solution.
+  run(original, transport, false, budget, true);
   run(original, transport, false, budget, false);
   auto moved = original;
   moved.items.insert(moved.items.begin(), MachineItem::label("new_entry"));

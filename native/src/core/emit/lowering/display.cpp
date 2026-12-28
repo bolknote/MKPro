@@ -1316,6 +1316,12 @@ bool emit_display_literal_program_to_x(MachineEmitter& emitter,
 
 bool emit_direct_display_literal_program(MachineEmitter& emitter,
                                          const DisplayLiteralProgram& program, int source_line) {
+  if (program.kind == "terminal-word") {
+    emitter.emit_number(program.digits);
+    emitter.emit_op(0x5f, "5F", "terminal word display", source_line);
+    emitter.items.back().stop_disposition = StopDisposition::Terminal;
+    return true;
+  }
   if (program.kind == "error") {
     emitter.emit_error_stop(StopDisposition::Resumable, "К ÷", "show literal error",
                             source_line, true);

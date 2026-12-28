@@ -94,6 +94,8 @@ add_library(mkpro_core STATIC
   src/core/passes/constant_folding.cpp
   src/core/passes/finite_domain.cpp
   src/core/passes/hardware_representations.cpp
+  src/core/passes/private_countdown.cpp
+  src/core/passes/hardware_domains.cpp
   src/core/passes/sign_projection.cpp
   src/core/passes/exact_decimal_remainder.cpp
   src/core/passes/cse_display_block.cpp
@@ -860,6 +862,11 @@ target_link_libraries(mkpro_hardware_representations_tests PRIVATE mkpro_debug)
 mkpro_configure_target(mkpro_hardware_representations_tests)
 add_test(NAME mkpro.hardware_representations_compiler_and_rom
   COMMAND mkpro_hardware_representations_tests)
+
+add_executable(mkpro_hardware_domains_tests tests/hardware_domains_test.cpp)
+target_link_libraries(mkpro_hardware_domains_tests PRIVATE mkpro_debug)
+mkpro_configure_target(mkpro_hardware_domains_tests)
+add_test(NAME mkpro.hardware_domains_compiler_and_rom COMMAND mkpro_hardware_domains_tests)
 
 add_executable(mkpro_helper_entry_store_factoring_tests
   tests/helper_entry_store_factoring_test.cpp)

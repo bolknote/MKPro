@@ -430,6 +430,8 @@ struct CompileOptions {
   bool dual_use_constant_indirect_flow = false;
   bool aggressive_post_layout_indirect_flow = false;
   bool return_stack_script = false;
+  // Internal competing lowering. Also determines the layout cache key.
+  bool normalize_private_countdowns = false;
   bool disable_return_stack_script = false;
   bool disable_return_suffix_gadget = false;
   // Candidate-search phase ordering: first converge proved register/value

@@ -295,9 +295,25 @@ class Planner {
       const auto begin = i;
       std::string number;
       while (digit(op(i))) number += std::to_string(op(i++));
-      // Require a freshly lifted, complete positive mantissa. An adjacent
-      // label might split a literal, so admit only an explicit store edge.
-      if (number.size() < 4 || number.size() > 8 || number.front() == '0' ||
+      const auto whole = number.size();
+      if (op(i) == 0x0a) {
+        number += '.';
+        ++i;
+        if (!digit(op(i))) continue;
+        while (digit(op(i))) number += std::to_string(op(i++));
+      }
+      const auto digits = number.size() - (whole < number.size() ? 1U : 0U);
+      if (op(i) == 0x0b) {
+        number.insert(number.begin(), '-');
+        ++i;
+      }
+      // One charged key and one original cell per character, including
+      // the decimal point and trailing sign change. Reject partial entry,
+      // signed zero, noncanonical leading zeros and implicit rounding.
+      if (number.size() < 4 || digits > 8 ||
+          number.find_first_of("123456789") == std::string::npos ||
+          (whole > 1 && op(begin) == 0) ||
+          (begin && (op(begin - 1) == 0x0a || op(begin - 1) == 0x0c)) ||
           !lifts(begin) || op(i) < 0x40 || op(i) > 0x4e) continue;
       auto same = unrelated();
       same.stack_equal[0] = true;

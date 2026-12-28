@@ -53,7 +53,9 @@ void emulator_clock_optimized_source_preserves_tick() {
   const CompileResult compiled = compile_source(source);
   require(compiled.implemented && compiled.diagnostics.empty(),
           "optimized clock source should compile without diagnostics");
-  require(compiled.steps.size() <= 33U, "compact clock display must stay within its size baseline");
+  require(compiled.steps.size() <= 29U && compiled.setup_program &&
+              compiled.setup_program->steps.size() <= 28U,
+          "the two independent countdowns must compact the delivered tick and installer");
 
   require_clock_tick(compiled, 9, 5, 9, 6);
   require_clock_tick(compiled, 12, 34, 12, 35);

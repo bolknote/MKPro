@@ -79,19 +79,32 @@ std::optional<MsAffine> plan_ms_affine(int origin, const std::array<int, 4>& wei
   return plan;
 }
 
-std::vector<std::string> MsConstant::startup_keys() const {
+static std::vector<std::string> charge_keys(const std::optional<std::string>& word) {
   // At phase 1 each key occupies three frames. The pause is additional.
   // Only the marker lives past setup; the transfer scratch is reusable.
-  const auto tag = std::to_string(marker);
-  const auto tmp = std::to_string(scratch);
-  std::vector<std::string> keys{"Сx", "K", "-", "@12", "ВП", "K", "0", "X→П", tag, "Сx"};
-  const bool negative = u.starts_with('-');
-  for (char digit : u.substr(negative ? 1U : 0U))
-    keys.emplace_back(1, digit == '.' ? ',' : digit);
-  if (negative) keys.emplace_back("/-/");
-  keys.insert(keys.end(), {"X→П", tmp, "П→X", tag, "0", "П→X", tmp,
+  const auto tag = std::to_string(MsConstant::marker);
+  const auto tmp = std::to_string(MsConstant::scratch);
+  std::vector<std::string> keys;
+  if (!word) keys.insert(keys.end(), {"X→П", tmp});
+  keys.insert(keys.end(), {"Сx", "K", "-", "@12", "ВП", "K", "0", "X→П", tag, "Сx"});
+  if (word) {
+    const bool negative = word->starts_with('-');
+    for (char digit : word->substr(negative ? 1U : 0U))
+      keys.emplace_back(1, digit == '.' ? ',' : digit);
+    if (negative) keys.emplace_back("/-/");
+    keys.insert(keys.end(), {"X→П", tmp});
+  }
+  keys.insert(keys.end(), {"П→X", tag, "0", "П→X", tmp,
                            "В↑", "В↑", "В↑", "В↑", "В↑", "Сx"});
   return keys;
+}
+
+std::vector<std::string> MsConstant::startup_keys() const {
+  return charge_keys(u);
+}
+
+std::vector<std::string> MsConstant::startup_keys_from_x() {
+  return charge_keys(std::nullopt);
 }
 
 } // namespace mkpro::core

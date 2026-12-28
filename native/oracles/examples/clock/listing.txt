@@ -13,11 +13,11 @@
    07 |  18  | F ln                    | expected_mode("grd") domain guard
    08 |  01  | 1                       |
    09 |  00  | 0                       |
-   10 |  42  | X→П 2                   | setup R2
+   10 |  43  | X→П 3                   | setup R3
    11 |  4B  | X→П b                   | setup Rb
    12 |  01  | 1                       |
    13 |  01  | 1                       |
-   14 |  43  | X→П 3                   | setup R3
+   14 |  42  | X→П 2                   | setup R2
    15 |  4A  | X→П a                   | setup Ra
    16 |  02  | 2                       |
    17 |  04  | 4                       |
@@ -25,18 +25,12 @@
    19 |  06  | 6                       |
    20 |  00  | 0                       |
    21 |  4D  | X→П d                   | setup Rd
-   22 |  62  | П→X 2                   | setup constant 100 base 10
+   22 |  63  | П→X 3                   | setup constant 100 base 10
    23 |  22  | F x²                    | setup constant 100
    24 |  4E  | X→П e                   | setup Re
-   25 |  08  | 8                       |
+   25 |  00  | 0                       |
    26 |  47  | X→П 7                   | setup R7
-   27 |  01  | 1                       |
-   28 |  04  | 4                       |
-   29 |  48  | X→П 8                   | setup R8
-   30 |  01  | 1                       |
-   31 |  08  | 8                       |
-   32 |  49  | X→П 9                   | setup R9
-   33 |  50  | С/П                     | setup complete
+   27 |  50  | С/П                     | setup complete
 
 # Main Listing
  Step | Code | Command                 | Comment
@@ -48,29 +42,25 @@
    04 |  10  | +                       | packed display field append
    05 |  50  | С/П                     | show __inline_show_20_0
    06 |  6B  | П→X b                   | preload const 10
-   07 |  42  | X→П 2                   | set outer_delay
-   08 |  62  | П→X 2                   | recall outer_delay
-   09 |  79  | К x≠0 9                 | false branch for !=; preloaded R9=18 indirect-target=18 shifted-forward indirect flow
-   10 |  01  | 1                       |
-   11 |  11  | −                       | expr -
-   12 |  42  | X→П 2                   | set outer_delay
-   13 |  6A  | П→X a                   | preload const 11
-   14 |  77  | К x≠0 7                 | false branch for !=; preloaded R7=08 indirect-target=8 indirect flow
-   15 |  01  | 1                       |
-   16 |  11  | −                       | expr -
-   17 |  88  | К БП 8                  | while loop back; preloaded R8=14 indirect-target=14 indirect flow
-   18 |  D4  | К П→X 4                 | increment minute
-   19 |  64  | П→X 4                   | recall minute
-   20 |  6D  | П→X d                   | preload const 60
-   21 |  11  | −                       | condition compare
-   22 |  9E  | К x≥0 e                 | false branch for >=; preloaded Re=100 indirect-target=0 indirect flow
-   23 |  00  | 0                       | set minute
-   24 |  44  | X→П 4                   | set minute
-   25 |  D5  | К П→X 5                 | increment hour
-   26 |  65  | П→X 5                   | recall hour
-   27 |  6C  | П→X c                   | preload const 24
-   28 |  11  | −                       | condition compare
-   29 |  9E  | К x≥0 e                 | false branch for >=; preloaded Re=100 indirect-target=0 indirect flow
-   30 |  00  | 0                       | set hour
-   31 |  45  | X→П 5                   | set hour
-   32 |  8E  | К БП e                  | loop back; preloaded Re=100 indirect-target=0 indirect flow
+   07 |  43  | X→П 3                   | set outer_delay
+   08 |  6A  | П→X a                   | preload const 11
+   09 |  42  | X→П 2                   | set inner_delay
+   10 |  58  | F L2                    | counted while inner_delay
+   11 |  10  | 10                      | counted while inner_delay
+   12 |  5A  | F L3                    | counted while outer_delay
+   13 |  08  | 08                      | counted while outer_delay
+   14 |  D4  | К П→X 4                 | increment minute
+   15 |  64  | П→X 4                   | recall minute
+   16 |  6D  | П→X d                   | preload const 60
+   17 |  11  | −                       | condition compare
+   18 |  97  | К x≥0 7                 | false branch for >=; preloaded R7=00 indirect-target=0 indirect flow
+   19 |  00  | 0                       | set minute
+   20 |  44  | X→П 4                   | set minute
+   21 |  D5  | К П→X 5                 | increment hour
+   22 |  65  | П→X 5                   | recall hour
+   23 |  6C  | П→X c                   | preload const 24
+   24 |  11  | −                       | condition compare
+   25 |  97  | К x≥0 7                 | false branch for >=; preloaded R7=00 indirect-target=0 indirect flow
+   26 |  00  | 0                       | set hour
+   27 |  45  | X→П 5                   | set hour
+   28 |  87  | К БП 7                  | loop back; preloaded R7=00 indirect-target=0 indirect flow

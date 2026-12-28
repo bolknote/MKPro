@@ -1,4 +1,5 @@
 #include "mkpro/core/emit/lowering_helpers.hpp"
+#include "mkpro/core/passes/hardware_domains.hpp"
 #include "mkpro/core/emit/lowering/expr.hpp"
 #include "mkpro/core/expression_operators.hpp"
 #include "lowering/remainder.hpp"
@@ -323,6 +324,8 @@ display_literal_program_from_cells(const std::optional<std::vector<int>>& cells,
 }
 
 std::optional<DisplayLiteralProgram> display_literal_program(std::string_view text) {
+  if (const auto integer = passes::terminal_word_integer(text))
+    return DisplayLiteralProgram{.kind = "terminal-word", .digits = *integer};
   const std::optional<std::string> normalized = normalize_display_literal_text(text);
   if (!normalized.has_value())
     return std::nullopt;

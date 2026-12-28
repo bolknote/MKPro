@@ -16,6 +16,9 @@ struct MsConstant {
 
   std::string u;
   std::vector<std::string> startup_keys() const;
+  // Capture the actual ordinary word in X rather than re-entering a
+  // compiler-selected literal. This ABI consumes X and scratch.
+  static std::vector<std::string> startup_keys_from_x();
 };
 
 // Fused subtraction at PC=00 produces U-Z, X instead. Slots are
