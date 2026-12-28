@@ -11,7 +11,10 @@ class SourceError(ValueError):
 TOKEN = re.compile(
     r'(?://|#)[^\n]*|"(?:[^"\\]|\\.)*"|[ \t\r]+|\n|'
     r'(?:\d+(?:\.(?!\.)\d*)?|\.\d+)(?:[Ee][+-]?\d+)?|'
-    r'[^\W\d]\w*|\*\*=?|\.\.|=>|->|==|!=|>=|<=|&&|\|\||\+\+|--|[-+*/%^]=|.'
+    # Only a statement can end in a postfix update. In an expression
+    # a--b is subtraction followed by negation and --a is double negation.
+    r'[^\W\d]\w*|\*\*=?|\.\.|=>|->|==|!=|>=|<=|&&|\|\||'
+    r'(?:\+\+|--)(?=[ \t\r]*(?://|#|\n|}|$))|[-+*/%^]=|.'
 )
 PRIORITY = {'..': 1, '||': 2, '&&': 3, '==': 4, '!=': 4, '<': 4, '>': 4,
             '<=': 4, '>=': 4, 'in': 4, '+': 5, '-': 5, '*': 6, '/': 6,

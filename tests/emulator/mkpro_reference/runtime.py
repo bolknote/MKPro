@@ -184,18 +184,21 @@ class Interpreter:
             return self.value(node[1]), node[2]
         raise ValueError(f'not a location {node}')
 
-    def fixed_exponent(self, e):
+    def fixed_exponent(self, e, bindings=(), active=()):
         """A numeric input with value 2 still uses general F x^y."""
-        if e[0] == 'number':
+        if e[0] == 'number' or (e[0] == 'name' and e[1] in bindings):
             return True
         if e[0] == 'unary':
-            return self.fixed_exponent(e[2])
+            return self.fixed_exponent(e[2], bindings, active)
         if e[0] == 'binary':
-            return self.fixed_exponent(e[2]) and self.fixed_exponent(e[3])
-        if e[0] == 'call' and not e[2] and e[1] in self.p.functions:
-            _, body = self.p.functions[e[1]]
-            return len(body) == 1 and body[0][0] == 'return' and self.fixed_exponent(body[0][1])
-        if e[0] == 'index' and self.fixed_exponent(e[2]):
+            return all(self.fixed_exponent(arg, bindings, active) for arg in e[2:])
+        if e[0] == 'call' and e[1] in self.p.functions:
+            params, body = self.p.functions[e[1]]
+            return (e[1] not in active and len(params) == len(e[2]) and
+                    len(body) == 1 and body[0][0] == 'return' and
+                    all(self.fixed_exponent(arg, bindings, active) for arg in e[2]) and
+                    self.fixed_exponent(body[0][1], params, (*active, e[1])))
+        if e[0] == 'index' and self.fixed_exponent(e[2], bindings, active):
             e = e[1]
         if e[0] != 'name' or e[1] in self.locals:
             return False
@@ -338,11 +341,17 @@ class Interpreter:
             params, body = self.p.functions[name]
             previous = self.locals
             self.locals = dict(zip(params, args, strict=True))
+            entry_stops = len(self.stops)
             try:
                 self.block(body)
             except Transfer as t:
                 if t.kind != 'return':
                     raise
+                # A return expression can consume its own pause. A later
+                # caller read cannot. A pure call leaves the caller's
+                # pre-existing prompt available to its next argument.
+                if len(self.stops) > entry_stops:
+                    self.pending = False
                 return t.value
             finally:
                 self.locals = previous
@@ -372,6 +381,27 @@ class Interpreter:
             return builtin('digit_at', [self.name('plan'), args[1]])
         return builtin(name, args)
 
+    @staticmethod
+    def correlate_formals(formula, params, args):
+        # Rename equal scalar parameters within the callee's scope. Never
+        # substitute the caller's names or equate two independent calls.
+        if any(arg[0] not in ('name', 'number') for arg in args):
+            return formula
+        first, aliases = {}, {}
+        for param, arg in zip(params, args):
+            if arg[0] == 'name':
+                aliases[param] = first.setdefault(arg[1], param)
+
+        def rename(node):
+            if isinstance(node, list):
+                return [rename(part) for part in node]
+            if not isinstance(node, tuple):
+                return node
+            if node[0] == 'name':
+                return 'name', aliases.get(node[1], node[1])
+            return tuple(rename(part) for part in node)
+        return rename(formula)
+
     def bounds_of(self, e, env=None):
         env = self.bounds if env is None else env
         if e[0] == 'number' or (e[0] == 'name' and e[1] in self.p.constants):
@@ -393,9 +423,19 @@ class Interpreter:
             if e[1] in ('==', '!=', '>', '>=', '<', '<=', 'in', '&&', '||'):
                 return (0, 1)
             a, b = self.bounds_of(e[2], env), self.bounds_of(e[3], env)
+            if (e[1] == '-' and a and b and e[2] == e[3] and e[2][:2] == ('binary', '*') and
+                    all(t[0] in ('number', 'name') for t in e[2][2:])):
+                return 0, 0
             if e[1] == '-' and e[3][0] == 'name' and a and b:
                 if e[2] == e[3]:
                     return 0, 0
+                if e[2][:2] == ('binary', '*') and max(map(abs, a)) < 100000000:
+                    for j in (2, 3):
+                        factor = e[2][5-j]
+                        if e[2][j] == e[3] and factor[0] == 'number':
+                            k = D(factor[1]) - 1
+                            if int(k) == k:
+                                return tuple(sorted(k * x for x in b))
                 if (e[2][:2] == ('binary', '+') and max(map(abs, a)) < 100000000
                         and all(x[0] in ('number', 'name') for x in e[2][2:])):
                     for j in (2, 3):
@@ -418,7 +458,8 @@ class Interpreter:
                 params, body = self.p.functions[e[1]]
                 if len(body) == 1 and body[0][0] == 'return':
                     scope = {k: self.bounds_of(v, env) for k, v in zip(params, e[2])}
-                    return self.bounds_of(body[0][1], {**self.bounds, **scope})
+                    formula = self.correlate_formals(body[0][1], params, e[2])
+                    return self.bounds_of(formula, {**self.bounds, **scope})
                 return None
             e = ('call', e[1].lower(), e[2])
             if e[1] in ('min', 'max'):
@@ -441,6 +482,9 @@ class Interpreter:
                         endpoints.append(D(0))
                     return min(endpoints), max(endpoints)
             if e[1] == 'sum':
+                if len(e[2]) == 3 and e[2][-1][:2] == ('unary', '-'):
+                    lhs = ('binary', '+', *e[2][:2])
+                    return self.bounds_of(('binary', '-', lhs, e[2][-1][2]), env)
                 args = [self.bounds_of(node, env) for node in e[2]]
                 if args and all(args):
                     return tuple(builtin('sum', list(map(D, side))) for side in zip(*args))

@@ -131,18 +131,21 @@ bool lower_remainder(ExpressionEmitApi& api, LoweringContext& context,
         .name = "remainder-fraction-lowering",
         .detail = "Used the exact fractional quotient for a remainder."});
   const bool protect_random = random_operand(context, left) || random_operand(context, right);
-  // Keep the dividend in Z unless the divisor needs more than X and Y.
+  const bool guard = needs_quotient_guard(left, divisor, context);
+  // A guarded quotient needs X/Y/Z plus one slot for the divisor.
+  // Keep the dividend in Z only if both stages leave room for it.
   const auto lower_right = [&] { return api.lower_expression_to_x(right); };
-  if (!divisor && (pure_numeric_stack_peak(right).value_or(4U) > 2U ||
-                   BuiltinStackEffects(&context).clobbers_pending_operands(right, 1))) {
+  if ((!scale && guard) ||
+      (!divisor && (pure_numeric_stack_peak(right).value_or(4U) > 2U ||
+                    BuiltinStackEffects(&context).clobbers_pending_operands(right, 1)))) {
     const std::string temporary = api.emitter.fresh_label("operand_stack");
     if (!api.ensure_hidden_register(temporary))
       return false;
     api.emit_store(temporary, "preserve dividend");
     if (!emit_remainder(api.emitter, divisor, scale, protect_random, lower_right,
-                        [&] { api.emit_recall(temporary); }))
+                        [&] { api.emit_recall(temporary); }, guard))
       return false;
-  } else if (!emit_remainder(api.emitter, divisor, scale, protect_random, lower_right)) {
+  } else if (!emit_remainder(api.emitter, divisor, scale, protect_random, lower_right, {}, guard)) {
     return false;
   }
   context.current_x_memory_aliases.clear();
@@ -770,6 +773,54 @@ const Expression* current_x_unary_argument(const Expression& expression, std::st
     }
   }
   return nullptr;
+}
+
+// Select before squaring. A register spill or an X1 recall of x²
+// can lose its exponent for tiny x. Only a stable, ordinary scalar
+// qualifies. In particular К [x] must never truncate a draw here.
+const Expression* square_and_base(const Expression& square, const Expression& base,
+                                  const LoweringContext& context) {
+  if (base.kind != "identifier" || context.deferred_values.contains(base.name) ||
+      random_operand(context, base) || runtime_integer_bounds(base, context))
+    return nullptr;
+  const auto same = [&](const Expression& arg) {
+    return arg.kind == "identifier" && arg.name == base.name;
+  };
+  if (square.op == "*" && square.left && square.right && same(*square.left) && same(*square.right))
+    return &base;
+  if (square.kind != "call" || context.rules.contains(square.callee))
+    return nullptr;
+  std::string name;
+  const auto* arg = current_x_unary_argument(square, name);
+  return arg && name == "sqr" && same(*arg) ? &base : nullptr;
+}
+
+void emit_square_selection(MachineEmitter& emitter, bool minimum) {
+  // For 0 <= x < 1 the square is the minimum. Otherwise it is the
+  // maximum. Testing the integer part also distinguishes .99999999
+  // from 1 without rounding the difference. Only X and Y are used.
+  const auto large = emitter.fresh_label("square_large");
+  const auto outside = emitter.fresh_label("square_outside");
+  const auto done = emitter.fresh_label("square_done");
+  const auto restore = [&] {
+    emitter.emit_op(0x0d, "Cx", "discard integer part");
+    emitter.emit_op(0x10, "+", "restore square base");
+  };
+  emitter.emit_jump(0x59, "F x>=0", outside, "negative base");
+  emitter.emit_op(0x0e, "В↑", "preserve square base");
+  emitter.items.back().roles.push_back("preserve-dependent-current-x");
+  emitter.emit_op(0x34, "К [x]", "test positive base below one");
+  emitter.emit_jump(0x5e, "F x=0", large, "base at least one");
+  restore();
+  if (minimum)
+    emitter.emit_op(0x22, "F x^2", "smaller square");
+  emitter.emit_jump(0x51, "БП", done, "selected unit-interval value");
+  emitter.emit_label(large, {.hidden = true});
+  restore();
+  emitter.emit_label(outside, {.hidden = true});
+  if (!minimum)
+    emitter.emit_op(0x22, "F x^2", "larger square");
+  emitter.emit_label(done, {.hidden = true});
 }
 
 bool scalar_stack_push(const Expression& expression) {
@@ -2257,7 +2308,14 @@ std::optional<bool> lower_calculator_builtin_call_to_x(ExpressionEmitApi& api,
     const auto& right = expression.args[1];
     const bool left_zero = numeric_value_of_expression(left, context.constants) == 0.0;
     const bool right_zero = numeric_value_of_expression(right, context.constants) == 0.0;
-    if (left_zero || right_zero) {
+    const auto* base = square_and_base(left, right, context);
+    if (!base)
+      base = square_and_base(right, left, context);
+    if (base) {
+      if (!api.lower_expression_to_x(*base))
+        return false;
+      emit_square_selection(api.emitter, callee == "min");
+    } else if (left_zero || right_zero) {
       if (!api.lower_expression_to_x(left_zero ? right : left))
         return false;
       emit_minmax_zero(api.emitter, callee == "min");
@@ -2331,7 +2389,8 @@ std::optional<bool> lower_calculator_builtin_call_to_x(ExpressionEmitApi& api,
     }
     if (!api.lower_expression_to_x(expression.args.at(0)))
       return false;
-    api.emitter.emit_op(unary_it->second.first, unary_it->second.second, callee + "()");
+    emit_unary_transform(context, expression.args.front(), unary_it->second.first,
+                         unary_it->second.second, callee + "()");
     api.emitter.current_x_variable.reset();
     api.emitter.current_x_aliases.clear();
     if (callee == "pow10") {

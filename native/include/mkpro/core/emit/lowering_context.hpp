@@ -271,6 +271,9 @@ struct LoweringContext {
   std::map<std::string, const V2StateField*> state_banks;
   std::set<std::string> random_values;
   std::set<std::string> random_results;
+  // Values which can carry the full exponent range of keyboard input.
+  std::set<std::string> input_values;
+  std::set<std::string> input_results;
   // Only live while lowering the immediate straight-line consumer.
   const V2Statement* preceding_draw = nullptr;
   std::map<std::string, BankSelectorCacheEntry> bank_selector_cache;

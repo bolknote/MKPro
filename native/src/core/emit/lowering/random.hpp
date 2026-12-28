@@ -5,7 +5,7 @@
 
 namespace mkpro::core::emit {
 
-void collect_random_origins(LoweringContext& context, const V2Program& program);
+void collect_operand_origins(LoweringContext& context, const V2Program& program);
 std::optional<std::string> singleton_draw_result(const Expression& expression,
                                                  const V2Program* resumable = nullptr);
 bool random_operand(const LoweringContext& context, const Expression& expression);
@@ -40,14 +40,11 @@ inline void emit_random_integer(MachineEmitter& emitter, std::optional<int> line
 }
 
 // Fast paths that already have the operand in X bypass normal call lowering.
-inline void emit_unary_transform(LoweringContext& context, const Expression& operand, int opcode,
-                                 const std::string& mnemonic, const std::string& comment,
-                                 std::optional<int> line = std::nullopt) {
-  if (opcode == 0x34 && random_operand(context, operand))
-    emit_random_integer(context.emitter, line);
-  else
-    context.emitter.emit_op(opcode, mnemonic, comment, line);
-}
+void emit_unary_transform(LoweringContext& context, const Expression& operand, int opcode,
+                          const std::string& mnemonic, const std::string& comment,
+                          std::optional<int> line = std::nullopt);
+void emit_decimal_part(MachineEmitter& emitter, bool fraction, bool protect_random, bool guard,
+                       const std::string& comment, std::optional<int> line = std::nullopt);
 
 // Unlike a digit or a recall, К СЧ overwrites X without pushing it to Y.
 // Check the first emitted instruction to cover wrapped and scaled draws

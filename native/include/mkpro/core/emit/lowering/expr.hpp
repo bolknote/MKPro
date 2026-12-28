@@ -12,6 +12,12 @@
 
 namespace mkpro::core::emit {
 
+// The ROM splits a quotient below 1E-100 incorrectly. The guarded
+// sequence temporarily uses X/Y/Z, so scheduling needs the same predicate.
+bool needs_part_guard(const Expression& expression, const LoweringContext& context);
+bool needs_quotient_guard(const Expression& dividend, std::optional<double> divisor,
+                          const LoweringContext& context);
+
 // A missing bound gives no guarantee that a pending stack operand survives.
 std::optional<unsigned> pure_numeric_stack_peak(const Expression& expression);
 bool preserves_pending_x(const Expression& expression);

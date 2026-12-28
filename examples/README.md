@@ -843,6 +843,35 @@ program FlagAnswer {
 }
 ```
 
+### A prompt in a later argument
+
+Enter 3 at the 7. The result is 13. The flag contributes the tens digit
+and the answer supplies the units digit.
+
+```mkpro
+program AnswerDigit {
+  state { x: packed = 0 }
+  fn pair(u, v) { return 10 * u + v }
+  pause(7)
+  halt(pair(!x, read()))
+}
+```
+
+### A return after a pause
+
+Press `С/П` at the first 3. Enter 5 at the next stop to see 8.
+Here `return t` ends the prompt inside `showval`.
+
+```mkpro
+program AfterReturn {
+  fn showval(t) {
+    pause(t)
+    return t
+  }
+  halt(showval(3) + read())
+}
+```
+
 ### Conditional input after a pause
 
 Enter 3 at the first prompt. When 3 appears, press `С/П` without entering
@@ -967,6 +996,27 @@ program MaskExit {
   fn equal() { return x == 8.1 }
   if read() { fill(bit_set(8.02, 7)) } else { halt(3) }
   halt(equal())
+}
+```
+
+### Selecting a mask at run time
+
+Enter 1 or 2. Both slots contain a mask with fractional digits `0A`.
+The bit comparison with `10` in those positions gives 0. Neither the
+loop nor the unused procedure changes the selected word.
+
+```mkpro
+program MaskSlots {
+  state {
+    i: counter 1..2
+    a: packed[1..2] = [0, 0]
+  }
+  fn clear() { a[1] = 0 }
+  i = read()
+  a[1] = bit_set(8.02, 7)
+  a[2] = bit_set(8.02, 7)
+  loop { break }
+  halt(a[i] == 8.1)
 }
 ```
 
@@ -1313,6 +1363,23 @@ program Code {
 [Game 100 Pig](game-100-pig.mkpro) resets `roll_count` at each turn.
 Its range includes zero even though the first roll displays one.
 
+### Repeated fields and inferred widths
+
+The screens read `22`, `202` and `103`. The last field ranges from
+1 through 19, so its value 3 takes two places.
+
+```mkpro
+program RepeatField {
+  state {
+    n: counter 0..8 = 1
+    x: counter -9..9 = -7
+  }
+  pause(n + 1, n + 1)
+  pause(n + 1, (n + 1):02)
+  halt(1, digit_add(x, 2, 1))
+}
+```
+
 ### Letters between digits
 
 This program shows `1Е2`, then `01`, then `1`. Remove the quotes around
@@ -1352,6 +1419,21 @@ program LabelledFraction {
   pause("1 2")
   b = read()
   halt("L", b, ".", b)
+}
+```
+
+### A small quotient
+
+Enter `1E-50`. The first screen shows 0 and the second shows 1.
+The quotient still has a positive fractional part even when the
+calculator cannot display the quotient itself.
+
+```mkpro
+program SmallParts {
+  state { x: packed }
+  x = read()
+  pause(sign(int(x / 1E51)))
+  halt(sign(frac(x / 1E51)))
 }
 ```
 

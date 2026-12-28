@@ -55,10 +55,18 @@ public:
     if (expression.index && !numeric_index_value(*expression.index) &&
         !direct_bank_selector(expression))
       return true;
+    if (context_ && expression.op == "%" && expression.left && expression.right &&
+        emit::needs_quotient_guard(*expression.left,
+                                   numeric_value_of_expression(*expression.right, context_->constants),
+                                   *context_))
+      return true;
     if (expression.kind == "call") {
       std::string callee = expression.callee;
       std::transform(callee.begin(), callee.end(), callee.begin(),
                      [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
+      if (held && context_ && (callee == "int" || callee == "frac") &&
+          expression.args.size() == 1 && emit::needs_part_guard(expression.args.front(), *context_))
+        return true;
       // These macros hide temporaries and, for membership and updates,
       // a bit operation which leaves its own operand in Y. Count the
       // expanded expression with the caller's existing stack depth.

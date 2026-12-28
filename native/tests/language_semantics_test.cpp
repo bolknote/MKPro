@@ -708,6 +708,14 @@ void compiler_source_validation() {
   rejected(bank + wrapped + "halt(a[grid_wrap(pass(-1E8))])", "integer in 1..3");
   rejected("state { f: flag }\n" + wrapped + "f = pass(2)\nhalt(f)", "integer in 0..1");
   rejected(wrapped + "halt(bit_mask(pass(28)))", "integer in 0..27");
+  rejected("state {\nk: packed = 2\nx: packed = bit_mask(k + 26)\n}\nhalt(x)", "integer in 0..27");
+  rejected("state {\nk: packed = 2\nx: packed = digit_at(73, k - 0.5)\n}\nhalt(x)",
+           "must be an integer");
+  for (const std::string decl : {"packed = 2", "counter 0..3 = 2", "counter 2..4"}) {
+    const auto fields = "state {\na: packed[0..1] = [1, 2]\nk: " + decl + "\n}\n";
+    rejected(fields + "a[k] = 9\nhalt(k)", "integer in 0..1");
+    rejected(fields + "halt(a[k])", "integer in 0..1");
+  }
   rejected(wrapped + "halt(digit_at(42, pass(1.5)))", "must be an integer");
   rejected(wrapped + "match 0 {\n0 => halt(1)\npass(0) => halt(2)\notherwise => halt(3)\n}",
            "Duplicate match value");
@@ -1727,7 +1735,12 @@ void emulator_input_operands_and_stops() {
         require(calc.run_until_stable(2000, 6).stopped, "resume " + body);
       };
       for (const int input : inputs) {
-        calc.input_number(std::to_string(input), clear);
+        // input_number replays keystrokes. Change the sign after entering
+        // the digits, just as the reference interpreter does.
+        auto keys = std::to_string(input);
+        if (input < 0)
+          std::rotate(keys.begin(), keys.begin() + 1, keys.end());
+        calc.input_number(keys, clear);
         resume();
       }
       bool first = true;
@@ -1746,6 +1759,19 @@ void emulator_input_operands_and_stops() {
       check("state { a: packed = 5 }\na += read()\nhalt(a)", {3}, {8}, clear);
     }
     check("halt(10 + read())", {3}, {13});
+    check("state { n: counter 0..8 }\nn = read()\npause(n + 1, n + 1)\nhalt(n + 1, (n + 1):02)",
+          {1}, {22, 202});
+    check("state { n: counter -9..9 }\nn = read()\nhalt(1, digit_add(n, 2, 1))",
+          {-7}, {103});
+    check("state { n: counter 0..99 }\nn = read()\npause(1, 2 * n - n)\nhalt(1, sum(n, n, -n))",
+          {2}, {102, 102});
+    check("state { x: packed = 0 }\nfn pair(u, v) { return 10 * u + v }\n"
+          "pause(7)\nhalt(pair(!x, read()))", {3}, {13});
+    check("fn power(t) { return 2 }\nhalt(read() ^ power(1))", {-2}, {4});
+    check("state { x: packed }\nx = bit_set(8.02, 7)\nloop { break }\n"
+          "if 0 { x = 0 }\nhalt(x == 8.1)", {}, {0});
+    check("state {\na: packed[0..1] = [1, 2]\nk: packed = 2\n}\n"
+          "k = read()\na[k] = 9\nhalt(a[1])", {1}, {9});
     check("state { n: packed = 1 }\nfn inc() {\nn++\nreturn n\n}\n"
           "fn pick(t) {\nif t { return inc() }\nreturn n\n}\nhalt(pick(read()))", {1}, {2});
     check("state { x: packed = 2 }\npause(42)\nhalt(x + !read())", {0}, {3});

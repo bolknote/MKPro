@@ -18123,7 +18123,10 @@ bool source_field_matches_current_x(const LoweringContext& context,
                                     const PackedDisplayField& field) {
   return !field.literal && field.item != nullptr &&
          context.emitter.current_x_variable.has_value() &&
-         context.emitter.current_x_variable == field.item->name;
+         // emit_recall skips every alias of X. A prefix starting with such
+         // an alias consumes X, so it cannot also preserve a suffix in Y.
+         (context.emitter.current_x_variable == field.item->name ||
+          context.emitter.current_x_aliases.contains(field.item->name));
 }
 
 bool lower_packed_display_fields_in_order(
@@ -55817,8 +55820,7 @@ static CompileResult compile_with_input_storage(
         trace_stage("metadata-registers-preloads");
         trace_stage("metadata-index-program");
         index_program_metadata(context, *ast.v2);
-        if (lower_ascii(source).find("random") != std::string::npos)
-          core::emit::collect_random_origins(context, *ast.v2);
+        core::emit::collect_operand_origins(context, *ast.v2);
         if (source_has_entered) {
           analyze_manual_interaction_protocols(context, *ast.v2);
           result.interaction_protocols = context.interaction_protocols;

@@ -218,6 +218,14 @@ halt(a, ".", b)''', fields='a: counter 0..23 = 9\nb: counter 0..99 = 5')
                           'joined-prompt', 'input-value', 'first-label', 'literal-screen',
                           'fraction-screen', 'mask-equality', 'loop-input', 'roll-sequence'} - tags)
 
+    def test_function_prompt_boundaries(self):
+        for end, kinds in [('t', ['pause', 'read', 'halt']),
+                           ('read()', ['pause', 'halt'])]:
+            expr = 'showval(3) + read()' if end == 't' else 'showval(3) + 3'
+            stops = run(f'fn showval(t) {{\npause(t)\nreturn {end}\n}}\nhalt({expr})', 5).stops
+            self.assertEqual([stop.kind for stop in stops], kinds)
+            self.assertEqual(stops[-1].display, 8)
+
     def test_internal_word_and_display_are_distinct(self):
         for power in (50, 70, 99):
             tiny = D(1).scaleb(-power)
@@ -453,6 +461,20 @@ halt(a, ".", b)''', fields='a: counter 0..23 = 9\nb: counter 0..99 = 5')
             310057: [3, 3, 4, 3], 310058: [D('3.125'), 3], 310059: [2, 4, 4],
             310060: [0], 310061: [0], 310062: [0], 310063: [7, 4], 310064: [0],
             310065: [1], 310066: [0], 310067: [0], 310068: [0],
+            320000: [22], 320001: [202], 320002: [11], 320003: [22],
+            320004: [119], 320005: [103], 320006: [102], 320007: [102], 320008: [10],
+            320009: [7, 13], 320010: [7, 4], 320011: [7, 1], 320012: [7, 4],
+            **{i: [0] for i in range(320013, 320020)},
+            320020: [4], 320021: [4], 320022: [9], 320023: [9],
+            320024: [-1], 320025: [-1], 320026: [1], 320027: [1], 320028: [1],
+            320029: [0], 320030: [1], **{i: [D('1E-99')] for i in range(320031, 320034)},
+            320034: [10], 320035: [2], 320036: [9], 320037: [3, 8],
+            320038: [3, 8], 320039: [3, 8], 320045: [1, 9, 3, 4, 1],
+            320046: [9, 2, 3, 4, 0], 320048: [2],
+            **{i: [D('1E-50')] for i in range(320049, 320053)},
+            320053: [D('-1E-50')], 320054: [D('-1E-50')],
+            320055: [0], 320056: [1], 320057: [0], 320058: [1],
+            320059: [0], 320060: [1], 320061: [0], 320062: [0], 320063: [0],
         }
         cases = [case for case in read_cases(REGRESSIONS) if not case.diagnostic]
         self.assertCountEqual([c.index for c in cases], expected.keys())
@@ -645,9 +667,15 @@ class ROMTest(unittest.TestCase):
                 ('n = random(1..9)', '!!(n % 2)', odd),
                 ('n = roll()', '!!(n % 2)', odd),
                 ('n = random(1..9)', '1 - (n % 2)', even),
-                ('n = roll()', '1 - (n % 2)', even)]:
-            source = ('program Series {\nstate {\nx: packed\nn: packed\n}\n'
-                      'fn roll() { return random(1..9) }\n'
+                ('n = roll()', '1 - (n % 2)', even),
+                ('', 'int(random(1..9) * 0.5)', [v // 2 for v in rolls]),
+                ('', 'int(0.5 * random(1..9))', [v // 2 for v in rolls]),
+                ('n = random(1..9)', '!!odd(n)', odd),
+                ('n = random(1..9)', '!odd(n)', even),
+                ('a[1] = random(1..9)', 'min(a[1], 9)', rolls),
+                ('a[1] = random(1..9)', 'max(a[1], 1)', rolls)]:
+            source = ('program Series {\nstate {\nx: packed\nn: packed\na: packed[1..2]\n}\n'
+                      'fn odd(t) { return t % 2 }\nfn roll() { return random(1..9) }\n'
                       f'loop {{\n{store}\npause({expression})\n}}\n}}')
             events = [Stop('pause', D(n), draws=i + 1) for i, n in enumerate(expected)]
             for mode in (False, True):

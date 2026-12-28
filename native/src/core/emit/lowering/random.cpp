@@ -1,5 +1,9 @@
 #include "random.hpp"
 #include "mkpro/core/integer_bounds.hpp"
+#include "mkpro/core/emit/lowering/expr.hpp"
+#include "mkpro/core/v2_const.hpp"
+
+#include <cmath>
 
 #include "mkpro/core/constant_folder.hpp"
 #include "mkpro/core/parser.hpp"
@@ -61,8 +65,9 @@ bool has_continuous_feedback(const V2Program& program) {
 
 // Even a truncated draw can feed another К [x] and lock the MK-61
 // generator. Track its origin through int(), including inside macros.
-bool from_draw(const Expression& e, const std::set<std::string>& values,
-               const std::set<std::string>& results) {
+enum class Origin { Draw, Input };
+bool from_origin(const Expression& e, const std::set<std::string>& values,
+                 const std::set<std::string>& results, Origin origin) {
   if (e.kind == "identifier")
     return values.contains(e.name);
   if (e.kind == "indexed") {
@@ -74,11 +79,13 @@ bool from_draw(const Expression& e, const std::set<std::string>& values,
       return true;
     const auto name = lower_ascii(e.callee);
     if (name == "random")
-      return e.args.size() <= 3;
+      return origin == Origin::Draw && e.args.size() <= 3;
     if (name == "read" || name == "entered")
+      return origin == Origin::Input && name == "read";
+    if (origin == Origin::Input && (name == "int" || name == "sign"))
       return false;
   }
-  const auto contains = [&](const Expression& sub) { return from_draw(sub, values, results); };
+  const auto contains = [&](const Expression& sub) { return from_origin(sub, values, results, origin); };
   return (e.expr && contains(*e.expr)) || (e.left && contains(*e.left)) ||
          (e.right && contains(*e.right)) || std::any_of(e.args.begin(), e.args.end(), contains);
 }
@@ -143,12 +150,10 @@ std::optional<std::string> singleton_draw_result(const Expression& expression,
 }
 
 bool random_operand(const LoweringContext& context, const Expression& expression) {
-  return from_draw(expression, context.random_values, context.random_results);
+  return from_origin(expression, context.random_values, context.random_results, Origin::Draw);
 }
 
-void collect_random_origins(LoweringContext& context, const V2Program& program) {
-  if (has_continuous_feedback(program))
-    return;
+void collect_operand_origins(LoweringContext& context, const V2Program& program) {
   // Collect after call lifting so generated temporaries are ordinary bindings.
   // Each assignment, parameter and return adds a possible source. Iterate to
   // a fixed point to cover loops, forward calls and tail recursion.
@@ -164,17 +169,22 @@ void collect_random_origins(LoweringContext& context, const V2Program& program) 
         element_bank.emplace(state_bank_element_name(field, static_cast<int>(i)),
                              state_bank_key(field));
   std::vector<std::pair<std::string, Expression>> writes, returns;
-  const auto pass = [&](const std::string& name, const auto& argument) {
+  const auto pass = [&](const std::string& name, std::size_t count, const auto& argument) {
     if (const auto it = rules.find(name); it != rules.end()) {
       const auto& params = it->second->params;
-      for (std::size_t i = 0; i < params.size(); ++i)
+      // Lowered calls can already pass a parameter in X. Only explicit
+      // arguments are available here. Their lifted stores are scanned below.
+      for (std::size_t i = 0; i < std::min(params.size(), count); ++i)
         writes.emplace_back(params[i], argument(i));
     }
   };
   const auto scan = [&](const auto& statements, const std::string& fn) {
     visit_statements(statements, [&](const V2Statement& s) {
+      if (s.kind == "v2_read" && s.target)
+        writes.emplace_back(*s.target, Expression{.kind = "call", .callee = "read"});
       if (s.kind == "v2_invoke" && s.name)
-        pass(*s.name, [&](std::size_t i) { return parse_expression(s.args.at(i), s.line); });
+        pass(*s.name, s.args.size(),
+             [&](std::size_t i) { return parse_expression(s.args.at(i), s.line); });
       if ((s.kind == "v2_assign" || s.kind == "v2_update") && s.target && s.expr) {
         const auto target = parse_expression(*s.target, s.line);
         const auto expr = parse_expression(*s.expr, s.line);
@@ -196,7 +206,7 @@ void collect_random_origins(LoweringContext& context, const V2Program& program) 
           return;
         visit_expression_nodes(parse_expression(text, line), [&](const Expression& node) {
           if (node.kind == "call")
-            pass(node.callee, [&](std::size_t i) { return node.args.at(i); });
+            pass(node.callee, node.args.size(), [&](std::size_t i) { return node.args.at(i); });
         });
       });
     });
@@ -204,20 +214,127 @@ void collect_random_origins(LoweringContext& context, const V2Program& program) 
   scan(program.body, {});
   for (const auto& rule : program.rules)
     scan(rule.body, rule.name);
-  std::size_t previous;
-  do {
-    previous = context.random_values.size() + context.random_results.size();
-    for (const auto& [name, expr] : writes) {
-      if (!random_operand(context, expr))
-        continue;
-      context.random_values.insert(name);
-      if (const auto it = element_bank.find(name); it != element_bank.end())
-        context.random_values.insert(it->second);
+  const auto propagate = [&](auto& values, auto& results, Origin origin) {
+    std::size_t previous;
+    do {
+      previous = values.size() + results.size();
+      for (const auto& [name, expr] : writes) {
+        if (!from_origin(expr, values, results, origin))
+          continue;
+        values.insert(name);
+        if (const auto it = element_bank.find(name); it != element_bank.end())
+          values.insert(it->second);
+      }
+      for (const auto& [name, expr] : returns)
+        if (from_origin(expr, values, results, origin))
+          results.insert(name);
+    } while (previous != values.size() + results.size());
+  };
+  if (!has_continuous_feedback(program))
+    propagate(context.random_values, context.random_results, Origin::Draw);
+  propagate(context.input_values, context.input_results, Origin::Input);
+}
+
+namespace {
+
+bool full_input_range(const Expression& e, const LoweringContext& context) {
+  if (const auto n = numeric_value_of_expression(e, context.constants))
+    return *n != 0 && std::abs(*n) < 1;
+  return from_origin(e, context.input_values, context.input_results, Origin::Input) &&
+         !runtime_integer_bounds(e, context);
+}
+
+} // namespace
+
+bool needs_quotient_guard(const Expression& dividend, std::optional<double> divisor,
+                          const LoweringContext& context) {
+  // Decimal input has order >= -99. A shift by one digit is still
+  // handled by the ROM. A nonzero integer divided by any input is safe.
+  if (divisor && std::abs(*divisor) <= 10) {
+    // A previous shift can already have used up the extra decade.
+    if (dividend.op == "/" && dividend.right && dividend.left) {
+      if (const auto d = numeric_value_of_expression(*dividend.right, context.constants))
+        return needs_quotient_guard(*dividend.left, *d * *divisor, context);
     }
-    for (const auto& [name, expr] : returns)
-      if (random_operand(context, expr))
-        context.random_results.insert(name);
-  } while (previous != context.random_values.size() + context.random_results.size());
+    return needs_part_guard(dividend, context);
+  }
+  if (divisor)
+    if (const auto n = numeric_value_of_expression(dividend, context.constants))
+      return *n != 0 && std::abs(*n) < 1e-100 * std::abs(*divisor);
+  return full_input_range(dividend, context);
+}
+
+bool needs_part_guard(const Expression& e, const LoweringContext& context) {
+  if (e.kind == "unary" && e.expr && e.op == "-")
+    return needs_part_guard(*e.expr, context);
+  if (e.kind == "call" && !context.rules.contains(e.callee)) {
+    if (e.callee == "abs" && e.args.size() == 1)
+      return needs_part_guard(e.args.front(), context);
+    if ((e.callee == "sqr" && e.args.size() == 1) ||
+        (e.callee == "pow" && e.args.size() == 2 &&
+         numeric_value_of_expression(e.args[1], context.constants).value_or(0) >= 2))
+      return full_input_range(e.args.front(), context);
+  }
+  if (!e.left || !e.right)
+    return false;
+  if (e.op == "/")
+    return needs_quotient_guard(*e.left, numeric_value_of_expression(*e.right, context.constants),
+                                context);
+  if (e.op != "*")
+    return false;
+  for (const auto& factor : {e.left, e.right}) {
+    const auto n = numeric_value_of_expression(*factor, context.constants);
+    if (n && std::abs(*n) >= 0.1)
+      return false;
+  }
+  return full_input_range(*e.left, context) && full_input_range(*e.right, context);
+}
+
+void emit_decimal_part(MachineEmitter& emitter, bool fraction, bool protect_random, bool guard,
+                       const std::string& comment, std::optional<int> line) {
+  const auto ordinary = [&] {
+    if (!fraction && protect_random)
+      emit_random_integer(emitter, line);
+    else
+      emitter.emit_op(fraction ? 0x35 : 0x34, fraction ? "К {x}" : "К [x]", comment, line);
+  };
+  if (!guard) {
+    ordinary();
+    return;
+  }
+  // Below 1E-100 the MK-61 interprets a hidden negative order as a
+  // large positive one in both К [x] and К {x}. Compare the magnitude
+  // before splitting, keeping the unrounded operand in Y, never memory.
+  const auto normal = emitter.fresh_label("part_normal");
+  const auto done = emitter.fresh_label("part_done");
+  const auto restore = [&] {
+    emitter.emit_op(0x0d, "Cx", "discard magnitude test", line);
+    emitter.emit_op(0x10, "+", "restore original operand", line);
+  };
+  emitter.emit_op(0x0e, "В↑", "preserve operand of decimal part", line);
+  emitter.items.back().roles.push_back("preserve-dependent-current-x");
+  emitter.emit_op(0x31, "К |x|", "decimal part magnitude", line);
+  emitter.emit_number("1");
+  emitter.emit_op(0x11, "-", "compare magnitude with one", line);
+  emitter.emit_jump(0x5c, "F x<0", normal, "ordinary decimal part");
+  restore();
+  if (!fraction)
+    emitter.emit_op(0x0d, "Cx", "integer part below one", line);
+  emitter.emit_jump(0x51, "БП", done, "small decimal part");
+  emitter.emit_label(normal, {.hidden = true});
+  restore();
+  ordinary();
+  emitter.emit_label(done, {.hidden = true});
+}
+
+void emit_unary_transform(LoweringContext& context, const Expression& operand, int opcode,
+                          const std::string& mnemonic, const std::string& comment,
+                          std::optional<int> line) {
+  if (opcode == 0x34 || opcode == 0x35)
+    emit_decimal_part(context.emitter, opcode == 0x35, random_operand(context, operand),
+                      needs_part_guard(operand, context), comment, line);
+  else
+    context.emitter.emit_op(opcode, mnemonic, comment, line);
 }
 
 void RandomBlockOrigins::enter(std::size_t index) {
@@ -266,7 +383,7 @@ void RandomBlockOrigins::enter(std::size_t index) {
     if (s.kind == "v2_read")
       reaching_.erase(*s.target);
     if ((s.kind == "v2_assign" || s.kind == "v2_update") && s.expr) {
-      if (from_draw(parse_expression(*s.expr, s.line), reaching_, context_.random_results))
+      if (from_origin(parse_expression(*s.expr, s.line), reaching_, context_.random_results, Origin::Draw))
         reaching_.insert(*s.target);
       else if (s.kind == "v2_assign")
         reaching_.erase(*s.target);
@@ -290,10 +407,10 @@ bool random_setup_operand(const Expression& expression,
       continue;
     const auto init = parse_expression(preload.setup_expression_text.value_or(preload.value),
                                        preload.setup_source_line.value_or(0));
-    if (from_draw(init, draws, {}))
+    if (from_origin(init, draws, {}, Origin::Draw))
       draws.insert(*preload.setup_target_name);
   }
-  return from_draw(expression, draws, {});
+  return from_origin(expression, draws, {}, Origin::Draw);
 }
 
 } // namespace mkpro::core::emit

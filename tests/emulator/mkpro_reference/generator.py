@@ -45,9 +45,14 @@ VALUE_RELATIONS = ('prompt-flag', 'prompt-short-circuit', 'power-subscript', 'po
                    'width-nested', 'width-point', 'width-cancel', 'width-slot', 'width-minus',
                    'mask-exit', 'mask-procedure', 'mask-actual', 'mask-subscript',
                    'sign-quotient', 'clamp-square', 'zero-update')
+BOUNDARY_RELATIONS = ('repeat-field', 'signed-shift', 'correlated-sum', 'prompt-later',
+                      'mask-loop', 'mask-dead', 'mask-unused', 'mask-all-slots',
+                      'power-parameter', 'negated-product', 'equal-squares', 'square-base',
+                      'hidden-part', 'tiny-dividend', 'equal-actuals', 'adjacent-minus',
+                      'prompt-return', 'scaled-roll', 'helper-parity', 'clamped-roll')
 # bank-roll contributes a second independent variant.
 REQUIRED_RELATIONS = (*RANDOM_RELATIONS, 'bank-absolute', *FLOW_RELATIONS, *INTERACTIONS,
-                      *VALUE_RELATIONS)
+                      *VALUE_RELATIONS, *BOUNDARY_RELATIONS)
 
 
 class Builder:
@@ -760,7 +765,129 @@ class Builder:
         case.variants[relation] = case.source.replace(original, other, 1)
         return case
 
+    def boundary_pair(self, relation):
+        """Compare a boundary to an independent arithmetic or control-flow form."""
+        self.features.update(('metamorphic', 'boundary', relation))
+        a, b = self.r.randint(1, 8), self.r.randint(0, 9)
+        self.fields = {'x': 'packed'}
+        self.inputs = [b]
+        self.body = ['x = read()']
+        if relation in ('scaled-roll', 'helper-parity', 'clamped-roll'):
+            # Three independent observations from a reset ROM. Vary the
+            # spelling on each turn and require the complete dialogue.
+            self.fields = {'n': 'packed'}
+            self.inputs, self.draws, self.body = [], ['0.4', '0.6', '0.9'], []
+            self.functions['roll'] = 'fn roll() { return random(1..9) }'
+            if relation == 'helper-parity':
+                self.functions['odd'] = 'fn odd(t) { return t % 2 }'
+            if relation == 'clamped-roll':
+                self.fields = {'p': 'packed[1..2]'}
+            control = []
+            for stop in ('pause', 'pause', 'halt'):
+                draw = self.pick(['random(1..9)', 'roll()'])
+                if relation == 'scaled-roll':
+                    term = self.pick([f'0.5 * {draw}', f'{draw} * 0.5'])
+                    original, other = f'int({term})', f'int({draw} / 2)'
+                else:
+                    if relation == 'helper-parity':
+                        slot = 'n'
+                        original, other = self.pick([('!!odd(n)', 'n % 2'),
+                                                     ('!odd(n)', '1 - (n % 2)')])
+                    else:
+                        slot = self.pick(['p[1]', 'p[2]'])
+                        original = self.pick([f'min({slot}, 9)', f'max({slot}, 1)'])
+                        other = slot
+                    self.body.append(f'{slot} = {draw}')
+                    control.append(self.body[-1])
+                self.body.append(f'{stop}({original})')
+                control.append(f'{stop}({other})')
+            case = self.finish()
+            self.body = control
+            case.variants[relation] = self.finish().source
+            return case
+        if relation == 'repeat-field':
+            self.fields['x'] = 'counter 0..9'
+            term = self.pick([f'x + {a}', f'x == {a}', f'x < {a}'])
+            scale = 100 if '+' in term else 10
+            original, other = f'{term}, {term}', f'({term}) * {scale + 1}'
+        elif relation == 'signed-shift':
+            self.fields['x'] = 'counter -9..9'
+            self.inputs = [self.r.randint(-9, 9)]
+            original, other = f'{a}, digit_add(x, 2, 1)', f'{a}, (x + 10):02'
+        elif relation in ('correlated-sum', 'equal-actuals'):
+            self.fields['x'] = 'counter 0..99'
+            self.inputs = [self.r.randrange(100)]
+            if relation == 'correlated-sum':
+                term = self.pick(['2 * x - x', 'x * 2 - x', 'sum(x, x, -x)'])
+                original, other = f'{a}, {term}', f'{a}, x:02'
+            else:
+                self.functions['sub'] = 'fn sub(u, v) { return u - v }'
+                original, other = f'{a}, sub(x, x)', f'{a}, 0:01'
+        elif relation == 'prompt-later':
+            self.fields['x'] = f'packed = {a % 2}'
+            self.body = [f'pause({a})']
+            original = self.pick(['sum(!x, read())', 'digit_add(!x, 1, read())'])
+            other = '!x + read()'
+        elif relation.startswith('mask-'):
+            word = f'bit_set(8.{a - 1}2, 7)'
+            self.inputs, self.body = [], [f'x = {word}']
+            operand = 'x'
+            if relation == 'mask-loop':
+                self.body.append(self.pick(['loop { break }', 'while 0 { break }']))
+            elif relation == 'mask-dead':
+                self.body.append(f'if 0 {{ x = {b} }}')
+            elif relation == 'mask-unused':
+                self.functions['fill'] = 'fn fill(t) { x = t }'
+                self.functions['unused'] = 'fn unused(v) { fill(v) }'
+                self.body = [f'fill({word})']
+            else:
+                self.fields = {'i': 'counter 1..2', 'p': 'packed[1..2] = [0, 0]'}
+                self.inputs = [self.pick([1, 2])]
+                self.body = ['i = read()', f'p[1] = {word}', f'p[2] = {word}']
+                operand = 'p[i]'
+            original, other = f'{operand} == 8.{a}', f'bit_xor({operand}, 8.{a}) == 8'
+        elif relation == 'power-parameter':
+            self.functions['power'] = 'fn power(t) { return 2 }'
+            self.inputs = [-a]
+            original, other = f'x ^ power({b})', 'sqr(x)'
+        elif relation in ('negated-product', 'equal-squares', 'square-base', 'hidden-part'):
+            self.inputs = [f'{self.pick([-1, 1]) * a}E-50']
+            if relation == 'negated-product':
+                term = self.pick(['0 - sqr(x)', 'sqr(x) * (-1)', '(-1) * sqr(x)'])
+                original, other = f'sign({term})', '-sign(sqr(x))'
+            elif relation == 'equal-squares':
+                op = self.pick(['min', 'max'])
+                original, other = f'sign({op}(sqr(x), sqr(x)))', 'sign(sqr(x))'
+            elif relation == 'square-base':
+                original, other = 'sign(min(sqr(x), x))', 'sign(x)'
+            else:
+                op = self.pick(['int', 'frac'])
+                original = f'sign({op}(x / 1E{self.pick([50, 51, 52])}))'
+                other = 'sign(x)' if op == 'frac' else '0'
+        elif relation == 'tiny-dividend':
+            self.inputs = [f'{self.pick([-1, 1]) * a}E-99']
+            original, other = f'x % {self.pick([10, 100, 1000])}', 'x'
+        elif relation == 'adjacent-minus':
+            original, other = self.pick([('--x', 'x'), (f'{a}--x', f'{a} + x')])
+        elif relation == 'prompt-return':
+            self.functions['showval'] = 'fn showval(t) {\n  pause(t)\n  return t\n}'
+            self.body = []
+            original, other = f'showval({a}) + read()', 'x + read()'
+        else:
+            raise ValueError(relation)
+        self.body.append(f'halt({original})')
+        case = self.finish()
+        replacement = f'halt({other})'
+        if relation == 'prompt-return':
+            replacement = f'pause({a})\nx = {a}\n{replacement}'
+        case.variants[relation] = case.source.replace(f'halt({original})', replacement)
+        return case
+
     def build(self):
+        # Use a separate deterministic sample so that ordinary templates
+        # keep their previous random choices.
+        if self.index % 19 == 18:
+            return self.boundary_pair(self.pick(BOUNDARY_RELATIONS))
         if self.r.randrange(4) == 0:
             return self.paired()
         if self.r.randrange(4) == 0:
@@ -821,6 +948,10 @@ def alternate_inputs(case):
     if case.variants and case.inputs:
         # Keep the preconditions of the relation (e.g. k == x in a
         # partial prompt, or the literal copy of the position y).
+        if 'mask-all-slots' in tags:
+            return replace(case, inputs=[3 - case.inputs[0]])
+        if tags & {'negated-product', 'equal-squares', 'square-base', 'hidden-part', 'tiny-dividend'}:
+            return replace(case, inputs=[str(-Decimal(case.inputs[0]))])
         if 'cell-input' in tags:
             return replace(case, inputs=[11 if case.inputs[0] != 11 else 22])
         if tags & {'power-formula', 'power-subscript'}:
@@ -881,14 +1012,16 @@ def required_pairs(seed, quota, attempts=None):
     """Count distinct dialogues, including the variant and actual inputs."""
     index, seen = 0, set()
     for _ in range(quota):
-        for name in (*RANDOM_RELATIONS, *FLOW_RELATIONS, *INTERACTIONS, *VALUE_RELATIONS):
+        for name in (*RANDOM_RELATIONS, *FLOW_RELATIONS, *INTERACTIONS,
+                     *VALUE_RELATIONS, *BOUNDARY_RELATIONS):
             for attempt in range(max(256, 8 * quota)):
                 builder = Builder(seed, index)
                 index += 1
                 case = (builder.paired(name) if name in RANDOM_RELATIONS else
                         builder.flow_pair(name) if name in FLOW_RELATIONS else
                         builder.interaction_pair(name) if name in INTERACTIONS else
-                        builder.value_pair(name))
+                        builder.value_pair(name) if name in VALUE_RELATIONS else
+                        builder.boundary_pair(name))
                 if attempts is not None:
                     attempts.update(case.variants.keys())
                 keys = {(rule, pair_key(case, variant)) for rule, variant in case.variants.items()}

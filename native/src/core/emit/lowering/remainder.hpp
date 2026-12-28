@@ -90,7 +90,7 @@ inline bool fractional_remainder_safe(const Expression& dividend, std::optional<
 template <typename LowerDivisor>
 bool emit_remainder(MachineEmitter& emitter, std::optional<double> divisor, bool scale,
                     bool protect_random, LowerDivisor lower_divisor,
-                    const std::function<void()>& recall_dividend = {}) {
+                    const std::function<void()>& recall_dividend = {}, bool guard = false) {
   if (scale && std::abs(*divisor) == 1) {
     emitter.emit_op(0x35, "К {x}", "remainder modulo one");
     return true;
@@ -137,12 +137,8 @@ bool emit_remainder(MachineEmitter& emitter, std::optional<double> divisor, bool
     emitter.emit_op(0x0f, "F Вx", "restore divisor");
     emitter.emit_op(0x14, "<->", "restore quotient");
   }
-  if (scale)
-    emitter.emit_op(0x35, "К {x}", "remainder fractional part");
-  else if (protect_random)
-    emit_random_integer(emitter);
-  else
-    emitter.emit_op(0x34, "К [x]", "truncate quotient");
+  emit_decimal_part(emitter, scale, protect_random, guard,
+                    scale ? "remainder fractional part" : "truncate quotient");
   if (reload)
     emitter.emit_op(reload->opcode, reload->mnemonic, reload->comment, reload->source_line,
                     reload->raw);

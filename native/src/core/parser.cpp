@@ -20,6 +20,7 @@
 #include <map>
 #include <regex>
 #include <set>
+#include <span>
 #include <sstream>
 #include <string>
 #include <unordered_set>
@@ -1624,6 +1625,15 @@ Expression analysis_formula(const V2Program& program, const Expression& source,
 
 // Dynamic operands remain the program's responsibility. A constant that
 // cannot be emitted as one literal still needs a proof of integrality.
+// A single-argument halt also stores its expression in target. Only
+// these statement kinds actually write the named storage.
+void visit_writes(const V2Statement& s, const auto& visit) {
+  if (s.target && (s.kind == "v2_assign" || s.kind == "v2_update" || s.kind == "v2_read"))
+    visit(*s.target);
+  for (const auto& output : s.outputs)
+    visit(output.target);
+}
+
 bool invalid_static_integer(const Expression& expression,
                             const std::map<std::string, Expression>& constants, int min, int max) {
   const auto literal = core::validation_literal(expression, constants);
@@ -1636,6 +1646,25 @@ bool invalid_static_integer(const Expression& expression,
   }
   const auto number = core::numeric_value_of_expression(*literal, constants);
   return !number || std::trunc(*number) != *number || *number < min || *number > max;
+}
+
+// The same position checks apply before and after resolving initializer
+// dependencies. A digit position can be negative, a bit index cannot.
+void validate_position(const Expression& node, int line, const std::set<std::string>& functions,
+                       const auto& invalid) {
+  if (node.kind == "call" && !functions.contains(node.callee)) {
+    const auto name = lower_ascii_text(node.callee);
+    if ((name == "digit_at" || name == "digit_add" || name == "digit_set") &&
+        node.args.size() >= 2 && invalid(node.args[1], std::numeric_limits<int>::min(),
+                                         std::numeric_limits<int>::max()))
+      throw ParseError("Digit position for '" + node.callee + "' must be an integer", line);
+    const bool mask = name == "bit_mask" && node.args.size() == 1;
+    const bool indexed_bit =
+        node.args.size() == 2 &&
+        (name == "bit_has" || name == "bit_set" || name == "bit_clear" || name == "bit_toggle");
+    if ((mask || indexed_bit) && invalid(node.args.back(), 0, 27))
+      throw ParseError("Bit index for '" + node.callee + "' must be an integer in 0..27", line);
+  }
 }
 
 // Keep source bindings separate from the flattened register names of bank
@@ -1670,19 +1699,7 @@ void bind_state_banks(V2Program& program, const std::map<std::string, Expression
           throw ParseError("Indexed state '" + node.name + "' requires an index", line);
         names.insert(node.name);
       }
-      if (node.kind == "call" && !functions.contains(node.callee)) {
-        const auto name = lower_ascii_text(node.callee);
-        if ((name == "digit_at" || name == "digit_add" || name == "digit_set") &&
-            node.args.size() >= 2 && invalid(node.args[1], std::numeric_limits<int>::min(),
-                                             std::numeric_limits<int>::max()))
-          throw ParseError("Digit position for '" + node.callee + "' must be an integer", line);
-        const bool mask = name == "bit_mask" && node.args.size() == 1;
-        const bool indexed_bit =
-            node.args.size() == 2 &&
-            (name == "bit_has" || name == "bit_set" || name == "bit_clear" || name == "bit_toggle");
-        if ((mask || indexed_bit) && invalid(node.args.back(), 0, 27))
-          throw ParseError("Bit index for '" + node.callee + "' must be an integer in 0..27", line);
-      }
+      validate_position(node, line, functions, invalid);
       if (node.kind != "indexed" || !node.index)
         return;
       const auto key = core::bank_member_key(node.base, node.field);
@@ -1796,10 +1813,7 @@ NamesByFunction bind_parameters(V2Program& program, const std::vector<SourceLine
           if (std::find(rule->params.begin(), rule->params.end(), name) == rule->params.end())
             writes[rule->name].insert(name);
         };
-        if (s.target && (s.kind == "v2_assign" || s.kind == "v2_update" || s.kind == "v2_read"))
-          written(*s.target);
-        for (const auto& output : s.outputs)
-          written(output.target);
+        visit_writes(s, written);
       }
       core::visit_statement_expressions(s, [&](const std::string& text, int line) {
         const auto expr = parse_expression(text, line);
@@ -2069,8 +2083,22 @@ class ValueExpressions {
                         callee == "diag_right_index" || callee == "bit_mask" ||
                         callee == "bit_has" || callee == "bit_set" || callee == "bit_clear" ||
                         callee == "bit_toggle";
+    // A pure argument can still emit a branch or a temporary. If the
+    // first observable argument reads the keyboard, lower its own prelude
+    // first, just as for binary operators. Conditional reads stay guarded.
+    auto first = std::find_if(args.begin(), args.end(), [&](const Expression& a) {
+      return core::expression_calls_any(a, effectful_functions_);
+    });
+    const bool early = first != args.begin() && first != args.end() &&
+        core::expression_calls_any(*first, std::set<std::string>{"read"}) &&
+        std::none_of(args.begin(), first, [&](const Expression& a) {
+          return needs_left_capture(a, *first);
+        });
+    if (early)
+      value(*first, before, line);
     for (auto it = args.begin(); it != args.end(); ++it) {
-      value(*it, before, line);
+      if (!early || it != first)
+        value(*it, before, line);
       // digit_set reads the original number twice. A computed selector
       // is not a second copy of the value. Spatial loops likewise need
       // one stable coordinate, even when it comes from a singleton draw.
@@ -2222,8 +2250,25 @@ class ValueExpressions {
       const auto result = analysis_formula(program_, e, user_functions_);
       return !core::expression_calls_any(result, user_functions_) && mask(result);
     }
-    if (e.kind == "indexed")
-      return mask_fields_.contains(core::bank_member_key(e.base, e.field));
+    if (e.kind == "indexed") {
+      const auto bank = core::bank_member_key(e.base, e.field);
+      if (mask_fields_.contains(bank))
+        return true;
+      if (key.empty()) {
+        // An unknown selector can still carry a known representation.
+        // Check the reaching definition of every slot, not its initializer.
+        for (const auto& field : program_.state) {
+          if (!field.bank || core::state_bank_key(field) != bank)
+            continue;
+          for (long long i = field.bank->min; i <= field.bank->max; ++i) {
+            const auto slot = bank + "[" + std::to_string(i) + "]";
+            if (!facts_.masks.find(slot) && !mask_fields_.contains(binding(scope_, slot)))
+              return false;
+          }
+          return true;
+        }
+      }
+    }
     return false;
   }
 
@@ -2252,12 +2297,69 @@ class ValueExpressions {
            s.kind == "v2_loop" || s.kind == "v2_control_loop";
   }
 
+  std::optional<bool> known_condition(const V2Statement& s) const {
+    if ((s.kind != "v2_if" && s.kind != "v2_while") || !s.predicate ||
+        s.predicate->kind != "v2_compare")
+      return std::nullopt;
+    const auto& p = *s.predicate;
+    const auto test = parse_expression("(" + p.left + ") " + p.op + " (" + p.right + ")", s.line);
+    if (!core::expression_is_call_free(test))
+      return std::nullopt;
+    if (const auto literal = core::validation_literal(test, named_constants_))
+      if (const auto n = core::numeric_value_of_expression(*literal, named_constants_))
+        return (*n != 0) != s.negated;
+    return std::nullopt;
+  }
+
+  // At a loop header only reachable writes can invalidate an invariant.
+  // Stop scanning a path after a transfer. Nested loops and match branches
+  // have their own exits and hence cannot terminate the surrounding scan.
+  bool loop_writes(std::span<const V2Statement> body, const auto& kill) const {
+    for (const auto& step : body) {
+      kill(step);
+      if (step.is_loop_transfer() || step.kind == "v2_return" || step.kind == "v2_stop")
+        return false;
+      const auto test = known_condition(step);
+      if (step.kind == "v2_while" && test == false)
+        continue;
+      loop_writes(step.body, kill);
+      const bool then_live = test != false && loop_writes(step.then_body, kill);
+      const bool else_live = test != true && loop_writes(step.else_body, kill);
+      if (step.kind == "v2_if" && !then_live && !else_live)
+        return false;
+      for (const auto& branch : step.cases)
+        if (branch.action)
+          loop_writes({branch.action.get(), 1}, kill);
+      if (step.otherwise)
+        loop_writes({step.otherwise.get(), 1}, kill);
+    }
+    return true;
+  }
+
   void enter_flow(const V2Statement& s) {
     if (loop_statement(s)) {
       const bool conditional = s.kind != "v2_loop" &&
                                (s.kind != "v2_control_loop" || !s.body.empty());
-      loop_exits_.push_back(Facts{.reachable = facts_.reachable && conditional});
-      facts_ = Facts{.reachable = facts_.reachable};
+      // Every iteration sees the incoming definitions of storage the loop
+      // cannot write. Include calls in tests, updates and raw outputs.
+      const auto kill = [&](const V2Statement& step) {
+        visit_writes(step, [&](const std::string& target) {
+          facts_.invalidate(trim(target.substr(0, target.find('['))));
+        });
+        visit_calls(step, [&](const std::string& name, const auto&) {
+          if (auto it = writes_.find(name); it != writes_.end())
+            for (const auto& global : it->second)
+              facts_.invalidate(global);
+        });
+      };
+      kill(s);
+      const bool skipped = known_condition(s) == false;
+      if (!skipped)
+        for (const auto* body : {&s.body, &s.then_body, &s.else_body})
+          loop_writes(*body, kill);
+      loop_exits_.push_back(conditional ? facts_ : Facts{.reachable = false});
+      if (skipped)
+        facts_.reachable = false;
     }
     forget_writes(s);
   }
@@ -2266,6 +2368,12 @@ class ValueExpressions {
     visit(s.body);
     if (!s.then_body.empty() || !s.else_body.empty()) {
       auto incoming = facts_;
+      // Still visit dead code for source checks, but do not merge its
+      // writes or its arguments into the live successor.
+      if (const auto taken = known_condition(s)) {
+        facts_.reachable &= *taken;
+        incoming.reachable &= !*taken;
+      }
       visit(s.then_body);
       std::swap(incoming, facts_);
       visit(s.else_body);
@@ -2329,7 +2437,7 @@ class ValueExpressions {
       const auto inspect = [&](const V2Statement& s, const auto& self) -> void {
         enter_flow(s);
         visit_calls(s, bind);
-        if (s.kind == "v2_invoke" && s.name && rules.contains(*s.name))
+        if (facts_.reachable && s.kind == "v2_invoke" && s.name && rules.contains(*s.name))
           collect_rule(rules.at(*s.name), collect_rule);
         if (s.kind == "v2_return")
           exits.intersect(facts_);
@@ -2366,8 +2474,11 @@ class ValueExpressions {
       entry_masks_.clear();
       return_facts_.clear();
       collect(nullptr, collect);
+      // The next wave starts only at reachable expression calls. Walking
+      // all rules would let an unused wrapper weaken a real callee's facts.
       for (const auto& rule : program_.rules)
-        collect(&rule, collect);
+        if (previous.contains(rule.name))
+          collect(&rule, collect);
     } while (previous != entry_masks_);
   }
 
@@ -2569,7 +2680,9 @@ class ValueExpressions {
   bool normalize_expression(std::string& text, int line) const {
     if (text.find_first_of("!=") == std::string::npos &&
         (input_formulas_.empty() || text.find('(') == std::string::npos) &&
-        (facts_.integers.empty() || text.find("int") == std::string::npos))
+        (facts_.integers.empty() || (text.find("int") == std::string::npos &&
+                                     text.find("min") == std::string::npos &&
+                                     text.find("max") == std::string::npos)))
       return false;
     auto e = parse_expression(text, line);
     bool changed = false;
@@ -2584,12 +2697,45 @@ class ValueExpressions {
         node = std::move(operand);
         changed = true;
       }
+      // Keep a pure remainder formula visible to both ! and !!. Testing
+      // an opaque result instead can introduce a second К {x} before К СЧ.
+      if (node.op == "!" && node.expr && !user_functions_.empty()) {
+        auto& operand = node.expr->op == "!" && node.expr->expr ? node.expr->expr : node.expr;
+        if (operand->kind == "call" && user_functions_.contains(operand->callee) &&
+            !core::expression_calls_any(*operand, effectful_functions_)) {
+          auto formula = analysis_formula(program_, *operand, user_functions_);
+          if (formula.op == "%" && core::expression_is_call_free(formula)) {
+            operand = std::make_shared<Expression>(std::move(formula));
+            changed = true;
+          }
+        }
+      }
       if (node.op == "!" && node.expr && node.expr->op == "!" && node.expr->expr) {
         const auto range = integral_range(*node.expr->expr);
         if (range && range->first >= 0 && range->second <= 1) {
           Expression operand = std::move(*node.expr->expr);
           node = std::move(operand);
           changed = true;
+        }
+      }
+      // Keep exact reaching bounds for bank elements until the last
+      // consumer. К max can affect the next draw even when it is a no-op.
+      if (node.kind == "call" && (node.callee == "min" || node.callee == "max") &&
+          !user_functions_.contains(node.callee) && node.args.size() == 2) {
+        for (std::size_t i : {0U, 1U}) {
+          const auto& arg = node.args[i];
+          const auto& limit = node.args[1 - i];
+          if (limit.kind != "number")
+            continue;
+          const auto* range = facts_.integers.find(storage_key(arg));
+          const auto bound = core::integer_bounds(limit, named_constants_, {});
+          if (range && bound && (node.callee == "min" ? range->second <= bound->first
+                                                       : range->first >= bound->second)) {
+            auto value = arg;
+            node = std::move(value);
+            changed = true;
+            break;
+          }
         }
       }
       if ((node.op == "==" || node.op == "!=") && needs_mask_comparison(*node.left, *node.right)) {
@@ -3312,6 +3458,12 @@ public:
           }
         });
         if (substituted) {
+          core::visit_expression_nodes(expr, [&](const Expression& node) {
+            validate_position(node, field.line, user_functions_, [&](const Expression& pos,
+                                                                      int low, int high) {
+              return invalid_static_integer(pos, constants, low, high);
+            });
+          });
           items.back() = core::expression_source(expr);
           changed = true;
         }
@@ -3345,12 +3497,43 @@ public:
     for (const auto& [name, value] : initial_literals)
       if (scalars.contains(name))
         index_constants_.emplace(name, value);
+    const auto writes = [&](const Statements& body) {
+      visit_statements(body, [&](const V2Statement& s) {
+        visit_writes(s, [&](const std::string& target) { index_constants_.erase(target); });
+      });
+    };
+    writes(program_.body);
+    for (const auto& rule : program_.rules) {
+      writes(rule.body);
+      for (const auto& formal : rule.params)
+        index_constants_.erase(formal);
+    }
     const auto check_assignments = [&](Statements& body) {
       visit_statements(body, [&](V2Statement& s) {
-        if (s.target)
-          index_constants_.erase(*s.target);
-        for (const auto& output : s.outputs)
-          index_constants_.erase(output.target);
+        // Reject disjoint ranges without adding any runtime checks. Only
+        // read-only values, never a mutable field's seed, may pin an index.
+        if (!banks.empty())
+          core::visit_statement_expressions(s, [&](const std::string& text, int line) {
+            if (text.find('[') == std::string::npos)
+              return;
+            core::visit_expression_nodes(parse_expression(text, line), [&](const Expression& node) {
+              if (node.kind != "indexed" || !node.index)
+                return;
+              const auto key = core::bank_member_key(node.base, node.field);
+              if (!banks.contains(key))
+                return;
+              const auto& bank = *banks.at(key)->bank;
+              const auto index = analysis_formula(program_, *node.index, user_functions_);
+              if (core::expression_calls_any(index, user_functions_))
+                return;
+              const auto range = core::integer_bounds(index, index_constants_, bounded);
+              if (invalid_static_integer(index, index_constants_, bank.min, bank.max) ||
+                  (range && (range->first > bank.max || range->second < bank.min)))
+                throw ParseError("Index '" + core::expression_source(*node.index) + "' for '" +
+                                     key + "' must be an integer in " + std::to_string(bank.min) +
+                                     ".." + std::to_string(bank.max), line);
+            });
+          });
         if (s.items)
           resolve_display_fields(*s.items, constants, bounded);
         if (s.kind != "v2_assign" || !s.target || !s.expr)

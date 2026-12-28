@@ -195,6 +195,18 @@ With `b: counter 0..9 = 9` and `fn inc(t) { return t + 1 }`,
 in one place. With `c: counter 0..99 = 2`, `halt(1, ".", c + 0)` displays
 `1,02` because the range reserves two places after the point.
 
+Each occurrence of a field contributes to the display. With
+`n: counter 0..8 = 1`, `halt(n + 1, n + 1)` shows `22` and
+`halt(n + 1, (n + 1):02)` shows `202`.
+
+For `n: counter -9..9`, `digit_add(n, 2, 1)` equals `n + 10` and
+ranges from 1 to 19. Thus `halt(1, digit_add(n, 2, 1))` displays
+`103` for −7 and `119` for 9. With `c: counter 0..99`, both
+`2 * c - c` and `sum(c, c, -c)` take the same two places as `c`.
+With `fn sub(u, v) { return u - v }`, `sub(c, c)` always yields zero
+and takes one place. These bounds rely on exact intermediate arithmetic
+and repeated reads of the same value.
+
 For `packed` fields `a = 1` and `b = 2`, `halt(a, ".", b)` and
 `halt(a + 0, ".", b)` display `1,2`. Repeating `a` displays `1,1`.
 A bitwise row such as `bit_not(5 / 9)` after the point uses its video
@@ -313,6 +325,17 @@ The same stop works for `if read() > 2` and `halt(!read())`. If `ask()`
 shows `42`, enter `3` and press `С/П` once to see `0` from `halt(!read())`
 immediately after the call. A read on the right of `&&` or `||` still
 runs only when the left operand requires it.
+
+An unconditional read in a later argument can use the same stop.
+With `x = 0`, enter 3 at `pause(7)`. The next statement
+`halt(sum(!x, read()))` immediately shows 4. With
+`fn pair(u, v) { return 10 * u + v }`, `halt(pair(!x, read()))`
+shows 13 for the same answer.
+
+A `return` after `pause` closes the function's prompt. If `showval(t)`
+executes `pause(t)` followed by `return t`, `showval(3) + read()`
+first shows 3. Press `С/П` and enter 5 at the next stop to get 8.
+A function that ends in `return read()` takes its own input at its pause.
 
 A function can also take its first input at the caller's pause. With
 `fn f() { return read() + 1 }`, put `halt(f())` immediately after `pause(42)`.
@@ -566,6 +589,11 @@ separate game model.
 
 ### Initializer dependencies
 
+Argument checks also apply after substitution. With `k: packed = 2`
+in an earlier field, `bit_mask(k + 26)` uses bit 28 and
+`digit_at(73, k - 0.5)` uses a fractional position. Both initializers
+are compile-time errors.
+
 An initializer can read the starting value of an earlier scalar field.
 This program displays `1235`, then `5`.
 
@@ -655,6 +683,11 @@ The index `1 / 3` is invalid even for a range starting at zero.
 This check includes expressions with `const`. For a variable index, the
 program must ensure the value is integral and in bounds. The compiler
 adds no run-time checks.
+
+If the entire possible index range lies outside the array, compilation
+fails. For `a: packed[0..1]`, `a[k] = 9` is invalid with a
+`k: counter 2..4` or an unchanged `k: packed = 2`. If a statement
+writes `k`, its initial value alone cannot establish the index.
 
 `slots[1]` and a separately declared `slots_1` store independent values.
 The same applies to `front_line[2].robots` and `front_line_robots_2`.
@@ -1465,6 +1498,9 @@ still raise `a` to the power `b`. The compiler uses dedicated
 MK-61 commands for `x ^ 2` and `10 ^ x`. A variable exponent uses the
 precision of `F x^y`. Even an integer result may have a small rounding error.
 
+In an expression `--n` means `-(-n)` and `7--n` means `7 - (-n)`.
+Both leave `n` unchanged. The standalone statement `n--` decrements it.
+
 For small fixed integer powers the compiler uses squares and products.
 This includes an unchanged field initialized to a suitable exponent.
 With `k: packed = 3`, entering `-3` at `halt(read() ^ k)` produces `-27`.
@@ -1475,6 +1511,10 @@ A fixed exponent can come from an array element or a function. With
 `-8`. With `fn f() { return -3 }`, the same input at `halt(read() ^ f())`
 produces `-0.125`. A write through a variable index can change the exponent,
 so the compiler takes these writes into account too.
+
+With `fn power(t) { return 2 }`, the compiler also knows the value of
+`power(1)`. Entering −2 at `halt(read() ^ power(1))` gives 4. An
+argument that reads input or calls the generator retains that effect.
 
 For an unchanged element the same rule applies to a computed index
 `a[1 + 0]`, a named initializer `[N, 2]` with `const N = 3`, or a call to
@@ -1581,6 +1621,13 @@ For these rolls `int(0.5 * n)`, `int(n * 0.5)` and `int(n / 2)` are
 equivalent. After `a[2] = random(1..9)`, displaying `int(a[2])` or `a[2]`
 preserves the next draw. The compiler tracks the integral value in the
 bank slot because an extra truncation can disturb the MK-61 generator.
+
+The same half-roll sequence holds when `random(1..9)` or a call to
+`fn roll() { return random(1..9) }` replaces `n` directly. With
+`fn odd(t) { return t % 2 }`, `!!odd(n)` gives the same parity as
+`n % 2` and `!odd(n)` gives the opposite flag. After
+`a[1] = random(1..9)`, both `min(a[1], 9)` and `max(a[1], 1)` preserve
+the current value and the subsequent rolls.
 
 In this range `n % 2 > 0` and `n % 2 != 0` are equivalent. If you copy
 the draw with `a = random(1..9)` followed by `n = a`, the compiler still
@@ -1695,6 +1742,11 @@ After an unconditional `loop`, the exits through `break` determine the
 value. The compiler also tracks mask stores in procedures and mask
 arguments at call sites. With a fixed `i = 1`, both `a[1 + 0]` and
 `a[i]` refer to the same slot.
+
+A loop that leaves a mask untouched preserves its comparison rule.
+An unreachable write inside `if 0` or a call from an unused function
+does not affect it. If all slots hold masks, a read through any valid
+variable index `a[i]` yields a mask as well.
 
 When a function reads `x` from `state`, the bit comparison applies if
 `x` holds a mask at every call. In the [procedure example](../examples/README.md#a-mask-returned-through-a-procedure),
@@ -1858,6 +1910,13 @@ both prompts remain even when the second digit overwrites the first one.
 | `i > j \|\| i < j` | `i != j` |
 
 ### Intermediate values and the display
+
+For `x = 1E-50`, `sign(0 - sqr(x))` gives −1 and
+`sign(min(sqr(x), x))` gives 1. The intermediate quotient `x / 1E51`
+is `1E-101`. Its integer part is zero and its fractional part is
+positive. The MK-61 instructions `К [x]` and `К {x}` misinterpret that
+exponent. The compiler accounts for small quotients when dividing
+keyboard input. For `x = 1E-99`, `halt(x % 100)` displays `1E-99`.
 
 Enter `1E-50` in `x`. The screen at `pause(x ^ 2)` shows zero, yet
 `sign(x ^ 2)` gives `1` and `(x ^ 2) * 1E50` recovers `1E-50`. An

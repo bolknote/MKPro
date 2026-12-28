@@ -1413,8 +1413,7 @@ class ConstantFolder {
         if (is_comparison_operator(value.op) && value.left && value.right &&
             scalar(*value.left) && scalar(*value.right))
           scalar_predicates_.insert(rule.name);
-        if (rule.params.empty())
-          return_formulas_.emplace(rule.name, value);
+        return_formulas_.emplace(rule.name, ReturnFormula{rule.params, value});
       }
     }
     fold_statements(program.body);
@@ -1463,7 +1462,11 @@ class ConstantFolder {
   std::set<std::string> invariant_;
   std::map<std::string, Expression> fixed_values_;
   std::map<std::string, Expression> immutable_values_;
-  std::map<std::string, Expression> return_formulas_;
+  struct ReturnFormula {
+    std::vector<std::string> params;
+    Expression value;
+  };
+  std::map<std::string, ReturnFormula> return_formulas_;
   BoundedFields fields_;
   BoundedFields ranges_;
   ConstantFoldResult result_;
@@ -1529,34 +1532,49 @@ class ConstantFolder {
 
   // Evaluate the index and the exponent with the same decimal arithmetic.
   // Never substitute through an effect, a mutable slot or a recursive call.
-  std::optional<Expression> immutable_number(const Expression& e, unsigned& budget) {
+  std::optional<Expression> immutable_number(const Expression& e, unsigned& budget,
+      const std::map<std::string, Expression>& locals = {}) {
     if (!budget)
       return std::nullopt;
     --budget;
     if (e.kind == "number")
       return e;
-    if (e.kind == "call" && e.args.empty()) {
-      if (auto it = return_formulas_.find(e.callee); it != return_formulas_.end())
-        return immutable_number(it->second, budget);
+    if (e.kind == "call") {
+      const auto fn = return_formulas_.find(e.callee);
+      if (fn == return_formulas_.end() || fn->second.params.size() != e.args.size())
+        return std::nullopt;
+      // Even an unused parameter is evaluated. Require every argument to
+      // be an immutable number before removing the call (including draws).
+      std::map<std::string, Expression> arguments;
+      for (std::size_t i = 0; i < e.args.size(); ++i) {
+        auto arg = immutable_number(e.args[i], budget, locals);
+        if (!arg)
+          return std::nullopt;
+        arguments.emplace(fn->second.params[i], std::move(*arg));
+      }
+      return immutable_number(fn->second.value, budget, arguments);
     }
     if (e.kind == "unary" && e.op == "-" && e.expr) {
-      if (auto n = immutable_number(*e.expr, budget))
+      if (auto n = immutable_number(*e.expr, budget, locals))
         return negate_number_expression(*n);
     }
     if (e.kind == "binary" && e.left && e.right &&
         (e.op == "+" || e.op == "-" || e.op == "*" || e.op == "/" || e.op == "%")) {
-      auto a = immutable_number(*e.left, budget);
-      auto b = immutable_number(*e.right, budget);
+      auto a = immutable_number(*e.left, budget, locals);
+      auto b = immutable_number(*e.right, budget, locals);
       if (a && b)
         return fold_numeric_binary(e.op, *a, *b);
     }
     if (e.kind != "identifier" && e.kind != "indexed")
       return std::nullopt;
+    if (e.kind == "identifier")
+      if (const auto local = locals.find(e.name); local != locals.end())
+        return local->second;
     auto key = e.name;
     if (e.kind == "indexed") {
       if (!e.index)
         return std::nullopt;
-      const auto index = immutable_number(*e.index, budget);
+      const auto index = immutable_number(*e.index, budget, locals);
       const auto i = index ? numeric_index_value(*index) : std::nullopt;
       if (!i)
         return std::nullopt;
@@ -1591,6 +1609,22 @@ class ConstantFolder {
     return nullptr;
   }
 
+  static const Expression* negated_operand(const Expression& input) {
+    const auto minus_one = [](const Expression& factor) {
+      return is_numeric_value(factor, -1) ||
+             (factor.op == "-" && factor.expr && is_numeric_value(*factor.expr, 1));
+    };
+    const Expression* negated = input.op == "-" ? input.expr.get() : nullptr;
+    if (input.left && input.right) {
+      if ((input.op == "-" && is_numeric_value(*input.left, 0)) ||
+          (input.op == "*" && minus_one(*input.left)))
+        negated = input.right.get();
+      else if ((input.op == "*" || input.op == "/") && minus_one(*input.right))
+        negated = input.left.get();
+    }
+    return negated;
+  }
+
   bool may_have_extended_order(const Expression& e) const {
     if (const auto* base = square_base(e))
       return !integer_bounds(*base, constants_, ranges_);
@@ -1610,6 +1644,26 @@ class ConstantFolder {
 
   bool scalar_read(const Expression& e) const {
     return e.kind == "number" || (e.kind == "identifier" && fields_.contains(e.name));
+  }
+
+  std::optional<IntegerBounds> roll_bounds(const Expression& e) const {
+    if (const auto* fact = rolls_.find(roll_key(e)))
+      return *fact;
+    const auto* value = &e;
+    // Inspect a chain of nullary return formulas without changing the
+    // number or order of their evaluations. Bound recursion by rule count.
+    auto remaining = return_formulas_.size();
+    while (value->kind == "call" && value->args.empty() && remaining) {
+      const auto fn = return_formulas_.find(value->callee);
+      if (fn == return_formulas_.end() || !fn->second.params.empty())
+        break;
+      value = &fn->second.value;
+      --remaining;
+    }
+    static const std::set<std::string> draws{"random"};
+    if (!expression_calls_any(*value, draws) || expression_calls_any(*value, functions_))
+      return std::nullopt;
+    return integer_bounds(*value, constants_, ranges_);
   }
 
   // Calls (including singleton random ranges), indexed reads and partial
@@ -2100,9 +2154,23 @@ class ConstantFolder {
           !functions_.contains(expression.callee) && expression.args.size() == 1 &&
           (expression.callee == "abs" || expression.callee == "sign")) {
         const auto& input = expression.args.front();
-        if (input.op == "-" && input.expr &&
-            (square_base(*input.expr) || may_have_extended_order(*input.expr))) {
-          auto operand = fold_expression(*input.expr);
+        // For real x, min(x²,x) has the sign of x and max(x²,x)
+        // has the sign of x². Decide this before a comparison spills a
+        // hidden-order square to a register. Never duplicate a call.
+        if (expression.callee == "sign" && (input.callee == "min" || input.callee == "max") &&
+            input.args.size() == 2 && !functions_.contains(input.callee)) {
+          for (std::size_t i = 0; i < 2; ++i) {
+            const auto* base = square_base(input.args[i]);
+            if (base && scalar_read(*base) && expression_key(*base) == expression_key(input.args[1 - i]))
+              return folded(Expression{.kind = "call", .callee = "sign",
+                                       .args = {input.callee == "min" ? *base : input.args[i]}});
+          }
+        }
+        // Recognize the sign change before normalization inserts a stack
+        // lift. В↑ followed by /-/ loses a hidden order below -99.
+        const auto* negated = negated_operand(input);
+        if (negated && (square_base(*negated) || may_have_extended_order(*negated))) {
+          auto operand = fold_expression(*negated);
           if (expression.callee == "abs") {
             if (square_base(operand))
               return folded(std::move(operand));
@@ -2164,14 +2232,16 @@ class ConstantFolder {
           ++result_.applied;
         }
       }
-      if (!rolls_.empty() && callee == "int" && expression.args.size() == 1) {
+      if (callee == "int" && expression.args.size() == 1) {
         const auto& input = expression.args.front();
         // These finite reciprocal products are exact in BCD for small rolls.
         if (input.op == "*" && input.left && input.right) {
           const bool left = input.right->kind == "number";
           const auto& value = left ? input.left : input.right;
           const auto& factor = left ? input.right : input.left;
-          const auto* range = rolls_.find(roll_key(*value));
+          // A direct draw has no storage key. Use the same exact quotient
+          // as for a stored roll, avoiding another К {x} on the RNG path.
+          const auto range = roll_bounds(*value);
           if (range && range->first >= 0 && range->second <= 99 && factor->kind == "number") {
             for (int d : {2, 4, 5, 8, 10}) {
               if (range->second >= 10 * d || !is_numeric_value(*factor, 1.0 / d))
@@ -2190,6 +2260,14 @@ class ConstantFolder {
         const auto& args = expression.args;
         if (callee == "pow" && args.size() == 2 && is_numeric_value(args[1], 1))
           return folded(args[0]);
+        // Equal pure squares need no comparison or register spill. A
+        // store would discard the hidden exponent of a tiny square.
+        if ((callee == "min" || callee == "max") && args.size() == 2) {
+          const auto* a = square_base(args[0]);
+          const auto* b = square_base(args[1]);
+          if (a && b && scalar_read(*a) && expression_key(*a) == expression_key(*b))
+            return folded(args[0]);
+        }
         // К max can order a hidden negative square as a large value.
         // Clamp the magnitude of the base before squaring for a unit bound.
         if (callee == "min" && args.size() == 2 && !functions_.contains("abs") &&
@@ -2368,10 +2446,13 @@ class ConstantFolder {
     }
     if (is_comparison_operator(op))
       return fold_bounded_comparison(op, left, right);
-    if ((op == "*" || op == "/") && left.op == "*" && left.left && left.right &&
-        is_numeric_value(*left.right, -1) && square_base(*left.left) && right.kind == "number") {
-      if (const auto negated = negate_number_expression(right))
-        return binary_expression(*left.left, op, *negated);
+    if ((op == "*" || op == "/") && right.kind == "number") {
+      // Apply the sign to the scale instead of lifting a hidden-order
+      // intermediate into X for /-/. This preserves both rounding points.
+      const auto* magnitude = negated_operand(left);
+      if (magnitude && (square_base(*magnitude) || may_have_extended_order(*magnitude)))
+        if (const auto negated = negate_number_expression(right))
+          return binary_expression(*magnitude, op, *negated);
     }
     if (auto value = fold_fixed_expression(op, left, right))
       return value;

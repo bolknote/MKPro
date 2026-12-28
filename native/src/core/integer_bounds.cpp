@@ -203,7 +203,10 @@ std::optional<IntegerBounds> integer_bounds(const Expression& e,
     }
     if ((name == "digit_set" || name == "digit_add") && e.args.size() == 3) {
       const auto value = bounds(arg), index = bounds(e.args[1]), digit = bounds(e.args[2]);
-      if (value && value->first >= 0 && value->second <= 99999999 &&
+      // Adding a place value is a signed translation. Only extracting and
+      // replacing an existing digit needs a nonnegative input.
+      if (value && value->first >= (name == "digit_add" ? -99999999 : 0) &&
+          value->second <= 99999999 &&
           index && index->first == index->second && index->first >= 1 && index->first <= 8 &&
           digit && (name == "digit_add" || (digit->first >= 0 && digit->second <= 9))) {
         long long place = 1;
@@ -227,15 +230,26 @@ std::optional<IntegerBounds> integer_bounds(const Expression& e,
       }
     }
     if (name == "sum") {
-      IntegerBounds result{0, 0};
+      // Preserve exact prefix bounds without building a recursive tree.
+      // An immediately repeated scalar cancels only with its opposite.
+      IntegerBounds result{0, 0}, previous{0, 0};
+      const Expression* last = nullptr;
       for (const auto& term : e.args) {
         const auto part = bounds(term);
         if (!part)
           return std::nullopt;
-        result.first += part->first;
-        result.second += part->second;
+        const auto prefix = result;
+        if (last && last->kind == "identifier" && term.op == "-" && term.expr &&
+            term.expr->kind == "identifier" && last->name == term.expr->name) {
+          result = previous;
+        } else {
+          result.first += part->first;
+          result.second += part->second;
+        }
         if (result.first < -99999999 || result.second > 99999999)
           return std::nullopt;
+        previous = prefix;
+        last = &term;
       }
       return result;
     }
@@ -364,9 +378,26 @@ std::optional<IntegerBounds> integer_bounds(const Expression& e,
   if (e.op == "+")
     return IntegerBounds{a->first + b->first, a->second + b->second};
   if (e.op == "-") {
-    if (e.left->kind == "identifier" && e.right->kind == "identifier" &&
-        e.left->name == e.right->name)
+    // Equal pure products also cancel (two reads or draws never do).
+    if (e.left->kind == e.right->kind &&
+        ((e.left->kind == "identifier" && e.left->name == e.right->name) ||
+         (e.left->op == "*" && e.right->op == "*" && expression_is_call_free(e) &&
+          expression_source(*e.left) == expression_source(*e.right))))
       return IntegerBounds{0, 0};
+    if (e.left->op == "*" && e.left->left && e.left->right &&
+        e.right->kind == "identifier" && a->first >= -99999999 && a->second <= 99999999 &&
+        expression_is_call_free(*e.left)) {
+      for (bool swapped : {false, true}) {
+        const auto& term = swapped ? *e.left->left : *e.left->right;
+        if (term.kind != "identifier" || term.name != e.right->name)
+          continue;
+        const auto factor = bounds(swapped ? *e.left->right : *e.left->left);
+        if (factor && factor->first == factor->second) {
+          const auto k = factor->first - 1;
+          return std::minmax({k * b->first, k * b->second});
+        }
+      }
+    }
     // Keep correlations in exact integer sums. The same scalar denotes
     // the same value only if evaluating the other term cannot write it.
     if (e.left->op == "+" && e.left->left && e.left->right &&
