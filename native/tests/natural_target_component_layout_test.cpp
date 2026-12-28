@@ -849,9 +849,9 @@ struct Observation {
   std::map<std::string, std::string> state;
 };
 
-Observation observe(const std::vector<MachineItem>& items,
-                    const std::vector<PreloadReport>& preloads,
-                    bool generated_setup = false) {
+Observation observe_exact(const std::vector<MachineItem>& items,
+                          const std::vector<PreloadReport>& preloads,
+                          const std::string& initial_x, bool generated_setup) {
   const ResolvedProgram resolved = resolve_machine_items(items, {});
   require(resolved.diagnostics.empty(), "synthetic layout should resolve to official opcodes");
   std::vector<int> codes;
@@ -873,7 +873,7 @@ Observation observe(const std::vector<MachineItem>& items,
   }
   require(calc.load_program(codes).diagnostics.empty(),
           "synthetic layout should load in the emulator");
-  calc.set_register("x", "2");
+  calc.set_register("x", initial_x);
   calc.set_register("y", "0");
   calc.set_register("z", "0");
   calc.set_register("t", "0");
@@ -886,8 +886,19 @@ Observation observe(const std::vector<MachineItem>& items,
   calc.press_sequence({"В/О", "С/П"});
   const emulator::RunResult run = calc.run_until_stable(1000, 6);
   Observation result{.stopped = run.stopped};
+  for (const std::string& slot : {"x", "y", "z", "t", "x1", "0", "1", "2", "3", "4",
+                                  "5", "6", "7", "8", "9", "a", "b", "c", "d", "e"})
+    result.state.emplace(slot, calc.read_register(slot));
+  return result;
+}
+
+Observation observe(const std::vector<MachineItem>& items,
+                    const std::vector<PreloadReport>& preloads,
+                    bool generated_setup = false) {
+  const auto raw = observe_exact(items, preloads, "2", generated_setup);
+  Observation result{.stopped = raw.stopped};
   for (const std::string& slot : {"x", "y", "z", "t", "x1", "8", "9"})
-    result.state.emplace(slot, canonical_register(calc.read_register(slot)));
+    result.state.emplace(slot, canonical_register(raw.state.at(slot)));
   return result;
 }
 
@@ -2219,6 +2230,41 @@ void natural_target_component_layout_is_generic_and_proof_gated() {
     const Observation after = observe(rewritten.items, rewritten.preloads);
     require(before.stopped && after.stopped && before.state == after.state,
             "loop-aware conditional X2 reconvergence must preserve observable state");
+  }
+
+  {
+    core::NaturalTargetComponentLayoutOptions options;
+    options.flow_proof_cache = core::make_natural_target_flow_proof_cache(8);
+    options.memoize_flow_effects = false;
+    const auto run = [&](const Fixture& fixture) {
+      return core::optimize_natural_target_component_layout(
+          fixture.items, fixture.preloads, flow(fixture), options);
+    };
+    const auto safe = loop_conditional_x2_reconvergence_fixture(false);
+    auto on_exit = safe;
+    // The back edge preserves X2; the exit of FL1 synchronizes it before dot.
+    on_exit.items.insert(on_exit.items.begin() + static_cast<std::ptrdiff_t>(on_exit.visible_stop),
+                         op(0x0a));
+    ++on_exit.visible_stop;
+    on_exit.items.erase(on_exit.items.end() - 2);
+    const auto cold = run(safe);
+    const auto converted = run(on_exit);
+    const auto warm = run(safe);
+    require(cold.plan.x2_reconvergence_flows == 1 && warm.plan.x2_reconvergence_flows == 1 &&
+                cold.removed_cells == 1 && warm.removed_cells == 1,
+            "a preserving cycle must remain safe across repeated indexed proofs");
+    require(converted.plan.proved && converted.removed_cells == 1 &&
+                converted.plan.x2_reconvergence_flows == 1,
+            "a restore after a synchronizing exit must allow conditional conversion");
+    // X=0 falls through F x=0 into the loop. Check the actual counter, not
+    // just equivalence: taking the other branch would bypass both FL1 and dot.
+    for (bool setup : {false, true}) {
+      const auto before = observe_exact(on_exit.items, on_exit.preloads, "0", setup);
+      const auto after = observe_exact(converted.items, converted.preloads, "0", setup);
+      require(before.stopped && after.stopped && before.state.at("1") == "00000001," &&
+                  before.state == after.state,
+              "dot after the loop must preserve the exact ROM stack and all registers");
+    }
   }
 
   {

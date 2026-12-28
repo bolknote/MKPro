@@ -2,8 +2,6 @@
 
 #include <algorithm>
 #include <cctype>
-#include <iomanip>
-#include <sstream>
 #include <stdexcept>
 #include <string>
 
@@ -12,9 +10,8 @@ namespace mkpro {
 namespace {
 
 std::string hex_byte(int value) {
-  std::ostringstream out;
-  out << std::uppercase << std::hex << std::setw(2) << std::setfill('0') << value;
-  return out.str();
+  constexpr char digits[] = "0123456789ABCDEF";
+  return {digits[value >> 4], digits[value & 0x0f]};
 }
 
 void assert_byte(int value) {

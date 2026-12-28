@@ -1,4 +1,5 @@
 #include "mkpro/core/parser.hpp"
+#include "../src/core/compilation_memo.hpp"
 
 #include "test_support.hpp"
 
@@ -128,7 +129,7 @@ program BadAngleRequirement {
 )mkpro",
                           "expected_mode(\"rad\")");
 
-  const ProgramAst rich_program = parse_program(R"mkpro(
+  const std::string rich_source = R"mkpro(
 reference demo_reference
 feature mk61s-mini-expand
 
@@ -158,7 +159,32 @@ program Demo {
     score += delta
   }
 }
-)mkpro");
+)mkpro";
+  const ProgramAst rich_program = parse_program(rich_source);
+  {
+    core::detail::CompilationMemo scope;
+    using core::detail::parse_candidate_program;
+    auto first = parse_candidate_program(rich_source);
+    auto& match = first.v2->body.at(0).body.at(3);
+    match.cases.at(0).action->kind = "changed";
+    match.otherwise->kind = "changed";
+    const auto next = parse_candidate_program(rich_source);
+    require(program_to_json(next) == program_to_json(rich_program),
+            "candidate rewrites must not leak into a later parse of the same source");
+    const ParseOptions variant{.signed_abs_match_pairs = true};
+    require(program_to_json(parse_candidate_program(rich_source, variant)) ==
+                program_to_json(parse_program(rich_source, variant)) &&
+                core::detail::CompilationMemo::current()->programs.size() == 2,
+            "candidate parses must be isolated by lowering options");
+    require(parse_candidate_program("program Other {\n  loop {\n    halt(0)\n  }\n}\n").v2->name ==
+                "Other",
+            "a nested compilation must not borrow a different input");
+    Expression expr = parse_expression("delta + 1");
+    auto clone = expr;
+    core::detail::detach_candidate_nodes(clone);
+    clone.left->name = "changed";
+    require(expr.left->name == "delta", "candidate expression operands must be independent");
+  }
   require(rich_program.reference == "demo_reference", "reference should parse");
   require(rich_program.feature_profile == FeatureProfile::Mk61SMiniExpanded,
           "feature profile should parse");

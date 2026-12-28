@@ -248,13 +248,11 @@ group_setup_preloads_by_executable_value(const std::vector<ExecutableSetupPreloa
 
 std::string format_step_address(int address,
                                 AddressSpaceModel model = AddressSpaceModel::Standard) {
-  try {
+  if (address >= 0 && address < official_program_step_limit(model))
     return format_address(address, model);
-  } catch (const std::exception&) {
-    std::ostringstream out;
-    out << ">" << std::uppercase << std::hex << address;
-    return out.str();
-  }
+  std::ostringstream out;
+  out << ">" << std::uppercase << std::hex << address;
+  return out.str();
 }
 
 std::string format_address_operand_key(int opcode,

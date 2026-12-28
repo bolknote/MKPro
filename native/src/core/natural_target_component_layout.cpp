@@ -3889,16 +3889,33 @@ struct FlowEffectProofMemo {
   std::map<FlowEffectProofKey, FlowEffectProofResult> completed;
 };
 
-using SymbolicFlowEntries = std::map<TraceState, passes::SharedX2State>;
-using FlowIncomingEdges =
-    std::map<TraceState, std::vector<std::pair<TraceState, TraceEdgeKind>>>;
+using SymbolicFlowEntries = std::vector<passes::SharedX2State>;
+
+// IDs cover the full trace state, including the return stack. The trace is
+// immutable and outlives the index; IDs never cross a prepared-source boundary.
+struct IndexedFlow {
+  struct Edge {
+    std::size_t id;
+    TraceEdgeKind kind;
+  };
+  struct Row {
+    const TraceState* state;
+    std::vector<Edge> next;
+    bool equal_at_entry = false;
+    std::vector<std::size_t> needs_direct;
+  };
+  std::vector<Row> rows;
+  std::vector<std::vector<std::size_t>> at_command;
+};
 
 // The input is published once for a particular typed program, trace and set
 // of external entries. The once flags never guard work for a different key.
 struct PreparedFlowSource {
   TraceGraph trace;
-  FlowIncomingEdges incoming_edges;
+  std::once_flag index_once;
+  IndexedFlow index;
   std::once_flag symbolic_once;
+  std::map<std::size_t, IrOp> raised_commands;
   SymbolicFlowEntries symbolic_entries;
   FlowEffectProofMemo effect_memo;
 };
@@ -3908,7 +3925,6 @@ struct FlowSourceProgram {
   std::vector<PostLayoutExternalEntryState> entries;
   AddressSpaceModel model;
   std::set<std::size_t> external_commands;
-  std::map<std::size_t, IrOp> commands;
 };
 
 struct FlowSourceCacheEntry {
@@ -3947,9 +3963,6 @@ std::size_t flow_source_signature(const FlowSourceProgram& program, const TraceG
 std::shared_ptr<PreparedFlowSource> make_prepared_flow_source(const TraceGraph& trace) {
   auto source = std::make_shared<PreparedFlowSource>();
   source->trace = trace;
-  for (const auto& [from, edges] : trace)
-    for (const auto& edge : edges)
-      source->incoming_edges[edge.target].push_back({from, edge.kind});
   return source;
 }
 
@@ -4003,67 +4016,164 @@ ConvertedFlowEffectProofContext build_converted_flow_effect_proof_context(
   for (const auto& entry : program->entries)
     program->external_commands.insert(entry.entry.item_index);
 
-  const std::vector<IrOp> raised = raise_machine_to_ir(original_items);
-  std::size_t raised_index = 0;
-  for (std::size_t at = 0; at < original_items.size(); ++at) {
-    const auto& item = original_items[at];
-    if (item.kind != MachineItemKind::Op) continue;
-    while (raised_index < raised.size() && raised[raised_index].kind == IrKind::Label)
-      ++raised_index;
-    if (raised_index >= raised.size() || raised[raised_index].opcode != item.opcode) {
-      program->commands.clear();
-      break;
-    }
-    program->commands.emplace(at, raised[raised_index++]);
-  }
   ConvertedFlowEffectProofContext result{.cache = std::move(cache),
       .program = std::move(program), .original_trace = &trace, .memoize_effects = memoize_effects};
   result.original_source = prepare_flow_source(trace, result);
   return result;
 }
 
-SymbolicFlowEntries compute_symbolic_flow_entries(
-    const TraceGraph& trace, const FlowSourceProgram& program) {
-  // Keep the original ordered seed and edge traversal. Assign dense IDs only
-  // for this fixed point; producer identities still use the original items.
-  struct Successor {
-    std::size_t id;
-    passes::X2DataflowEdgeKind kind;
+// Entry equality is a conjunction. An affecting direct fallthrough supplies
+// a fact only while its command remains direct; preserving edges forward all
+// such requirements. Solve the least fixed point once, without assuming which
+// commands a particular layout will convert.
+IndexedFlow index_flow(const TraceGraph& trace, const FlowSourceProgram& program) {
+  struct Dependencies {
+    bool incoming = false;
+    bool blocked = false;
+    std::size_t remaining = 0;
+    std::vector<std::size_t> users;
   };
+  IndexedFlow flow;
+  flow.rows.reserve(trace.size());
+  flow.at_command.resize(program.items.size());
   std::map<TraceState, std::size_t> ids;
   for (const auto& [state, edges] : trace) {
-    (void)edges;
-    const auto id = ids.size();
+    const auto id = flow.rows.size();
     ids.emplace_hint(ids.end(), state, id);
+    flow.rows.push_back({.state = &state});
+    flow.rows.back().next.reserve(edges.size());
+    if (state.command < flow.at_command.size())
+      flow.at_command[state.command].push_back(id);
   }
-  std::vector<std::vector<Successor>> successors(ids.size());
-  std::vector<const IrOp*> commands(ids.size(), nullptr);
-  std::vector<passes::SharedX2State> states(ids.size());
+
+  std::vector<Dependencies> deps(flow.rows.size());
+  const auto command_preserves_x = [](int opcode) {
+    return (opcode >= 0x40 && opcode <= 0x4f) || opcode == 0x51 || opcode == 0x53 ||
+           opcode == 0x54 || is_indirect_flow(opcode) ||
+           (opcode >= 0xb0 && opcode <= 0xbf);
+  };
+  std::size_t from = 0;
+  for (const auto& [state, edges] : trace) {
+    const auto command = state.command;
+    const auto* item = command < program.items.size() ? &program.items[command] : nullptr;
+    for (const auto& edge : edges) {
+      const auto target = ids.find(edge.target);
+      if (target == ids.end()) return {};  // Incomplete trace: no proof.
+      const auto to = target->second;
+      flow.rows[from].next.push_back({to, edge.kind});
+      auto& dep = deps[to];
+      dep.incoming = true;
+      if (!item || item->kind != MachineItemKind::Op) {
+        dep.blocked = true;
+        continue;
+      }
+      const auto& info = opcode_by_code(item->opcode);
+      if (info.stack_effect != StackEffect::Preserves) {
+        dep.blocked = true;
+        continue;
+      }
+      if (is_direct_conditional(item->opcode)) {
+        if (!info.conditional_x2_effect) {
+          dep.blocked = true;
+          continue;
+        }
+        const bool fallthrough = edge.kind == TraceEdgeKind::Fallthrough;
+        const auto effect = fallthrough ? info.conditional_x2_effect->fallthrough
+                                        : info.conditional_x2_effect->jump;
+        if (fallthrough && effect == X2Effect::Affects) {
+          flow.rows[to].needs_direct.push_back(command);
+          continue;
+        }
+        if (effect != X2Effect::Preserves) {
+          dep.blocked = true;
+          continue;
+        }
+      } else if (!command_preserves_x(item->opcode) || info.x2_effect != X2Effect::Preserves) {
+        dep.blocked = true;
+        continue;
+      }
+      ++dep.remaining;
+      deps[from].users.push_back(to);
+    }
+    ++from;
+  }
+
+  // An external entry, an unknown predecessor or an ungrounded preserving
+  // cycle never becomes ready. A user needs every predecessor, not just one.
+  std::vector<std::size_t> ready;
+  for (std::size_t id = 0; id < deps.size(); ++id) {
+    auto& dep = deps[id];
+    if (!dep.incoming || program.external_commands.contains(flow.rows[id].state->command))
+      dep.blocked = true;
+    if (!dep.blocked && dep.remaining == 0) ready.push_back(id);
+  }
+  for (std::size_t cursor = 0; cursor < ready.size(); ++cursor) {
+    const auto id = ready[cursor];
+    auto& row = flow.rows[id];
+    row.equal_at_entry = true;
+    auto& guards = row.needs_direct;
+    if (guards.size() > 1) {
+      std::sort(guards.begin(), guards.end());
+      guards.erase(std::unique(guards.begin(), guards.end()), guards.end());
+    }
+    for (const auto to : deps[id].users) {
+      if (deps[to].blocked) continue;
+      auto& dst = flow.rows[to].needs_direct;
+      dst.insert(dst.end(), guards.begin(), guards.end());
+      if (--deps[to].remaining == 0) ready.push_back(to);
+    }
+  }
+  return flow;
+}
+
+const IndexedFlow& ensure_flow_index(PreparedFlowSource& source,
+                                     const FlowSourceProgram& program) {
+  std::call_once(source.index_once, [&] { source.index = index_flow(source.trace, program); });
+  return source.index;
+}
+
+std::map<std::size_t, IrOp> raise_flow_commands(const std::vector<MachineItem>& items) {
+  auto raised = raise_machine_to_ir(items);
+  std::map<std::size_t, IrOp> commands;
+  std::size_t cursor = 0;
+  for (std::size_t at = 0; at < items.size(); ++at) {
+    if (items[at].kind != MachineItemKind::Op) continue;
+    while (cursor < raised.size() && raised[cursor].kind == IrKind::Label) ++cursor;
+    if (cursor >= raised.size() || raised[cursor].opcode != items[at].opcode) return {};
+    commands.emplace_hint(commands.end(), at, std::move(raised[cursor++]));
+  }
+  return commands;
+}
+
+passes::X2DataflowEdgeKind x2_edge_kind(TraceEdgeKind kind) {
+  return kind == TraceEdgeKind::Fallthrough ? passes::X2DataflowEdgeKind::Fallthrough
+         : kind == TraceEdgeKind::Taken ? passes::X2DataflowEdgeKind::Jump
+                                        : passes::X2DataflowEdgeKind::Normal;
+}
+
+SymbolicFlowEntries compute_symbolic_flow_entries(
+    const IndexedFlow& index, const FlowSourceProgram& program,
+    const std::map<std::size_t, IrOp>& raised) {
+  // Retain original seed and edge order, and original item IDs as producers.
+  const auto count = index.rows.size();
+  std::vector<const IrOp*> commands(count, nullptr);
+  SymbolicFlowEntries states(count);
   const auto initial = std::make_shared<const passes::X2ValueDataflowState>(
       passes::empty_x2_value_dataflow_state(true));
-  std::vector<bool> queued(ids.size(), false);
-  std::vector<int> producers(ids.size());
+  std::vector<bool> queued(count, false);
   std::deque<std::size_t> pending;
   const auto enqueue = [&](std::size_t id) {
     if (queued[id]) return;
     queued[id] = true;
     pending.push_back(id);
   };
-  for (const auto& [state, edges] : trace) {
-    const auto id = ids.at(state);
-    producers[id] = static_cast<int>(state.command);
-    if (const auto command = program.commands.find(state.command); command != program.commands.end())
+  for (std::size_t id = 0; id < count; ++id) {
+    const auto item = index.rows[id].state->command;
+    if (const auto command = raised.find(item); command != raised.end())
       commands[id] = &command->second;
-    if (program.external_commands.contains(state.command)) {
+    if (program.external_commands.contains(item)) {
       states[id] = initial;
       enqueue(id);
-    }
-    for (const auto& edge : edges) {
-      const auto kind = edge.kind == TraceEdgeKind::Fallthrough
-          ? passes::X2DataflowEdgeKind::Fallthrough
-          : edge.kind == TraceEdgeKind::Taken ? passes::X2DataflowEdgeKind::Jump
-                                             : passes::X2DataflowEdgeKind::Normal;
-      successors[id].push_back({ids.at(edge.target), kind});
     }
   }
   while (!pending.empty()) {
@@ -4073,16 +4183,19 @@ SymbolicFlowEntries compute_symbolic_flow_entries(
     if (!states[id] || commands[id] == nullptr) continue;
 
     // Compute each transfer before any join (including self-edges).
+    const auto& row = index.rows[id];
     std::array<passes::SharedX2State, 3> outputs;
-    for (const auto& edge : successors[id]) {
-      const auto slot = static_cast<std::size_t>(edge.kind);
+    for (const auto& edge : row.next) {
+      const auto kind = x2_edge_kind(edge.kind);
+      const auto slot = static_cast<std::size_t>(kind);
       if (outputs[slot]) continue;
       outputs[slot] = passes::shared_x2_edge_transfer(
-          states[id], *commands[id], edge.kind,
-          passes::X2TransferStateOptions{.track_register_memory = true}, producers[id]);
+          states[id], *commands[id], kind,
+          passes::X2TransferStateOptions{.track_register_memory = true},
+          static_cast<int>(row.state->command));
     }
-    for (const auto& edge : successors[id]) {
-      const auto& output = outputs[static_cast<std::size_t>(edge.kind)];
+    for (const auto& edge : row.next) {
+      const auto& output = outputs[static_cast<std::size_t>(x2_edge_kind(edge.kind))];
       if (!output) continue;
       auto& existing = states[edge.id];
       // With register tracking enabled the first incoming edge is an
@@ -4098,16 +4211,16 @@ SymbolicFlowEntries compute_symbolic_flow_entries(
       enqueue(edge.id);
     }
   }
-  SymbolicFlowEntries result;
-  for (const auto& [state, id] : ids)
-    if (states[id]) result.emplace_hint(result.end(), state, std::move(states[id]));
-  return result;
+  return states;
 }
 
 const SymbolicFlowEntries& ensure_symbolic_flow_entries(
     PreparedFlowSource& source, const ConvertedFlowEffectProofContext& context) {
   std::call_once(source.symbolic_once, [&] {
-    source.symbolic_entries = compute_symbolic_flow_entries(source.trace, *context.program);
+    const auto& index = ensure_flow_index(source, *context.program);
+    source.raised_commands = raise_flow_commands(context.program->items);
+    source.symbolic_entries =
+        compute_symbolic_flow_entries(index, *context.program, source.raised_commands);
     if (context.cache) {
       const std::lock_guard lock(context.cache->mutex);
       ++context.cache->stats.symbolic_evaluations;
@@ -4144,17 +4257,9 @@ bool converted_flow_effects_equivalent_uncached(
   for (const NaturalTargetFlowRewrite& flow : flows)
     converted_commands.insert(flow.original_command_item);
 
-  const auto is_external_entry_command = [&](std::size_t command) {
-    return proof_context.program->external_commands.contains(command);
+  const auto flow_index = [&]() -> const IndexedFlow& {
+    return ensure_flow_index(prepared, *proof_context.program);
   };
-  const auto command_preserves_x = [](int opcode) {
-    return (opcode >= 0x40 && opcode <= 0x4f) || opcode == 0x51 || opcode == 0x53 ||
-           opcode == 0x54 || is_indirect_flow(opcode) ||
-           (opcode >= 0xb0 && opcode <= 0xbf);
-  };
-
-  const auto& incoming_edges = prepared.incoming_edges;
-  const auto& raised_command_by_item = proof_context.program->commands;
 
   std::map<std::size_t, int> converted_opcode_by_command;
   for (const NaturalTargetFlowRewrite& flow : flows) {
@@ -4175,27 +4280,25 @@ bool converted_flow_effects_equivalent_uncached(
     converted_opcode_by_command.emplace(flow.command_origin, flow.direct_opcode);
 
   const auto symbolic_entry_has_x2_equal_x = [&](std::size_t command) {
-    const auto& symbolic_x2_entries = ensure_symbolic_flow_entries(prepared, proof_context);
-    bool found = false;
-    for (const auto& [state, edges] : trace) {
-      (void)edges;
-      if (state.command != command)
-        continue;
-      found = true;
-      const auto entry = symbolic_x2_entries.find(state);
-      if (entry == symbolic_x2_entries.end())
+    const auto& index = flow_index();
+    if (command >= index.at_command.size() || index.at_command[command].empty())
+      return false;
+    const auto& entries = ensure_symbolic_flow_entries(prepared, proof_context);
+    for (const auto id : index.at_command[command]) {
+      const auto& entry = entries[id];
+      if (!entry || entry->x.size() != 1U || entry->x2.size() != 1U ||
+          *entry->x.begin() != *entry->x2.begin())
         return false;
-      if (entry->second->x.size() != 1U || entry->second->x2.size() != 1U ||
-          *entry->second->x.begin() != *entry->second->x2.begin()) {
-        return false;
-      }
     }
-    return found;
+    return true;
   };
 
   const auto paired_x2_reconverges_after_fallthrough =
       [&](std::size_t command) {
+        const auto& index = flow_index();
+        if (command >= index.at_command.size()) return false;
         const auto& symbolic_x2_entries = ensure_symbolic_flow_entries(prepared, proof_context);
+        const auto& raised_command_by_item = prepared.raised_commands;
         const auto raised_command = raised_command_by_item.find(command);
         const auto converted_opcode = converted_opcode_by_command.find(command);
         if (raised_command == raised_command_by_item.end() ||
@@ -4206,26 +4309,19 @@ bool converted_flow_effects_equivalent_uncached(
         IrOp indirect_command = raised_command->second;
         indirect_command.opcode = converted_opcode->second;
 
-        const auto edge_kind = [](TraceEdgeKind kind) {
-          return kind == TraceEdgeKind::Fallthrough
-                     ? passes::X2DataflowEdgeKind::Fallthrough
-                 : kind == TraceEdgeKind::Taken
-                     ? passes::X2DataflowEdgeKind::Jump
-                     : passes::X2DataflowEdgeKind::Normal;
-        };
         const auto target_starts_with_vp = [&](const TraceState& target) {
           return target.command < original_items.size() &&
                  original_items.at(target.command).kind == MachineItemKind::Op &&
                  original_items.at(target.command).opcode == 0x0c;
         };
         const auto transfer = [&](const passes::X2ValueDataflowState& input,
-                                  const IrOp& op, const TraceEdge& edge,
+                                  const IrOp& op, const IndexedFlow::Edge& edge,
                                   std::size_t source) {
           return passes::transfer_x2_value_state_for_edge(
-              input, op, edge_kind(edge.kind),
+              input, op, x2_edge_kind(edge.kind),
               passes::X2TransferStateOptions{
                   .track_register_memory = true,
-                  .target_starts_with_vp = target_starts_with_vp(edge.target)},
+                  .target_starts_with_vp = target_starts_with_vp(*index.rows[edge.id].state)},
               static_cast<int>(source));
         };
         const auto proved_equal = [&](const passes::X2ValueDataflowState& left,
@@ -4250,25 +4346,22 @@ bool converted_flow_effects_equivalent_uncached(
         };
 
         struct PendingPair {
-          TraceState trace_state;
+          std::size_t id;
           passes::X2ValueDataflowState direct_state;
           passes::X2ValueDataflowState indirect_state;
         };
-        std::map<TraceState, std::vector<std::pair<passes::X2ValueDataflowState,
+        std::map<std::size_t, std::vector<std::pair<passes::X2ValueDataflowState,
                                                    passes::X2ValueDataflowState>>>
             visited;
         std::deque<PendingPair> pending;
         bool found_fallthrough = false;
 
-        for (const auto& [state, edges] : trace) {
-          if (state.command != command)
-            continue;
-          const auto symbolic_entry = symbolic_x2_entries.find(state);
-          if (symbolic_entry == symbolic_x2_entries.end())
-            return false;
+        for (const auto id : index.at_command[command]) {
+          const auto& symbolic_entry = symbolic_x2_entries[id];
+          if (!symbolic_entry) return false;
 
           passes::X2ValueDataflowState input =
-              passes::clone_x2_value_dataflow_state(*symbolic_entry->second);
+              passes::clone_x2_value_dataflow_state(*symbolic_entry);
           const std::string suffix = "@" + std::to_string(command);
           if (input.x.empty())
             input.x.insert("paired:x" + suffix);
@@ -4279,19 +4372,19 @@ bool converted_flow_effects_equivalent_uncached(
           if (input.x2Shape.empty())
             input.x2Shape.insert("paired:x2-shape" + suffix);
 
-          for (const TraceEdge& edge : edges) {
+          for (const auto& edge : index.rows[id].next) {
             if (edge.kind != TraceEdgeKind::Fallthrough)
               continue;
             found_fallthrough = true;
-            const auto direct_state =
-                transfer(input, raised_command->second, edge, state.command);
-            const auto indirect_state =
-                transfer(input, indirect_command, edge, state.command);
+            auto direct_state =
+                transfer(input, raised_command->second, edge, command);
+            auto indirect_state =
+                transfer(input, indirect_command, edge, command);
             if (!direct_state.has_value() || !indirect_state.has_value())
               return false;
-            pending.push_back(PendingPair{.trace_state = edge.target,
-                                          .direct_state = *direct_state,
-                                          .indirect_state = *indirect_state});
+            pending.push_back(PendingPair{.id = edge.id,
+                                          .direct_state = std::move(*direct_state),
+                                          .indirect_state = std::move(*indirect_state)});
           }
         }
         if (!found_fallthrough)
@@ -4310,7 +4403,7 @@ bool converted_flow_effects_equivalent_uncached(
           if (++explored > 512U)
             return false;
 
-          auto& states_at_command = visited[current.trace_state];
+          auto& states_at_command = visited[current.id];
           const bool repeated = std::any_of(
               states_at_command.begin(), states_at_command.end(),
               [&](const auto& previous) {
@@ -4321,37 +4414,36 @@ bool converted_flow_effects_equivalent_uncached(
               });
           if (repeated)
             return false;
-          states_at_command.push_back(
-              {current.direct_state, current.indirect_state});
+          const auto& row = index.rows[current.id];
+          const auto item_index = row.state->command;
 
-          if (current.trace_state.command >= original_items.size())
+          if (item_index >= original_items.size())
             return false;
           const MachineItem& item =
-              original_items.at(current.trace_state.command);
+              original_items.at(item_index);
           if (item.kind != MachineItemKind::Op)
             return false;
           const auto rewritten_opcode =
-              converted_opcode_by_command.find(current.trace_state.command);
+              converted_opcode_by_command.find(item_index);
           const int final_opcode =
               rewritten_opcode == converted_opcode_by_command.end()
                   ? item.opcode
                   : rewritten_opcode->second;
-          const auto next = trace.find(current.trace_state);
-          if (next == trace.end() || next->second.empty())
+          if (row.next.empty())
             return false;
           const auto next_command =
-              raised_command_by_item.find(current.trace_state.command);
+              raised_command_by_item.find(item_index);
           if (next_command == raised_command_by_item.end())
             return false;
           IrOp final_command = next_command->second;
           final_command.opcode = final_opcode;
-          for (const TraceEdge& edge : next->second) {
-            const auto direct_state = transfer(
+          for (const auto& edge : row.next) {
+            auto direct_state = transfer(
                 current.direct_state, next_command->second, edge,
-                current.trace_state.command);
-            const auto indirect_state = transfer(
+                item_index);
+            auto indirect_state = transfer(
                 current.indirect_state, final_command, edge,
-                current.trace_state.command);
+                item_index);
             if (!direct_state.has_value() || !indirect_state.has_value())
               return false;
             if (direct_state->x.empty() || indirect_state->x.empty() ||
@@ -4362,77 +4454,27 @@ bool converted_flow_effects_equivalent_uncached(
                 indirect_state->x2Shape.empty()) {
               return false;
             }
-            pending.push_back(PendingPair{.trace_state = edge.target,
-                                          .direct_state = *direct_state,
-                                          .indirect_state = *indirect_state});
+            pending.push_back(PendingPair{.id = edge.id,
+                                          .direct_state = std::move(*direct_state),
+                                          .indirect_state = std::move(*indirect_state)});
           }
+          states_at_command.emplace_back(std::move(current.direct_state),
+                                         std::move(current.indirect_state));
         }
         return true;
       };
 
-  std::set<TraceState> x2_equal_x_entries;
-  bool x2_facts_changed = true;
-  while (x2_facts_changed) {
-    x2_facts_changed = false;
-    for (const auto& [state, edges] : trace) {
-      (void)edges;
-      if (x2_equal_x_entries.contains(state) || is_external_entry_command(state.command))
-        continue;
-      const auto incoming = incoming_edges.find(state);
-      if (incoming == incoming_edges.end() || incoming->second.empty())
-        continue;
-
-      const bool all_incoming_prove_equality =
-          std::all_of(incoming->second.begin(), incoming->second.end(),
-                      [&](const auto& predecessor_edge) {
-                        const TraceState& predecessor = predecessor_edge.first;
-                        const TraceEdgeKind edge_kind = predecessor_edge.second;
-                        if (predecessor.command >= original_items.size())
-                          return false;
-                        const MachineItem& item = original_items.at(predecessor.command);
-                        if (item.kind != MachineItemKind::Op)
-                          return false;
-                        const OpcodeInfo& info = opcode_by_code(item.opcode);
-                        if (is_direct_conditional(item.opcode)) {
-                          if (!info.conditional_x2_effect.has_value() ||
-                              info.stack_effect != StackEffect::Preserves) {
-                            return false;
-                          }
-                          const bool fallthrough = edge_kind == TraceEdgeKind::Fallthrough;
-                          const X2Effect edge_effect =
-                              fallthrough ? info.conditional_x2_effect->fallthrough
-                                          : info.conditional_x2_effect->jump;
-                          if (!converted_commands.contains(predecessor.command) && fallthrough &&
-                              edge_effect == X2Effect::Affects) {
-                            return true;
-                          }
-                          return edge_effect == X2Effect::Preserves &&
-                                 x2_equal_x_entries.contains(predecessor);
-                        }
-                        return command_preserves_x(item.opcode) &&
-                               info.stack_effect == StackEffect::Preserves &&
-                               info.x2_effect == X2Effect::Preserves &&
-                               x2_equal_x_entries.contains(predecessor);
-                      });
-      if (all_incoming_prove_equality) {
-        x2_facts_changed = x2_equal_x_entries.insert(state).second || x2_facts_changed;
-      }
-    }
-  }
-
   const auto entry_has_x2_equal_x = [&](std::size_t command) {
-    if (is_external_entry_command(command))
+    const auto& index = flow_index();
+    if (command >= index.at_command.size() || index.at_command[command].empty())
       return false;
-    bool found = false;
-    for (const auto& [state, edges] : trace) {
-      (void)edges;
-      if (state.command != command)
-        continue;
-      found = true;
-      if (!x2_equal_x_entries.contains(state))
-        return false;
+    for (const auto id : index.at_command[command]) {
+      const auto& row = index.rows[id];
+      if (!row.equal_at_entry) return false;
+      for (const auto guard : row.needs_direct)
+        if (converted_commands.contains(guard)) return false;
     }
-    return found;
+    return true;
   };
 
   const auto x2_difference_reconverges = [&](std::size_t command,
@@ -4441,43 +4483,40 @@ bool converted_flow_effects_equivalent_uncached(
     // context and a path-local fresh-entry certificate. A call/store can close
     // number entry before a literal in another component; its first digit then
     // overwrites the hidden X2 difference instead of restoring it.
+    const auto& index = flow_index();
+    if (command >= index.at_command.size()) return false;
     struct ReconvergenceState {
-      TraceState trace_state;
-      bool automatic_entry = false;
-      auto operator<=>(const ReconvergenceState&) const = default;
+      std::size_t id;
+      bool automatic_entry;
     };
-    std::set<ReconvergenceState> seeds;
-    for (const auto& [state, edges] : trace) {
-      if (state.command != command)
-        continue;
-      for (const TraceEdge& edge : edges) {
-        if (fallthrough_only && edge.kind != TraceEdgeKind::Fallthrough)
-          continue;
-        seeds.insert({edge.target, false});
-      }
-    }
-    if (seeds.empty())
-      return false;
+    // All seeds must be safe, so a single reachable unsafe state suffices
+    // to reject the whole conversion. Traverse the preserving closure once:
+    // a closed cycle is safe, but every exit is still examined.
+    std::vector<std::array<bool, 2>> seen(index.rows.size());
+    std::vector<ReconvergenceState> pending;
+    const auto enqueue = [&](std::size_t id, bool automatic) {
+      auto& visited = seen[id][automatic ? 1U : 0U];
+      if (visited) return;
+      visited = true;
+      pending.push_back({id, automatic});
+    };
+    for (const auto id : index.at_command[command])
+      for (const auto& edge : index.rows[id].next)
+        if (!fallthrough_only || edge.kind == TraceEdgeKind::Fallthrough)
+          enqueue(edge.id, false);
+    if (pending.empty()) return false;
 
-    std::set<ReconvergenceState> reachable;
-    std::set<ReconvergenceState> intrinsically_unsafe;
-    std::map<ReconvergenceState, std::set<ReconvergenceState>> preserving_successors;
-    std::deque<ReconvergenceState> pending(seeds.begin(), seeds.end());
-    while (!pending.empty()) {
-      const ReconvergenceState state = pending.front();
-      pending.pop_front();
-      if (!reachable.insert(state).second)
-        continue;
-      const TraceState& context = state.trace_state;
+    for (std::size_t cursor = 0; cursor < pending.size(); ++cursor) {
+      const auto state = pending[cursor];
+      const auto& row = index.rows[state.id];
+      const TraceState& context = *row.state;
       if (context.command >= original_items.size()) {
-        intrinsically_unsafe.insert(state);
-        continue;
+        return false;
       }
       const MachineItem& item = original_items.at(context.command);
       if (item.kind != MachineItemKind::Op || item.raw ||
           item.manual_interaction.has_value()) {
-        intrinsically_unsafe.insert(state);
-        continue;
+        return false;
       }
       // A terminal stop admits no continuation that could expose hidden X2.
       // Resumable stops and manual interactions are deliberately not sinks.
@@ -4506,20 +4545,14 @@ bool converted_flow_effects_equivalent_uncached(
           continue;
         if (before.x2_effect != X2Effect::Preserves ||
             after.x2_effect != X2Effect::Preserves) {
-          intrinsically_unsafe.insert(state);
-          continue;
+          return false;
         }
       } else if (!before.conditional_x2_effect.has_value() ||
                  !after.conditional_x2_effect.has_value()) {
-        intrinsically_unsafe.insert(state);
-        continue;
+        return false;
       }
 
-      const auto outgoing = trace.find(context);
-      if (outgoing == trace.end() || outgoing->second.empty()) {
-        intrinsically_unsafe.insert(state);
-        continue;
-      }
+      if (row.next.empty()) return false;
       const auto entry_after = [&](int opcode) {
         if (selector_charge_entry_closer_opcode(opcode))
           return true;
@@ -4529,7 +4562,7 @@ bool converted_flow_effects_equivalent_uncached(
       };
       const bool automatic_entry =
           entry_after(item.opcode) && entry_after(final_opcode);
-      for (const TraceEdge& edge : outgoing->second) {
+      for (const auto& edge : row.next) {
         const auto effect = [&](const OpcodeInfo& info) {
           if (!conditional)
             return info.x2_effect;
@@ -4545,47 +4578,13 @@ bool converted_flow_effects_equivalent_uncached(
         const auto preserves_or_syncs = [](X2Effect value) {
           return value == X2Effect::Preserves || value == X2Effect::Affects;
         };
-        if (!preserves_or_syncs(before_effect) ||
-            !preserves_or_syncs(after_effect)) {
-          intrinsically_unsafe.insert(state);
-          continue;
-        }
+        if (!preserves_or_syncs(before_effect) || !preserves_or_syncs(after_effect))
+          return false;
         // A one-sided sync still leaves at most the hidden X2 difference.
-        // Do not call it convergence merely because one execution writes X2.
-        const ReconvergenceState successor{edge.target, automatic_entry};
-        preserving_successors[state].insert(successor);
-        pending.push_back(successor);
+        enqueue(edge.id, automatic_entry);
       }
     }
-
-    // Greatest fixed point: a closed preserving SCC is safe; any observable
-    // exit invalidates every predecessor, including paths with stale entry.
-    std::set<ReconvergenceState> proved;
-    for (const ReconvergenceState& state : reachable)
-      if (!intrinsically_unsafe.contains(state))
-        proved.insert(state);
-    bool changed = true;
-    while (changed) {
-      changed = false;
-      std::vector<ReconvergenceState> rejected;
-      for (const ReconvergenceState& state : proved) {
-        const auto successors = preserving_successors.find(state);
-        if (successors == preserving_successors.end())
-          continue;
-        if (std::any_of(successors->second.begin(), successors->second.end(),
-                        [&](const ReconvergenceState& successor) {
-                          return !proved.contains(successor);
-                        })) {
-          rejected.push_back(state);
-        }
-      }
-      for (const ReconvergenceState& state : rejected)
-        changed = proved.erase(state) > 0U || changed;
-    }
-    return std::all_of(seeds.begin(), seeds.end(),
-                       [&](const ReconvergenceState& seed) {
-                         return proved.contains(seed);
-                       });
+    return true;
   };
 
   for (const NaturalTargetFlowRewrite& flow : flows) {
@@ -4627,7 +4626,7 @@ bool converted_flow_effects_equivalent_uncached(
           direct.conditional_x2_effect->fallthrough ==
               indirect.conditional_x2_effect->fallthrough;
       const bool equal_at_entry =
-          entry_has_x2_equal_x(flow.original_command_item);
+          !same_fallthrough_effect && entry_has_x2_equal_x(flow.original_command_item);
       used_x2_reconvergence =
           !same_fallthrough_effect && !equal_at_entry &&
           x2_difference_reconverges(flow.original_command_item, true);

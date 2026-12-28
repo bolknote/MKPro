@@ -47135,13 +47135,11 @@ bool lower_segmented_bitplane_helpers(LoweringContext& context) {
 }
 
 std::string safe_format_label_address(int address) {
-  try {
+  if (address >= 0 && address < official_program_step_limit(AddressSpaceModel::Standard))
     return format_address(address);
-  } catch (const std::exception&) {
-    std::ostringstream out;
-    out << ">" << std::uppercase << std::hex << address;
-    return out.str();
-  }
+  std::ostringstream out;
+  out << ">" << std::uppercase << std::hex << address;
+  return out.str();
 }
 
 std::map<std::string, std::string> label_map(const std::vector<LabelAddress>& labels) {
@@ -51292,7 +51290,7 @@ std::vector<std::vector<std::string>>
 discover_packed_counter_stripe_variant_names(const std::string& source) {
   ProgramAst ast;
   try {
-    ast = parse_program(source);
+    ast = core::detail::parse_candidate_program(source);
   } catch (const std::exception&) {
     return {};
   }
@@ -51330,7 +51328,7 @@ std::vector<std::vector<std::string>>
 discover_sentinel_decimal_pack_variant_names(const std::string& source) {
   ProgramAst ast;
   try {
-    ast = parse_program(source);
+    ast = core::detail::parse_candidate_program(source);
   } catch (const std::exception&) {
     return {};
   }
@@ -51358,7 +51356,7 @@ std::vector<std::vector<std::string>>
 discover_bounded_decimal_tuple_variant_names(const std::string& source) {
   ProgramAst ast;
   try {
-    ast = parse_program(source);
+    ast = core::detail::parse_candidate_program(source);
   } catch (const std::exception&) {
     return {};
   }
@@ -52408,7 +52406,7 @@ std::vector<std::vector<std::string>> discover_trig_fractional_pack_variant_name
     const std::string& source) {
   ProgramAst ast;
   try {
-    ast = parse_program(source);
+    ast = core::detail::parse_candidate_program(source);
   } catch (const std::exception&) {
     return {};
   }
@@ -55366,19 +55364,19 @@ static CompileResult compile_with_input_storage(
   ProgramAst ast;
   try {
     trace_stage("parse");
-    const auto check = [&](const V2Program& program) {
-      if (options.strict) {
+    const ParseOptions parse_options{
+        .signed_abs_match_pairs = options.signed_abs_match_pairs,
+        .synthesize_parametric_siblings = options.synthesize_parametric_siblings,
+        .segmented_bitplanes = options.segmented_bitplanes,
+    };
+    if (options.strict) {
+      ast = parse_program(source, parse_options, [&](const V2Program& program) {
         validate_strict_calls(program, result.diagnostics);
         warn_undeclared_allocations(program, true, {}, result.diagnostics);
-      }
-    };
-    ast = parse_program(source,
-                        ParseOptions{
-                            .signed_abs_match_pairs = options.signed_abs_match_pairs,
-                            .synthesize_parametric_siblings = options.synthesize_parametric_siblings,
-                            .segmented_bitplanes = options.segmented_bitplanes,
-                        },
-                        check);
+      });
+    } else {
+      ast = core::detail::parse_candidate_program(source, parse_options);
+    }
   } catch (const ParseError& error) {
     result.implemented = false;
     result.diagnostics.push_back(
@@ -72821,7 +72819,7 @@ bool statement_has_dead_source_residual_temp_candidate(const V2Statement& statem
 
 bool source_has_dead_source_residual_temp_candidate(const std::string& source) {
   try {
-    ProgramAst ast = parse_program(source);
+    ProgramAst ast = core::detail::parse_candidate_program(source);
     if (!ast.v2.has_value())
       return false;
     if (statements_have_dead_source_residual_temp_candidate(ast.v2->body))
@@ -72884,7 +72882,7 @@ bool statement_has_comparison_guarded_update(const std::map<std::string, std::st
 
 bool source_has_comparison_guarded_update(const std::string& source) {
   try {
-    ProgramAst ast = parse_program(source);
+    ProgramAst ast = core::detail::parse_candidate_program(source);
     if (!ast.v2.has_value())
       return false;
     const std::map<std::string, std::string> state_types = v2_state_types_by_name(*ast.v2);
@@ -73711,7 +73709,7 @@ std::vector<std::vector<SignPackedStatePlan>> discover_sign_pack_state_tuple_var
 
 std::optional<V2Program> parse_v2_program_for_optimizer_discovery(const std::string& source) {
   try {
-    ProgramAst ast = parse_program(source);
+    ProgramAst ast = core::detail::parse_candidate_program(source);
     if (ast.v2.has_value())
       return *ast.v2;
   } catch (const std::exception&) {
@@ -75787,7 +75785,7 @@ apply_finalization_cell_erasure_to_selected_result(
 
   ProgramAst ast;
   try {
-    ast = parse_program(
+    ast = core::detail::parse_candidate_program(
         source, ParseOptions{
                     .signed_abs_match_pairs = options.signed_abs_match_pairs,
                     .synthesize_parametric_siblings =
@@ -76455,7 +76453,7 @@ apply_finalization_fallthrough_jump_fold_to_selected_result(
 
   ProgramAst ast;
   try {
-    ast = parse_program(
+    ast = core::detail::parse_candidate_program(
         source, ParseOptions{
                     .signed_abs_match_pairs = options.signed_abs_match_pairs,
                     .synthesize_parametric_siblings =
@@ -76533,7 +76531,7 @@ apply_finalization_empty_return_startup_to_selected_result(
 
   ProgramAst ast;
   try {
-    ast = parse_program(
+    ast = core::detail::parse_candidate_program(
         source, ParseOptions{
                     .signed_abs_match_pairs = options.signed_abs_match_pairs,
                     .synthesize_parametric_siblings =
@@ -77585,7 +77583,7 @@ materialize_proved_layout_result(const std::string& source,
 
   ProgramAst ast;
   try {
-    ast = parse_program(
+    ast = core::detail::parse_candidate_program(
         source, ParseOptions{
                     .signed_abs_match_pairs = options.signed_abs_match_pairs,
                     .synthesize_parametric_siblings = options.synthesize_parametric_siblings,
@@ -78353,7 +78351,7 @@ std::optional<CompileResult> entered_contract_failure(const std::string& source,
     return std::nullopt;
   ProgramAst ast;
   try {
-    ast = parse_program(
+    ast = core::detail::parse_candidate_program(
         source, ParseOptions{
                     .signed_abs_match_pairs = options.signed_abs_match_pairs,
                     .synthesize_parametric_siblings = options.synthesize_parametric_siblings,
@@ -78755,7 +78753,7 @@ CompileResult compile_source_for_optimizer_profile(
   bool may_share_witnessed_processor=false;
   std::string selector_probe_score_center;
   try {
-    ProgramAst ast = parse_program(source);
+    ProgramAst ast = core::detail::parse_candidate_program(source);
     if (ast.v2.has_value()) {
       (void)core::fold_top_level_constant_choices(*ast.v2);
       lower_small_case_matches(*ast.v2);
@@ -84980,7 +84978,7 @@ static CompileResult compile_source_for_layout(const std::string& source,
   if (!options.guarded_copy_order && !options.disable_candidate_search) {
     std::vector<core::detail::GuardedExchange> exchanges;
     try {
-      auto parsed = parse_program(source);
+      auto parsed = core::detail::parse_candidate_program(source);
       if (parsed.v2) {
         (void)core::fold_top_level_constant_choices(*parsed.v2);
         lower_small_case_matches(*parsed.v2);
@@ -85635,7 +85633,7 @@ static void consider_finite_display_layout(const std::string& source, const Comp
   }
   if (!result.implemented && !setup_failure) return;
 
-  const auto ast = parse_program(source);
+  const auto ast = core::detail::parse_candidate_program(source);
   if (!ast.v2) return;
   const auto trace = core::finite_display::observe(*ast.v2);
   if (!trace) return;
@@ -85831,7 +85829,7 @@ static void consider_private_countdowns(const std::string& source, const Compile
       options.normalize_private_countdowns || source.find("while") == std::string::npos) return;
   // Do not pay for a second layout root solely because a program has loops.
   try {
-    auto parsed = parse_program(source);
+    auto parsed = core::detail::parse_candidate_program(source);
     if (!parsed.v2 || !core::passes::normalize_private_countdowns(*parsed.v2)) return;
   } catch (const ParseError&) {
     return; // the selected profile may have used non-default parser options
@@ -85853,6 +85851,7 @@ static void consider_private_countdowns(const std::string& source, const Compile
 }
 
 CompileResult compile_source(std::string source, const CompileOptions& options) {
+  core::detail::CompilationMemo compilation_memo;
   // An intermediate layout may still shrink. Enforce the caller's budget
   // once, after all profile searches, including a cached winning layout.
   auto result = compile_source_for_layout(source, options);

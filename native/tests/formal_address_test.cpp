@@ -23,6 +23,12 @@ void require_throws_outside_address() {
 }  // namespace
 
 void formal_address_matches_typescript_contract() {
+  for (int opcode = 0; opcode <= 0xff; ++opcode) {
+    const auto text = format_formal_address_opcode(opcode);
+    require(text.size() == 2 && text.find_first_not_of("0123456789ABCDEF") == std::string::npos &&
+                parse_formal_address_opcode(text) == opcode,
+            "formal address formatting must preserve both nibbles");
+  }
   require(official_address_to_opcode(0) == 0x00, "address 0 should encode as 00");
   require(official_address_to_opcode(99) == 0x99, "address 99 should encode as 99");
   require(official_address_to_opcode(100) == 0xa0, "address 100 should encode as A0");
