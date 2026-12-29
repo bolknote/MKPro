@@ -1474,6 +1474,62 @@ class NumericDependents {
   std::vector<std::vector<std::uint32_t>> spill_;
 };
 
+// A demanded lane starts at bottom. A pure transfer to a fresh lane can
+// share the producer's snapshot, never the producer's mutable location.
+// Discovery, dependency edges and widening counters still belong to lanes.
+template<class Fact>
+class DenseNumericFacts {
+ public:
+  explicit DenseNumericFacts(std::size_t slots) : offsets_(slots, missing) {
+    if (!slots) return;
+    // Every non-bottom record always has an owner: only a fresh lane may
+    // adopt an existing record, and only a shared record can be detached.
+    // Thus at most slots + 1 records exist and reads survive discovery.
+    values_.reserve(slots + 1U);
+    owners_.reserve(slots + 1U);
+    values_.emplace_back();
+    owners_.push_back(0);
+  }
+
+  const Fact& demand(std::size_t lane, bool& inserted) {
+    auto& offset = offsets_.at(lane);
+    inserted = offset == missing;
+    if (inserted) offset = 0;
+    return values_[offset];
+  }
+
+  const Fact& at(std::size_t lane) const {
+    return values_.at(offsets_.at(lane));
+  }
+
+  bool fresh(std::size_t lane) const { return offsets_[lane] == 0; }
+
+  bool adopt(std::size_t fresh_lane, std::size_t source) {
+    const auto offset = offsets_[source];
+    if (!offset) return false;
+    offsets_[fresh_lane] = offset;
+    ++owners_[offset];
+    return true;
+  }
+
+  void update(std::size_t lane, Fact value) {
+    auto& offset = offsets_[lane];
+    if (offset && owners_[offset] == 1U) {
+      values_[offset] = std::move(value);
+      return;
+    }
+    if (offset) --owners_[offset];
+    offset = static_cast<std::uint32_t>(values_.size());
+    values_.push_back(std::move(value));
+    owners_.push_back(1);
+  }
+
+ private:
+  static constexpr std::uint32_t missing = 0xffffffffU;
+  std::vector<std::uint32_t> offsets_, owners_;
+  std::vector<Fact> values_;
+};
+
 static PostLayoutNumericRangeProof prove_numeric_ranges_on_graph(
     const std::vector<MachineItem>& items,
     const AuthoritativePostLayoutControlFlow& flow,
@@ -1977,14 +2033,7 @@ static PostLayoutNumericRangeProof prove_numeric_ranges_on_graph(
     for (std::size_t rank = 0; rank < count; ++rank)
       rank_by_state[state_by_rank[rank]] = rank;
   }
-  // The progress product often queries only a fraction of the register
-  // lanes. Index them densely but construct only demanded facts. Reserve
-  // the full bound so that dependency discovery cannot invalidate a
-  // reference to the fact being evaluated.
-  constexpr std::uint32_t absent_fact = 0xffffffffU;
-  std::vector<std::uint32_t> dense_offsets(dense_slots, absent_fact);
-  std::vector<Fact> dense_cache;
-  dense_cache.reserve(dense_slots);
+  DenseNumericFacts<Fact> dense_facts(dense_slots);
   std::vector<bool> dense_queued(ordered_dense ? 0U : dense_slots, false);
   NumericDependents dense_dependents(dense_slots);
   std::vector<std::size_t> dense_changes(dense_slots, 0U);
@@ -2000,11 +2049,8 @@ static PostLayoutNumericRangeProof prove_numeric_ranges_on_graph(
   const auto dense_index = [stride](const Key& key) {
     return key.first * stride + static_cast<std::size_t>(key.second);
   };
-  const auto cached_value = [&](const Key& key) -> Fact& {
-    if (!dense) return cache.at(key);
-    const auto offset = dense_offsets.at(dense_index(key));
-    if (offset == absent_fact) throw std::out_of_range("absent numeric fact");
-    return dense_cache[offset];
+  const auto cached_value = [&](const Key& key) -> const Fact& {
+    return dense ? dense_facts.at(dense_index(key)) : cache.at(key);
   };
   const auto change_counter = [&](const Key& key) -> std::size_t& {
     return dense ? dense_changes.at(dense_index(key)) : changes[key];
@@ -2038,16 +2084,10 @@ static PostLayoutNumericRangeProof prove_numeric_ranges_on_graph(
   };
   const auto before = [&](std::size_t state, int slot) -> const Fact& {
     const Key key{state, slot};
-    Fact* value = nullptr;
+    const Fact* value = nullptr;
     bool inserted = false;
     if (dense) {
-      auto& offset = dense_offsets.at(dense_index(key));
-      inserted = offset == absent_fact;
-      if (inserted) {
-        offset = static_cast<std::uint32_t>(dense_cache.size());
-        dense_cache.emplace_back();
-      }
-      value = &dense_cache[offset];
+      value = &dense_facts.demand(dense_index(key), inserted);
     } else {
       auto found = cache.try_emplace(key);
       value = &found.first->second;
@@ -2088,13 +2128,13 @@ static PostLayoutNumericRangeProof prove_numeric_ranges_on_graph(
       return unknown;
     const int code = items[at].opcode;
     const int family = code & 0xf0, reg = code & 15;
-    const auto input = [&](int index) { return before(state, index); };
+    const auto input = [&](int index) -> const Fact& { return before(state, index); };
     std::optional<std::span<const int>> memory_targets;
     int proved_memory_target = 0;
     if ((family == 0xb0 || family == 0xd0) && reg < 15)
       memory_targets = declared_memory_targets[at];
     if (precise_memory_values && (family == 0xb0 || family == 0xd0) && reg < 15) {
-      const auto counter = input(4 + reg);
+      const auto& counter = input(4 + reg);
       if (!counter.grounded) return {};
       std::optional<int> selected;
       if (reg < 4 && counter.normalized_or_payload) selected = 7;
@@ -2151,7 +2191,7 @@ static PostLayoutNumericRangeProof prove_numeric_ranges_on_graph(
       if (family >= 0x70 && family <= 0xe0 && reg == wanted) {
         if ((family != 0xb0 && family != 0xd0) || reg > 6)
           return unknown;
-        const auto counter = input(slot);
+        const auto& counter = input(slot);
         if (!counter.grounded)
           return {};
         Fact updated;
@@ -2178,7 +2218,7 @@ static PostLayoutNumericRangeProof prove_numeric_ranges_on_graph(
       }
       constexpr std::array<int, 4> loops{0x5d, 0x5b, 0x58, 0x5a};
       if (wanted < 4 && code == loops[static_cast<std::size_t>(wanted)]) {
-        const auto counter = input(slot);
+        const auto& counter = input(slot);
         if (!counter.grounded)
           return {};
         if (!counter.range || !counter.range->integral || counter.range->lower < 1 ||
@@ -2268,7 +2308,7 @@ static PostLayoutNumericRangeProof prove_numeric_ranges_on_graph(
       for (const int target : *memory_targets) {
         if (target < 0 || target >= 15 || (reg <= 6 && target == reg))
           return unknown;
-        const auto value = input(4 + target);
+        const auto& value = input(4 + target);
         range = merge(range, value);
       }
       return recalled_word(range);
@@ -2297,7 +2337,7 @@ static PostLayoutNumericRangeProof prove_numeric_ranges_on_graph(
                 return ordinary_item(item) &&
                     items[item].opcode >= 0x60 && items[item].opcode <= 0x6e;
               });
-      const auto x = input(0);
+      const auto& x = input(0);
       if(!x.grounded)return Fact{};
       if(!recalled)return unknown;
       auto fact=constant(unary(code,x.range),unary_quantized(code,x.quantum));
@@ -2314,8 +2354,8 @@ static PostLayoutNumericRangeProof prove_numeric_ranges_on_graph(
     const auto effect = opcode_by_code(code).stack_effect;
     if (slot == 0) {
       if (effect == StackEffect::ConsumeYDrop || effect == StackEffect::ConsumeYKeep) {
-        const auto y = input(1);
-        const auto x = input(0);
+        const auto& y = input(1);
+        const auto& x = input(0);
         if (code >= 0x37 && code <= 0x39) return bitwise(code, y, x);
         if (!y.grounded || !x.grounded) return Fact{};
         auto fact = constant(binary(code, y.range, x.range), binary_quantized(code, y.quantum, x.quantum));
@@ -2339,7 +2379,7 @@ static PostLayoutNumericRangeProof prove_numeric_ranges_on_graph(
             fact.range && fact.range->integral && fact.range->lower >= 1 && fact.range->upper <= 9;
         return fact;
       }
-      const auto x = input(0);
+      const auto& x = input(0);
       if (x.grounded && code == 0x32) {
         if (x.mantissa.normalized_eight) return decimal("1");
         if (const auto sign=packed_sign(state)) return decimal(std::to_string(*sign));
@@ -2426,8 +2466,7 @@ static PostLayoutNumericRangeProof prove_numeric_ranges_on_graph(
   // of times. Compile pure copies once per opcode. Mixed memory effects,
   // literal entry, selector mutation and guarded edges keep the full
   // interpreter. We still insert the original dependency, pop the same
-  // keys in the same order, charge the same work and widen at the same
-  // instruction. In particular a copy is NOT an alias of a mutable fact.
+  // instruction. A shared snapshot must detach on the first write.
   using Transfer = std::array<std::int8_t, 20>;
   std::vector<Transfer> copies;
   if (ordered_dense && projection && transport && !guarded) {
@@ -2512,7 +2551,7 @@ static PostLayoutNumericRangeProof prove_numeric_ranges_on_graph(
       if (dense) dense_queued.at(dense_index(key)) = false;
       else queued.erase(key);
     }
-    auto& previous = cached_value(key);
+    const auto& previous = cached_value(key);
     if (is_top(previous))
       continue; // Only the entire reduced product at top is stable under joins.
     evaluating = key;
@@ -2586,21 +2625,35 @@ static PostLayoutNumericRangeProof prove_numeric_ranges_on_graph(
       }
     }
     if (!exact_stable && !(input_boundary && slot < 4 &&
-        input_policy == NumericRangeInputPolicy::ValidatedOrdinaryDecimalInput))
-      for (const auto predecessor : predecessors[state]) {
-        if (!copies.empty() && !value.grounded && predecessors[state].size() == 1U &&
-            (slot || !stable.proved || !stable.x_after_state[predecessor])) {
-          const auto src = copies[flow.execution_states[predecessor].item_index]
-                                 [static_cast<std::size_t>(slot)];
-          if (src >= 0) {
-            value = before(predecessor, src);
-            break;
-          }
-        }
-        value = merge(value, after(predecessor, slot, state));
-        if (is_top(value))
-          break;
+        input_policy == NumericRangeInputPolicy::ValidatedOrdinaryDecimalInput)) {
+      int copy_lane = -1;
+      if (!copies.empty() && !value.grounded && predecessors[state].size() == 1U) {
+        const auto predecessor = predecessors[state].front();
+        if (slot || !stable.proved || !stable.x_after_state[predecessor])
+          copy_lane = copies[flow.execution_states[predecessor].item_index]
+                            [static_cast<std::size_t>(slot)];
       }
+      if (copy_lane >= 0) {
+        const auto predecessor = predecessors[state].front();
+        const auto& incoming = before(predecessor, copy_lane);
+        // before() must run even for bottom: a later change must wake
+        // this lane. Only bypass the join when it is exactly an identity.
+        if (dense_facts.fresh(dense_index(key)) &&
+            (!precise_memory_values || !incoming.enclosure || !incoming.range ||
+             meet_numeric_enclosures(incoming.range, incoming.enclosure) == incoming.enclosure)) {
+          evaluating.reset();
+          if (dense_facts.adopt(dense_index(key), dense_index(Key{predecessor, copy_lane})))
+            visit_dependents(key, enqueue);
+          continue;
+        }
+        value = incoming;
+      } else {
+        for (const auto predecessor : predecessors[state]) {
+          value = merge(value, after(predecessor, slot, state));
+          if (is_top(value)) break;
+        }
+      }
+    }
     evaluating.reset();
     if (precise_memory_values && value.enclosure && value.range)
       value.enclosure = meet_numeric_enclosures(value.range, value.enclosure);
@@ -2622,7 +2675,8 @@ static PostLayoutNumericRangeProof prove_numeric_ranges_on_graph(
       // when widening a growing numeric interval; it needs no loop bound.
       if (widened_queries) widened.insert(key);
     }
-    previous = std::move(value);
+    if (dense) dense_facts.update(dense_index(key), std::move(value));
+    else cache.at(key) = std::move(value);
     visit_dependents(key, enqueue);
   }
   if (widened_queries && !widened.empty()) {

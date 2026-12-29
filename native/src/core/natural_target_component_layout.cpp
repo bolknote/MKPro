@@ -6111,27 +6111,54 @@ std::optional<CandidateArtifact> try_candidate(
   return candidate;
 }
 
-bool better_candidate(const CandidateArtifact& left, const CandidateArtifact& right) {
-  if (left.plan.removed_cells != right.plan.removed_cells)
-    return left.plan.removed_cells > right.plan.removed_cells;
+// Jump folding needs the ordering and the anchor trial, not a second
+// copy of the complete artifact (typed commands, relocation map and CFG).
+struct CandidateRank {
+  int removed_cells;
+  int fallthrough_jump_folds;
+  int x2_reconvergence_flows;
+  NaturalTargetSelectorOrigin selector_origin;
+  int transparent_trampolines;
+  int transparent_split_bridges;
+  int natural_target;
+  std::string selector_register;
+
+  explicit CandidateRank(const NaturalTargetComponentLayoutPlan& plan)
+      : removed_cells(plan.removed_cells),
+        fallthrough_jump_folds(plan.fallthrough_jump_folds),
+        x2_reconvergence_flows(plan.x2_reconvergence_flows),
+        selector_origin(plan.selector_origin),
+        transparent_trampolines(plan.transparent_trampolines),
+        transparent_split_bridges(plan.transparent_split_bridges),
+        natural_target(plan.natural_target),
+        selector_register(plan.selector_register) {}
+};
+
+bool better_rank(const CandidateRank& left, const CandidateRank& right) {
+  if (left.removed_cells != right.removed_cells)
+    return left.removed_cells > right.removed_cells;
   // At equal size, erasing a terminal jump is both faster and more
   // composable than merely exchanging selector families: the latter remains
   // available to a subsequent bounded round, while a different component
   // order can make the fallthrough opportunity disappear.
-  if (left.plan.fallthrough_jump_folds != right.plan.fallthrough_jump_folds)
-    return left.plan.fallthrough_jump_folds >
-           right.plan.fallthrough_jump_folds;
-  if (left.plan.x2_reconvergence_flows != right.plan.x2_reconvergence_flows)
-    return left.plan.x2_reconvergence_flows < right.plan.x2_reconvergence_flows;
-  if (left.plan.selector_origin != right.plan.selector_origin) {
-    return left.plan.selector_origin == NaturalTargetSelectorOrigin::ExistingPreload;
+  if (left.fallthrough_jump_folds != right.fallthrough_jump_folds)
+    return left.fallthrough_jump_folds >
+           right.fallthrough_jump_folds;
+  if (left.x2_reconvergence_flows != right.x2_reconvergence_flows)
+    return left.x2_reconvergence_flows < right.x2_reconvergence_flows;
+  if (left.selector_origin != right.selector_origin) {
+    return left.selector_origin == NaturalTargetSelectorOrigin::ExistingPreload;
   }
-  if (left.plan.transparent_trampolines != right.plan.transparent_trampolines)
-    return left.plan.transparent_trampolines < right.plan.transparent_trampolines;
-  if (left.plan.transparent_split_bridges != right.plan.transparent_split_bridges)
-    return left.plan.transparent_split_bridges < right.plan.transparent_split_bridges;
-  return std::tie(left.plan.natural_target, left.plan.selector_register) <
-         std::tie(right.plan.natural_target, right.plan.selector_register);
+  if (left.transparent_trampolines != right.transparent_trampolines)
+    return left.transparent_trampolines < right.transparent_trampolines;
+  if (left.transparent_split_bridges != right.transparent_split_bridges)
+    return left.transparent_split_bridges < right.transparent_split_bridges;
+  return std::tie(left.natural_target, left.selector_register) <
+         std::tie(right.natural_target, right.selector_register);
+}
+
+bool better_candidate(const CandidateArtifact& left, const CandidateArtifact& right) {
+  return better_rank(CandidateRank(left.plan), CandidateRank(right.plan));
 }
 
 } // namespace
@@ -7777,9 +7804,8 @@ static NaturalTargetComponentLayoutResult compute_natural_target_component_layou
   });
 
   std::optional<CandidateArtifact> best;
-  std::optional<std::vector<NaturalTargetAnchorCandidate>> best_anchor_trial;
   struct JumpFoldFrontierEntry {
-    CandidateArtifact candidate;
+    CandidateRank rank;
     std::vector<NaturalTargetAnchorCandidate> anchors;
   };
   std::vector<JumpFoldFrontierEntry> jump_fold_frontier;
@@ -7877,13 +7903,12 @@ static NaturalTargetComponentLayoutResult compute_natural_target_component_layou
     if (candidate_proves_required_flows(candidate)) {
       if (has_jump_fold_seed) {
         jump_fold_frontier.push_back(JumpFoldFrontierEntry{
-            .candidate = *candidate,
+            .rank = CandidateRank(candidate->plan),
             .anchors = *complete_trial,
         });
       }
       if (!best.has_value() || better_candidate(*candidate, *best)) {
         best = std::move(candidate);
-        best_anchor_trial = *complete_trial;
       }
     }
   };
@@ -7973,7 +7998,6 @@ static NaturalTargetComponentLayoutResult compute_natural_target_component_layou
             candidate->plan.fallthrough_jump_folds > 0 &&
             (!best.has_value() || better_candidate(*candidate, *best))) {
           best = std::move(candidate);
-          best_anchor_trial = *complete_trial;
         }
       }
       if (has_displaced_jump_fold_seed) {
@@ -7986,7 +8010,6 @@ static NaturalTargetComponentLayoutResult compute_natural_target_component_layou
             candidate->plan.fallthrough_jump_folds > 0 &&
             (!best.has_value() || better_candidate(*candidate, *best))) {
           best = std::move(candidate);
-          best_anchor_trial = *complete_trial;
         }
       }
       // Preserve every historical trial. A conflicting stitch must not veto
@@ -8004,7 +8027,6 @@ static NaturalTargetComponentLayoutResult compute_natural_target_component_layou
           if (candidate && candidate->plan.fallthrough_jump_folds > 0 &&
               (!best || better_candidate(*candidate, *best))) {
             best = std::move(candidate);
-            best_anchor_trial = *complete_trial;
           }
         }
       }
@@ -8015,7 +8037,7 @@ static NaturalTargetComponentLayoutResult compute_natural_target_component_layou
         jump_fold_frontier.begin(), jump_fold_frontier.end(),
         [](const JumpFoldFrontierEntry& left,
            const JumpFoldFrontierEntry& right) {
-          return better_candidate(left.candidate, right.candidate);
+          return better_rank(left.rank, right.rank);
         });
     // Base size alone is not a sufficient fold predictor: preserving a
     // two-cell jump can change fixed-address padding after the target is
@@ -8024,12 +8046,13 @@ static NaturalTargetComponentLayoutResult compute_natural_target_component_layou
     // before its post-fold geometry is proved.
     constexpr std::size_t kJumpFoldFrontierWidth = 32;
     if (jump_fold_frontier.size() > kJumpFoldFrontierWidth)
-      jump_fold_frontier.resize(kJumpFoldFrontierWidth);
+      jump_fold_frontier.erase(jump_fold_frontier.begin() + kJumpFoldFrontierWidth,
+                               jump_fold_frontier.end());
     for (const JumpFoldFrontierEntry& frontier : jump_fold_frontier) {
       // A transparent БП fold removes at most its command and operand.  Do not
       // spend another exact layout proof on a base that cannot beat the
       // incumbent even under that optimistic bound.
-      if (frontier.candidate.plan.removed_cells + 2 <=
+      if (frontier.rank.removed_cells + 2 <=
           best->plan.removed_cells) {
         continue;
       }

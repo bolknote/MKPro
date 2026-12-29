@@ -291,44 +291,68 @@ void dense_progress_numeric_equivalence() {
     require(work.pop_min() == capacity - 1U && work.empty(), "reuse after a complete drain");
   }
   for (const bool interactive : {false, true}) {
-    const auto f = fixture(interactive);
-    const auto flow = build_post_layout_control_flow(f.items);
-    const auto lift = analyze_post_layout_automatic_entry_lift(f.items, flow, 100000);
-    require(flow.proved && lift.has_value(), "dense progress fixture needs a proved CFG and entry mode");
-    std::vector<std::size_t> queries;
-    for (std::size_t at = 0; at < f.items.size(); ++at)
-      if (f.items[at].kind == MachineItemKind::Op) queries.push_back(at);
-    constexpr auto policy = NumericRangeInputPolicy::ValidatedRegisterTransport;
-    const auto dense = bounded_numeric_uncached_for_testing(
-        f.items, flow, *lift, queries, f.preloads, 2000000, policy);
-    const auto sparse = bounded_numeric_sparse_for_testing(
-        f.items, flow, *lift, queries, f.preloads, 2000000, policy);
-    require(!dense.exhausted && dense.work == sparse.work && dense.exhausted == sparse.exhausted &&
-                dense.x_before == sparse.x_before && dense.x_before_state == sparse.x_before_state &&
-                dense.canonical_small_integer_states == sparse.canonical_small_integer_states &&
-                dense.canonical_memory_load_states == sparse.canonical_memory_load_states &&
-                dense.unreachable_states == sparse.unreachable_states &&
-                dense.nonnegative_words_before == sparse.nonnegative_words_before &&
-                dense.nonnegative_words_before_state == sparse.nonnegative_words_before_state &&
-                dense.stack_before_state.size() == sparse.stack_before_state.size() &&
-                dense.memory_selector_before_state.size() == sparse.memory_selector_before_state.size(),
-            "dense and sparse progress analysis must retain identical state facts and work");
-    for (const auto& [state, slots] : dense.stack_before_state) {
-      const auto found = sparse.stack_before_state.find(state);
-      require(found != sparse.stack_before_state.end(), "sparse stack state must exist");
-      for (std::size_t slot = 0; slot < slots.size(); ++slot)
-        require(slots[slot].range == found->second[slot].range &&
-                    slots[slot].ordinary == found->second[slot].ordinary &&
-                    slots[slot].enclosure == found->second[slot].enclosure &&
-                    slots[slot].excludes_pow10_faults == found->second[slot].excludes_pow10_faults,
-                "dense and sparse stack slots must agree");
-    }
-    for (const auto& [state, word] : dense.memory_selector_before_state) {
-      const auto found = sparse.memory_selector_before_state.find(state);
-      require(found != sparse.memory_selector_before_state.end() && word.range == found->second.range &&
-                  word.integer_selector_word == found->second.integer_selector_word &&
-                  word.normalized_or_payload == found->second.normalized_or_payload,
-              "dense and sparse selector-word facts must agree");
+    for (const bool with_copies : {false, true}) {
+      auto f = fixture(interactive);
+      if (with_copies) {
+        // Both directions of a stack exchange, then a complete rotation.
+        // Copies must remain independent as R7 changes on the backedge.
+        const auto body = std::find_if(f.items.begin(), f.items.end(), [](const auto& item) {
+          return item.kind == MachineItemKind::Label && item.name == "body";
+        });
+        require(body != f.items.end(), "missing loop entry for numeric transfers");
+        std::vector<MachineItem> transfers;
+        append(transfers, {0x14, 0x14, 0x25, 0x25, 0x25, 0x25});
+        f.items.insert(std::next(body), transfers.begin(), transfers.end());
+      }
+      const auto flow = build_post_layout_control_flow(f.items);
+      const auto lift = analyze_post_layout_automatic_entry_lift(f.items, flow, 100000);
+      require(flow.proved && lift.has_value(), "dense progress fixture needs a proved CFG and entry mode");
+      std::vector<std::size_t> queries;
+      for (std::size_t at = 0; at < f.items.size(); ++at)
+        if (f.items[at].kind == MachineItemKind::Op) queries.push_back(at);
+      constexpr auto policy = NumericRangeInputPolicy::ValidatedRegisterTransport;
+      const auto dense = bounded_numeric_uncached_for_testing(
+          f.items, flow, *lift, queries, f.preloads, 2000000, policy);
+      const auto sparse = bounded_numeric_sparse_for_testing(
+          f.items, flow, *lift, queries, f.preloads, 2000000, policy);
+      require(!dense.exhausted && dense.work == sparse.work && dense.exhausted == sparse.exhausted &&
+                  dense.x_before == sparse.x_before && dense.x_before_state == sparse.x_before_state &&
+                  dense.canonical_small_integer_states == sparse.canonical_small_integer_states &&
+                  dense.canonical_memory_load_states == sparse.canonical_memory_load_states &&
+                  dense.unreachable_states == sparse.unreachable_states &&
+                  dense.nonnegative_words_before == sparse.nonnegative_words_before &&
+                  dense.nonnegative_words_before_state == sparse.nonnegative_words_before_state &&
+                  dense.stack_before_state.size() == sparse.stack_before_state.size() &&
+                  dense.memory_selector_before_state.size() == sparse.memory_selector_before_state.size(),
+              "dense and sparse progress analysis must retain identical state facts and work");
+      for (const auto& [state, slots] : dense.stack_before_state) {
+        const auto found = sparse.stack_before_state.find(state);
+        require(found != sparse.stack_before_state.end(), "sparse stack state must exist");
+        for (std::size_t slot = 0; slot < slots.size(); ++slot)
+          require(slots[slot].range == found->second[slot].range &&
+                      slots[slot].ordinary == found->second[slot].ordinary &&
+                      slots[slot].enclosure == found->second[slot].enclosure &&
+                      slots[slot].excludes_pow10_faults == found->second[slot].excludes_pow10_faults,
+                  "dense and sparse stack slots must agree");
+      }
+      for (const auto& [state, word] : dense.memory_selector_before_state) {
+        const auto found = sparse.memory_selector_before_state.find(state);
+        require(found != sparse.memory_selector_before_state.end() && word.range == found->second.range &&
+                    word.integer_selector_word == found->second.integer_selector_word &&
+                    word.normalized_or_payload == found->second.normalized_or_payload,
+                "dense and sparse selector-word facts must agree");
+      }
+      if (with_copies) {
+        require(dense.work > 1U, "transfer fixture must do measurable work");
+        const auto limited = bounded_numeric_uncached_for_testing(
+            f.items, flow, *lift, queries, f.preloads, dense.work - 1U, policy);
+        const auto limited_sparse = bounded_numeric_sparse_for_testing(
+            f.items, flow, *lift, queries, f.preloads, dense.work - 1U, policy);
+        require(limited.exhausted && limited_sparse.exhausted &&
+                    limited.work == limited_sparse.work && limited.stack_before_state.empty() &&
+                    limited.x_before.empty() && limited.memory_selector_before_state.empty(),
+                "sharing transfers cannot change the budget or export partial proofs");
+      }
     }
   }
 }
