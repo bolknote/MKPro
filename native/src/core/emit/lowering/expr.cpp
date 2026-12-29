@@ -102,6 +102,18 @@ std::optional<unsigned> pure_numeric_stack_peak(const Expression& e) {
 
 namespace {
 
+// A register cannot preserve an extended order. If a repeatable, ordinary
+// right operand would otherwise force the left operand out of the stack,
+// materialize the right first. Do not commute calls, draws or input effects.
+bool materialize_bound_first(const Expression& left, const Expression& right,
+                             const LoweringContext& context) {
+  // A constant bound (including a unary minus) promises the stack-carried
+  // input planner that the first operand consumes the current X first.
+  return right.kind != "identifier" && !numeric_value_of_expression(right, context.constants) &&
+         needs_part_guard(left, context) && !needs_part_guard(right, context) &&
+         expression_effects(left).reorderable() && expression_effects(right).reorderable();
+}
+
 bool lower_remainder(ExpressionEmitApi& api, LoweringContext& context,
                      const Expression& left, const Expression& right) {
   const auto divisor = numeric_value_of_expression(right, context.constants);
@@ -110,6 +122,13 @@ bool lower_remainder(ExpressionEmitApi& api, LoweringContext& context,
                                              .code = "remainder-by-zero",
                                              .message = "The divisor of % must be nonzero"});
     return false;
+  }
+  std::string saved_divisor;
+  if (!divisor && materialize_bound_first(left, right, context)) {
+    saved_divisor = api.emitter.fresh_label("remainder_divisor");
+    if (!api.ensure_hidden_register(saved_divisor) || !api.lower_expression_to_x(right))
+      return false;
+    api.emit_store(saved_divisor, "preserve divisor before extended-order dividend");
   }
   if (!api.lower_expression_to_x(left))
     return false;
@@ -134,15 +153,20 @@ bool lower_remainder(ExpressionEmitApi& api, LoweringContext& context,
   const bool guard = needs_quotient_guard(left, divisor, context);
   // A guarded quotient needs X/Y/Z plus one slot for the divisor.
   // Keep the dividend in Z only if both stages leave room for it.
-  const auto lower_right = [&] { return api.lower_expression_to_x(right); };
+  const auto lower_right = [&] {
+    if (saved_divisor.empty())
+      return api.lower_expression_to_x(right);
+    api.emit_recall(saved_divisor);
+    return true;
+  };
   // A literal or a stable register can be loaded again after the guard.
   // Leave the dividend on the stack: a register spill can erase its order.
-  const bool reloadable = right.kind == "number" ||
+  const bool reloadable = !saved_divisor.empty() || right.kind == "number" ||
       (right.kind == "identifier" && context.register_index_by_name.contains(right.name) &&
        !context.stack_only_state_fields.contains(right.name) &&
        !context.deferred_values.contains(right.name));
   if ((!scale && guard && !reloadable) ||
-      (!divisor && (pure_numeric_stack_peak(right).value_or(4U) > 2U ||
+      (!divisor && saved_divisor.empty() && (pure_numeric_stack_peak(right).value_or(4U) > 2U ||
                     BuiltinStackEffects(&context).clobbers_pending_operands(right, 1)))) {
     const std::string temporary = api.emitter.fresh_label("operand_stack");
     if (!api.ensure_hidden_register(temporary))
@@ -2406,15 +2430,39 @@ std::optional<bool> lower_calculator_builtin_call_to_x(ExpressionEmitApi& api,
     for (const bool swapped : {false, true}) {
       const auto& square = swapped ? right : left;
       const auto& limit = swapped ? left : right;
-      const bool stored = limit.kind == "identifier" &&
+      const bool materialize = materialize_bound_first(square, limit, context);
+      const bool stored = materialize || (limit.kind == "identifier" &&
           context.register_index_by_name.contains(limit.name) &&
           !context.stack_only_state_fields.contains(limit.name) &&
-          !context.deferred_values.contains(limit.name) && expression_is_reorder_safe(square);
-      if ((!stored && (limit.kind != "number" ||
-                       numeric_value_of_expression(limit, {}).value_or(0) <= 0)) ||
-          !needs_part_guard(square, context))
+          !context.deferred_values.contains(limit.name) && expression_is_reorder_safe(square));
+      if (!stored && (limit.kind != "number" ||
+                      numeric_value_of_expression(limit, {}).value_or(0) <= 0))
+        continue;
+      const bool nonnegative = square.callee == "sqr" && !context.rules.contains("sqr");
+      // Even an integral square benefits from the stack form when the
+      // other operand is an arbitrary register. Its known sign avoids
+      // the general two-sign dispatch and a spill. Prefer the compact
+      // integer comparison when both operands permit it.
+      if (!needs_part_guard(square, context) &&
+          !(stored && !materialize && nonnegative && !square_and_base(square, limit, context) &&
+            !compact_minmax_order(context, square, limit) &&
+            !exact_integer_order(context, square, limit)))
         continue;
       auto& emitter = api.emitter;
+      std::string saved;
+      if (materialize) {
+        saved = emitter.fresh_label("minmax_bound");
+        if (!api.ensure_hidden_register(saved) || !api.lower_expression_to_x(limit))
+          return false;
+        api.emit_store(saved, "preserve bound before extended-order operand");
+      }
+      const auto load_limit = [&](bool above) {
+        if (!materialize)
+          return above ? lower_binary_operand_above_x(api, context, limit)
+                       : api.lower_expression_to_x(limit);
+        api.emit_recall(saved);
+        return true;
+      };
       if (!api.lower_expression_to_x(square))
         return false;
       const auto take_limit = emitter.fresh_label("bound_limit");
@@ -2422,11 +2470,10 @@ std::optional<bool> lower_calculator_builtin_call_to_x(ExpressionEmitApi& api,
       emitter.emit_op(0x0e, "В↑", "preserve extended-order operand");
       emitter.items.back().roles.push_back("preserve-dependent-current-x");
       emitter.machine_entry_open = true;
-      if (!lower_binary_operand_above_x(api, context, limit))
+      if (!load_limit(true))
         return false;
       const auto use_sign = emitter.fresh_label("bound_sign");
       const auto opposite = emitter.fresh_label("bound_opposite");
-      const bool nonnegative = square.callee == "sqr" && !context.rules.contains("sqr");
       if (stored) {
         // With a zero bound, even the smallest hidden order is significant.
         // Test its sign directly instead of exposing it to К max at a tie.
@@ -2474,7 +2521,7 @@ std::optional<bool> lower_calculator_builtin_call_to_x(ExpressionEmitApi& api,
       emitter.emit_op(0x0d, "Cx", "replace X");
       emitter.current_x_variable.reset();
       emitter.current_x_aliases.clear();
-      if (!api.lower_expression_to_x(limit))
+      if (!load_limit(false))
         return false;
       emitter.emit_label(done, {.hidden = true});
       emitter.current_x_variable.reset();

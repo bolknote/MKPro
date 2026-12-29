@@ -54654,10 +54654,24 @@ void fuse_shared_prompt_calls(std::vector<MachineItem>& items) {
 // sign consumer, after elimination of stores/recalls and call inlining.
 void close_keyboard_exponent_entry(std::vector<MachineItem>& items) {
   bool keyboard = false;
+  std::set<std::string> open_targets;
   for (std::size_t i = 0; i < items.size(); ++i) {
     const auto& item = items[i];
-    if (item.kind == MachineItemKind::Label)
+    if (item.kind == MachineItemKind::Label) {
+      keyboard |= open_targets.contains(item.name);
       continue;
+    }
+    // A sign test can bypass the operation closing keyboard entry on
+    // the other arm (e.g. Cx in max(x,0)). Join both incoming states.
+    if (keyboard && item.kind == MachineItemKind::Op && !item.raw &&
+        (item.opcode == 0x57 || item.opcode == 0x59 ||
+         item.opcode == 0x5c || item.opcode == 0x5e) &&
+        i + 1 < items.size() && items[i + 1].kind == MachineItemKind::Address) {
+      if (auto* target = std::get_if<std::string>(&items[i + 1].target))
+        open_targets.insert(*target);
+      ++i;
+      continue;
+    }
     if (item.kind == MachineItemKind::Op && !item.raw && !item.manual_interaction) {
       if (item.opcode == 0x50 && item.stop_disposition == StopDisposition::Resumable) {
         keyboard = true;

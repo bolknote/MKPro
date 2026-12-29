@@ -2039,24 +2039,52 @@ class ValueExpressions {
   }
 
   bool mixed_equality(const Expression& a, const Expression& b) const {
-    if (possible_hex_.empty() && mixed_mask_results_.empty())
-      return false;
     const bool ma = mask(a), mb = mask(b);
-    return !(ma && mb) && (ma || may_hold_hex(a)) && (mb || may_hold_hex(b));
+    if (ma && mb)
+      return false;
+    // A keyboard value can denote a decimal mask even if its producer
+    // has no bitwise operations. Only a hex-capable side needs the tie test.
+    const auto candidate = [&](const Expression& e) {
+      return !core::is_numeric_constant(e, named_constants_) || mask(e);
+    };
+    return (may_hold_hex(a) && candidate(b)) || (may_hold_hex(b) && candidate(a));
   }
 
   // A return can select either a number or a mask. Subtraction alone
   // aliases 8.0A and 8.1, while XOR alone ignores the leading digit and
   // aliases 7.1 and 8.1. Test the bits only on a numeric tie. Capture both
   // operands in order so the comparison never repeats a call or a read.
-  void lower_mixed_equality(Expression& left, Expression& right, Statements& before, int line) {
-    for (auto* operand : {&left, &right}) {
-      value(*operand, before, line);
-      if (operand->kind != "number")
-        capture(*operand, before, line);
-    }
+  void lower_mixed_equality(Expression& left, Expression& right, Statements& before, int line,
+                            bool predicate = false) {
     using core::emit::binary_expression;
-    auto numeric = binary_expression(left, "==", right);
+    const bool fields = left.kind == "identifier" && right.kind == "identifier";
+    // A stable local is reflexive regardless of its incoming representation.
+    if (fields && left.name == right.name) {
+      right = left = core::number_expression("1");
+      return;
+    }
+    Expression numeric;
+    if (predicate && fields) {
+      // A separate numeric test lets a preceding bit update compare the old
+      // value retained in Y. Recheck the original words only on a tie.
+      const auto tied = temporary("flag", line);
+      before.push_back(V2Statement{
+          .kind = "v2_if",
+          .predicate = V2Predicate{.kind = "v2_compare", .left = left.name,
+                                   .op = "==", .right = right.name},
+          .then_body = {assign(tied, "1", line)},
+          .else_body = {assign(tied, "0", line)},
+          .line = line,
+          .has_else_body = true});
+      numeric = Expression{.kind = "identifier", .name = tied};
+    } else {
+      for (auto* operand : {&left, &right}) {
+        value(*operand, before, line);
+        if (operand->kind != "number")
+          capture(*operand, before, line);
+      }
+      numeric = binary_expression(left, "==", right);
+    }
     compare_masks(left, right);
     auto both = binary_expression(std::move(numeric), "&&", binary_expression(left, "==", right));
     value(both, before, line);
@@ -2064,7 +2092,50 @@ class ValueExpressions {
     right = core::number_expression("1");
   }
 
+  // Expose an input at function entry at the actual call site. A parameter
+  // store before the read could append digits to X; deferring the whole
+  // call to the inliner could fuse a prompt across a dead assignment.
+  bool bind_entry_read(Expression& e, Statements& before) {
+    if (e.kind != "call" || !user_functions_.contains(e.callee))
+      return false;
+    const auto it = std::ranges::find(program_.rules, e.callee, &V2Rule::name);
+    if (it == program_.rules.end() || it->body.size() != 2 || it->params.size() != e.args.size())
+      return false;
+    const auto& input = it->body.front();
+    const auto& result = it->body.back();
+    if (input.kind != "v2_read" || !input.target || input.target->find('[') != std::string::npos ||
+        std::ranges::find(it->params, *input.target) != it->params.end() ||
+        result.kind != "v2_return" || !result.expr)
+      return false;
+    auto formula = parse_expression(*result.expr, result.line);
+    if (core::expression_calls_any(formula, observable_calls_))
+      return false;
+    if (std::ranges::any_of(e.args, [](const auto& a) { return !core::expression_is_call_free(a); }))
+      return false;
+    for (auto& arg : e.args) {
+      bool aliases = false;
+      core::visit_variable_names(arg, [&](const auto& name) { aliases |= name == *input.target; });
+      if (aliases)
+        capture(arg, before, input.line);
+    }
+    substitute(formula, *it, e);
+    if (before.empty()) {
+      before.push_back(input);
+    } else {
+      // bind_prompt may move an expression input ahead of pure snapshots.
+      // Capture X first and defer the write to the real destination, so
+      // earlier operands and arguments still see its previous value.
+      const auto answer = temporary("packed", input.line);
+      before.push_back(V2Statement{.kind = "v2_read", .target = answer, .line = input.line,
+                                   .expression_input = true});
+      before.push_back(assign(*input.target, answer, input.line));
+    }
+    e = std::move(formula);
+    return true;
+  }
+
   void value(Expression& e, Statements& before, int line) {
+    bind_entry_read(e, before);
     if ((e.op == "==" || e.op == "!=") && mixed_equality(*e.left, *e.right))
       return lower_mixed_equality(*e.left, *e.right, before, line);
     // Resolve before comparisons turn into mutable flag temporaries. A
@@ -2118,7 +2189,15 @@ class ValueExpressions {
       // undeclared name. Literal-only conditions need no flag storage.
       bool has_name = false;
       core::visit_variable_names(e, [&](const auto&) { has_name = true; });
-      if (!has_name && core::expression_is_call_free(e)) {
+      // A declared scalar in the skipped arm needs no flag either. Keep
+      // unknown names, unindexed banks and calls for source diagnostics.
+      const bool declared_rhs = (e.op == "||" || e.op == "&&") && e.left->kind == "number" &&
+          e.right->kind == "identifier" &&
+          std::ranges::any_of(program_.state, [&](const V2StateField& field) {
+            return field.name == e.right->name && !field.bank &&
+                   (field.type == "packed" || field.type == "flag" || field.type == "counter");
+          });
+      if ((!has_name || declared_rhs) && core::expression_is_call_free(e)) {
         if (auto literal = core::fold_numeric_constant(e, {})) {
           e = std::move(*literal);
           return;
@@ -2429,22 +2508,57 @@ class ValueExpressions {
   // Stop scanning a path after a transfer. Nested loops and match branches
   // have their own exits and hence cannot terminate the surrounding scan.
   bool visit_reachable(std::span<const V2Statement> body, const auto& kill) const {
+    const V2Statement* previous = nullptr;
     for (const auto& step : body) {
+      const auto* prior = std::exchange(previous, &step);
       kill(step);
       if (step.is_loop_transfer() || step.kind == "v2_return" || step.kind == "v2_stop")
         return false;
       const auto test = known_condition(step);
-      if (step.kind == "v2_while" && test == false)
-        continue;
+      if (step.kind == "v2_while") {
+        if (test == false)
+          continue;
+        // A for header lowers to an assignment followed by a while. Only
+        // use the adjacent definition for the first check, never the back edge.
+        if (prior && prior->kind == "v2_assign" && prior->target && prior->expr &&
+            step.predicate && step.predicate->left == *prior->target) {
+          auto entry = step;
+          entry.predicate->left = *prior->expr;
+          if (known_condition(entry) == false)
+            continue;
+        }
+      }
       visit_reachable(step.body, kill);
       const bool then_live = test != false && visit_reachable(step.then_body, kill);
       const bool else_live = test != true && visit_reachable(step.else_body, kill);
       if (step.kind == "v2_if" && !then_live && !else_live)
         return false;
-      for (const auto& branch : step.cases)
-        if (branch.action)
+      // Only discard arms when the selector and labels are exact integers.
+      // Decimal labels use a different comparison from MK-61 subtraction.
+      const auto exact = [&](const std::string& text) -> std::optional<int> {
+        const auto e = parse_expression(text, step.line);
+        if (core::expression_is_call_free(e))
+          if (auto literal = core::validation_literal(e, named_constants_))
+            return core::numeric_index_value(*literal);
+        return std::nullopt;
+      };
+      auto selector = !step.cases.empty() && step.expr ? exact(*step.expr) : std::nullopt;
+      bool selected = false;
+      for (const auto& branch : step.cases) {
+        bool possible = !selector || !branch.ranges.empty();
+        if (selector) {
+          for (const auto& label : branch.values) {
+            const auto value = exact(label);
+            possible |= !value || value == selector;
+            selected |= value == selector;
+          }
+        }
+        if (possible && branch.action)
           visit_reachable({branch.action.get(), 1}, kill);
-      if (step.otherwise)
+        if (selected)
+          break;
+      }
+      if (!selected && step.otherwise)
         visit_reachable({step.otherwise.get(), 1}, kill);
     }
     return true;
@@ -2523,7 +2637,7 @@ class ValueExpressions {
     }
   }
 
-  static void visit_calls(const V2Statement& s, const auto& bind) {
+  void visit_calls(const V2Statement& s, const auto& bind) const {
     if (s.kind == "v2_invoke" && s.name) {
       std::vector<Expression> args;
       for (const auto& text : s.args)
@@ -2531,11 +2645,27 @@ class ValueExpressions {
       bind(*s.name, args);
     }
     core::visit_statement_expressions(s, [&](const std::string& text, int line) {
-      if (text.find('(') != std::string::npos)
-        core::visit_expression_nodes(parse_expression(text, line), [&](const Expression& e) {
-          if (e.kind == "call")
-            bind(e.callee, e.args);
-        });
+      if (text.find('(') == std::string::npos)
+        return;
+      // This is a may-execute walk. Source validation still sees both arms.
+      const auto scan = [&](const Expression& e, const auto& self) -> void {
+        if (e.kind == "call")
+          bind(e.callee, e.args);
+        for (auto* child : {&e.index, &e.expr, &e.left})
+          if (*child)
+            self(**child, self);
+        if (e.right) {
+          if ((e.op == "&&" || e.op == "||") && e.left && core::expression_is_call_free(*e.left))
+            if (const auto test = core::validation_literal(*e.left, named_constants_))
+              if (auto n = core::numeric_value_of_expression(*test, named_constants_);
+                  n && (*n != 0) == (e.op == "||"))
+                return;
+          self(*e.right, self);
+        }
+        for (const auto& arg : e.args)
+          self(arg, self);
+      };
+      scan(parse_expression(text, line), scan);
     });
   }
 
@@ -2883,8 +3013,22 @@ class ValueExpressions {
   std::optional<core::IntegerBounds> integral_range(const Expression& e) const {
     if (auto range = facts_.integers.find(storage_key(e)))
       return *range;
-    if (core::expression_calls_any(e, user_functions_))
-      return std::nullopt;
+    // Resolve the dividend independently: it may be a bank slot or a
+    // nullary wrapper around a draw. The executable call remains in place.
+    if (e.op == "%" && e.left && e.right) {
+      const auto divisor = core::numeric_index_value(*e.right);
+      if (divisor && *divisor > 0) {
+        const auto dividend = integral_range(*e.left);
+        if (dividend && dividend->first >= 0)
+          return core::IntegerBounds{0, std::min<long long>(dividend->second, *divisor - 1)};
+      }
+    }
+    if (core::expression_calls_any(e, user_functions_)) {
+      const auto formula = analysis_formula(program_, e, user_functions_);
+      if (core::expression_calls_any(formula, user_functions_))
+        return std::nullopt;
+      return integral_range(formula);
+    }
     std::map<std::string, V2StateField> locals;
     core::BoundedFields fields;
     core::visit_variable_names(e, [&](const auto& name) {
@@ -3489,12 +3633,11 @@ class ValueExpressions {
     Statements before;
     if (s.predicate) {
       auto& p = *s.predicate;
-      if ((!possible_hex_.empty() || !mixed_mask_results_.empty()) &&
-          (p.op == "==" || p.op == "!=")) {
+      if (p.op == "==" || p.op == "!=") {
         auto left = parse_expression(p.left, s.line);
         auto right = parse_expression(p.right, s.line);
         if (mixed_equality(left, right) && !monotone_mask_update(result, left, right, s.line)) {
-          lower_mixed_equality(left, right, before, s.line);
+          lower_mixed_equality(left, right, before, s.line, true);
           p.left = core::expression_source(left);
           p.right = core::expression_source(right);
         }
@@ -3625,6 +3768,65 @@ class ValueExpressions {
     next.insert(first, {input, assign(used, "0", line)});
   }
 
+  // On a 2 by 2 board every pair of distinct cells is adjacent and
+  // collinear. For a terminal query on a freshly constructed set of at
+  // most two marks, the original coordinates suffice. Never replay a
+  // coordinate expression, or eliminate a set observed by another call.
+  void simplify_small_board_query() {
+    auto& body = program_.body;
+    if (program_.boards.empty() || body.size() < 2)
+      return;
+    auto& stop = body.back();
+    if (stop.kind != "v2_stop" || stop.items || !stop.target)
+      return;
+    const auto query = parse_expression(*stop.target, stop.line);
+    if ((query.callee != "line_count" && query.callee != "neighbor_count") ||
+        user_functions_.contains(query.callee) || query.args.size() != 2 ||
+        query.args[0].kind != "identifier" || query.args[1].kind != "identifier")
+      return;
+    const auto& set = query.args[0].name;
+    const auto& point = query.args[1].name;
+    const auto field = std::ranges::find(program_.state, set, &V2StateField::name);
+    if (field == program_.state.end() || field->type != "cells" || !field->domain ||
+        field->initial != "0" || field->bank)
+      return;
+    const auto board = std::ranges::find(program_.boards, *field->domain, &V2Board::name);
+    if (board == program_.boards.end() || board->width != 2 || board->height != 2)
+      return;
+    const auto coordinate = [&](const std::string& name) {
+      auto f = std::ranges::find(program_.state, name, &V2StateField::name);
+      return f != program_.state.end() && f->type == "coord" && !f->bank &&
+             f->domain == field->domain;
+    };
+    if (!coordinate(point))
+      return;
+    auto first = body.end() - 1;
+    std::vector<std::string> marks;
+    while (first != body.begin() && (first - 1)->target == set) {
+      const auto& write = *--first;
+      if (write.kind != "v2_update" || write.op != "+=" || !write.expr ||
+          !coordinate(*write.expr) || marks.size() == 2)
+        return;
+      marks.push_back(*write.expr);
+    }
+    if (marks.empty() || !std::all_of(body.begin(), first, [&](const V2Statement& prior) {
+          return prior.kind == "v2_read" && prior.target && *prior.target != set;
+        }))
+      return;
+    const auto& a = marks.back();
+    const auto& b = marks.front();
+    const bool line = query.callee == "line_count";
+    if (a == b)
+      stop.target = line ? "1" : a + " != " + point;
+    else if (line)
+      stop.target = "1 + (" + a + " != " + b + " && (" + point + " == " + a + " || " +
+                    point + " == " + b + "))";
+    else
+      stop.target = "(" + a + " != " + point + ") + (" + b + " != " + point + " && " +
+                    a + " != " + b + ")";
+    body.erase(first, body.end() - 1);
+  }
+
   void statements(Statements& body) {
     if (body.empty())
       return;
@@ -3691,15 +3893,19 @@ public:
       check_initializer(constant.expr, constant.line);
     // Validate only known constants, before boolean lowering creates synthetic
     // assignments. Runtime values remain the program's responsibility.
-    const auto check_value = [&](const V2StateField& field, const std::string& text, int line) {
+    const auto check_value = [&](const V2StateField& field, const std::string& text, int line,
+                                 const core::BoundedFields* ranges = nullptr) {
       if ((field.type != "counter" && field.type != "flag") || text.starts_with("stack."))
         return;
-      const auto expr = analysis_formula(program_, parse_expression(text, line), user_functions_);
+      const auto expr = known_formula(parse_expression(text, line));
       if (core::expression_calls_any(expr, observable_calls_))
         return;
       const int min = field.min.value_or(0);
       const int max = field.max.value_or(1);
-      if (invalid_static_integer(expr, constants, min, max))
+      const auto& values = ranges ? index_constants_ : constants;
+      const auto range = ranges ? core::integer_bounds(expr, values, *ranges) : std::nullopt;
+      if (invalid_static_integer(expr, values, min, max) ||
+          (range && (range->first > max || range->second < min)))
         throw ParseError(field.type + " '" + core::state_bank_key(field) +
                              "' requires an integer in " + std::to_string(min) + ".." +
                              std::to_string(max) + ", got '" + text + "'",
@@ -3831,14 +4037,6 @@ public:
         });
     };
     visit_reachable(program_.body, [&](const auto& step) { writes(step, writes); });
-    std::set<std::string> changed_slots;
-    for (const auto& location : indexed_writes) {
-      const auto slot = storage_key(location);
-      if (slot.empty())
-        fixed_banks.erase(core::bank_member_key(location.base, location.field));
-      else
-        changed_slots.insert(slot);
-    }
     for (const auto& [key, field] : fixed_banks) {
       if (!field->initial)
         continue;
@@ -3847,10 +4045,28 @@ public:
             ? core::state_bank_element_name(*field, static_cast<int>(slot)) : field->name;
         const auto address = key + "[" + std::to_string(slot) + "]";
         if (const auto known = initial_literals.find(name);
-            known != initial_literals.end() && !changed_slots.contains(address))
+            known != initial_literals.end())
           fixed_slots_.emplace(address, known->second);
       }
     }
+    // Resolve indices against incoming values before invalidating a bank.
+    // Revisit each write when a dependency was killed: an initially exact
+    // subscript can become dynamic through a later write or another call.
+    std::size_t old_count;
+    do {
+      old_count = fixed_slots_.size();
+      for (auto location : indexed_writes) {
+        if (!location.index)
+          continue;
+        location.index = std::make_shared<Expression>(known_formula(*location.index));
+        if (const auto slot = storage_key(location); !slot.empty()) {
+          fixed_slots_.erase(slot);
+        } else {
+          const auto prefix = core::bank_member_key(location.base, location.field) + "[";
+          std::erase_if(fixed_slots_, [&](const auto& pair) { return pair.first.starts_with(prefix); });
+        }
+      }
+    } while (old_count != fixed_slots_.size());
     const auto check_assignments = [&](Statements& body) {
       visit_statements(body, [&](V2Statement& s) {
         core::visit_statement_expressions(s, [&](const std::string& text, int line) {
@@ -3890,7 +4106,7 @@ public:
           key = core::bank_member_key(target.base, target.field);
         }
         if (const auto it = bounded.find(key); it != bounded.end())
-          check_value(*it->second, *s.expr, s.line);
+          check_value(*it->second, *s.expr, s.line, &index_bounds);
       });
     };
     check_assignments(program_.body);
@@ -3913,6 +4129,7 @@ public:
       }
     } while (unresolved != effectful_functions_.size());
     prepare_operations(constants);
+    simplify_small_board_query();
     statements(program_.body);
     for (auto& rule : program_.rules) {
       facts_ = {};

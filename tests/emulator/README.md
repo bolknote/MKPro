@@ -124,8 +124,11 @@ halt. The stopped program counter identifies the executed stop in the
 compiler's listing, including its resumable or terminal disposition. A ROM
 counter checks the cumulative number of random draws at each stop.
 The `roll-sequence` family also compares values derived from the first
-three integer rolls after reset. Fixed ROM tests check eight consecutive
-rolls through scalar copies, array slots and function calls. Other families
+three integer rolls after reset. The `rom-series` cases check up to 96
+successive rolls through scalar copies, array slots and function calls.
+They cover shifted thresholds, immutable divisors and boolean conversions.
+The `storage` pairs also compare indirect and literal writes, keyboard
+answers, mask words, display widths and bounded terminal queries. Other families
 combine input with joins, labels, unary operations, calls and loop headers.
 Static diagnostics have separate negative tests so rejected source cannot
 count as a successful generated program.

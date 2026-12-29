@@ -207,6 +207,12 @@ With `fn sub(u, v) { return u - v }`, `sub(c, c)` always yields zero
 and takes one place. These bounds rely on exact intermediate arithmetic
 and repeated reads of the same value.
 
+With `x: counter 0..99`, `x * 0.5 * 2` takes two places. Enter 23
+and `halt(1, x * 0.5 * 2)` displays `123`. For
+`v: counter[1..2] 0..99 = [23, 2]`, `halt(1, 2 * v[1] - v[1])` also
+shows `123`. Both references read the same slot. A subscript containing
+`read()` requests a fresh value on each access.
+
 For `packed` fields `a = 1` and `b = 2`, `halt(a, ".", b)` and
 `halt(a + 0, ".", b)` display `1,2`. Repeating `a` displays `1,1`.
 A bitwise row such as `bit_not(5 / 9)` after the point uses its video
@@ -389,6 +395,15 @@ values from left to right. Suppose `i = 2` and `inc()` increments `i`
 and returns its new value. Enter 5 at `pause(7)`. The next statement
 `pause(i, read(), inc())` displays `253`. A final `halt(i)` displays `3`.
 
+Enter `1E-50` at `x = read()`. The minus in `halt(-max(x, 0))` changes
+the sign of the value even when the keyboard was in exponent mode.
+The result is `-1E-50`.
+
+If `ask(t)` starts with `y = read()` and returns `y + t`,
+`halt(ask(1))` immediately after `pause(7)` adds one to the answer.
+Enter 3 to get 4. Insert `y = 5` between the pause and the call and
+the function requests another input, even though it overwrites the 5.
+
 An input stays in its variable until the next write. With `x = read()`
 and input 7, `pause(!x)` displays 0 and a subsequent `halt(x)` displays 7.
 Replace the pause with `if x > 0 { x += 2 }` and the result is 9. Testing
@@ -549,6 +564,10 @@ runtime arithmetic. The compiler emits no extra checks for them. If a
 counter resets to zero, include zero in its range as in
 [Game 100 Pig](../examples/game-100-pig.mkpro).
 
+For `x: flag`, the assignment `x = k` fails if `k: packed = 2` stays
+unchanged. It also fails for `k: counter 2..3` because every value
+in that range lies outside the domain of a flag.
+
 When a field holds a keyboard command for `match`, the compiler can
 use the declared integer range of that command. For example, enter
 integers from −10 through 10 for `key: counter -10..10` in
@@ -694,6 +713,14 @@ If the entire possible index range lies outside the array, compilation
 fails. For `a: packed[0..1]`, `a[k] = 9` is invalid with a
 `k: counter 2..4` or an unchanged `k: packed = 2`. If a statement
 writes `k`, its initial value alone cannot establish the index.
+
+A skipped call in `0 && fix()` or `1 || fix()` leaves `k` untouched.
+The same applies to a skipped constant `match` arm or the body of
+`for i in 2..1`. A write inside `fix()` matters only if the call can run.
+
+The destination index is evaluated before the write. With
+`a: packed[0..1] = [1, 2]`, the assignment `a[a[1]] = 9` fails because
+the inner access supplies 2 and the last valid index is 1.
 
 An unchanged slot also supplies a known index. With
 `v: packed[1..2] = [2, 3]`, writing `a[v[1]] = 9` to `a: packed[0..1]`
@@ -1322,6 +1349,13 @@ point contributes one to the total. On `board f(0..9, 0..9)` with cells
 `1` and `2` marked, querying cell `1` gives `2` whether the coordinate
 is literal or entered at the keyboard. Diagonals stop at the board edge.
 
+On a 2×2 board any two distinct cells are neighbors. Add `a` and `b`
+to an empty set. Then `line_count(m, q)` gives 2 if `a != b` and `q`
+is one of the marked cells. Otherwise it gives 1. Adding a cell twice
+marks it once. For a final query on
+[two marks](../examples/README.md#two-marks-on-a-small-board), the
+compiler can compare coordinates directly.
+
 `neighbor_count` excludes the cell itself and all positions off the board.
 On `board f(0..1, 0..1)`, marking only cell `0` gives zero occupied
 neighbors for `0` and one for `11`. Adjacent coordinates differ by one
@@ -1555,6 +1589,10 @@ After `a[2] = 1`, the exponent in `read() ^ ((a[1] == 3) + 2)` is
 still three. Entering −2 gives −8. A function used as an exponent
 evaluates every argument once, including any unused argument.
 
+With `a: packed[1..2] = [3, 4]` and an unchanged `b: packed[1..2] = [2, 1]`,
+`a[b[1]] = 1` writes only to `a[2]`. The exponent `a[1]` remains 3, so
+`halt(read() ^ a[1])` displays −8 for input −2.
+
 With `fn power(t) { return 2 }`, the compiler also knows the value of
 `power(1)`. Entering −2 at `halt(read() ^ power(1))` gives 4. An
 argument that reads input or calls the generator retains that effect.
@@ -1698,6 +1736,11 @@ an unchanged `k = 4` gives the same sequence as `n > 4`. Displaying
 calculator instructions `К max` or `К |x|` after a roll can change
 the next result of `К СЧ`.
 
+On those five rolls `n - 4 > 0` gives 0, 1, 1, 0, 1. With an unchanged
+`k = 4`, `n % k` gives 0, 2, 1, 1, 0. Define
+`fn roll() { return random(1..9) }` and display `!!(roll() % 2)` in a
+loop to get 0, 0, 1, 1, 0. Each turn consumes exactly one draw.
+
 For these rolls `frac(n / 2) * 2` and `n % 2` are equivalent. This
 depends on exact division. For example, `frac(7 / 3) * 3` gives
 `0.9999999` while `7 % 3` gives 1.
@@ -1827,6 +1870,10 @@ evaluating the call once. This also applies to `!=`, to a stored result,
 and to an exact `match` label. In a two-slot array, a write to
 `a[3 - i]` preserves the mask in `a[i]` for either `i = 1` or `i = 2`.
 
+If `x` holds that result, `x == x` gives 1 on either path. Mask digits
+also matter for keyboard input. Enter `8.1` at `y = read()` and
+`bit_set(8.02, 7) == y` gives 0 because the mask on the left is `8.0A`.
+
 A loop that leaves a mask untouched preserves its comparison rule.
 An unreachable write inside `if 0` or a call from an unused function
 does not affect it. If all slots hold masks, a read through any valid
@@ -1896,6 +1943,11 @@ exponents differ by 100. For example, `min(1E-99, 10)` gives `1E-99` and
 `max(-0.1, -1E99)` gives `-0.1`. The ROM's `К max` can misorder these
 pairs. The compiler checks the exponent gap as well as zero handling
 when choosing a shorter sequence.
+
+Suppose `x` and `y` are in `1..5` and `r` stays at least 5 through
+every `match` arm and subsequent update. Then `min(min(r, x), y + y)`
+equals `min(x, y + y)`. In [this example](../examples/README.md#bounds-after-a-match)
+the compiler removes the calculation of `r` and keeps both inputs.
 
 `max0(a, b)` follows the MK-61 `К max` instruction. Its companion
 `min0(a, b)` computes `-max0(-a, -b)`. Both return zero if either argument
@@ -2026,6 +2078,11 @@ For the same input, `sign(-(x / 1E50))` gives −1 and
 `min(sqr(x), 2) * 1E50` recovers `1E-50`. Both
 `(x ^ 2) == (x ^ 2)` and `sqr(x) / sqr(x)` give 1 on this input.
 For `x = 0` the quotient still involves division by zero.
+
+For `x = 1E-50` and `z = 2`, `sign(-frac(sqr(x)))` gives −1.
+Both `sign(sqr(x) % (z + 1))` and `sign(min(sqr(x), z + 1))` give 1.
+For `x = 1E-99`, `sign(digit_set(x / 10 / 10, 1, 0))` also gives 1.
+Replacing the zero in the units place preserves the tiny value.
 
 Rounding also matters for `digit_set`. The calculator clears the old digit
 before adding the new one. For example, `digit_set(-99999999, 8, 2)` gives

@@ -11,7 +11,7 @@ DISPLAY_CHARACTERS = str.maketrans({
 })
 
 
-def assigned_fields(body):
+def assigned_fields(body, resolve=None):
     """Conservative source-level write set, including indirect bank writes."""
     for s in body:
         if s[0] in ('set', 'raw'):
@@ -20,19 +20,21 @@ def assigned_fields(body):
                 slot = None
                 if target[0] == 'index' and target[2][0] == 'number':
                     slot = number(target[2][1])
+                elif target[0] == 'index' and resolve:
+                    slot = resolve(target[2])
                 while target[0] in ('member', 'index'):
                     target = target[1]
                 yield target[1], slot
         elif s[0] in ('while', 'for'):
             if s[0] == 'for':
                 yield s[1], None
-            yield from assigned_fields(s[-1])
+            yield from assigned_fields(s[-1], resolve)
         elif s[0] == 'if':
             for branch in s[3:]:
-                yield from assigned_fields(branch)
+                yield from assigned_fields(branch, resolve)
         elif s[0] == 'match':
             for _, branch in s[2]:
-                yield from assigned_fields(branch)
+                yield from assigned_fields(branch, resolve)
 
 
 class Transfer(Exception):
@@ -115,9 +117,21 @@ class Interpreter:
         self.pending = False
         self.guarded_prompt = None
         self.draw_count = 0
-        self.written = set(assigned_fields(self.p.body))
+        self.written = self.write_set()
+
+    def write_set(self, resolve=None):
+        writes = set(assigned_fields(self.p.body, resolve))
         for params, body in self.p.functions.values():
-            self.written.update((key, slot) for key, slot in assigned_fields(body) if key not in params)
+            writes.update((key, slot) for key, slot in assigned_fields(body) if key not in params)
+        return writes
+
+    def fixed_selector(self, expr):
+        # Resolve only an immutable, initialized slot. Never re-evaluate
+        # an index, especially one consuming keyboard or generator input.
+        if (expr[0] == 'index' and expr[1][0] == 'name' and expr[2][0] == 'number'
+                and isinstance(self.state.get(expr[1][1]), dict) and self.fixed_exponent(expr)):
+            return self.state[expr[1][1]].get(number(expr[2][1]))
+        return None
 
     def tick(self):
         self.remaining -= 1
@@ -450,7 +464,10 @@ class Interpreter:
             if (e[1] == '-' and a and b and e[2] == e[3] and e[2][:2] == ('binary', '*') and
                     all(t[0] in ('number', 'name') for t in e[2][2:])):
                 return 0, 0
-            if e[1] == '-' and e[3][0] == 'name' and a and b:
+            def stable(t):
+                return t[0] in ('number', 'name') or (t[0] == 'index' and
+                       stable(t[1]) and stable(t[2]))
+            if e[1] == '-' and stable(e[3]) and a and b:
                 if e[2] == e[3]:
                     return 0, 0
                 if e[2][:2] == ('binary', '*') and max(map(abs, a)) < 100000000:
@@ -461,7 +478,7 @@ class Interpreter:
                             if int(k) == k:
                                 return tuple(sorted(k * x for x in b))
                 if (e[2][:2] == ('binary', '+') and max(map(abs, a)) < 100000000
-                        and all(x[0] in ('number', 'name') for x in e[2][2:])):
+                        and all(stable(x) for x in e[2][2:])):
                     for j in (2, 3):
                         if e[2][j] == e[3]:
                             return self.bounds_of(e[2][5-j], env)
@@ -709,6 +726,8 @@ class Interpreter:
                     self.bounds[name] = tuple(map(int, self.value(decl[3])))
                 elif decl[0] == 'flag':
                     self.bounds[name] = (0, 1)
+            if self.written and any(d[1] for d in self.p.fields.values()):
+                self.written = self.write_set(self.fixed_selector)
             try:
                 self.block(self.p.body)
             except Transfer as t:

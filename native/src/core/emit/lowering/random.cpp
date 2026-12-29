@@ -240,8 +240,10 @@ namespace {
 bool full_input_range(const Expression& e, const LoweringContext& context) {
   if (const auto n = numeric_value_of_expression(e, context.constants))
     return *n != 0 && std::abs(*n) < 1;
+  // A read can invalidate a counter's interval without making the input
+  // fractional. Integral steps cannot introduce a hidden negative order.
   return from_origin(e, context.input_values, context.input_results, Origin::Input) &&
-         !runtime_integer_bounds(e, context);
+         !runtime_integer_bounds(e, context) && !integral_steps_only(context, e);
 }
 
 } // namespace

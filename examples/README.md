@@ -155,6 +155,25 @@ program DrawAndRead {
 }
 ```
 
+### Testing a roll once
+
+Run each variant from a cold start. The first five rolls are 4, 6, 9,
+1 and 8. The comparison below displays 0, 1, 1, 0 and 1. Replacing the
+comparison with `n % k` gives 0, 2, 1, 1 and 0.
+
+```mkpro
+program Threshold {
+  state {
+    n: packed
+    k: packed = 4
+  }
+  loop {
+    n = random(1..9)
+    pause(n - 4 > 0)
+  }
+}
+```
+
 ## Array indices
 
 The following program displays 74. Writing to the scalar `slots_1`
@@ -703,6 +722,35 @@ program Rounding {
   halt(3 ^ K)
 }
 ```
+
+### Bounds after a match
+
+Enter two integers from 1 through 5. Try 5 and 1 for a result of 2,
+then 5 and 4 for a result of 5.
+
+```mkpro
+program BoundedScore {
+  state {
+    x: counter 1..5
+    y: counter 1..5
+    r: packed = 4
+  }
+  fn f(t) { return t * x }
+  x = read()
+  y = read()
+  r = max(5, r)
+  match y {
+    1, 3 => r += y + 2
+    otherwise => r += x
+  }
+  r += f(frac(f(x) / 2))
+  halt(min(min(r, x), sum(y, y)))
+}
+```
+
+Every update keeps `r` at least 5. Since `x` is at most 5, the inner
+minimum is always `x`. Both inputs are still needed. The compiler can
+produce the same result with `halt(min(x, y + y))` after the two reads.
 
 ## Repeated operands and keyboard input
 
@@ -1253,6 +1301,26 @@ program Choose {
 }
 ```
 
+### A parameter and a keyboard answer
+
+Enter 3 at the prompt showing 7. The result is 6. The argument
+`y + 1` uses the original 2 and the function adds the new answer 3.
+
+```mkpro
+program Capture {
+  state { y: packed = 2 }
+  fn ask(t) {
+    y = read()
+    return y + t
+  }
+  pause(7)
+  halt(ask(y + 1))
+}
+```
+
+Insert `y = 5` just after `pause(7)`. Resume at 7 and enter 3 at the
+next stop. Now the function receives 6 and returns 9.
+
 ## Calls and display order
 
 The first field keeps the original digit. The second field uses the
@@ -1680,6 +1748,37 @@ right and 2 or 8 to move down or up. Each rejected move costs one life
 and leaves the player in place. The third mistake ends the game.
 At position 7 the last two rooms become the first two in the new view.
 The calculator draws six more wall heights from 1 through 4.
+
+### Two marks on a small board
+
+Enter two marks and then a query. Valid cells are 0, 1, 10 and 11.
+The result is the largest number of marks on a single line through
+the query. To count adjacent marked cells instead, replace `line_count`
+with `neighbor_count`.
+
+```mkpro
+program SquareMarks {
+  board f(0..1, 0..1)
+  state {
+    a: coord(f)
+    b: coord(f)
+    q: coord(f)
+    m: cells(f) = 0
+  }
+  a = read()
+  b = read()
+  q = read()
+  m += a
+  m += b
+  halt(line_count(m, q))
+}
+```
+
+| Marks | Query | `line_count` | `neighbor_count` |
+|---|---:|---:|---:|
+| 0, 1 | 0 | 2 | 1 |
+| 0, 1 | 11 | 1 | 2 |
+| 1, 1 | 1 | 1 | 0 |
 
 ## Raja Yoga
 

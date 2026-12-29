@@ -364,6 +364,21 @@ std::optional<IntegerBounds> integer_bounds(const Expression& e,
   if (e.op == "*" && (!a || !b)) {
     const auto& quotient = a ? *e.right : *e.left;
     const auto& scale = a ? a : b;
+    // Multiplication by an exact decimal reciprocal has the same
+    // precision requirement as the corresponding division. Restrict the
+    // cancellation to terminating fractions representable for every input.
+    if (scale && scale->first == scale->second && quotient.op == "*" &&
+        quotient.left && quotient.right) {
+      for (bool swapped : {false, true}) {
+        const auto factor = numeric_value_of_expression(swapped ? *quotient.left : *quotient.right,
+                                                       constants);
+        const auto original = bounds(swapped ? *quotient.right : *quotient.left);
+        if (factor && original && *factor * static_cast<double>(scale->first) == 1.0 &&
+            exact_decimal_division(std::max(std::abs(original->first), std::abs(original->second)),
+                                   static_cast<double>(scale->first)))
+          return original;
+      }
+    }
     if (scale && scale->first == scale->second && quotient.kind == "binary" && quotient.op == "/" &&
         quotient.left && quotient.right && bounds(*quotient.right) == scale) {
       const auto original = bounds(*quotient.left);
@@ -378,18 +393,26 @@ std::optional<IntegerBounds> integer_bounds(const Expression& e,
   if (e.op == "+")
     return IntegerBounds{a->first + b->first, a->second + b->second};
   if (e.op == "-") {
+    // Both evaluations of a stable array element refer to the same
+    // value. An effectful subscript (including read()) cannot be paired.
+    const auto same_read = [&](const Expression& term) {
+      return (term.kind == "identifier" && e.right->kind == "identifier" &&
+              term.name == e.right->name) ||
+             (term.kind == "indexed" && e.right->kind == "indexed" &&
+              expression_is_call_free(term) && expression_source(term) == expression_source(*e.right));
+    };
     // Equal pure products also cancel (two reads or draws never do).
     if (e.left->kind == e.right->kind &&
-        ((e.left->kind == "identifier" && e.left->name == e.right->name) ||
+        (same_read(*e.left) ||
          (e.left->op == "*" && e.right->op == "*" && expression_is_call_free(e) &&
           expression_source(*e.left) == expression_source(*e.right))))
       return IntegerBounds{0, 0};
     if (e.left->op == "*" && e.left->left && e.left->right &&
-        e.right->kind == "identifier" && a->first >= -99999999 && a->second <= 99999999 &&
+        a->first >= -99999999 && a->second <= 99999999 &&
         expression_is_call_free(*e.left)) {
       for (bool swapped : {false, true}) {
         const auto& term = swapped ? *e.left->left : *e.left->right;
-        if (term.kind != "identifier" || term.name != e.right->name)
+        if (!same_read(term))
           continue;
         const auto factor = bounds(swapped ? *e.left->right : *e.left->left);
         if (factor && factor->first == factor->second) {
@@ -401,11 +424,11 @@ std::optional<IntegerBounds> integer_bounds(const Expression& e,
     // Keep correlations in exact integer sums. The same scalar denotes
     // the same value only if evaluating the other term cannot write it.
     if (e.left->op == "+" && e.left->left && e.left->right &&
-        e.right->kind == "identifier" && a->first >= -99999999 && a->second <= 99999999 &&
+        a->first >= -99999999 && a->second <= 99999999 &&
         expression_is_call_free(*e.left)) {
       for (bool swapped : {false, true}) {
         const auto& term = swapped ? *e.left->left : *e.left->right;
-        if (term.kind == "identifier" && term.name == e.right->name)
+        if (same_read(term))
           return bounds(swapped ? *e.left->right : *e.left->left);
       }
     }

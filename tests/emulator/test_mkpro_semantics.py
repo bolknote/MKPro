@@ -1,5 +1,6 @@
 """Independent expected answers for the reference semantics and generator."""
-from dataclasses import asdict
+from dataclasses import asdict, replace
+from itertools import product
 from decimal import Decimal as D
 import json
 import os
@@ -370,6 +371,23 @@ halt(a, ".", b)''', fields='a: counter 0..23 = 9\nb: counter 0..99 = 5')
         self.assertIn('square: noSearch: ROM traces differ', row['errors'])
         self.assertEqual(row['relations']['square']['normal']['screens'], ['4,'])
 
+    def test_small_board_and_score_domains(self):
+        cases = {c.index: c for c in read_cases(REGRESSIONS)}
+        for a, b, q in product((0, 1, 10, 11), repeat=3):
+            marks = {a, b}
+            # Every pair on this board shares a line and is adjacent.
+            for index, value in [(350019, len(marks) if q in marks else 1),
+                                 (350021, len(marks - {q}))]:
+                case = replace(cases[index], inputs=[a, b, q])
+                with self.subTest(index=index, cells=case.inputs):
+                    self.assertEqual([s.display for s in case.execute().stops],
+                                     [None, None, None, value])
+        for x, y in product(range(1, 6), repeat=2):
+            case = replace(cases[350020], inputs=[x, y])
+            with self.subTest(score=case.inputs):
+                self.assertEqual([s.display for s in case.execute().stops],
+                                 [None, None, min(x, 2 * y)])
+
     def test_pinned_oracle_answers(self):
         # Keep the actual programs stable across changes to the generator.
         # Check the arithmetic independently of the compiler and interpreter.
@@ -526,6 +544,14 @@ halt(a, ".", b)''', fields='a: counter 0..23 = 9\nb: counter 0..99 = 5')
             340070: [1, 0], 340071: [0, 0], 340072: [1], 340073: [D('8.1E99')],
             340074: [-1], 340075: [D('0.99999998')],
             340076: [D('0.5'), D('0.5')], 340077: [1], 340078: [5], 340079: [3],
+            350001: [7, 3], 350002: [7, 4], 350003: [D('-1E-50')],
+            350004: [123], 350005: [123], 350006: [1], 350007: [0],
+            350010: [-8], 350011: [-1], 350012: [1], 350013: [1], 350014: [1],
+            350015: [int(n > 4) for n in rolls], 350016: [n % 4 for n in rolls],
+            350017: [n % 2 for n in rolls], 350019: [2], 350020: [5], 350021: [1],
+            350022: [1], 350023: [0], 350027: [9], 350030: [9], 350032: [1],
+            350033: [-4, 0], 350034: [0], 350035: [1], 350036: [7, 6], 350037: [7, 6],
+            350038: [-3, 0], 350039: [2, D('0.25')],
         }
         cases = [case for case in read_cases(REGRESSIONS) if not case.diagnostic]
         self.assertCountEqual([c.index for c in cases], expected.keys())
@@ -861,17 +887,49 @@ class ROMTest(unittest.TestCase):
                 self.assertEqual([s.display for s in case.execute().stops], answer)
                 self.assertFalse(trial(worker, case)['errors'])
 
+    def test_terminal_extrema_keep_effects_and_live_fields(self):
+        worker = Worker(Path(os.environ['MKPRO_SEMANTIC_RUNNER']).resolve())
+        self.addCleanup(worker.close)
+        for action, y, draws, answer in [
+                ('match y {\n1 => r = 0\notherwise => r += x\n}', 1, [], 0),
+                ('r = f(x)', 3, [], 2),
+                ('r = random(5..9)', 3, ['0.4'], 4),
+                ('r = 8\nx = y', 3, [], 3),
+                ('r = 1\nr += 5 - x', 3, [], 2)]:
+            source = ('program Bound {\nstate {\nx: counter 1..5\ny: counter 1..5\n'
+                      'r: packed = 5\n}\nfn f(t) {\ny = 1\nreturn 5\n}\n'
+                      'x = read()\ny = read()\n' + action + '\nhalt(min(min(r, x), y + y))\n}')
+            with self.subTest(action=action):
+                case = Case(0, source, [4, y], draws, [])
+                self.assertEqual(case.execute().stops[-1].display, answer)
+                self.assertFalse(trial(worker, case)['errors'])
+
+    def test_live_writes_invalidate_initial_values(self):
+        worker = Worker(Path(os.environ['MKPRO_SEMANTIC_RUNNER']).resolve())
+        self.addCleanup(worker.close)
+        for body, keys, answer in [
+                ('state { a: packed[0..1] = [1, 2] }\na[1] = 0\na[a[1]] = 9\nhalt(a[0])', [], 9),
+                ('state {\nk: counter 2..3 = 2\nx: flag\n}\nk--\nx = k\nhalt(x)', [], 1),
+                ('state {\na: packed[1..2] = [3, 4]\nb: packed[1..2] = [2, 1]\n}\n'
+                 'b[1] = read()\na[b[1]] = 2\nhalt(a[1])', [1], 2)]:
+            with self.subTest(body=body):
+                case = Case(0, 'program Write {\n' + body + '\n}', keys, [], [])
+                self.assertEqual(case.execute().stops[-1].display, answer)
+                self.assertFalse(trial(worker, case)['errors'])
+
     def test_pinned_counterexamples(self):
         worker = Worker(Path(os.environ['MKPRO_SEMANTIC_RUNNER']).resolve())
         self.addCleanup(worker.close)
+        # Normal and no-search budgets for compact equivalents.
+        limits = {330031: (25, 25), 350019: (27, 31), 350020: (13, 13), 350021: (26, 29),
+                  350038: (90, 100), 350039: (55, 66)}
         for case in read_cases(REGRESSIONS):
             with self.subTest(index=case.index):
                 row = trial(worker, case)
                 self.assertEqual(row['errors'], [], case.source + str(row['errors']))
-                if case.index == 330031:
-                    # Trial 23629 also has a 25-cell hand-simplified equivalent.
-                    for mode in ('normal', 'noSearch'):
-                        self.assertLessEqual(row[mode]['size'], 25)
+                if case.index in limits:
+                    for mode, budget in zip(('normal', 'noSearch'), limits[case.index]):
+                        self.assertLessEqual(row[mode]['size'], budget)
 
 
 if __name__ == '__main__':

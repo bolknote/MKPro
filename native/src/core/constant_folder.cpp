@@ -1417,6 +1417,10 @@ class ConstantFolder {
       }
     }
     fold_statements(program.body);
+    // Keep ordinary min/max visible to algebraic identities such as
+    // min(i, max(i, j)) = i before selecting the shorter hardware form.
+    if (mode_ == ConstantFoldMode::Full)
+      fold_terminal_extrema(program.body);
     for (const auto& name : written_)
       if (!invariant_.contains(name))
         ranges_.erase(name);
@@ -1626,6 +1630,13 @@ class ConstantFolder {
   }
 
   bool may_have_extended_order(const Expression& e) const {
+    // These functions can forward the operand without normalizing its
+    // order. A remainder smaller than its divisor is also the dividend.
+    if (e.kind == "call" && !functions_.contains(e.callee) &&
+        (e.callee == "abs" || e.callee == "frac" || e.callee == "min" || e.callee == "max"))
+      return std::ranges::any_of(e.args, [&](const auto& a) { return may_have_extended_order(a); });
+    if (e.op == "%" && e.left)
+      return may_have_extended_order(*e.left);
     if (e.callee == "pow" && e.args.size() == 2 && !functions_.contains(e.callee) &&
         emit::integer_power_exponent(numeric_literal_value(e.args[1])).value_or(0) > 1)
       return !integer_bounds(e.args.front(), constants_, ranges_);
@@ -2462,7 +2473,7 @@ class ConstantFolder {
       // Only pair repeatable scalar reads, never two calls or a volatile
       // index. Integer bounds also rule out a rounded comparison at a tie.
       if (!immutable_values_.empty() &&
-          (expression.op == "*" || is_comparison_operator(expression.op))) {
+          (expression.op == "*" || expression.op == "%" || is_comparison_operator(expression.op))) {
         for (const bool swapped : {false, true}) {
           auto& side = swapped ? expression.right : expression.left;
           if (side->kind != "identifier")
@@ -2477,7 +2488,8 @@ class ConstantFolder {
           // Carry a known decimal shift to the decimal-part guard and
           // a read-only threshold to the RNG-safe comparison emitter.
           if ((expression.op == "*" && *n != 0 && std::abs(*n) < 1) ||
-              (is_comparison_operator(expression.op) && roll_bounds(other))) {
+              ((is_comparison_operator(expression.op) || (expression.op == "%" && swapped)) &&
+               roll_bounds(other))) {
             side = std::make_shared<Expression>(it->second);
             ++result_.applied;
           }
@@ -2485,6 +2497,36 @@ class ConstantFolder {
       }
       const auto& lhs = *expression.left;
       const auto& rhs = *expression.right;
+      // Preserve a direct comparison with a small roll. Both the shift and
+      // its inverse must be exact; К ЗН after a draw changes the next К СЧ.
+      if (is_comparison_operator(expression.op) && (lhs.op == "+" || lhs.op == "-") &&
+          lhs.left && lhs.right && rhs.kind == "number") {
+        const auto range = roll_bounds(*lhs.left);
+        const auto delta = numeric_index_value(*lhs.right);
+        const auto target = numeric_index_value(rhs);
+        if (range && range->first >= 0 && range->second <= 99 && delta && target &&
+            *delta >= -99 && *delta <= 99 && *target >= -99 && *target <= 99) {
+          const int threshold = *target + (lhs.op == "-" ? *delta : -*delta);
+          if (threshold >= 0 && threshold <= 9)
+            return folded(binary_expression(*lhs.left, expression.op,
+                                            number_expression(std::to_string(threshold))));
+        }
+      }
+      // Consecutive positive powers of ten only shift the decimal order.
+      // Keep them as a single shift when a digit operation reuses its input.
+      if (expression.op == "/" && lhs.op == "/" && lhs.left && lhs.right) {
+        const auto a = numeric_index_value(*lhs.right);
+        const auto b = numeric_index_value(rhs);
+        const auto shift = [](int v) {
+          if (v < 10)
+            return false;
+          while (v % 10 == 0)
+            v /= 10;
+          return v == 1;
+        };
+        if (a && b && shift(*a) && shift(*b) && *a <= 99999999 / *b)
+          return folded(binary_expression(*lhs.left, "/", number_expression(std::to_string(*a * *b))));
+      }
       if (expression.op == "*" && !functions_.contains("frac")) {
         // Only terminating small quotients: frac(7/3)*3 is not 7%3.
         // Leave the draw in place and use the exact integer remainder.
@@ -2969,6 +3011,201 @@ class ConstantFolder {
       return;
     init.expr = std::to_string(exit);
     loop = V2Statement{.kind = "v2_block", .line = loop.line};
+    ++result_.applied;
+  }
+
+  // A small fixed-point interval is sufficient for proving dominance
+  // through positive accumulations. Keep a bound on decimal places too:
+  // dropping an operation that rounds can change a later comparison.
+  struct ExactRange {
+    long long low, high, unit = 1; // endpoints in units of 1/unit
+
+    bool fits() const {
+      return low >= 0 && high <= 9'999'999 && unit <= 1'000'000;
+    }
+
+    void align(ExactRange& b) {
+      const auto scale = std::max(unit, b.unit);
+      for (auto* p : {this, &b}) {
+        p->low *= scale / p->unit;
+        p->high *= scale / p->unit;
+        p->unit = scale;
+      }
+    }
+  };
+  using Bounds = std::map<std::string, ExactRange>;
+
+  // Only total, side-effect-free operations enter this proof. In particular
+  // never infer that an unused argument can skip a read, draw or partial
+  // operation. A missing proof leaves the entire computation intact.
+  std::optional<ExactRange> exact_range(Expression& e, const Bounds& env, int& budget,
+                                        bool simplify = false) const {
+    if (--budget < 0)
+      return std::nullopt;
+    if (e.kind == "number") {
+      const auto n = numeric_index_value(e);
+      if (n && *n >= 0 && *n <= 9'999'999)
+        return ExactRange{*n, *n};
+    }
+    if (e.kind == "identifier") {
+      if (const auto it = env.find(e.name); it != env.end())
+        return it->second;
+    }
+    std::vector<ExactRange> args;
+    const auto arg = [&](Expression& part) {
+      const auto range = exact_range(part, env, budget, simplify);
+      if (range)
+        args.push_back(*range);
+      return range.has_value();
+    };
+    if (e.kind == "binary" && e.left && e.right) {
+      if (!arg(*e.left) || !arg(*e.right))
+        return std::nullopt;
+    } else if (e.kind == "call") {
+      for (auto& a : e.args)
+        if (!arg(a))
+          return std::nullopt;
+      if (functions_.contains(e.callee)) {
+        const auto fn = return_formulas_.find(e.callee);
+        if (fn == return_formulas_.end() || fn->second.params.size() != args.size())
+          return std::nullopt;
+        auto locals = env;
+        for (std::size_t i = 0; i < args.size(); ++i)
+          locals[fn->second.params[i]] = args[i];
+        auto body = fn->second.value;
+        return exact_range(body, locals, budget);
+      }
+    }
+    if (e.callee == "frac" && args.size() == 1)
+      return ExactRange{0, args[0].unit - 1, args[0].unit};
+    if (args.size() != 2)
+      return std::nullopt;
+    auto a = args.front(), b = args.back();
+    ExactRange result{};
+    if (e.op == "*") {
+      result = {a.low * b.low, a.high * b.high, a.unit * b.unit};
+    } else if (e.op == "/" && b.unit == 1 && b.low == b.high &&
+               (b.low == 2 || b.low == 5 || b.low == 10)) {
+      result = {a.low * (10 / b.low), a.high * (10 / b.low), a.unit * 10};
+    } else {
+      a.align(b);
+      if (!a.fits() || !b.fits())
+        return std::nullopt;
+      if (e.op == "+" || e.callee == "sum")
+        result = {a.low + b.low, a.high + b.high, a.unit};
+      else if (e.op == "-")
+        result = {a.low - b.high, a.high - b.low, a.unit};
+      else if (e.callee == "min" || e.callee == "max") {
+        const bool minimum = e.callee == "min";
+        const auto choose = [minimum](auto x, auto y) {
+          return minimum ? std::min(x, y) : std::max(x, y);
+        };
+        result = {choose(a.low, b.low), choose(a.high, b.high), a.unit};
+        if (simplify) {
+          if (a.high <= b.low || b.high <= a.low) {
+            auto selected = e.args[minimum == (a.high <= b.low) ? 0 : 1];
+            e = std::move(selected);
+          } else if (a.low > 0 && b.low > 0 && !functions_.contains(e.callee + "0")) {
+            e.callee += "0";
+          }
+        }
+      } else {
+        return std::nullopt;
+      }
+    }
+    return result.fits() ? std::optional{result} : std::nullopt;
+  }
+
+  // Propagate facts from entry through straight-line definitions and
+  // simple match joins. When a terminal extremum no longer observes any
+  // written value, the pure region feeding it is dead. Keep all inputs.
+  void fold_terminal_extrema(std::vector<V2Statement>& body) {
+    if (body.empty() || body.back().kind != "v2_stop" || body.back().items || !body.back().target)
+      return;
+    auto& output = *body.back().target;
+    if (output.find("min(") == std::string::npos && output.find("max(") == std::string::npos)
+      return;
+    Bounds env;
+    int budget = 128;
+    for (const auto& [name, field] : fields_) {
+      if (!field->initial || field->initial_stack)
+        continue;
+      auto initial = parse_expression(*field->initial, field->line);
+      if (initial.kind == "number")
+        if (const auto value = exact_range(initial, env, budget))
+          env[name] = *value;
+    }
+    std::set<std::string> written;
+    const auto store = [&](const V2Statement& s, Bounds& state) {
+      if (!s.target || !s.expr || !fields_.contains(*s.target) ||
+          (s.kind != "v2_assign" && (s.kind != "v2_update" || s.op != "+=")))
+        return false;
+      auto rhs = parse_expression(*s.expr, s.line);
+      if (s.kind == "v2_update")
+        rhs = binary_expression(Expression{.kind = "identifier", .name = *s.target}, "+", rhs);
+      const auto value = exact_range(rhs, state, budget);
+      if (!value)
+        return false;
+      written.insert(*s.target);
+      state[*s.target] = *value;
+      return true;
+    };
+    auto start = body.begin();
+    for (; start != body.end() - 1 && start->kind == "v2_read"; ++start) {
+      if (!start->target)
+        return;
+      const auto r = integer_bounds(Expression{.kind = "identifier", .name = *start->target},
+                                    constants_, fields_);
+      if (!r || r->first < 0 || r->second > 9'999'999)
+        return;
+      env[*start->target] = {r->first, r->second};
+    }
+    for (auto it = start; it != body.end() - 1; ++it) {
+      if (it->kind != "v2_match") {
+        if (!store(*it, env))
+          return;
+        continue;
+      }
+      if (!it->expr || !env.contains(*it->expr))
+        return;
+      // Include the incoming state even without a default. Overestimating
+      // the range loses an optimization but never drops a reachable arm.
+      auto joined = env;
+      const auto merge = [&](const V2StatementPtr& action) {
+        auto arm = env;
+        if (!action || !store(*action, arm))
+          return false;
+        auto b = arm.at(*action->target);
+        auto a = joined.find(*action->target);
+        if (a == joined.end())
+          return false;
+        auto& current = a->second;
+        current.align(b);
+        current.low = std::min(current.low, b.low);
+        current.high = std::max(current.high, b.high);
+        return current.fits();
+      };
+      for (const auto& branch : it->cases) {
+        for (const auto& label : branch.values)
+          if (parse_expression(label, branch.line).kind != "number")
+            return;
+        if (!merge(branch.action))
+          return;
+      }
+      if (it->otherwise && !merge(it->otherwise))
+        return;
+      env = std::move(joined);
+    }
+    auto formula = parse_expression(output, body.back().line);
+    const auto original = expression_key(formula);
+    if (!exact_range(formula, env, budget, true) || expression_key(formula) == original)
+      return;
+    bool live = false;
+    visit_variable_names(formula, [&](const auto& name) { live |= written.contains(name); });
+    if (live || expression_calls_any(formula, functions_))
+      return;
+    output = expression_to_source(formula);
+    body.erase(start, body.end() - 1);
     ++result_.applied;
   }
 
