@@ -1,8 +1,10 @@
 #include "mkpro/core/passes/hardware_domains.hpp"
+#include "mkpro/core/parser.hpp"
 
 #include <algorithm>
 #include <charconv>
 #include <cstddef>
+#include <exception>
 #include <iterator>
 #include <string_view>
 
@@ -60,6 +62,20 @@ bool straight_iteration(const Statements& block) {
   return true;
 }
 
+bool unit_decrement(const V2Statement& step, const std::string& name) {
+  if (step.target != name || !step.expr) return false;
+  if (step.kind == "v2_update") return step.op == "-=" && *step.expr == "1";
+  if (step.kind != "v2_assign") return false;
+  try {
+    const auto expr = parse_expression(*step.expr, step.line);
+    return expr.kind == "binary" && expr.op == "-" && expr.left && expr.right &&
+        expr.left->kind == "identifier" && expr.left->name == name &&
+        expr.right->kind == "number" && expr.right->raw == "1";
+  } catch (const std::exception&) {
+    return false;
+  }
+}
+
 bool normalize(const V2Program& program, const V2Statement& seed, V2Statement& loop) {
   if (seed.kind != "v2_assign" || !seed.expr || !seed.target ||
       loop.kind != "v2_while" || loop.negated || !loop.predicate ||
@@ -67,8 +83,14 @@ bool normalize(const V2Program& program, const V2Statement& seed, V2Statement& l
     return false;
   const auto& name = *seed.target;
   auto& test = *loop.predicate;
-  if (test.kind != "v2_compare" || test.left != name || test.right != "0" ||
-      (test.op != "!=" && test.op != ">")) return false;
+  if (test.kind != "v2_compare") return false;
+  const bool forward = test.left == name &&
+      ((test.right == "0" && (test.op == "!=" || test.op == ">")) ||
+       (test.right == "1" && test.op == ">="));
+  const bool reverse = test.right == name &&
+      ((test.left == "0" && (test.op == "!=" || test.op == "<")) ||
+       (test.left == "1" && test.op == "<="));
+  if (!forward && !reverse) return false;
   int initial = 0;
   const auto& text = *seed.expr;
   const auto end = text.data() + text.size();
@@ -81,9 +103,10 @@ bool normalize(const V2Program& program, const V2Statement& seed, V2Statement& l
       (field->min && *field->min > 0) || (field->max && initial > *field->max))
     return false;
   const auto step = std::find_if(loop.body.begin(), loop.body.end(), [&](const auto& stmt) {
-    return stmt.kind == "v2_update" && stmt.target == name &&
-           stmt.op == "-=" && stmt.expr == "1";
+    return unit_decrement(stmt, name);
   });
+  if (step != loop.body.end() && std::next(step) == loop.body.end() &&
+      step->kind == "v2_update" && forward && test.op == ">=") return false;
   if (step == loop.body.end() || !straight_iteration(loop.body) ||
       !private_counter(program.body, seed, loop, *step, name)) return false;
   for (const auto& rule : program.rules) {
@@ -94,7 +117,11 @@ bool normalize(const V2Program& program, const V2Statement& seed, V2Statement& l
   // At entry c=n>0. Every path executes the one independent decrement,
   // so the reachable tests are n,n-1,...,0. Lowering already knows how
   // to realize the trailing decrement with FL if allocation permits it.
+  step->kind = "v2_update";
+  step->op = "-=";
+  step->expr = "1";
   std::rotate(step, std::next(step), loop.body.end());
+  test.left = name;
   test.op = ">=";
   test.right = "1";
   return true;
@@ -107,7 +134,17 @@ std::size_t visit_block(const V2Program& program, Statements& block) {
     changed += visit_block(program, stmt.body);
     changed += visit_block(program, stmt.then_body);
     changed += visit_block(program, stmt.else_body);
-    if (i && normalize(program, block[i - 1], stmt)) ++changed;
+    if (stmt.kind != "v2_while" || !stmt.predicate) continue;
+    // Look past independent assignments, never past a control boundary.
+    // private_counter checks every intervening read and clobber as well.
+    for (auto j = i; j > 0; --j) {
+      const auto& seed = block[j - 1U];
+      if (seed.kind != "v2_assign" && seed.kind != "v2_update") break;
+      if (normalize(program, seed, stmt)) {
+        ++changed;
+        break;
+      }
+    }
   }
   return changed;
 }

@@ -492,7 +492,7 @@ void example_sizes_match_typescript_baselines() {
       {"functions-demo", 11},
       {"fox-hunt-100", 97},
       {"fox-hunt-mk61", 65},
-      {"game-100-pig", 103},
+      {"game-100-pig", 101},
       {"giants-country", 103}, // Preserve the same indirect-counter value contract.
       {"human", 27},
       {"jack-pot", 94},

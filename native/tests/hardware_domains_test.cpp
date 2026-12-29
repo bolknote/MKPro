@@ -107,6 +107,8 @@ void predicates() {
   // sign(x+y-22)+1 is nonzero only when both bits are set.
   conditional({0x10, 2, 2, 0x11, 0x32, 1, 0x10}, {10, 11}, 0x37);
   conditional({3, 0x0a, 7, 0x11}, {0, 1, 2, 3, 4, 5, 6}, 4, true);
+  conditional({0x11, 0x31, 0x32}, {100, 101}, 0x39);
+  conditional({1, 3, 0x0a, 4, 0x11}, {1, 4, 8, 15, 20}, 9, true);
 }
 
 void countdowns() {
@@ -120,6 +122,12 @@ void countdowns() {
     return normalize_private_countdowns(*ast.v2);
   };
   require(changed(source("6", "total++", "total")) == 1, "independent decrement not moved");
+  auto expanded = source("7", "total++", "total");
+  expanded.replace(expanded.find("while left {"), 12, "total = 0\n while 0 < left {");
+  expanded.replace(expanded.find("left--"), 6, "left = left - 1");
+  require(changed(expanded) == 1, "reverse test and independent work after the seed");
+  expanded.replace(expanded.find("total = 0"), 9, "total = left");
+  require(!changed(expanded), "a read between the seed and loop is not private");
   require(!changed(source("0", "total++", "total")), "zero is not a positive FL seed");
   require(!changed(source("7", "total += left", "total")), "old counter is read in the body");
   require(!changed(source("5", "total++", "left")), "exit counter is observable");
@@ -260,21 +268,104 @@ void ms() {
   require(!choose(reader("3.25"), options), "do not charge when the helper costs more");
 }
 
+void random_digit_lift() {
+  // Compare identical random draws, with and without a digit immediately
+  // following the generator. Inspect the extra lane rather than assuming
+  // that the digit replaces the result like a continued number entry.
+  for (const int prefix : {7, 0x0d, 0x0e, 0x63}) {
+    for (const int digit : {0, 1, 5, 9}) {
+      const auto run_one = [&](bool push) {
+        Calc calc;
+        std::vector<int> program{prefix, 0x3b};
+        if (push) program.push_back(digit);
+        program.push_back(0x50);
+        require(calc.load_program(program).diagnostics.empty(), "random digit image");
+        calc.set_register("3", "31");
+        calc.press("В/О");
+        run(calc);
+        return std::pair{calc.read_register("X"), calc.read_register("Y")};
+      };
+      const auto reference = run_one(false);
+      const auto shifted = run_one(true);
+      require(shifted.second == reference.first &&
+              shifted.first == std::to_string(digit) + ",",
+              "digit after random must lift its result");
+    }
+  }
+}
+
+void contextual_comparisons() {
+  const auto example = [](int multiplier, bool observe, bool opaque) {
+    CompileResult r;
+    r.feature_profile = FeatureProfile::Standard;
+    auto& cells = r.items;
+    cells.push_back(op(0x53));
+    cells.push_back(MachineItem::address(std::string("value")));
+    for (int c : {1, 0x11, 0x5e}) cells.push_back(op(c));
+    cells.push_back(MachineItem::address(std::string("different")));
+    overwrite(cells, 0x64);
+    cells.push_back(MachineItem::label("different"));
+    if (observe) cells.push_back(op(0x50));
+    else overwrite(cells, 0x65);
+    cells.push_back(MachineItem::label("value"));
+    if (opaque) cells.push_back(op(0x63));
+    else {
+      for (int c : {0x3b, multiplier, 0x12, 0x0e, 0x35, 0x11, 1, 0x10}) cells.push_back(op(c));
+    }
+    cells.push_back(op(0x4a));
+    cells.push_back(op(0x52));
+    return r;
+  };
+  for (int scale : {2, 5, 9}) {
+    const auto source = example(scale, false, false);
+    auto with_nop = source;
+    auto locked = op(0x54);
+    locked.raw = true;
+    with_nop.items.insert(with_nop.items.begin() + 10, locked);
+    const auto retained = plans(with_nop);
+    require(retained.size() == 1 && retained.front().items.at(9).raw &&
+            retained.front().items.at(9).opcode == 0x54, "keep a locked NOP after convergence");
+    with_nop.items.at(10).opcode = 0x31;
+    require(plans(with_nop).empty(), "an arbitrary raw opcode is still opaque");
+    const auto choices = plans(source);
+    require(choices.size() == 1 && choices.front().saved == 1 &&
+            choices.front().name == "monotone-zero-branch", "comparison after a matched return");
+    const auto evaluate = [](const Items& cells) {
+      Calc calc;
+      calc.load_program(bytes(cells));
+      calc.set_register("4", "11");
+      calc.set_register("5", "-7");
+      std::vector<std::string> observations;
+      for (int i = 0; i < 12; ++i) {
+        calc.press("В/О");
+        run(calc);
+        for (const auto* reg : {"X", "Y", "Z", "T", "X1", "a"})
+          observations.push_back(calc.read_register(reg));
+      }
+      return observations;
+    };
+    require(evaluate(source.items) == evaluate(choices.front().items),
+            "different stack or generator state after a call");
+    require(plans(example(scale, true, false)).empty(), "nonzero result still live");
+    require(plans(example(scale, false, true)).empty(), "opaque callee output");
+  }
+}
+
 void long_orders() {
   CompileOptions options;
   options.return_stack_script = true;
-  for (const int p : {200, 201, 209, 210, 219, 239, 251, 265, 280, 297}) {
+  for (int scale : {1, 100, 10000}) for (const int p : {200, 201, 209, 210, 219, 239, 251, 265, 280, 297}) {
     CompileResult r;
     auto& cells = r.items;
     cells.push_back(op(0x51));
     cells.push_back(MachineItem::address(std::string("enter")));
     cells.insert(cells.end(), static_cast<std::size_t>(99 - p / 10), op(0x54));
     cells.push_back(MachineItem::label("enter"));
-    for (char c : std::to_string(p)) cells.push_back(op(c - '0'));
+    for (char c : std::to_string(p * scale)) cells.push_back(op(c - '0'));
     cells.push_back(op(0x43));
     overwrite(cells, 0x63);
     const auto candidates = plans(r, options);
-    require(candidates.size() == 1 && candidates.front().saved == 4 &&
+    require(candidates.size() == 1 && candidates.front().saved == (scale == 1 ? 4U : std::to_string(p * scale).size() - 2U) &&
             candidates.front().startup, "expected a coupled PC and integer producer");
     Calc plain;
     plain.load_program(bytes(cells));
@@ -284,7 +375,7 @@ void long_orders() {
     calc.load_program(bytes(candidates.front().items));
     calc.press_sequence(candidates.front().startup->steps);
     run(calc);
-    require(calc.read_register("3") == std::to_string(p) + "," &&
+    require(calc.read_register("3") == std::to_string(p * scale) + "," &&
             plain.read_register("3") == calc.read_register("3") &&
             plain.display_text() == calc.display_text(), "long order mismatch " + std::to_string(p));
     cells.insert(cells.begin() + 2, op(0x54));
@@ -297,6 +388,8 @@ int main() {
   try {
     countdowns();
     predicates();
+    random_digit_lift();
+    contextual_comparisons();
     ms();
     long_orders();
     terminal_word();

@@ -6,6 +6,7 @@
 #include <charconv>
 #include <cstdint>
 #include <exception>
+#include <memory>
 #include <optional>
 #include <set>
 #include <string>
@@ -35,6 +36,8 @@ std::optional<Word> eval(const Expression& e, const std::string& home, Word valu
     if (!v) return {};
     if (e.callee == "abs") return *v < 0 ? -*v : *v;
     if (e.callee == "sign") return (*v > 0) - (*v < 0);
+    if (e.callee == "int") return *v;
+    if (e.callee == "sqr" && *v >= -9999 && *v <= 9999) return *v * *v;
   }
   if (e.kind != "binary" || !e.left || !e.right) return {};
   const auto a = eval(*e.left, home, value);
@@ -77,8 +80,25 @@ struct Carrier {
       if (!s.cases.empty() || s.otherwise || !s.outputs.empty() ||
           !s.clobbers.empty() || !s.lines.empty() || s.kind == "v2_raw") return false;
       if (s.target == name) {
-        if (s.kind != "v2_assign" || !s.expr) return false;
-        stores.push_back({&s, parse_expression(*s.expr, s.line)});
+        if (!s.expr) return false;
+        auto rhs = parse_expression(*s.expr, s.line);
+        if (s.kind == "v2_update" && s.op &&
+            (*s.op == "+=" || *s.op == "-=" || *s.op == "*=" || *s.op == "/=")) {
+          // Model the read of the OLD carrier explicitly. A bare RHS is
+          // not the value stored by a compound update.
+          Expression self;
+          self.kind = "identifier";
+          self.name = name;
+          Expression update;
+          update.kind = "binary";
+          update.op = s.op->substr(0, 1);
+          update.left = std::make_shared<Expression>(std::move(self));
+          update.right = std::make_shared<Expression>(std::move(rhs));
+          rhs = std::move(update);
+        } else if (s.kind != "v2_assign") {
+          return false;
+        }
+        stores.push_back({&s, std::move(rhs)});
       }
       if (s.predicate && s.predicate->collection.empty() && !s.predicate->right.empty())
         tests.push_back(&*s.predicate);
@@ -93,7 +113,8 @@ struct Carrier {
     if (field == program.state.end() || field->bank || field->initial_stack ||
         !field->initial || !collect(program.body)) return;
     for (auto& rule : program.rules) {
-      if (!rule.params.empty() || !collect(rule.body)) return;
+      if (std::find(rule.params.begin(), rule.params.end(), name) != rule.params.end() ||
+          !collect(rule.body)) return;
     }
     const auto initial = eval(parse_expression(*field->initial, field->line), "", 0);
     if (!initial || !*initial || stores.size() > 32U) return;
@@ -132,10 +153,24 @@ struct Carrier {
       }
     }
     for (auto& store : stores) {
-      if (std::all_of(domain.begin(), domain.end(), [&](Word x) {
-            return eval(store.expression, name, x) == -x;
-          }))
-        store.statement->expr = "-" + name;
+      // Only replace an assignment by an expression with the same value
+      // on every reachable magnitude and both signs. Never turn *= into
+      // a second multiplication by the folded value.
+      const auto agrees = [&](auto projection) {
+        return std::all_of(domain.begin(), domain.end(), [&](Word x) {
+          return eval(store.expression, name, x) == projection(x);
+        });
+      };
+      std::string replacement;
+      if (agrees([](Word x) { return -x; })) replacement = "-" + name;
+      else if (agrees([](Word x) { return x < 0 ? -x : x; }))
+        replacement = "abs(" + name + ")";
+      else if (agrees([](Word x) { return x > 0 ? -x : x; }))
+        replacement = "-abs(" + name + ")";
+      else continue;
+      store.statement->kind = "v2_assign";
+      store.statement->op.reset();
+      store.statement->expr = std::move(replacement);
     }
   }
 };

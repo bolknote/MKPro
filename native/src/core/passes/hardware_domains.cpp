@@ -9,6 +9,7 @@
 #include <array>
 #include <charconv>
 #include <cstddef>
+#include <cstdint>
 #include <map>
 #include <utility>
 #include <variant>
@@ -47,7 +48,7 @@ bool condition(int op) {
   return op == 0x57 || op == 0x59 || op == 0x5c || op == 0x5e;
 }
 
-bool truth(int op, int x) {
+bool truth(int op, std::int64_t x) {
   switch (op) {
     case 0x57: return x != 0;
     case 0x59: return x >= 0;
@@ -135,7 +136,7 @@ std::map<int, Domain> constants(const CompileResult& program) {
       int n = 0;
       const auto end = word.data() + word.size();
       const auto parsed = std::from_chars(word.data(), end, n);
-      if (parsed.ec != std::errc{} || parsed.ptr != end || n < 0 || n > 99 ||
+      if (parsed.ec != std::errc{} || parsed.ptr != end || n < 0 || n > 99999999 ||
           std::to_string(n) != word) break;
       numbers.push_back(n);
     }
@@ -181,7 +182,7 @@ std::optional<int> evaluate(const Items& items, Index begin, Index end, int y, i
 std::optional<Bytes> predicate(const Items& items, Index begin, Index end,
                                const Domain& y_values, const Domain& x_values) {
   const int branch = code(items, end);
-  std::array<bool, 3> valid{true, true, true};
+  std::array<bool, 4> valid{true, true, true, true};
   bool any = false, all = true;
   for (int y : y_values) for (int x : x_values) {
     const auto answer = evaluate(items, begin, end, y, x);
@@ -189,48 +190,77 @@ std::optional<Bytes> predicate(const Items& items, Index begin, Index end,
     const bool wanted = truth(branch, *answer);
     any |= wanted;
     all &= wanted;
-    // K max orders zero above every ordinary value. K AND/OR drop
-    // the leading nibble. A normalized two-digit integer has only one
-    // remaining possibly nonzero nibble, at the tenths position.
-    const int a = y >= 10 ? y % 10 : 0;
-    const int b = x >= 10 ? x % 10 : 0;
-    const std::array projected{!y || !x ? 0 : std::max(y, x), a & b, a | b};
-    for (Index n = 0; n < projected.size(); ++n)
-      valid[n] &= (!n || projected[n] < 10) && truth(branch, projected[n]) == wanted;
+    // K max orders zero above every ordinary value. The three logic
+    // projections align normalized mantissas, not integer units. K{x}
+    // discards the leading 8. Check every other nibble, including zeros.
+    valid[0] &= truth(branch, !y || !x ? 0 : std::max(y, x)) == wanted;
+    const auto tail = [](int v) {
+      if (!v) return 0;
+      while (v < 10000000) v *= 10;
+      return v % 10000000;
+    };
+    int a = tail(y), b = tail(x);
+    std::array<bool, 3> nonzero{};
+    while (a || b) {
+      const auto left = a % 10, right = b % 10;
+      const std::array projected{left & right, left | right, left ^ right};
+      for (Index n = 0; n < projected.size(); ++n) {
+        valid[n + 1U] &= projected[n] < 10;
+        nonzero[n] |= projected[n] != 0;
+      }
+      a /= 10;
+      b /= 10;
+    }
+    for (Index n = 0; n < nonzero.size(); ++n)
+      valid[n + 1U] &= truth(branch, nonzero[n] ? 1 : 0) == wanted;
+    if (std::none_of(valid.begin(), valid.end(), [](bool ok) { return ok; })) return {};
   }
   if (!any || all) return {};
   if (valid[0]) return Bytes{0x36};
   if (valid[1]) return Bytes{0x37, 0x35};
   if (valid[2]) return Bytes{0x38, 0x35};
+  if (valid[3]) return Bytes{0x39, 0x35};
   return {};
 }
 
-// A comparison observes only its outcome. For inputs in [0,99], tenths
-// and hundredths are exactly representable and F pi lies strictly between
-// 3.14 and 3.15. Compare in hundredths, never in host floating point.
+// Compare at the exact scale of a canonical literal. The replacement
+// need not have the same value: only the partition of the input domain
+// is observable, and both residuals have independently proved kills.
 std::optional<int> shorter_threshold(const Items& items, Index first, Index last,
-                                     const Domain& inputs) {
-  if (last < first + 3 || last > first + 4 || code(items, first + 1) != 0x0a ||
-      code(items, first) < 0 || code(items, first) > 9 || code(items, last) != 0x11)
-    return {};
-  int threshold = code(items, first) * 100;
-  for (auto i = first + 2; i < last; ++i) {
-    const int digit = code(items, i);
-    if (digit < 0 || digit > 9) return {};
-    threshold += digit * (i == first + 2 ? 10 : 1);
+                                     const Domain& inputs,
+                                     const std::map<int, Domain>& domains) {
+  if (last < first + 2 || code(items, last) != 0x11) return {};
+  std::int64_t threshold = 0, scale = 1;
+  bool point = false;
+  Index digits = 0;
+  for (auto i = first; i < last; ++i) {
+    const auto c = code(items, i);
+    if (c == 0x0a && !point && digits && i + 1 < last) {
+      point = true;
+      continue;
+    }
+    if (c < 0 || c > 9 || ++digits > 8 ||
+        (!point && digits > 1 && code(items, first) == 0)) return {};
+    threshold = threshold * 10 + c;
+    if (point) scale *= 10;
   }
   const int branch = code(items, last + 1);
-  for (int n = 0; n <= 10; ++n) {
-    const int approx = n == 10 ? 314 : n * 100;
-    bool any = false, all = true, equivalent = true;
+  const auto preserves = [&](std::int64_t numerator, std::int64_t denominator) {
+    bool any = false, all = true;
     for (int x : inputs) {
-      const bool answer = truth(branch, x * 100 - threshold);
+      const bool answer = truth(branch, x * scale - threshold);
+      if (answer != truth(branch, x * denominator - numerator)) return false;
       any |= answer;
       all &= answer;
-      equivalent &= answer == truth(branch, x * 100 - approx);
     }
-    if (any && !all && equivalent) return n == 10 ? 0x20 : n;
-  }
+    return any && !all;
+  };
+  for (int n = 0; n <= 9; ++n) if (preserves(n, 1)) return n;
+  // Strictly between 3 and 4: any interior point has the same partition
+  // on integers. No comparison depends on a host approximation of pi.
+  if (preserves(7, 2)) return 0x20;
+  for (const auto& [opcode, values] : domains)
+    if (values.size() == 1 && preserves(values.front(), 1)) return opcode;
   return {};
 }
 
@@ -272,8 +302,16 @@ void order_projection(const Items& items, const AuthoritativePostLayoutControlFl
       if (digit < 0 || digit > 9) return;
       order = 10 * order + digit;
     }
-    if (order < 200 || order > 297 || pc != static_cast<Index>(99 - order / 10) ||
-        !discarded(items, start + 3, true)) return;
+    if (order < 200 || order > 297 || pc != static_cast<Index>(99 - order / 10)) return;
+    Index end = start + 3;
+    while (code(items, end) == 0 && end < start + 8) ++end;
+    if (!discarded(items, end, true)) return;
+    Bytes projection{0x34};
+    // Keep the order projection exact while allowing an independent
+    // decimal scale. 3 significant digits plus at most 5 zeroes fit.
+    if (end > start + 3)
+      projection.insert(projection.end(), {static_cast<int>(end - start - 3), 0x15, 0x12});
+    if (projection.size() >= end - start) return;
     // No edge may enter the original PC=00 or re-enter the one-shot
     // producer. Only the initial jump is allowed to supply its input.
     if (flow.external_entries.size() != 1U) return;
@@ -292,7 +330,7 @@ void order_projection(const Items& items, const AuthoritativePostLayoutControlFl
     shifted.erase(shifted.begin() + static_cast<std::ptrdiff_t>(first),
                   shifted.begin() + static_cast<std::ptrdiff_t>(first + 2));
     const auto before = out.size();
-    offer(shifted, start - 2, start + 1, {0x34}, "long-order-integer-projection",
+    offer(shifted, start - 2, end - 2, projection, "long-order-integer-projection",
           "A reciprocal supplies the entry PC; F lg and a delayed integer projection supply data.",
           out, ManualStartupSequenceReport{.steps = std::move(keys),
                 .reason = "Normalize the long reciprocal with F lg before running from the charged PC."}, pc);
@@ -311,6 +349,10 @@ void append_domain_representations(const CompileResult& program, const CompileOp
   if (projection.saved)
     candidates.push_back({"finite-word-predicate", std::move(projection.reason),
                           std::move(projection.items), projection.saved, {}});
+  auto monotone = finite_monotone_tests(items, program.preloads);
+  if (monotone.saved)
+    candidates.push_back({"monotone-zero-branch", std::move(monotone.reason),
+                          std::move(monotone.items), monotone.saved, {}});
   if (!direct_region(items)) return;
   const auto first = command(items, 0);
   if (first >= items.size()) return;
@@ -330,11 +372,11 @@ void append_domain_representations(const CompileResult& program, const CompileOp
   if (domains.empty()) return;
   for (Index branch = 1; branch < items.size(); ++branch) {
     if (!dead_on_both_edges(items, branch)) continue;
-    for (Index len = 3; len <= 4 && branch >= len + 2; ++len) {
+    for (Index len = 2; len <= 9 && branch >= len + 2; ++len) {
       const auto begin = branch - 1 - len;
       const auto input = domains.find(code(items, begin - 1));
       if (input == domains.end()) continue;
-      if (const auto reduced = shorter_threshold(items, begin, branch - 1, input->second))
+      if (const auto reduced = shorter_threshold(items, begin, branch - 1, input->second, domains))
         offer(items, begin, branch - 1, {*reduced}, "observed-comparison-threshold",
               "An exact finite input domain preserves both outcomes; the residual is dead.",
               candidates);

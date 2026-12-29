@@ -319,7 +319,8 @@ struct Image {
   std::vector<std::pair<int, int>> overlays;
 };
 
-std::optional<Image> prepare(const std::vector<MachineItem>& items) {
+std::optional<Image> prepare(const std::vector<MachineItem>& items,
+                             bool preserve_raw_nop = false) {
   auto bytes = materialize_post_layout_byte_image(items, {.empty_return_target = 1});
   if (!bytes) return std::nullopt;
   Image image{.bytes = std::move(*bytes)};
@@ -327,7 +328,13 @@ std::optional<Image> prepare(const std::vector<MachineItem>& items) {
   int pc = 0;
   for (std::size_t i = 0; i < items.size(); ++i) {
     const auto& item = items[i];
-    if (item.raw || item.manual_interaction) return std::nullopt;
+    // A byte-locked NOP can remain in the graph for a comparison proof.
+    // Keep its raw flag: it is neither a candidate nor a continuation
+    // through which we can propagate a stack or input fact.
+    if (item.manual_interaction ||
+        (item.raw && !(preserve_raw_nop && item.kind == MachineItemKind::Op &&
+                       item.opcode == 0x54 && !item.formal_opcode && item.roles.empty())))
+      return std::nullopt;
     if (item.kind == MachineItemKind::Label) continue;
     if (item.kind == MachineItemKind::Address) {
       if (const auto* target = std::get_if<int>(&item.target))
@@ -895,7 +902,232 @@ std::vector<MachineItem> with_memory_aliases(const std::vector<MachineItem>& ite
   return image;
 }
 
+// Recover a small positive integer at one matched execution point. This
+// complements the normal range proof for non-deterministic producers: keep
+// the identity of a duplicated value through the stack, not just its hull.
+// A join, a fresh entry or an unmodelled effect loses all earlier facts.
+bool positive_lattice_suffix(const Image& image, std::size_t id,
+                             const std::vector<std::size_t>& predecessor) {
+  const auto& flow = image.flow;
+  std::vector<std::size_t> path;
+  for (auto prev = predecessor[id]; prev < predecessor.size() && path.size() < 64U;
+       prev = predecessor[prev])
+    path.push_back(prev);
+  struct Bound {
+    int lo = 0, hi = 0;
+    bool integral = false;
+    std::size_t producer = 0, fractional_of = 0;
+  };
+  using Slot = std::optional<Bound>;
+  std::array<Slot, 4> lanes{};
+  std::size_t serial = 0;
+  bool after_random = false;
+  for (auto it = path.rbegin(); it != path.rend(); ++it) {
+    const auto at = flow.execution_states[*it].item_index;
+    const auto& m = image.bytes.items[at];
+    const int op = m.opcode;
+    ++serial;
+    // The global lift proof is conservative for K random. The very
+    // next digit does lift its fraction (also with a pending entry).
+    // Only the immediate successor on this unique path can use that fact.
+    const bool fresh_digit = after_random || image.lift[*it];
+    after_random = false;
+    if (m.kind != MachineItemKind::Op || m.raw || m.manual_interaction || m.formal_opcode) {
+      lanes = {};
+    } else if (op == 0x3b) {
+      // K random returns an ordinary fraction. Ignore all older lanes.
+      lanes = {};
+      lanes[0] = Bound{0, 1, false, serial};
+      after_random = true;
+    } else if (op >= 0 && op <= 9 && fresh_digit) {
+      lanes = {Bound{op, op, true, serial}, lanes[0], lanes[1], lanes[2]};
+    } else if (op == 0x0e) {
+      lanes = {lanes[0], lanes[0], lanes[1], lanes[2]};
+    } else if (op == 0x14) {
+      std::swap(lanes[0], lanes[1]);
+    } else if (op == 0x25) {
+      std::rotate(lanes.begin(), lanes.begin() + 1, lanes.end());
+    } else if (op == 0x35 && lanes[0]) {
+      lanes[0] = Bound{0, 1, false, serial, lanes[0]->producer};
+    } else if (op == 0x34 && lanes[0]) {
+      lanes[0] = Bound{lanes[0]->lo, lanes[0]->hi, true, serial};
+    } else if (op >= 0x10 && op <= 0x12) {
+      const auto x = lanes[0], y = lanes[1];
+      lanes = {std::nullopt, lanes[2], lanes[3], lanes[3]};
+      if (!x || !y) continue;
+      if (op == 0x11 && x->fractional_of == y->producer) {
+        lanes[0] = Bound{y->lo, y->hi, true, serial};
+        continue;
+      }
+      const auto calc = [&](int a, int b) {
+        return op == 0x10 ? a + b : op == 0x11 ? a - b : a * b;
+      };
+      const int lo = calc(y->lo, op == 0x11 ? x->hi : x->lo);
+      const int hi = calc(y->hi, op == 0x11 ? x->lo : x->hi);
+      if (lo >= 0 && hi <= 99)
+        lanes[0] = Bound{lo, hi, x->integral && y->integral, serial};
+    } else if (!((op >= 0x40 && op <= 0x4e) || (op >= 0x51 && op <= 0x54))) {
+      lanes = {};
+    }
+  }
+  return lanes[0] && lanes[0]->integral && lanes[0]->lo >= 1 && lanes[0]->hi <= 99;
+}
+
+// A changed comparison is not a changed numeric result for the rest
+// of the program. Follow each actual outgoing edge with its return stack.
+// The only equal-result edge claimed here is lg(1) == 1-1 == 0, with
+// old X saved as 1 in X1 in both executions.
+bool comparison_killed(const Image& image, std::size_t test,
+                       const std::set<int>& nonzero_divisors) {
+  const auto& graph = image.flow;
+  const auto& ops = image.bytes.items;
+  const auto condition = ops[test].opcode;
+  bool reached = false;
+  for (std::size_t id = 0; id < graph.execution_states.size(); ++id) {
+    if (graph.execution_states[id].item_index != test) continue;
+    reached = true;
+    if (graph.execution_edges[id].empty()) return false;
+    for (const auto& edge : graph.execution_edges[id]) {
+      const bool fall = edge.kind == PostLayoutExecutionEdgeKind::Fallthrough;
+      const bool zero = (condition == 0x57 && !fall) || (condition == 0x5e && fall);
+      StackValueEqualityState state{.stack_equal = {zero, true, true, false},
+                                    .x2_equal = false, .x1_equal = zero};
+      auto next = edge.target_state;
+      int previous = -1;
+      for (std::size_t n = 0; ; ++n) {
+        if (n == 64U) return false;
+        const auto& step = graph.execution_states[next];
+        const auto& m = ops.at(step.item_index);
+        const int op = m.opcode;
+        if (m.kind != MachineItemKind::Op || m.raw || m.formal_opcode ||
+            m.manual_interaction || m.compiler_scheduled) return false;
+        auto transfer = StackValueEqualityTransfer::Continue;
+        if (op >= 0 && op <= 9 && image.lift[next]) {
+          transfer = transfer_decimal_digit_equality(state, false);
+        } else if (op == 0x51 || op == 0x53 || op == 0x54 ||
+                   (op == 0x52 && !step.return_stack.empty())) {
+          state.x2_equal = false;
+        } else {
+          auto kind = StackValueEqualityStepKind::Plain;
+          if ((op >= 0x60 && op <= 0x6e) || (op >= 0xd0 && op <= 0xde))
+            kind = StackValueEqualityStepKind::Recall;
+          else if (op >= 0x40 && op <= 0x4e) kind = StackValueEqualityStepKind::Store;
+          else if (op != 0x10 && op != 0x11 && op != 0x12 && op != 0x14 &&
+                   op != 0x0e && op != 0x25 && op != 0x31 && op != 0x32 &&
+                   op != 0x34 && op != 0x35 &&
+                   !(op == 0x13 && nonzero_divisors.contains(previous))) return false;
+          transfer = transfer_stack_value_equality(state, op, kind);
+        }
+        if (transfer == StackValueEqualityTransfer::Rejected) return false;
+        if (transfer == StackValueEqualityTransfer::Converged) break;
+        if (graph.execution_edges[next].size() != 1U) return false;
+        previous = op;
+        next = graph.execution_edges[next].front().target_state;
+      }
+    }
+  }
+  return reached;
+}
+
+// Only immutable, ordinary high registers qualify. A control selector
+// above R6 is stable, but any possible indirect store is still a write.
+std::set<int> constant_divisors(const Image& image, const std::vector<PreloadReport>& preloads) {
+  std::set<int> result;
+  for (int reg = 7; reg < 15; ++reg) {
+    const std::string name(1, "0123456789abcde"[reg]);
+    const PreloadReport* source = nullptr;
+    for (const auto& p : preloads) {
+      if (p.register_name != name) continue;
+      if (source) { source = nullptr; break; }
+      source = &p;
+    }
+    if (!source || source->setup_expression || source->setup_target_name || !source->setup_input_values.empty() ||
+        source->value.empty() || source->value.size() > 8U || source->value.front() == '0' ||
+        source->value.find_first_not_of("0123456789") != std::string::npos) continue;
+    result.insert(reg + 0x60);
+  }
+  for (const auto& m : image.bytes.items) {
+    if (m.kind != MachineItemKind::Op) continue;
+    if (m.opcode >= 0x47 && m.opcode <= 0x4e) result.erase(m.opcode + 0x20);
+    if ((m.opcode & 0xf0) == 0xb0 || m.opcode == 0x4f) return {};
+  }
+  return result;
+}
+
 } // namespace
+
+FiniteDomainProposal finite_monotone_tests(
+    const std::vector<MachineItem>& items, const std::vector<PreloadReport>& preloads) {
+  std::vector<std::size_t> sites;
+  for (std::size_t at = 0; at + 2U < items.size(); ++at) {
+    const int op = items[at + 2U].opcode;
+    if (items[at].opcode == 1 && items[at + 1U].opcode == 0x11 &&
+        (op == 0x57 || op == 0x5e || op == 0x59 || op == 0x5c) &&
+        plain(items[at]) && plain(items[at + 1U]) && plain(items[at + 2U]) &&
+        items[at].procedure_name == items[at + 1U].procedure_name &&
+        items[at].hidden == items[at + 1U].hidden) sites.push_back(at);
+  }
+  if (sites.empty()) return {};
+  const auto input = with_memory_aliases(items);
+  const auto original = prepare(input, true);
+  if (!original) return {};
+  const auto& flow = original->flow;
+  const auto count = flow.execution_states.size();
+  std::vector<std::size_t> predecessor(count, count);
+  std::set<std::size_t> external;
+  for (const auto& entry : flow.external_entries) external.insert(entry.entry.item_index);
+  for (std::size_t id = 0; id < count; ++id) {
+    for (const auto& edge : flow.execution_edges[id]) {
+      auto& slot = predecessor[edge.target_state];
+      const auto target = flow.execution_states[edge.target_state].item_index;
+      slot = slot != count || external.contains(target) ||
+             edge.kind == PostLayoutExecutionEdgeKind::Resume ? count + 1U : id;
+    }
+  }
+  const auto divisors = constant_divisors(*original, preloads);
+  std::optional<PostLayoutNumericRangeProof> ranges;
+  std::vector<Span> old_spans, new_spans;
+  std::vector<std::size_t> tests;
+  auto code = input;
+  for (const auto at : sites) {
+    if (!comparison_killed(*original, at + 2U, divisors)) continue;
+    int address = -1;
+    bool safe = true;
+    for (std::size_t id = 0; id < count; ++id) {
+      const auto& state = flow.execution_states[id];
+      if (state.item_index != at) continue;
+      address = state.address;
+      if (!original->lift[id] || address < original->pinned_through) { safe = false; break; }
+      if (positive_lattice_suffix(*original, id, predecessor)) continue;
+      if (!ranges)
+        ranges = prove_post_layout_numeric_ranges(original->bytes.items, flow, original->lift,
+            sites, &preloads, 50000, NumericRangeInputPolicy::ValidatedRegisterTransport);
+      const auto value = ranges->x_before.find(at);
+      if (ranges->exhausted || value == ranges->x_before.end() || !value->second.integral ||
+          value->second.lower < 1 || value->second.upper > 99) { safe = false; break; }
+    }
+    if (!safe || address < 0) continue;
+    const auto position = at - tests.size();
+    old_spans.push_back({address, 2});
+    new_spans.push_back({address - static_cast<int>(tests.size()), 1});
+    auto& inst = code[position];
+    inst.opcode = 0x17;
+    inst.mnemonic = opcode_by_code(inst.opcode).name;
+    inst.comment = "positive comparison at one";
+    code.erase(code.begin() + static_cast<std::ptrdiff_t>(position + 1U));
+    tests.push_back(position + 1U);
+  }
+  if (tests.empty()) return {};
+  const auto before = contract(flow, old_spans);
+  const auto after = prepare(code, true);
+  if (!before || !after || original->overlays != after->overlays ||
+      contract(after->flow, new_spans) != before) return {};
+  for (const auto test : tests)
+    if (!comparison_killed(*after, test, divisors)) return {};
+  return {.items = std::move(code), .saved = tests.size(),
+          .reason = "Proved the partition at one in every call context; both "
+                    "continuations converge on the final graph."};
+}
 
 FiniteDomainProposal finite_predicate_stores(const std::vector<MachineItem>& items) {
   std::vector<std::size_t> sites;

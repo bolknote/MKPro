@@ -8,28 +8,52 @@ setup are separate from the main cell count.
 * **Sign projections.** After ordinary sign packing, close a carrier's set of
   nonzero integer values under all its assignments, starting with both signs.
   When the entire truth table equals a sign test, use that test directly.
-  A write that negates every member becomes a sign change. Reject open sets,
-  zero, rounded intermediates, aliases and unmodelled writes. A declared
+  A write (including a compound update) can negate the carrier, force
+  its sign or clear the sign. Check the old value as well as the RHS.
+  Reject open sets, zero, rounded intermediates, aliases and unmodelled writes. A declared
   counter interval alone is not evidence.
 * **T broadcast.** Loading an operand and lifting it twice puts three copies
   below the seed. A binary pop copies T back into Z and keeps T available.
-  This pays for itself after more than three pushes. Use only commutative
-  reductions whose whole integer envelope fits the machine.
+  This pays for itself after more than three pushes. Only consume a copy
+  through exact addition or multiplication. Other push/pop pairs, including
+  subtraction, may intervene if the whole integer envelope still fits.
 * **FL mantissa step.** For a canonical eight-digit negative integer with
   magnitude greater than 10000000, decrementing the mantissa increments
   the signed value. The positive form decrements it. Both take the branch.
+  The branch may target its own continuation; charge the address even then.
+  Private positive countdowns allow reversed predicates and a separate
+  seed if no intervening operation can inspect or redefine the counter.
   Do not extend this identity to shorter words, zero, fractions, or a step
   that produces a leading zero.
 * **Monotone branch.** On the proved positive lattice of small integers
   (also divided by 2, 4, 5 or 8), lg(x) and x-1 induce the same zero/sign
-  partition. They are not interchangeable as numeric results.
+  partition. They are not interchangeable as numeric results. At calls,
+  trace individual return contexts, including duplicated fractions of the
+  same producer. Recheck both continuations on the final execution graph.
+* **Finite partitions.** Enumerate the Cartesian product of immutable inputs.
+  Test AND, OR and XOR on the aligned decimal mantissas and reject any
+  nondecimal projected nibble. A shorter threshold must preserve the branch
+  partition exactly, not merely be close to the literal. Use scaled integers
+  for this test; on integer inputs pi is strictly between 3 and 4.
 
-Late replacements require relocatable, symbolic direct control, unique
-execution contexts and a proof that every different stack word, including
+Local rewrites require relocatable control. A rewrite across calls requires
+matching projected graphs and return stacks. Every rewrite requires proof
+that each different stack word, including
 X1 and X2, disappears before observation. The compiler retains the original
 if the candidate cannot be linked, needs a different ordinary setup or fails
-its final proof gate. Raw instructions, formal entries, executable address
-operands and unresolved control do not qualify.
+its final proof gate. An isolated byte-locked NOP can remain untouched
+outside a comparison proof; it is still a barrier for dataflow. No rewrite
+of raw instructions or reliance on an unresolved transfer is permitted.
+
+## Runtime storage
+
+With `--allow-ms`, number repeated pure integer expressions by opcode and
+reaching register definitions. Compare the cost of retaining the computed
+result, borrowing a register that is overwritten before its next read, and
+saving to U. The last choice needs no timed startup but pays for both
+fixed-position routines, their calls and the jump around them. The writer
+clobbers R9; reject any live use. The routines do not preserve the stack.
+Do not recycle their addresses as relocatable code.
 
 ## Optional startup protocols
 
@@ -53,6 +77,9 @@ operands and unresolved control do not qualify.
   digits: it excludes calls and returns and requires the first block to erase
   the incoming stack. It does not treat the long monster as an ordinary
   decimal constant. A fresh manual start is required on restart.
+  For the complementary order, startup may instead take F lg and defer
+  the integer projection to the first instruction. A decimal shift is
+  admissible only when exact and shorter than spelling the whole number.
 
 Both startup mechanisms require ROM-specific effects. The timed Ms protocol
 is not a claim about keyboard timing on all physical calculators.

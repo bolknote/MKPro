@@ -20,6 +20,10 @@ struct FiniteDomainProposal {
   bool exhausted = false;
 };
 
+// Branch-only projections on the matched execution graph, including calls.
+FiniteDomainProposal finite_monotone_tests(const std::vector<MachineItem>& items,
+                                            const std::vector<PreloadReport>& preloads);
+
 // Forward proved singleton words into stores over the closed post-layout graph.
 FiniteDomainProposal finite_predicate_stores(const std::vector<MachineItem>& items);
 

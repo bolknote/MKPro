@@ -170,36 +170,57 @@ class Planner {
     winners.push_back({std::move(name), std::move(proof), std::move(out), saved, std::move(startup)});
   }
 
-  // Replace repeated pushes of a reduction operand by three initial copies.
-  // After each binary pop T is replicated, so Y, Z and T all supply the next
-  // operand. Use exact nonnegative integers to justify exchanging the order
-  // of the two operands. No assumption about the old stack or its last X.
+  // Broadcast the common operand once. A different push/pop pair consumes
+  // its own operand and leaves the broadcast intact, even between uses.
+  // Never commute subtraction or a possibly inexact/overflowing operation.
   void broadcast(Index i) {
     const int seed = op(i);
     const int operand = op(i + 1);
     if (!recall(seed) || !(recall(operand) || (digit(operand) && lifts(i)))) return;
-    Index end = i + 1;
-    while (op(end) == operand && (op(end + 1) == 0x10 || op(end + 1) == 0x12) &&
-           (!digit(operand) || lifts(end))) end += 2;
-    if (end < i + 9) return;
-    const auto x = range(i + 1);
-    const auto y = range(i + 2);
-    if (!x || !y || !x->integral || !y->integral || x->lower < 0 || y->lower < 0 ||
-        x->upper > largest_word || y->upper > largest_word) return;
-    std::int64_t high = x->upper;
-    std::vector<int> reduced{operand, 0x0e, 0x0e, seed};
-    for (Index at = i + 2; at < end; at += 2) {
-      high = op(at) == 0x10 ? high + y->upper : high * y->upper;
-      if (high > largest_word) return;
-      reduced.push_back(op(at));
+    const auto commutes = [](int action) { return action == 0x10 || action == 0x12; };
+    if (!commutes(op(i + 2))) return;
+    Index end = i + 1, uses = 0;
+    while ((recall(op(end)) || (digit(op(end)) && lifts(end))) &&
+           (commutes(op(end + 1)) || op(end + 1) == 0x11)) {
+      if (op(end) == operand && commutes(op(end + 1))) ++uses;
+      end += 2;
     }
+    if (uses <= 3) return;
+    const auto exact = [](const auto& proof) {
+      return proof && proof->integral && proof->lower >= -largest_word &&
+             proof->upper <= largest_word && proof->lower <= proof->upper;
+    };
+    const auto x = range(i + 1);
+    if (!exact(x)) return;
+    auto lo = x->lower, hi = x->upper;
+    std::vector<int> reduced{operand, 0x0e, 0x0e, seed};
     auto same = unrelated();
     same.stack_equal[0] = true;
-    if (!compatible(end - 1, same)) return;
-    offer("stack-t-broadcast", "Seeded a repeated operand through T for " +
-          std::to_string((end - i - 1) / 2) +
-          " exact binary pops; all displaced stack words die before observation.",
-          i, end, reduced);
+    Index used = 0;
+    for (Index at = i + 1; at < end; at += 2) {
+      const auto y = range(at + 1);
+      if (!exact(y)) break;
+      const int action = op(at + 1);
+      const bool consume = op(at) == operand && commutes(action);
+      if (action == 0x12) {
+        const std::array products{lo * y->lower, lo * y->upper, hi * y->lower, hi * y->upper};
+        lo = *std::min_element(products.begin(), products.end());
+        hi = *std::max_element(products.begin(), products.end());
+      } else {
+        lo += action == 0x10 ? y->lower : -y->upper;
+        hi += action == 0x10 ? y->upper : -y->lower;
+      }
+      if (lo < -largest_word || hi > largest_word) break;
+      if (consume) ++used;
+      else reduced.push_back(op(at));
+      reduced.push_back(action);
+      if (consume && used > 3 && compatible(at + 1, same)) {
+        offer("stack-t-broadcast", "Seeded a repeated operand through T for " +
+              std::to_string(used) +
+              " exact binary pops; all displaced stack words die before observation.",
+              i, at + 2, reduced);
+      }
+    }
   }
 
   // The MK-61's logarithm has a zero at one. Use the sign partition, not
@@ -235,8 +256,9 @@ class Planner {
     const int home = op(i) - 0x60;
     if (home < 0 || home >= 4 || op(i + 1) != 1 ||
         (op(i + 2) != 0x10 && op(i + 2) != 0x11) ||
-        op(i + 3) != 0x40 + home || op(i + 4) != 0x51 ||
-        !lifts(i + 1) || !compatible(i + 4, unrelated())) return;
+        op(i + 3) != 0x40 + home || !lifts(i + 1)) return;
+    const bool jump = op(i + 4) == 0x51;
+    if (!compatible(i + (jump ? 4U : 3U), unrelated())) return;
     auto word = range(i + 1);
     const bool increment = op(i + 2) == 0x10;
     // The value after recall is not in general a certificate of the raw
@@ -260,10 +282,184 @@ class Planner {
     if (!word->integral || (increment
         ? (word->lower < -largest_word || word->upper > -10000001)
         : (word->lower < 10000001 || word->upper > largest_word))) return;
-    offer("fl-signed-mantissa-step",
-          increment ? "FL increments a proved eight-digit negative word and always jumps."
-                    : "FL decrements a proved eight-digit positive word and always jumps.",
-          i, i + 5, {loops[static_cast<Index>(home)]});
+    const auto opcode = loops[static_cast<Index>(home)];
+    if (jump) {
+      offer("fl-signed-mantissa-step",
+            increment ? "FL increments a proved eight-digit negative word and always jumps."
+                      : "FL decrements a proved eight-digit positive word and always jumps.",
+            i, i + 5, {opcode});
+      return;
+    }
+    // A counter instruction does not require a loop: both of its exits can
+    // denote the original fallthrough. The address itself still costs a cell.
+    if (i + 4 >= code.size() || !states.contains(i) ||
+        flow.execution_states[states.at(i)].address > 97) return;
+    std::string label = "__after_mantissa_step";
+    while (std::any_of(code.begin(), code.end(), [&](const MachineItem& m) {
+      return m.kind == MachineItemKind::Label && m.name == label;
+    })) label += "_";
+    Items out(code.begin(), code.begin() + static_cast<std::ptrdiff_t>(i));
+    out.push_back(MachineItem::op(opcode, opcode_by_code(opcode).name));
+    out.push_back(MachineItem::address(label));
+    out.push_back(MachineItem::label(label));
+    out.insert(out.end(), code.begin() + static_cast<std::ptrdiff_t>(i + 4), code.end());
+    if (!build_post_layout_control_flow(out).proved) return;
+    winners.push_back({"fl-signed-mantissa-step",
+        "Both FL exits reach the same continuation after a canonical mantissa step.",
+        std::move(out), 2U, {}});
+  }
+
+  // Number pure, stack-independent integer expressions by opcode and
+  // reaching definition of each source. A new definition of an operand
+  // starts a different family even when the listing is byte-identical.
+  // Scratch and result availability are checked over the entire interval.
+  void place_recomputed_values() {
+    if (code.empty() || code.size() > 512U || op(code.size() - 1) != 0x50 ||
+        code.back().stop_disposition != StopDisposition::Terminal ||
+        flow.external_entries.size() != 1U) return;
+    for (Index i = 0; i + 1 < code.size(); ++i) {
+      if (code[i].kind == MachineItemKind::Label) continue;
+      const int byte = op(i);
+      if (byte < 0 || (byte >= 0x50 && byte < 0x60) ||
+          byte == 0x3a || byte == 0x55 || byte == 0x56) return;
+    }
+    struct Site { Index first, store; };
+    using Term = std::vector<std::pair<int, Index>>;
+    std::map<Term, std::vector<Site>> families;
+    std::array<Index, 15> definition{};
+    for (Index first = 0; first < code.size(); ++first) {
+      if (op(first) >= 0x40 && op(first) <= 0x4e)
+        definition.at(static_cast<Index>(op(first) & 15)) = first + 1U;
+      if (!recall(op(first))) continue;
+      Term term;
+      int depth = 0;
+      for (Index j = first; j < code.size(); ++j) {
+        const auto byte = op(j);
+        if (byte >= 0x40 && byte <= 0x4e) {
+          if (depth == 1 && term.size() > 1)
+            families[term].push_back({first, j});
+          break;
+        }
+        if (recall(byte)) {
+          term.emplace_back(byte, definition.at(static_cast<Index>(byte & 15)));
+          if (++depth > 4) break;
+        } else if (byte >= 0x10 && byte <= 0x12 && depth >= 2) {
+          term.emplace_back(byte, 0U);
+          --depth;
+        } else {
+          break;
+        }
+      }
+    }
+
+    // The writer uses R9. Unless it is the very destination being saved,
+    // a witnessed overwrite must precede any read and the final stop.
+    const auto killed = [&](int reg, Index from) {
+      for (auto i = from; i < code.size(); ++i) {
+        if (op(i) == 0x60 + reg) return false;
+        if (op(i) == 0x40 + reg) return true;
+      }
+      return false;
+    };
+    const auto untouched = [&](int reg, Index begin, Index end, bool allow_reads) {
+      for (auto i = begin; i < end; ++i)
+        if (op(i) == 0x40 + reg || (!allow_reads && op(i) == 0x60 + reg)) return false;
+      return true;
+    };
+    constexpr Index reader = 6, writer = 21;
+    constexpr std::array read_word{0x0d, 0x3a, 0x35, 0x25, 0x00, 0x10, 0x52};
+    constexpr std::array save_word{0x49, 0x0d, 0x3a, 0x35, 0x14, 0x69,
+                                   0x25, 0x0d, 0x0e, 0x0e, 0x0e, 0x10, 0x52};
+    constexpr auto overhead = writer + save_word.size();
+    static_assert(reader + read_word.size() <= writer);
+    for (const auto& [term, sites] : families) {
+      if (sites.size() < 2) continue;
+      const auto& first = sites.front();
+      const auto last = sites.back().store;
+      const int original = op(first.store) & 15;
+      const auto later = first.store + 1U;
+      std::optional<int> home;
+      if (untouched(original, later, last, true)) home = original;
+      for (int r = 0; r < 15 && !home; ++r)
+        if (untouched(r, later, last, false) && killed(r, last)) home = r;
+
+      const bool spill = !home;
+      const auto store_cost = spill ? overhead + (original == 9 ? 1U : 2U)
+                                    : (*home == original ? 0U : 1U);
+      const auto read_cost = spill ? 2U : 1U;
+      if (term.size() <= read_cost || (term.size() - read_cost) * (sites.size() - 1U)
+          <= store_cost) continue;
+      if (spill && ((original != 9 && !killed(9, later)) ||
+                    !compatible(first.store, unrelated()))) continue;
+      bool safe = true;
+      for (const auto& site : sites) {
+        // Ordinary bounded values only, including intermediates: never
+        // elide an error, a partial number entry or an exotic register word.
+        for (Index at = site.first + 1U; at <= site.store; ++at) {
+          const auto word = range(at);
+          if (!word || !word->integral || word->lower < -largest_word ||
+              word->upper > largest_word) { safe = false; break; }
+        }
+        auto same = unrelated();
+        same.stack_equal[0] = true;
+        if (!safe || (site.first != first.first && !compatible(site.store, same))) {
+          safe = false;
+          break;
+        }
+      }
+      if (!safe) continue;
+
+      Items out;
+      const auto emit = [&](int byte) {
+        out.push_back(MachineItem::op(byte, opcode_by_code(byte).name));
+      };
+      // There are no symbolic transfers in the admitted source. Use fixed
+      // physical helper addresses; jump over both routines exactly once.
+      if (spill) {
+        emit(0x51);
+        out.push_back(MachineItem::address(static_cast<int>(overhead)));
+        while (out.size() < reader) emit(0x54);
+        for (const int byte : read_word) emit(byte);
+        while (out.size() < writer) emit(0x54);
+        for (const int byte : save_word) emit(byte);
+      }
+      Index cursor = 0;
+      for (const auto& site : sites) {
+        while (cursor < site.first) out.push_back(code[cursor++]);
+        if (site.first == first.first) {
+          while (cursor < site.store) out.push_back(code[cursor++]);
+          if (!spill || original != 9) out.push_back(code[site.store]);
+          if (spill) {
+            emit(0x53);
+            out.push_back(MachineItem::address(static_cast<int>(writer)));
+          } else if (*home != original) {
+            emit(0x40 + *home);
+          }
+        } else {
+          if (spill) {
+            emit(0x53);
+            out.push_back(MachineItem::address(static_cast<int>(reader)));
+          } else {
+            emit(0x60 + *home);
+          }
+          out.push_back(code[site.store]);
+        }
+        cursor = site.store + 1U;
+      }
+      while (cursor < code.size()) out.push_back(code[cursor++]);
+      const auto saved = code.size() - out.size();
+      if (saved != (term.size() - read_cost) * (sites.size() - 1U) - store_cost) continue;
+      const auto cells = std::count_if(out.begin(), out.end(), [](const auto& cell) {
+        return cell.kind != MachineItemKind::Label;
+      });
+      if (cells > 105) continue;
+      const auto final = shared_post_layout_control_flow(out);
+      if (!final->proved || final->maximum_observed_return_depth != (spill ? 1 : 0)) continue;
+      winners.push_back({"ms-repeated-scalar", spill
+          ? "Saved a runtime value in U; charged writer 21, reader 06, calls and alignment."
+          : "Kept a repeated expression in a proved ordinary register lifetime instead of U.",
+          std::move(out), saved, {}});
+    }
   }
 
   // Timed entry creates U, but the F-marker access itself is destructive.
@@ -439,6 +635,7 @@ public:
       monotone(i);
       signed_step(i);
     }
+    if (options.allow_ms) place_recomputed_values();
     if (program.manual_setup_inputs.empty() && !program.manual_startup_sequence &&
         (options.output == OutputFormat::Listing || options.output == OutputFormat::All ||
          options.output == OutputFormat::Json)) {
