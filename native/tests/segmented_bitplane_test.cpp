@@ -251,8 +251,10 @@ program SegmentedDirectDispatch {
   require(scan.diagnostics.empty(), "segmented line_count scan should not report diagnostics");
   require(has_optimization(scan, "segmented-bitplane-line-count-scan"),
           "segmented line_count scan should report the TS optimization name");
-  require(scan.steps.size() < baseline.steps.size(),
-          "segmented line_count scan should be smaller than the baseline segmented variant");
+  require(has_optimization(baseline, "segmented-bitplane-line-count-scan"),
+          "the default segmented strategy must also respect line intersections");
+  require(scan.steps.size() <= baseline.steps.size(),
+          "requesting the segmented scan must not increase program size");
 
   const CompileResult condition_helper = compile_segmented_scan(R"mkpro(
 program SegmentedConditionHelper {

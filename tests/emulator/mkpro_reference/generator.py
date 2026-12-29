@@ -50,9 +50,12 @@ BOUNDARY_RELATIONS = ('repeat-field', 'signed-shift', 'correlated-sum', 'prompt-
                       'power-parameter', 'negated-product', 'equal-squares', 'square-base',
                       'hidden-part', 'tiny-dividend', 'equal-actuals', 'adjacent-minus',
                       'prompt-return', 'scaled-roll', 'helper-parity', 'clamped-roll')
+STATE_RELATIONS = ('loop-store', 'join-store', 'countdown', 'mask-iteration', 'mask-indexed-write',
+                   'power-ignored-input', 'power-known-value', 'fraction-limit', 'hidden-modulo',
+                   'scale-chain', 'tiny-bound', 'draw-threshold')
 # bank-roll contributes a second independent variant.
 REQUIRED_RELATIONS = (*RANDOM_RELATIONS, 'bank-absolute', *FLOW_RELATIONS, *INTERACTIONS,
-                      *VALUE_RELATIONS, *BOUNDARY_RELATIONS)
+                      *VALUE_RELATIONS, *BOUNDARY_RELATIONS, *STATE_RELATIONS)
 
 
 class Builder:
@@ -883,9 +886,93 @@ class Builder:
         case.variants[relation] = case.source.replace(f'halt({original})', replacement)
         return case
 
+    def state_pair(self, relation):
+        """Check values across back edges, calls, stores and machine operations."""
+        self.features.update(('metamorphic', 'state', relation))
+        a, b = self.r.randint(1, 8), self.r.randint(1, 5)
+        self.fields = {'x': 'packed'}
+        if relation in ('loop-store', 'join-store', 'countdown'):
+            self.fields.update(j=f'packed = {a}', i='packed')
+            self.body = ['x = 0']
+            if relation == 'loop-store':
+                op = self.pick(['+', '-'])
+                self.body.append(f'for i in 1..{b} {{\nj{op}{op}\nx += j\n}}')
+                original, other = f'j{op}{op}', f'j = j {op} 1'
+            elif relation == 'join-store':
+                self.inputs = [b]
+                original, other = 'x = j', f'x = {a + b}'
+                self.body.append(f'if read() {{\nj = {a + b}\nx = j\n}}')
+            else:
+                self.fields['v'] = 'packed[1..3] = [2,3,4]'
+                original = f'for i in {b}..1 step -1 {{ j-- }}'
+                other = 'i = 0\n' + '\n'.join(['j--'] * b)
+                self.body += [original, 'pause(i)', 'pause(v[1])', 'pause(v[2])', 'pause(v[3])']
+            self.body += ['pause(j)', 'halt(x)']
+        elif relation in ('mask-iteration', 'mask-indexed-write'):
+            word = f'bit_set(8.02, {a})'
+            if relation == 'mask-iteration':
+                self.fields['i'] = 'packed = 0'
+                self.body = [f'x = {word}', f'while i < {b} {{\nx = {word}\ni++\n}}']
+                operand = 'x'
+            else:
+                self.fields = {'i': 'counter 1..2', 'p': 'packed[1..2] = [0,0]'}
+                self.inputs = [self.pick([1, 2])]
+                self.body = ['i = read()', f'p[i] = {word}']
+                operand = 'p[i]'
+            original, other = f'{operand} == 8.{b}', f'bit_xor({operand}, 8.{b}) == 8'
+            self.body.append(f'halt({original})')
+        elif relation == 'power-ignored-input':
+            self.functions['cube'] = 'fn cube(t) { return 3 }'
+            self.fields['y'] = 'packed'
+            self.inputs = [-a, b]
+            original, other = 'halt(read() ^ cube(read()))', 'x = read()\ny = read()\nhalt(x * x * x)'
+            self.body = [original]
+        elif relation == 'power-known-value':
+            self.fields['v'] = f'packed[1..2] = [{b}, 0]'
+            self.inputs = [-a]
+            original, other = f'x ^ ((v[1] == {b}) + 2)', 'x * x * x'
+            self.body = ['x = read()', f'halt({original})']
+        elif relation == 'fraction-limit':
+            self.fields = {'x': 'counter 1..5', 'y': 'counter 1..5', 'i': 'counter 0..5',
+                           'r': f'packed = {a}'}
+            self.inputs = [self.digit(), b]
+            original = ('for i in 1..2 {\nif i == x { continue }\nr -= (r < r)\n}\n'
+                        'r += min(frac(y / 4), y)\npause(r)\nhalt(r + min(x, frac(3 / 4)))')
+            other = 'r += frac(y / 4)\npause(r)\nhalt(r + 0.75)'
+            self.body = ['x = read()', 'y = read()', 'r += y % 2', original]
+        elif relation in ('hidden-modulo', 'scale-chain', 'tiny-bound'):
+            n = self.pick([-a, a])
+            self.inputs = [f'{n}E-50']
+            if relation == 'hidden-modulo':
+                original, other = f'sign((x / 1E{50 + b}) % 1)', 'sign(x)'
+            elif relation == 'scale-chain':
+                self.inputs = [f'{n}E-99']
+                original, other = 'int(x * 0.1 * 0.1) == 0', 'int(x / 100) == 0'
+            else:
+                bound = self.pick(['0.01', '0.1', '2'])
+                original, other = f'sign(min(sqr(x), {bound}))', 'sign(sqr(x))'
+            self.body = ['x = read()', f'halt({original})']
+        elif relation == 'draw-threshold':
+            # Range 1..9 makes each quotient either zero or one.
+            self.draws = ['0.4', '0.6', '0.9']
+            left, right = [], []
+            for stop in ('pause', 'pause', 'halt'):
+                k = self.r.randint(4, 8)
+                left.append(f'{stop}(random(1..9) > {k})')
+                right.append(f'{stop}(int(random(1..9) / {k + 1}))')
+            original, other = '\n'.join(left), '\n'.join(right)
+            self.body = [original]
+        else:
+            raise ValueError(relation)
+        case = self.finish()
+        case.variants[relation] = case.source.replace(original, other)
+        return case
+
     def build(self):
         # Use a separate deterministic sample so that ordinary templates
         # keep their previous random choices.
+        if self.index % 31 == 30:
+            return self.state_pair(self.pick(STATE_RELATIONS))
         if self.index % 19 == 18:
             return self.boundary_pair(self.pick(BOUNDARY_RELATIONS))
         if self.r.randrange(4) == 0:
@@ -948,7 +1035,11 @@ def alternate_inputs(case):
     if case.variants and case.inputs:
         # Keep the preconditions of the relation (e.g. k == x in a
         # partial prompt, or the literal copy of the position y).
-        if 'mask-all-slots' in tags:
+        if 'fraction-limit' in tags:
+            return replace(case, inputs=[case.inputs[0], case.inputs[1] % 5 + 1])
+        if 'hidden-modulo' in tags or 'scale-chain' in tags or 'tiny-bound' in tags:
+            return replace(case, inputs=[str(-Decimal(case.inputs[0]))])
+        if tags & {'mask-all-slots', 'mask-indexed-write'}:
             return replace(case, inputs=[3 - case.inputs[0]])
         if tags & {'negated-product', 'equal-squares', 'square-base', 'hidden-part', 'tiny-dividend'}:
             return replace(case, inputs=[str(-Decimal(case.inputs[0]))])
@@ -1013,7 +1104,7 @@ def required_pairs(seed, quota, attempts=None):
     index, seen = 0, set()
     for _ in range(quota):
         for name in (*RANDOM_RELATIONS, *FLOW_RELATIONS, *INTERACTIONS,
-                     *VALUE_RELATIONS, *BOUNDARY_RELATIONS):
+                     *VALUE_RELATIONS, *BOUNDARY_RELATIONS, *STATE_RELATIONS):
             for attempt in range(max(256, 8 * quota)):
                 builder = Builder(seed, index)
                 index += 1
@@ -1021,6 +1112,7 @@ def required_pairs(seed, quota, attempts=None):
                         builder.flow_pair(name) if name in FLOW_RELATIONS else
                         builder.interaction_pair(name) if name in INTERACTIONS else
                         builder.value_pair(name) if name in VALUE_RELATIONS else
+                        builder.state_pair(name) if name in STATE_RELATIONS else
                         builder.boundary_pair(name))
                 if attempts is not None:
                     attempts.update(case.variants.keys())

@@ -206,6 +206,10 @@ halt(a, ".", b)''', fields='a: counter 0..23 = 9\nb: counter 0..99 = 5')
         self.assertEqual(run('halt(3 ^ 2)').stops[-1].display, 9)
         self.assertEqual(run('fn power() { return a[1] }\nhalt((-2) ^ power())',
                              fields='a: packed[1..2] = [3, 2]').stops[-1].display, -8)
+        effects = run('fn cube(t) { return 3 }\nhalt(read() ^ cube(read()))', -2, 1)
+        self.assertEqual([s.display for s in effects.stops], [None, None, -8])
+        with self.assertRaises(Unsupported):
+            run('fn id(t) { return t }\nhalt((-2) ^ id(read()))', 3)
         with self.assertRaises(Unsupported):
             run('a[1] = read()\nhalt(3 ^ a[1])', 2, fields='a: packed[1..2] = [3, 2]')
         self.assertEqual(run('halt(bit_set(8.2, 3) != bit_set(8.2, 3))').stops[-1].display, 0)
@@ -475,6 +479,14 @@ halt(a, ".", b)''', fields='a: counter 0..23 = 9\nb: counter 0..99 = 5')
             320053: [D('-1E-50')], 320054: [D('-1E-50')],
             320055: [0], 320056: [1], 320057: [0], 320058: [1],
             320059: [0], 320060: [1], 320061: [0], 320062: [0], 320063: [0],
+            330000: [2, 9], 330001: [2, 9], 330002: [8, 8], 330003: [5, 0],
+            330004: [8, 8], 330005: [4, 4], 330006: [0, 2, 2, 3, 4], 330007: [0, 2, 2, 3, 4],
+            330010: [9, 1], 330011: [4], 330012: [8], 330013: [5], 330018: [1, 7],
+            **{i: [0] for i in range(330019, 330026)},
+            330026: [-8], 330027: [-8, 1], 330028: [-8], 330029: [-8], 330030: [-8],
+            330031: [1, D('1.75')], **{i: [1] for i in range(330032, 330038)},
+            330038: [D('1E-50')], 330039: [1], 330040: [1], 330041: [2],
+            330042: [1], 330043: [1], 330044: [2], 330045: [0],
         }
         cases = [case for case in read_cases(REGRESSIONS) if not case.diagnostic]
         self.assertCountEqual([c.index for c in cases], expected.keys())
@@ -565,6 +577,11 @@ class ROMTest(unittest.TestCase):
                                        ('NestedAnswer', [3], [7, 6]),
                                        ('SeparateAnswer', [3], [7, None, 3]),
                                        ('LastStep', [], [7, 6, 0]),
+                                       ('RunningSum', [], [2, 9]),
+                                       ('BranchCopy', [1], [None, 8, 8]),
+                                       ('BranchCopy', [0], [None, 5, 0]),
+                                       ('CubeInput', [-2, 1], [None, None, -8]),
+                                       ('VisibleMarks', [], [2]),
                                        ('MaskLocations', [], [0, 0, 0]),
                                        ('PointCells', [], ['1 2,3', D('0.5')]),
                                        ('SmallWord', ['1E-50'], [None, 0, D('1E-50')]),
@@ -673,8 +690,19 @@ class ROMTest(unittest.TestCase):
                 ('n = random(1..9)', '!!odd(n)', odd),
                 ('n = random(1..9)', '!odd(n)', even),
                 ('a[1] = random(1..9)', 'min(a[1], 9)', rolls),
-                ('a[1] = random(1..9)', 'max(a[1], 1)', rolls)]:
-            source = ('program Series {\nstate {\nx: packed\nn: packed\na: packed[1..2]\n}\n'
+                ('a[1] = random(1..9)', 'max(a[1], 1)', rolls),
+                ('', 'random(1..9) > 4', [int(v > 4) for v in rolls]),
+                ('', '1 == random(1..9)', [int(v == 1) for v in rolls]),
+                ('', 'int(roll())', rolls),
+                ('', 'abs(-roll())', rolls),
+                ('', 'min(roll(), 9)', rolls),
+                ('n = random(1..9)', 'int(int(n / 2) / 2)', [v // 4 for v in rolls]),
+                ('n = random(1..9)', 'int(n * 5 / 10)', [v // 2 for v in rolls]),
+                ('a[i] = random(1..9)', 'a[i] % 10', rolls),
+                ('a[i] = random(1..9)', 'grid_norm(a[i], 10)', rolls),
+                ('a[i] = random(1..9)', 'a[i] % 2', odd)]:
+            source = ('program Series {\nstate {\nx: packed\nn: packed\na: packed[1..2]\n'
+                      'i: counter 1..2 = 1\n}\n'
                       'fn odd(t) { return t % 2 }\nfn roll() { return random(1..9) }\n'
                       f'loop {{\n{store}\npause({expression})\n}}\n}}')
             events = [Stop('pause', D(n), draws=i + 1) for i, n in enumerate(expected)]
@@ -744,6 +772,49 @@ class ROMTest(unittest.TestCase):
                     result = worker.run(source, [Stop('halt', None)], mode)
                     self.assertIn(message, result.get('error', ''))
 
+    def test_mixed_mask_return(self):
+        worker = Worker(Path(os.environ['MKPRO_SEMANTIC_RUNNER']).resolve())
+        self.addCleanup(worker.close)
+        for numeric, key, answer in [('7.1', 1, 0), ('8.1', 1, 1), ('7.1', 2, 0)]:
+            for body in ('pause(8.1 == pick(read()))\nhalt(n)',
+                         'if pick(read()) != 8.1 { pause(0) } else { pause(1) }\nhalt(n)'):
+                source = ('program Mixed {\nstate {\nx: packed\nn: packed = 0\n}\n'
+                          'fn pick(t) {\nn++\nif t == 1 { return x }\nreturn bit_set(8.02, 7)\n}\n'
+                          f'x = read()\n{body}\n}}')
+                with self.subTest(numeric=numeric, key=key, body=body):
+                    case = Case(0, source, [numeric, key], [], [])
+                    self.assertEqual([s.display for s in case.execute().stops], [None, None, answer, 1])
+                    self.assertFalse(trial(worker, case)['errors'])
+
+    def test_computed_line_query(self):
+        worker = Worker(Path(os.environ['MKPRO_SEMANTIC_RUNNER']).resolve())
+        self.addCleanup(worker.close)
+        source = ('program Computed {\nboard f(0..9, 0..9)\n'
+                  'state {\nm: cells(f) = 0\nt: coord(f)\n}\n'
+                  't = read()\nm += 99\nhalt(line_count(m, t + 1))\n}')
+        for key, answer in [(21, 1), (22, 0)]:
+            with self.subTest(key=key):
+                case = Case(0, source, [key], [], [])
+                self.assertEqual([s.display for s in case.execute().stops], [None, answer])
+                self.assertFalse(trial(worker, case)['errors'])
+
+    def test_inert_loop_preserves_observable_steps(self):
+        worker = Worker(Path(os.environ['MKPRO_SEMANTIC_RUNNER']).resolve())
+        self.addCleanup(worker.close)
+        for header, body, inputs, answer in [
+                ('1..3 step 2', 'if i == x { continue }\nr -= (r < r)', [], [5, 5]),
+                ('6..2 step -2', 'if i == x { continue }\nr += 0', [], [0, 5]),
+                ('2..1', 'if i == x { continue }\nr += 0', [], [2, 5]),
+                ('1..3', 'if i == x { break }\nr -= 0', [], [2, 5]),
+                ('1..2', 'if read() { continue }\nr -= 0', [1, 0], [None, None, 3, 5]),
+                ('1..3', 'if i == x { continue }\nr += i', [], [4, 9])]:
+            source = ('program Steps {\nstate {\ni: packed\nx: packed = 2\nr: packed = 5\n}\n'
+                      f'for i in {header} {{\n{body}\n}}\npause(i)\nhalt(r)\n}}')
+            with self.subTest(header=header, body=body):
+                case = Case(0, source, inputs, [], [])
+                self.assertEqual([s.display for s in case.execute().stops], answer)
+                self.assertFalse(trial(worker, case)['errors'])
+
     def test_pinned_counterexamples(self):
         worker = Worker(Path(os.environ['MKPRO_SEMANTIC_RUNNER']).resolve())
         self.addCleanup(worker.close)
@@ -751,6 +822,10 @@ class ROMTest(unittest.TestCase):
             with self.subTest(index=case.index):
                 row = trial(worker, case)
                 self.assertEqual(row['errors'], [], case.source + str(row['errors']))
+                if case.index == 330031:
+                    # Trial 23629 also has a 25-cell hand-simplified equivalent.
+                    for mode in ('normal', 'noSearch'):
+                        self.assertLessEqual(row[mode]['size'], 25)
 
 
 if __name__ == '__main__':

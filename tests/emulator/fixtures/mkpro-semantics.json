@@ -2436,5 +2436,333 @@
     "inputs": [],
     "draws": [],
     "features": ["mask-loop"]
+  },
+  {
+    "index": 330000,
+    "source": "program Probe {\n  state {\n    i: packed\n    j: packed = 5\n    x: packed = 0\n  }\n  for i in 1..3 {\n    j--\n    x += j\n  }\n  pause(j)\n  halt(x)\n}",
+    "inputs": [],
+    "draws": [],
+    "features": ["loop-store"]
+  },
+  {
+    "index": 330001,
+    "source": "program Probe {\n  state {\n    i: packed = 0\n    j: packed = 5\n    x: packed = 0\n  }\n  while i < 3 {\n    j--\n    x += j\n    i++\n  }\n  pause(j)\n  halt(x)\n}",
+    "inputs": [],
+    "draws": [],
+    "features": ["loop-store"]
+  },
+  {
+    "index": 330002,
+    "source": "program Probe {\n  state {\n    j: packed = 5\n    x: packed = 0\n  }\n  if read() {\n    j = 8\n    x += j\n  }\n  pause(j)\n  halt(x)\n}",
+    "inputs": [1],
+    "draws": [],
+    "features": ["join-store"]
+  },
+  {
+    "index": 330003,
+    "source": "program Probe {\n  state {\n    j: packed = 5\n    x: packed = 0\n  }\n  if read() {\n    j = 8\n    x += j\n  }\n  pause(j)\n  halt(x)\n}",
+    "inputs": [0],
+    "draws": [],
+    "features": ["join-store"]
+  },
+  {
+    "index": 330004,
+    "source": "program Probe {\n  state {\n    j: packed = 5\n    x: packed = 0\n  }\n  if read() {\n    j = 8\n    x = j\n  }\n  pause(j)\n  halt(x)\n}",
+    "inputs": [1],
+    "draws": [],
+    "features": ["join-store"]
+  },
+  {
+    "index": 330005,
+    "source": "program Probe {\n  state {\n    j: packed = 5\n    x: packed = 0\n    i: packed = 0\n  }\n  if read() {\n    j--\n    i++\n    x += j\n  }\n  pause(j)\n  halt(x)\n}",
+    "inputs": [1],
+    "draws": [],
+    "features": ["join-store"]
+  },
+  {
+    "index": 330006,
+    "source": "program Probe {\n  state {\n    i: packed = 1\n    j: packed = 5\n    a: packed[1..3] = [2,3,4]\n  }\n  for i in 3..1 step -1 {\n    j--\n  }\n  pause(i)\n  pause(j)\n  pause(a[1])\n  pause(a[2])\n  halt(a[3])\n}",
+    "inputs": [],
+    "draws": [],
+    "features": ["countdown"]
+  },
+  {
+    "index": 330007,
+    "source": "program Probe {\n  state {\n    i: packed = 1\n    j: packed = 5\n    a: packed[1..3] = [2,3,4]\n  }\n  for i in 3..1 step -1 {\n    j = j - 1\n  }\n  pause(i)\n  pause(j)\n  pause(a[1])\n  pause(a[2])\n  halt(a[3])\n}",
+    "inputs": [],
+    "draws": [],
+    "features": ["countdown"]
+  },
+  {
+    "index": 330008,
+    "source": "program Probe {\n  state {\n    a: packed[0..1] = [1,2]\n    v: packed[1..2] = [2,3]\n  }\n  a[v[1]] = 9\n  halt(v[1])\n}",
+    "inputs": [],
+    "draws": [],
+    "features": ["constant-slot"],
+    "diagnostic": "integer in 0..1"
+  },
+  {
+    "index": 330009,
+    "source": "program Probe {\n  state {\n    a: packed[0..1] = [1,2]\n    v: packed[1..2] = [2,3]\n    k: packed = 2\n  }\n  a[k] = 9\n  halt(v[1])\n}",
+    "inputs": [],
+    "draws": [],
+    "features": ["constant-slot"],
+    "diagnostic": "integer in 0..1"
+  },
+  {
+    "index": 330010,
+    "source": "program Probe {\n  state {\n    a: packed[0..1] = [1,2]\n    v: packed[1..2] = [1,3]\n  }\n  a[v[1]] = 9\n  pause(a[1])\n  halt(v[1])\n}",
+    "inputs": [],
+    "draws": [],
+    "features": ["constant-slot"]
+  },
+  {
+    "index": 330011,
+    "source": "program Probe {\n  state {\n    i: counter 0..1 = 1\n    a: packed[2..3] = [4,5]\n  }\n  i++\n  halt(a[i])\n}",
+    "inputs": [],
+    "draws": [],
+    "features": ["index-update"]
+  },
+  {
+    "index": 330012,
+    "source": "program Probe {\n  state {\n    i: counter 0..1 = 1\n    a: packed[2..3] = [4,5]\n  }\n  i++\n  a[i] = 8\n  halt(a[2])\n}",
+    "inputs": [],
+    "draws": [],
+    "features": ["index-update"]
+  },
+  {
+    "index": 330013,
+    "source": "program Probe {\n  state {\n    i: counter 2..3 = 2\n    a: packed[0..1] = [4,5]\n  }\n  i--\n  halt(a[i])\n}",
+    "inputs": [],
+    "draws": [],
+    "features": ["index-update"]
+  },
+  {
+    "index": 330014,
+    "source": "program Probe {\n  state {\n    k: packed = 2\n  }\n  halt(bit_mask(k + 26))\n}",
+    "inputs": [],
+    "draws": [],
+    "features": ["constant-position"],
+    "diagnostic": "Bit index"
+  },
+  {
+    "index": 330015,
+    "source": "program Probe {\n  state {\n    k: packed = 2\n    b: packed = bit_mask(k + 26)\n  }\n  halt(b)\n}",
+    "inputs": [],
+    "draws": [],
+    "features": ["constant-position"],
+    "diagnostic": "Bit index"
+  },
+  {
+    "index": 330016,
+    "source": "program Probe {\n  state {\n    k: packed = 2\n  }\n  halt(digit_at(73, k - 0.5))\n}",
+    "inputs": [],
+    "draws": [],
+    "features": ["constant-position"],
+    "diagnostic": "Digit position"
+  },
+  {
+    "index": 330017,
+    "source": "program Probe {\n  state {\n    k: packed = 2\n    b: packed = digit_at(73, k - 0.5)\n  }\n  halt(b)\n}",
+    "inputs": [],
+    "draws": [],
+    "features": ["constant-position"],
+    "diagnostic": "Digit position"
+  },
+  {
+    "index": 330018,
+    "source": "program Probe {\n  state {\n    k: packed = 2\n  }\n  pause(bit_has(bit_mask(k), k))\n  halt(digit_at(73, k))\n}",
+    "inputs": [],
+    "draws": [],
+    "features": ["constant-position"]
+  },
+  {
+    "index": 330019,
+    "source": "program Probe {\n  state {\n    x: packed = 0\n    i: packed = 0\n  }\n  x = bit_set(8.02, 7)\n  while i < 1 {\n    x = bit_set(8.02, 7)\n    i++\n  }\n  halt(x == 8.1)\n}",
+    "inputs": [],
+    "draws": [],
+    "features": ["mask-iteration"]
+  },
+  {
+    "index": 330020,
+    "source": "program Probe {\n  state {\n    x: packed = 0\n    i: packed = 0\n  }\n  x = bit_set(8.02, 7)\n  for i in 1..1 { x = bit_set(8.02, 7) }\n  halt(x == 8.1)\n}",
+    "inputs": [],
+    "draws": [],
+    "features": ["mask-iteration"]
+  },
+  {
+    "index": 330021,
+    "source": "program Probe {\n  state {\n    a: packed[1..2] = [0,0]\n    i: counter 1..2\n  }\n  i = read()\n  a[i] = bit_set(8.02, 7)\n  halt(a[i] == 8.1)\n}",
+    "inputs": [1],
+    "draws": [],
+    "features": ["mask-indexed-write"]
+  },
+  {
+    "index": 330022,
+    "source": "program Probe {\n  state {\n    a: packed[1..2] = [0,0]\n    i: counter 1..2\n  }\n  i = read()\n  a[i] = bit_set(8.02, 7)\n  halt(a[i] == 8.1)\n}",
+    "inputs": [2],
+    "draws": [],
+    "features": ["mask-indexed-write"]
+  },
+  {
+    "index": 330023,
+    "source": "program Probe {\n  state {\n    x: packed = 0\n    b: packed = bit_mask(0)\n  }\n  fn unused() { b = 7 }\n  x = bit_set(8.02, 7)\n  halt(x == b)\n}",
+    "inputs": [],
+    "draws": [],
+    "features": ["mask-dead-call"]
+  },
+  {
+    "index": 330024,
+    "source": "program Probe {\n  state {\n    a: packed[1..2] = [0,0]\n    i: counter 1..2\n  }\n  fn pick(t) {\n    if t == 1 { return a[1] }\n    return a[2]\n  }\n  i = read()\n  a[1] = bit_set(8.02, 7)\n  a[2] = bit_set(8.02, 7)\n  halt(pick(i) == 8.1)\n}",
+    "inputs": [1],
+    "draws": [],
+    "features": ["mask-returns"]
+  },
+  {
+    "index": 330025,
+    "source": "program Probe {\n  state {\n    a: packed[1..2] = [0,0]\n    i: counter 1..2\n  }\n  fn pick(t) {\n    if t == 1 { return a[1] }\n    return a[2]\n  }\n  i = read()\n  a[1] = bit_set(8.02, 7)\n  a[2] = bit_set(8.02, 7)\n  halt(pick(i) == 8.1)\n}",
+    "inputs": [2],
+    "draws": [],
+    "features": ["mask-returns"]
+  },
+  {
+    "index": 330026,
+    "source": "program Probe {\n  fn cube(t) { return 3 }\n  halt(read() ^ cube(read()))\n}",
+    "inputs": [-2, 1],
+    "draws": [],
+    "features": ["power-ignored-input"]
+  },
+  {
+    "index": 330027,
+    "source": "program Probe {\n  state {\n    x: packed = 0\n  }\n  fn cube(t) { return 3 }\n  fn tick() {\n    x++\n    return 1\n  }\n  pause(read() ^ cube(tick()))\n  halt(x)\n}",
+    "inputs": [-2],
+    "draws": [],
+    "features": ["power-ignored-input"]
+  },
+  {
+    "index": 330028,
+    "source": "program Probe {\n  state {\n    v: packed[1..2] = [3,4]\n  }\n  halt(read() ^ ((v[1] == 3) + 2))\n}",
+    "inputs": [-2],
+    "draws": [],
+    "features": ["power-known-value"]
+  },
+  {
+    "index": 330029,
+    "source": "program Probe {\n  state {\n    v: packed[1..2] = [3,4]\n  }\n  halt(read() ^ (v[1] + 0))\n}",
+    "inputs": [-2],
+    "draws": [],
+    "features": ["power-known-value"]
+  },
+  {
+    "index": 330030,
+    "source": "program Probe {\n  state {\n    k: packed = 3\n  }\n  halt(read() ^ abs(k))\n}",
+    "inputs": [-2],
+    "draws": [],
+    "features": ["power-known-value"]
+  },
+  {
+    "index": 330031,
+    "source": "program Trial {\nstate {\n  x: counter 1..5\n  y: counter 1..5\n  r: packed = 1\n  i: counter 0..5\n}\nx = read()\ny = read()\nr += (y % 2)\nfor i in 1..2 {\n  if i == x { continue }\n  r -= (r < r)\n}\nr += min(frac((y) / 4), y)\npause(r)\nhalt(r + (min(x, frac((3) / 4))))\n}",
+    "inputs": [3, 4],
+    "draws": [],
+    "features": ["fraction-limit"]
+  },
+  {
+    "index": 330032,
+    "source": "program Probe {\n  state {\n    x: packed\n  }\n  x = read()\n  halt(sign((x / 1E51) % 1))\n}",
+    "inputs": ["1E-50"],
+    "draws": [],
+    "features": ["hidden-modulo"]
+  },
+  {
+    "index": 330033,
+    "source": "program Probe {\n  state {\n    x: packed\n  }\n  x = read()\n  halt(sign(sqr(x) % 2))\n}",
+    "inputs": ["1E-50"],
+    "draws": [],
+    "features": ["hidden-modulo"]
+  },
+  {
+    "index": 330034,
+    "source": "program Probe {\n  state {\n    x: packed\n  }\n  x = read()\n  halt(int(x * 0.1 * 0.1) == 0)\n}",
+    "inputs": ["1E-99"],
+    "draws": [],
+    "features": ["scale-chain"]
+  },
+  {
+    "index": 330035,
+    "source": "program Probe {\n  state {\n    x: packed\n  }\n  x = read()\n  halt(sign(frac(x * 0.1 * 0.1)))\n}",
+    "inputs": ["1E-99"],
+    "draws": [],
+    "features": ["scale-chain"]
+  },
+  {
+    "index": 330036,
+    "source": "program Probe {\n  state {\n    x: packed\n  }\n  x = read()\n  halt(int(x / 10 * 0.1) == 0)\n}",
+    "inputs": ["1E-99"],
+    "draws": [],
+    "features": ["scale-chain"]
+  },
+  {
+    "index": 330037,
+    "source": "program Probe {\n  state {\n    x: packed\n  }\n  x = read()\n  halt(sign(min(sqr(x), 1E-9)))\n}",
+    "inputs": ["1E-50"],
+    "draws": [],
+    "features": ["tiny-bound"]
+  },
+  {
+    "index": 330038,
+    "source": "program Probe {\n  state {\n    x: packed\n  }\n  x = read()\n  halt(min(sqr(x), 1E-9) * 1E50)\n}",
+    "inputs": ["1E-50"],
+    "draws": [],
+    "features": ["tiny-bound"]
+  },
+  {
+    "index": 330039,
+    "source": "program Probe {\n  state {\n    x: packed\n  }\n  x = read()\n  halt(sign(min(1E-9, sqr(x))))\n}",
+    "inputs": ["1E-50"],
+    "draws": [],
+    "features": ["tiny-bound"]
+  },
+  {
+    "index": 330040,
+    "source": "program Probe {\n  board f(0..9, 0..9)\n  state {\n    m: cells(f) = 0\n  }\n  m += 1\n  halt(line_count(m, 1))\n}",
+    "inputs": [],
+    "draws": [],
+    "features": ["line-union"]
+  },
+  {
+    "index": 330041,
+    "source": "program Probe {\n  board f(0..9, 0..9)\n  state {\n    m: cells(f) = 0\n  }\n  m += 1\n  m += 2\n  halt(line_count(m, 1))\n}",
+    "inputs": [],
+    "draws": [],
+    "features": ["line-union"]
+  },
+  {
+    "index": 330042,
+    "source": "program Probe {\n  board f(0..9, 0..9)\n  state {\n    m: cells(f) = 0\n    s: coord(f)\n    t: coord(f)\n  }\n  s = read()\n  t = read()\n  m += s\n  halt(line_count(m, t))\n}",
+    "inputs": [1, 1],
+    "draws": [],
+    "features": ["line-union"]
+  },
+  {
+    "index": 330043,
+    "source": "program Probe {\n  board f(0..9, 0..9)\n  state {\n    m: cells(f) = 0\n    s: coord(f)\n    t: coord(f)\n  }\n  m += 1\n  halt(line_count(m, 1))\n}",
+    "inputs": [],
+    "draws": [],
+    "features": ["line-union"]
+  },
+  {
+    "index": 330044,
+    "source": "program Probe {\n  board f(0..9, 0..9)\n  state {\n    m: cells(f) = 0\n    s: coord(f)\n    t: coord(f)\n  }\n  m += 1\n  m += 2\n  halt(line_count(m, 1))\n}",
+    "inputs": [],
+    "draws": [],
+    "features": ["line-union"]
+  },
+  {
+    "index": 330045,
+    "source": "program Probe {\n  board f(0..8, 0..8)\n  state {\n    m: cells(f) = 0\n  }\n  m += 12\n  halt(line_count(m, 55))\n}",
+    "inputs": [],
+    "draws": [],
+    "features": ["line-union"]
   }
 ]

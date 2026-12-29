@@ -689,6 +689,13 @@ fails. For `a: packed[0..1]`, `a[k] = 9` is invalid with a
 `k: counter 2..4` or an unchanged `k: packed = 2`. If a statement
 writes `k`, its initial value alone cannot establish the index.
 
+An unchanged slot also supplies a known index. With
+`v: packed[1..2] = [2, 3]`, writing `a[v[1]] = 9` to `a: packed[0..1]`
+fails at compile time. The same check rejects `bit_mask(k + 26)` when
+`k` stays at 2. After an update the current value matters. For example,
+`i: counter 0..1 = 1` followed by `i++` gives a valid index 2 for
+`a: packed[2..3]`.
+
 `slots[1]` and a separately declared `slots_1` store independent values.
 The same applies to `front_line[2].robots` and `front_line_robots_2`.
 Always supply the index when reading or writing an array or group.
@@ -1018,6 +1025,12 @@ After `for i in 3..1 step -1 { r += i }`, `i` is zero. If a function
 runs this loop and then executes `return 7`, its caller receives `7`
 and observes the same zero in `i`.
 
+An update in the body is visible on the next iteration. Starting from
+`j = 5` and `x = 0`, three iterations of `j--` followed by `x += j` leave
+`j = 2` and `x = 9`. All assignments on the taken path through an `if`
+remain visible after the branch, even when the last one copies another
+variable. See [loop and branch stores](../examples/README.md#loop-and-branch-stores).
+
 - `break` immediately exits the innermost loop. A `for` counter keeps its
   current value.
 - `continue` skips the rest of the iteration. A `for` loop takes its step
@@ -1286,6 +1299,12 @@ For rectangles from 2×2 to 4×4, the result is the largest number of marks
 on any one line through the cell. On `board f(4..5, 5..6)` with marks at
 `54` and `55`, the answer for `54` is `2`. Each line counts the cell itself once.
 
+On 9×9 and 10×10 boards `line_count` counts all marked cells in the
+row, column and both diagonals through the query point. A marked query
+point contributes one to the total. On `board f(0..9, 0..9)` with cells
+`1` and `2` marked, querying cell `1` gives `2` whether the coordinate
+is literal or entered at the keyboard. Diagonals stop at the board edge.
+
 `neighbor_count` excludes the cell itself and all positions off the board.
 On `board f(0..1, 0..1)`, marking only cell `0` gives zero occupied
 neighbors for `0` and one for `11`. Adjacent coordinates differ by one
@@ -1461,6 +1480,9 @@ these identities while the bounds hold and intermediate results are exact.
 The last rule requires every integer between the endpoints. For nested
 remainders, the outer divisor must divide the inner one exactly. At
 `i = 5`, for example, `i % 3 % 2` gives 0 while `i % 2` gives 1.
+For `x` and `y` in 1 through 5, `min(frac(y / 4), y)` equals
+`frac(y / 4)`, and `min(x, frac(3 / 4))` equals `0.75`. The first
+identity follows from the fractional part being smaller than one.
 The square of a difference requires all intermediate results to fit the
 mantissa exactly.
 
@@ -1515,6 +1537,11 @@ so the compiler takes these writes into account too.
 With `fn power(t) { return 2 }`, the compiler also knows the value of
 `power(1)`. Entering −2 at `halt(read() ^ power(1))` gives 4. An
 argument that reads input or calls the generator retains that effect.
+
+With `fn cube(t) { return 3 }`, the expression `read() ^ cube(read())`
+requests two inputs. Entering −2 and 1 gives −8. With an unchanged
+`v: packed[1..2] = [3, 4]`, the exponent in
+`read() ^ ((v[1] == 3) + 2)` is also three.
 
 For an unchanged element the same rule applies to a computed index
 `a[1 + 0]`, a named initializer `[N, 2]` with `const N = 3`, or a call to
@@ -1629,6 +1656,12 @@ The same half-roll sequence holds when `random(1..9)` or a call to
 `a[1] = random(1..9)`, both `min(a[1], 9)` and `max(a[1], 1)` preserve
 the current value and the subsequent rolls.
 
+From a reset emulator the first five rolls of `random(1..9)` are
+4, 6, 9, 1, 8. A loop with `pause(random(1..9) > 4)` displays
+0, 1, 1, 0, 1. For these rolls `int(int(n / 2) / 2)` equals
+`int(n / 4)`. After storing a roll in `a[i]`, reading `a[i] % 2`
+through the same index also preserves the sequence.
+
 In this range `n % 2 > 0` and `n % 2 != 0` are equivalent. If you copy
 the draw with `a = random(1..9)` followed by `n = a`, the compiler still
 avoids a second fractional part extraction and extra `К ЗН` instructions
@@ -1742,6 +1775,16 @@ After an unconditional `loop`, the exits through `break` determine the
 value. The compiler also tracks mask stores in procedures and mask
 arguments at call sites. With a fixed `i = 1`, both `a[1 + 0]` and
 `a[i]` refer to the same slot.
+
+After `a[i] = bit_set(8.02, 7)`, the comparison `a[i] == 8.1` gives 0
+even if other slots hold ordinary numbers. Changing the index or writing
+to the array can invalidate this conclusion. A function that returns
+a mask on every reachable return path also yields a mask for comparison.
+
+If one path returns a number and another a mask, comparing the call
+to a mask first tests numeric equality. On a tie the compiler also checks
+the bits. This distinguishes both `7.1` and `8.0A` from `8.1` while
+evaluating the call once.
 
 A loop that leaves a mask untouched preserves its comparison rule.
 An unreachable write inside `if 0` or a call from an unused function
@@ -1917,6 +1960,11 @@ is `1E-101`. Its integer part is zero and its fractional part is
 positive. The MK-61 instructions `К [x]` and `К {x}` misinterpret that
 exponent. The compiler accounts for small quotients when dividing
 keyboard input. For `x = 1E-99`, `halt(x % 100)` displays `1E-99`.
+
+At `x = 1E-50`, both `sign((x / 1E51) % 1)` and
+`sign(min(sqr(x), 0.1))` give 1. Storing such a small intermediate
+in a state field can turn it into zero. Successive scale changes
+also matter. At `x = 1E-99`, the integer part of `x * 0.1 * 0.1` is zero.
 
 Enter `1E-50` in `x`. The screen at `pause(x ^ 2)` shows zero, yet
 `sign(x ^ 2)` gives `1` and `(x ^ 2) * 1E50` recovers `1E-50`. An

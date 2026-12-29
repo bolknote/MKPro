@@ -135,7 +135,10 @@ bool lower_remainder(ExpressionEmitApi& api, LoweringContext& context,
   // A guarded quotient needs X/Y/Z plus one slot for the divisor.
   // Keep the dividend in Z only if both stages leave room for it.
   const auto lower_right = [&] { return api.lower_expression_to_x(right); };
-  if ((!scale && guard) ||
+  // A single re-entered digit needs no retained divisor. Leave the
+  // dividend in Z through the guard, since a spill can erase its order.
+  const bool digit = divisor && *divisor >= 1 && *divisor <= 9 && std::trunc(*divisor) == *divisor;
+  if ((!scale && guard && !digit) ||
       (!divisor && (pure_numeric_stack_peak(right).value_or(4U) > 2U ||
                     BuiltinStackEffects(&context).clobbers_pending_operands(right, 1)))) {
     const std::string temporary = api.emitter.fresh_label("operand_stack");
@@ -633,6 +636,45 @@ bool lower_binary_operand_above_x(ExpressionEmitApi& api, LoweringContext& conte
   }
   preserve_dependent_operand(api, context, *dependency);
   return api.lower_expression_to_x(expression);
+}
+
+// К ЗН and К |x| can feed a repeating value back to К СЧ. Branch on
+// the difference and replace X in place, keeping the draw's Y intact.
+bool lower_draw_comparison(ExpressionEmitApi& api, LoweringContext& context,
+                           const Expression& roll, const Expression& bound,
+                           const std::string& op, bool swapped) {
+  if (!api.lower_expression_to_x(roll) || !lower_binary_operand_above_x(api, context, bound))
+    return false;
+  auto& emitter = api.emitter;
+  emitter.emit_op(0x11, "-", "compare roll");
+  const auto miss = emitter.fresh_label("draw_false");
+  const auto done = emitter.fresh_label("draw_done");
+  if (op == "==" || op == "!=") {
+    emitter.emit_jump(op == "==" ? 0x5e : 0x57, op == "==" ? "F x=0" : "F x!=0",
+                      miss, "roll equality");
+  } else {
+    const bool positive = (op.front() == '>') != swapped;
+    const bool strict = op.size() == 1;
+    if (positive && strict)
+      emitter.emit_jump(0x57, "F x!=0", done, "roll equals threshold");
+    if (!positive && !strict)
+      emitter.emit_op(0x0b, "/-/", "reverse threshold");
+    emitter.emit_jump(positive || !strict ? 0x59 : 0x5c,
+                      positive || !strict ? "F x>=0" : "F x<0", miss, "roll threshold");
+  }
+  emitter.emit_op(0x0d, "Cx", "replace difference");
+  emitter.emit_number("1");
+  emitter.emit_jump(0x51, "БП", done, "true");
+  emitter.emit_label(miss, {.hidden = true});
+  emitter.emit_op(0x0d, "Cx", "false");
+  emitter.emit_label(done, {.hidden = true});
+  emitter.current_x_variable.reset();
+  emitter.current_x_aliases.clear();
+  emitter.current_x_expression.reset();
+  emitter.current_x_known_zero = false;
+  context.current_x_memory_aliases.clear();
+  context.current_y_variable.reset();
+  return true;
 }
 
 std::optional<bool> lower_full_stack_binary(ExpressionEmitApi& api, LoweringContext& context,
@@ -1681,6 +1723,13 @@ bool lower_binary_expression_to_x(ExpressionEmitApi& api, LoweringContext& conte
     for (bool swapped : {false, true}) {
       const auto& test = swapped ? *expression.right : *expression.left;
       const auto& value = swapped ? *expression.left : *expression.right;
+      static const std::set<std::string> draws{"random"};
+      if (value.kind == "number" && (latest_draw(test, context) || expression_calls_any(test, draws))) {
+        // A singleton draw has a fixed result but its surrounding arithmetic
+        // still sets Y for the next draw. Keep the existing singleton path.
+        if (const auto range = dividend_bounds(test, context); range && range->first < range->second)
+          return lower_draw_comparison(api, context, test, value, expression.op, swapped);
+      }
       if (const auto modulus = roll_modulus(test, context)) {
         const auto& op = expression.op;
         // The small-roll proof guarantees a nonnegative remainder. In
@@ -2308,6 +2357,46 @@ std::optional<bool> lower_calculator_builtin_call_to_x(ExpressionEmitApi& api,
     const auto& right = expression.args[1];
     const bool left_zero = numeric_value_of_expression(left, context.constants) == 0.0;
     const bool right_zero = numeric_value_of_expression(right, context.constants) == 0.0;
+    // A square can have an internal order below -99. Comparison through
+    // storage or К max loses it. Keep a second copy in Y while testing
+    // the bound so the selected result never leaves the stack.
+    for (const bool swapped : {false, true}) {
+      const auto& square = swapped ? right : left;
+      const auto& limit = swapped ? left : right;
+      if (limit.kind != "number" || numeric_value_of_expression(limit, {}).value_or(0) <= 0 ||
+          !needs_part_guard(square, context))
+        continue;
+      auto& emitter = api.emitter;
+      if (!api.lower_expression_to_x(square))
+        return false;
+      const auto take_limit = emitter.fresh_label("bound_limit");
+      const auto done = emitter.fresh_label("bound_done");
+      emitter.emit_op(0x0e, "В↑", "preserve extended-order operand");
+      emitter.items.back().roles.push_back("preserve-dependent-current-x");
+      emitter.machine_entry_open = true;
+      if (!lower_binary_operand_above_x(api, context, limit))
+        return false;
+      emitter.emit_op(0x11, "-", "compare with positive bound");
+      emitter.emit_jump(callee == "min" ? 0x5c : 0x59, callee == "min" ? "F x<0" : "F x>=0",
+                        take_limit, "select bound");
+      emitter.emit_op(0x0d, "Cx", "discard comparison");
+      emitter.emit_op(0x10, "+", "restore unrounded operand");
+      emitter.emit_jump(0x51, "БП", done, "bounded value");
+      emitter.emit_label(take_limit, {.hidden = true});
+      emitter.emit_op(0x0d, "Cx", "discard comparison");
+      emitter.emit_op(0x10, "+", "drop saved operand");
+      emitter.emit_op(0x0d, "Cx", "replace X");
+      if (!api.lower_expression_to_x(limit))
+        return false;
+      emitter.emit_label(done, {.hidden = true});
+      emitter.current_x_variable.reset();
+      emitter.current_x_aliases.clear();
+      emitter.current_x_expression.reset();
+      emitter.current_x_known_zero = false;
+      context.current_x_memory_aliases.clear();
+      context.current_y_variable.reset();
+      return true;
+    }
     const auto* base = square_and_base(left, right, context);
     if (!base)
       base = square_and_base(right, left, context);

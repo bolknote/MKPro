@@ -956,9 +956,7 @@ std::string exact_setup_number_entry(const std::string& raw) {
       !std::all_of(integer.begin(), integer.end(), [](char ch) { return ch == '0'; }) ||
       !std::all_of(fraction.begin(), fraction.end(), [](unsigned char ch) {
         return std::isdigit(ch) != 0;
-      }) ||
-      fraction.size() <= 7U ||
-      std::all_of(fraction.begin() + 7, fraction.end(), [](char ch) { return ch == '0'; })) {
+      })) {
     return normalized;
   }
 
@@ -980,7 +978,12 @@ std::string exact_setup_number_entry(const std::string& raw) {
     result += significant.substr(1U);
   }
   result += "e-" + std::to_string(first_nonzero + 1U);
-  return compact_setup_exponent(std::move(result));
+  result = compact_setup_exponent(std::move(result));
+  // The keyboard drops significant digits after seven decimal places.
+  // Even when either entry is exact, VP can save keys (0.000001 -> 1e-6).
+  const bool needs_exponent = fraction.size() > 7U &&
+                              fraction.find_first_not_of('0', 7U) != std::string_view::npos;
+  return needs_exponent || result.size() < normalized.size() ? result : normalized;
 }
 
 void emit_exact_setup_number(MachineEmitter& setup, const std::string& value) {

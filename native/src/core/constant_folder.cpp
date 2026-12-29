@@ -2234,6 +2234,30 @@ class ConstantFolder {
       }
       if (callee == "int" && expression.args.size() == 1) {
         const auto& input = expression.args.front();
+        // Preserve the single draw. For small nonnegative integers,
+        // truncating twice by integral factors equals truncating once.
+        if (input.op == "/" && input.left && input.right) {
+          const auto& lhs = *input.left;
+          const auto d = numeric_index_value(*input.right);
+          const bool nested = lhs.callee == "int" && !functions_.contains("int") &&
+                              lhs.args.size() == 1 && lhs.args[0].op == "/";
+          const auto& inner = nested ? lhs.args[0] : lhs;
+          if (d && *d > 0 && *d <= 100 && (nested || inner.op == "*") && inner.left && inner.right) {
+            const bool reversed = !nested && inner.left->kind == "number";
+            const auto factor = numeric_index_value(reversed ? *inner.left : *inner.right);
+            const auto& roll = reversed ? *inner.right : *inner.left;
+            const auto range = roll_bounds(roll);
+            if (factor && *factor > 0 && *factor <= 100 && range && range->first >= 0 &&
+                range->second <= 99 && (nested || *d % *factor == 0)) {
+              const int divisor = nested ? *d * *factor : *d / *factor;
+              if (divisor >= 2 && divisor <= 9 && range->second < 10 * divisor) {
+                expression.args.front() =
+                    binary_expression(roll, "/", number_expression(std::to_string(divisor)));
+                return folded(std::move(expression));
+              }
+            }
+          }
+        }
         // These finite reciprocal products are exact in BCD for small rolls.
         if (input.op == "*" && input.left && input.right) {
           const bool left = input.right->kind == "number";
@@ -2258,6 +2282,12 @@ class ConstantFolder {
       // effectful operands exactly once (including a singleton К СЧ).
       if (mode_ == ConstantFoldMode::Full && !validating_ && !evaluating_constant_) {
         const auto& args = expression.args;
+        if (callee == "abs" && args.size() == 1) {
+          if (const auto* n = negated_operand(args.front())) {
+            if (const auto range = roll_bounds(*n); range && range->first >= 0)
+              return folded(*n);
+          }
+        }
         if (callee == "pow" && args.size() == 2 && is_numeric_value(args[1], 1))
           return folded(args[0]);
         // Equal pure squares need no comparison or register spill. A
@@ -2293,12 +2323,27 @@ class ConstantFolder {
           for (std::size_t n = 0; n < 2; ++n) {
             const auto& value = args[n];
             const auto& limit = args[1 - n];
-            if (limit.kind != "number" || expression_calls_any(value, functions_))
+            // Only discard a stable scalar. A fractional part has magnitude
+            // below one even when the argument itself has no integral range.
+            if (!scalar_read(limit))
               continue;
-            const auto bounds = integer_bounds(value, constants_, ranges_);
             const auto bound = integer_bounds(limit, constants_, ranges_);
-            if (bounds && bound && (callee == "min" ? bounds->second <= bound->first
-                                                     : bounds->first >= bound->second))
+            if (!bound)
+              continue;
+            if (value.callee == "frac" && value.args.size() == 1 && !functions_.contains("frac") &&
+                (callee == "min" ? bound->first >= 1 : bound->second <= -1))
+              return folded(value);
+            if (const auto literal = numeric_literal_value(value);
+                literal && (callee == "min" ? *literal <= static_cast<double>(bound->first)
+                                             : *literal >= static_cast<double>(bound->second)))
+              return folded(value);
+            if (limit.kind != "number")
+              continue;
+            auto bounds = roll_bounds(value);
+            if (!bounds && !expression_calls_any(value, functions_))
+              bounds = integer_bounds(value, constants_, ranges_);
+            if (bounds && (callee == "min" ? bounds->second <= bound->first
+                                            : bounds->first >= bound->second))
               return folded(value);
           }
         }
@@ -2311,17 +2356,26 @@ class ConstantFolder {
            (callee == "digit_at" && expression.args.size() == 2 &&
             is_numeric_value(expression.args[1], 1)))) {
         const auto& input = expression.args[0];
-        if (!expression_calls_any(input, functions_)) {
-          const auto bounds = integer_bounds(input, constants_, ranges_);
+        const auto roll = roll_bounds(input);
+        if (roll || !expression_calls_any(input, functions_)) {
+          const auto bounds = roll ? roll : integer_bounds(input, constants_, ranges_);
           const auto width = (callee == "grid_norm" || callee == "grid_wrap")
                                  ? emit::grid_norm_call_width(expression.args) : std::nullopt;
           if (bounds && width && bounds->first >= 1 && bounds->second <= *width)
             return folded(input);
-          if (bounds && !expression_is_call_free(input) &&
+          if (bounds && (roll || !expression_is_call_free(input)) &&
               (callee == "int" || (callee == "abs" && bounds->first >= 0) ||
                (callee == "digit_at" && bounds->first >= 0 && bounds->second <= 9)))
             return folded(input);
         }
+      }
+      // A division can be cheaper than entering its decimal value, while
+      // the enclosing fraction can cost more than that same literal.
+      if (callee == "frac" && expression.args.size() == 1 && !evaluating_constant_ &&
+          expression.args.front().op == "/" && is_numeric_constant(expression, constants_)) {
+        if (auto literal = fold_numeric_constant(expression, constants_);
+            literal && estimate_expression_cost(*literal) <= estimate_expression_cost(expression))
+          return folded(*literal);
       }
       if ((callee == "max" || callee == "min") && expression.args.size() == 2 &&
           !fixed_values_.empty() && is_numeric_constant(expression, fixed_values_)) {
@@ -2358,6 +2412,12 @@ class ConstantFolder {
       // index. Integer bounds also rule out a rounded comparison at a tie.
       const auto& lhs = *expression.left;
       const auto& rhs = *expression.right;
+      if (expression.op == "%" && rhs.kind == "number") {
+        const auto d = numeric_literal_value(rhs);
+        const auto range = roll_bounds(lhs);
+        if (d && range && range->first >= 0 && static_cast<double>(range->second) < std::abs(*d))
+          return folded(lhs);
+      }
       // Try the whole group before replacing an extremum with its value.
       // Otherwise b * max(3, a) becomes b * 3 and the fixed register read
       // looks cheaper to keep, even when the entire product is known.
@@ -2769,6 +2829,58 @@ class ConstantFolder {
     ++result_.applied;
   }
 
+  // Only a continue can leave these branches. No call, input, indexed
+  // access, partial operation or early exit may disappear with the loop.
+  bool inert_iteration(const V2Statement& s) const {
+    if (s.kind == "v2_continue")
+      return true;
+    if (s.kind == "v2_update" && s.target && (s.op == "+=" || s.op == "-=") && s.expr == "0") {
+      const auto it = fields_.find(*s.target);
+      return it != fields_.end() && !it->second->bank &&
+             (it->second->type == "packed" || it->second->type == "counter");
+    }
+    const auto inert = [&](const V2Statement& child) { return inert_iteration(child); };
+    return s.kind == "v2_if" && simple_test(s) &&
+           std::all_of(s.then_body.begin(), s.then_body.end(), inert) &&
+           std::all_of(s.else_body.begin(), s.else_body.end(), inert);
+  }
+
+  // A for with continue keeps its unconditional step in a separate block.
+  // Compute the first out-of-range value, even if the caller observes it.
+  // Dead-state elimination can then discard the initializer if appropriate.
+  void fold_inert_range(V2Statement& init, V2Statement& loop) {
+    if (init.kind != "v2_assign" || !init.target || !init.expr ||
+        loop.kind != "v2_control_loop" || loop.body.size() != 1 || loop.else_body.size() != 1)
+      return;
+    const auto& test = loop.body.front();
+    const auto& update = loop.else_body.front();
+    if (test.kind != "v2_condition" || test.negated || !simple_test(test) ||
+        test.predicate->left != *init.target || update.kind != "v2_update" ||
+        update.target != init.target || !update.expr)
+      return;
+    const bool down = test.predicate->op == ">=" && update.op == "-=";
+    if (!down && !(test.predicate->op == "<=" && update.op == "+="))
+      return;
+    const auto first = numeric_index_value(parse_expression(*init.expr, init.line));
+    const auto last = numeric_index_value(parse_expression(test.predicate->right, test.line));
+    const auto step = numeric_index_value(parse_expression(*update.expr, update.line));
+    if (!first || !last || !step || *step <= 0 ||
+        !std::all_of(loop.then_body.begin(), loop.then_body.end(),
+                     [&](const V2Statement& child) { return inert_iteration(child); }))
+      return;
+    // Keep every intermediate difference and increment exact on the ROM.
+    const long long direction = down ? -1 : 1;
+    const auto distance = direction * (static_cast<long long>(*last) - *first);
+    const auto exit = *first + direction * (distance < 0 ? 0 : distance / *step + 1) * *step;
+    if (std::abs(static_cast<long long>(*first)) > 9999999 ||
+        std::abs(static_cast<long long>(*last)) > 9999999 || *step > 9999999 ||
+        std::abs(exit) > 9999999)
+      return;
+    init.expr = std::to_string(exit);
+    loop = V2Statement{.kind = "v2_block", .line = loop.line};
+    ++result_.applied;
+  }
+
   void fold_statements(std::vector<V2Statement>& statements) {
     if (statements.empty())
       return;
@@ -2827,6 +2939,9 @@ class ConstantFolder {
       const bool join = conditional || it->kind == "v2_match";
       const bool barrier = join && !ends_in_prompt(program_, *it);
       fold_statement(*it);
+      if (mode_ == ConstantFoldMode::Full && it != statements.begin() &&
+          it->kind == "v2_control_loop")
+        fold_inert_range(*std::prev(it), *it);
       if (barrier && it->kind == "v2_block")
         it->prompt_barrier = true;
       if (it->kind == "v2_assign" && it->target) {

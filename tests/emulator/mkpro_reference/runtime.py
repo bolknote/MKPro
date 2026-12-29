@@ -186,18 +186,26 @@ class Interpreter:
 
     def fixed_exponent(self, e, bindings=(), active=()):
         """A numeric input with value 2 still uses general F x^y."""
-        if e[0] == 'number' or (e[0] == 'name' and e[1] in bindings):
+        if e[0] == 'number':
             return True
+        if e[0] == 'name' and e[1] in bindings:
+            return bindings[e[1]]
         if e[0] == 'unary':
             return self.fixed_exponent(e[2], bindings, active)
         if e[0] == 'binary':
             return all(self.fixed_exponent(arg, bindings, active) for arg in e[2:])
         if e[0] == 'call' and e[1] in self.p.functions:
             params, body = self.p.functions[e[1]]
-            return (e[1] not in active and len(params) == len(e[2]) and
-                    len(body) == 1 and body[0][0] == 'return' and
-                    all(self.fixed_exponent(arg, bindings, active) for arg in e[2]) and
-                    self.fixed_exponent(body[0][1], params, (*active, e[1])))
+            if (e[1] in active or len(params) != len(e[2]) or
+                    len(body) != 1 or body[0][0] != 'return'):
+                return False
+            # Arguments are evaluated by value(), even when ignored by the
+            # formula. Only formals used by the result affect its constancy.
+            fixed = {name: self.fixed_exponent(arg, bindings, active)
+                     for name, arg in zip(params, e[2])}
+            return self.fixed_exponent(body[0][1], fixed, (*active, e[1]))
+        if e[0] == 'call' and e[1] in ('abs', 'int', 'sqr') and len(e[2]) == 1:
+            return self.fixed_exponent(e[2][0], bindings, active)
         if e[0] == 'index' and self.fixed_exponent(e[2], bindings, active):
             e = e[1]
         if e[0] != 'name' or e[1] in self.locals:

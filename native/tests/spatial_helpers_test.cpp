@@ -126,17 +126,11 @@ program SegmentedSpatialSumLoopHelperReports {
 }
 )mkpro",
                                                      segmented_options);
-  require_clean_compile(segmented_sum, "segmented spatial sum-loop helper");
-  require(has_optimization(segmented_sum, "spatial-sum-loop-helper-call"),
-          "segmented line_count should report the TS spatial sum-loop helper call");
-  require(has_optimization(segmented_sum, "spatial-sum-loop-helper"),
-          "segmented line_count should emit the TS spatial sum-loop helper");
-  require(has_optimization(segmented_sum, "segmented-bitplane-line-count-helper"),
-          "segmented line_count should report the TS segmented bitplane line-count helper");
-  require(has_optimization(segmented_sum, "segmented-bitplane-sum-helper-inline-hit"),
-          "segmented sum-loop helper should report inline segmented bitplane hits");
-  require(!has_optimization(segmented_sum, "spatial-hit-inline"),
-          "segmented sum-loop helper should not report ordinary spatial hit inlining");
+  require_clean_compile(segmented_sum, "segmented line count");
+  require(has_optimization(segmented_sum, "segmented-bitplane-line-count-scan"),
+          "segmented line_count should visit each cell only once");
+  require(!has_optimization(segmented_sum, "spatial-sum-loop-helper-call"),
+          "summing four progressions would count their intersection repeatedly");
 
   const CompileResult expression_mask_count = compile_source(R"mkpro(
 program SpatialCountHitHelperFallback {

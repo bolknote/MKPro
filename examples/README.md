@@ -1490,7 +1490,75 @@ It stops once at `99999999` and leaves the loop. With a step of one,
 `1E8` still compares equal to the upper bound and the next step cannot
 advance the counter. The compiler diagnoses this constant loop.
 
+### Loop and branch stores
+
+The three additions use 4, 3 and 2. The two displays are 2 and 9.
+Replacing `j--` with `j = j - 1` gives the same result.
+
+```mkpro
+program RunningSum {
+  state {
+    i: packed
+    j: packed = 5
+    x: packed = 0
+  }
+  for i in 1..3 {
+    j--
+    x += j
+  }
+  pause(j)
+  halt(x)
+}
+```
+
+Enter 1 to take the branch. Both displays show 8. Enter 0 on a fresh
+run and the displays show the original values 5 and 0.
+
+```mkpro
+program BranchCopy {
+  state {
+    j: packed = 5
+    x: packed = 0
+  }
+  if read() {
+    j = 8
+    x = j
+  }
+  pause(j)
+  halt(x)
+}
+```
+
+### Constant result with an input
+
+The first input supplies the base. The second is still requested even
+though the function always returns three. Enter −2 and then 1 to see −8.
+
+```mkpro
+program CubeInput {
+  fn cube(t) { return 3 }
+  halt(read() ^ cube(read()))
+}
+```
+
 ## Board games
+
+### Counting visible marks
+
+Mark cells 1 and 2 in the first row. Both are visible from cell 1.
+The intersection contributes one mark, giving a total of two.
+
+```mkpro
+program VisibleMarks {
+  board field(0..9, 0..9)
+  state {
+    marks: cells(field) = 0
+  }
+  marks += 1
+  marks += 2
+  halt(line_count(marks, 1))
+}
+```
 
 Load the setup program first, run it, then load the main program without
 clearing the registers. On a rectangular board, type the row followed by

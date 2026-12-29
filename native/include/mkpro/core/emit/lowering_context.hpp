@@ -6,6 +6,7 @@
 
 #include <compare>
 #include <map>
+#include <memory>
 #include <optional>
 #include <set>
 #include <string>
@@ -198,6 +199,9 @@ struct DeferredValueMaterialization {
 struct LoweringContext {
   MachineEmitter emitter;
   const V2Program* program = nullptr;
+  // Built lazily for this immutable source program and shared by speculative layouts.
+  using LiveAfter = std::map<const V2Statement*, std::set<std::string>>;
+  std::shared_ptr<const LiveAfter> source_live_after;
   FeatureProfile feature_profile = FeatureProfile::Standard;
   std::optional<FeatureProfile> register_allocation_profile;
   FeatureProfile allocation_profile() const {

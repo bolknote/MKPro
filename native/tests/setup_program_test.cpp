@@ -33,6 +33,21 @@ std::vector<int> step_opcodes(const std::vector<ResolvedStep>& steps) {
 
 void setup_program_matches_typescript_contract() {
   const CompileOptions options;
+  {
+    const auto setup = core::emit::lowering::compile_setup_program_with_preloads(
+        {}, {}, {{.register_name = "8", .value = "-0.000001"}}, options);
+    require(setup.steps.size() <= 7, "use the shorter VP entry for a small negative constant");
+    emulator::MK61 calc;
+    require(calc.load_program(step_opcodes(setup.steps)).diagnostics.empty(), "load small preload");
+    calc.press_sequence({"В/О", "С/П"});
+    require(calc.run_until_stable(1000, 6).stopped, "small preload setup stops");
+    // Read R8 and scale back by 10^6 to check both signs on the ROM.
+    require(calc.load_program({0x68, 0x06, 0x15, 0x12, 0x50}).diagnostics.empty(),
+            "load small preload check");
+    calc.press_sequence({"В/О", "С/П"});
+    require(calc.run_until_stable(1000, 6).stopped && calc.display_text() == "-1,",
+            "the installed value must equal -1e-6");
+  }
   for (const std::string raw : {"CE-2", "-CE-2", "DE-2", "-DE-2", "AE-2", "BE-2"}) {
     CompileResult sample;
     sample.implemented = true;

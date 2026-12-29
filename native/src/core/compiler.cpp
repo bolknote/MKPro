@@ -8223,11 +8223,15 @@ void collect_locals_from_expression_excluding(LoweringContext& context,
       if (is_coord_list_line_count_expression(context, expression)) {
         add_coord_list_line_count_expression_scratch(collection);
       } else {
-        if (!context.segmented_bitplanes && !expression.args.empty() &&
-            is_segmented_cells_name(context, expression.args.front().name))
+        if ((!context.segmented_bitplanes || context.segmented_line_count_scan) &&
+            !expression.args.empty() && is_segmented_cells_name(context, expression.args.front().name)) {
           collection.needs_board_scan = true;
-        else
+          if (expression.args.size() == 2 && expression.args[1].kind != "identifier" &&
+              !numeric_index_value(expression.args[1]))
+            add_register_variable(collection, core::emit::spatial_count_line_scratch_name());
+        } else {
           collection.needs_line_count_scratch = true;
+        }
         if (!expression.args.empty() && expression.args.front().kind == "identifier") {
           const std::string& mask_name = expression.args.front().name;
           const auto count_it = context.expression_call_counts.find("line_count");
@@ -16446,7 +16450,8 @@ bool lower_segmented_bitplane_update(LoweringContext& context, const std::string
 bool lower_segmented_bitplane_line_count_scan_to_x(LoweringContext& context,
                                                    const std::string& collection,
                                                    const Expression& cell, int source_line) {
-  if (cell.kind != "identifier")
+  const auto fixed = numeric_index_value(cell);
+  if (!fixed && cell.kind != "identifier")
     return false;
   if (segmented_planes_for(context, collection) == nullptr)
     return false;
@@ -16491,7 +16496,10 @@ bool lower_segmented_bitplane_line_count_scan_to_x(LoweringContext& context,
   if (!emit_segmented_line_count_ones_digit(context, candidate, source_line,
                                             "line_count scan candidate x"))
     return false;
-  if (!emit_segmented_line_count_ones_digit(context, cell, source_line, "line_count scan cell x"))
+  if (fixed)
+    emit_number_or_preload(context, *fixed % 10 == 0 ? "0" : "0." + std::to_string(*fixed % 10),
+                           "line_count scan cell x", source_line);
+  else if (!emit_segmented_line_count_ones_digit(context, cell, source_line, "line_count scan cell x"))
     return false;
   context.emitter.emit_op(0x11, "-", "line_count scan dx", source_line);
   context.emitter.emit_jump(0x57, "F x!=0", visible, "line_count scan same column", source_line);
@@ -16501,7 +16509,9 @@ bool lower_segmented_bitplane_line_count_scan_to_x(LoweringContext& context,
   if (!emit_segmented_line_count_tens_digit(context, candidate, source_line,
                                             "line_count scan candidate y"))
     return false;
-  if (!emit_segmented_line_count_tens_digit(context, cell, source_line, "line_count scan cell y"))
+  if (fixed)
+    emit_number_or_preload(context, std::to_string(*fixed / 10), "line_count scan cell y", source_line);
+  else if (!emit_segmented_line_count_tens_digit(context, cell, source_line, "line_count scan cell y"))
     return false;
   context.emitter.emit_op(0x11, "-", "line_count scan dy", source_line);
   context.emitter.emit_jump(0x57, "F x!=0", visible, "line_count scan same row", source_line);
@@ -16527,6 +16537,10 @@ bool lower_segmented_bitplane_line_count_scan_to_x(LoweringContext& context,
   context.emitter.emit_jump(fl_counter->first, fl_counter->second, start, "line_count scan loop",
                             source_line);
   mark_last_emitted_loop_logical_register(context, counter);
+  context.optimizations.push_back(OptimizationReport{
+      .name = "spatial-count-fl-loop",
+      .detail = "Used " + fl_counter->second + " for the line_count scan counter.",
+  });
   emit_recall(context, total);
   context.emitter.items.back().comment = "line_count scan result";
   context.optimizations.push_back(OptimizationReport{
@@ -17271,14 +17285,22 @@ bool lower_spatial_line_count_loop_to_x(LoweringContext& context, const Expressi
   }
   const std::vector<SpatialProgression> progressions = spatial_line_progressions(*board, cell);
   const bool use_max = progressions.size() > 1 && board->width <= 4 && board->height <= 4;
+  // Summing four progressions repeats the centre and wraps diagonals.
+  // Visit each physical cell once. Snapshot a computed query before the
+  // scan so neither coordinate extraction nor the loop repeats its effects.
+  if (!use_max && is_segmented_cells_name(context, mask.name)) {
+    if (cell.kind == "identifier" || numeric_index_value(cell))
+      return lower_segmented_bitplane_line_count_scan_to_x(context, mask.name, cell, 0);
+    const auto query = core::emit::spatial_count_line_scratch_name();
+    if (!ensure_hidden_register(context, query) || !lower_expression_to_x(context, cell))
+      return false;
+    emit_store(context, query, "line_count query");
+    return lower_segmented_bitplane_line_count_scan_to_x(context, mask.name,
+                                                         identifier_expression(query), 0);
+  }
   if (progressions.size() == 1 && cell.kind != "identifier" && cell.kind != "number" &&
       !lower_expression_to_x(context, cell))
     return false;
-  if (!use_max && (!context.segmented_bitplanes || context.segmented_line_count_scan) &&
-      is_segmented_cells_name(context, mask.name) &&
-      lower_segmented_bitplane_line_count_scan_to_x(context, mask.name, cell, 0)) {
-    return true;
-  }
   if (!ensure_spatial_count_registers(context))
     return false;
   if (!is_segmented_cells_name(context, mask.name)) {
@@ -22929,6 +22951,38 @@ bool assignment_must_escape_source_rule(LoweringContext& context, const V2Rule& 
       });
 }
 
+bool source_value_live_after(LoweringContext& context, const V2Statement& consumer,
+                             const std::string& value) {
+  // A halt has no successor. The synthetic label after it is unreachable,
+  // even when a loop back edge follows that label in the projection.
+  if (consumer.kind == "v2_stop")
+    return false;
+  if (!context.source_live_after) {
+    const SourceLifetimeProjection projection(*context.program, true);
+    auto liveness = core::passes::compute_liveness(
+        projection.ops, {.include_physical_register_universe = false});
+    auto live = std::make_shared<LoweringContext::LiveAfter>();
+    for (const auto& [source, exit] : projection.statement_exits)
+      live->emplace(source, std::move(liveness.live_in.at(exit)));
+    context.source_live_after = std::move(live);
+  }
+  const auto& live = *context.source_live_after;
+  if (const auto it = live.find(&consumer); it != live.end())
+    return it->second.contains(value);
+
+  // Counted loops and speculative branches lower copies. A source location
+  // can have several exits, so require a proof at every matching exit.
+  bool matched = false;
+  for (const auto& [source, names] : live) {
+    if (source->line != consumer.line || source->kind != consumer.kind)
+      continue;
+    matched = true;
+    if (names.contains(value))
+      return true;
+  }
+  return !matched;
+}
+
 bool stack_carried_assignment_future_safe(LoweringContext& context,
                                           const std::vector<V2Statement>& statements,
                                           std::size_t start, std::size_t consumer_index,
@@ -22936,6 +22990,12 @@ bool stack_carried_assignment_future_safe(LoweringContext& context,
                                           bool assignment_must_escape_block,
                                           bool update_persists_in_register = false) {
   const V2Statement& consumer = statements.at(consumer_index);
+  // A local last read can still be followed by a read at a join, on the
+  // back edge of an optimized loop, or in the caller after a return.
+  if (!update_persists_in_register && context.program &&
+      !context.stack_only_state_fields.contains(target) &&
+      source_value_live_after(context, consumer, target))
+    return false;
   const bool may_repeat = !context.loop_targets.empty();
   if ((consumer.kind == "v2_if" || consumer.kind == "v2_match" || consumer.kind == "v2_return" ||
        may_repeat) &&
@@ -41441,25 +41501,7 @@ bool counted_exit_is_observable(LoweringContext& context, const V2Statement& loo
       count_identifier_reads_in_statement(loop, counter))
     return false;
 
-  const SourceLifetimeProjection projection(program, true);
-  const auto liveness =
-      core::passes::compute_liveness(projection.ops, {.include_physical_register_universe = false});
-  if (const auto it = projection.statement_exits.find(&loop);
-      it != projection.statement_exits.end())
-    return liveness.live_in.at(it->second).contains(counter);
-
-  // Lowering an enclosing countdown copies its body without the final
-  // decrement. For a detached inner loop, require the counter to be dead
-  // at every possible source exit before omitting its final zero.
-  bool found = false;
-  for (const auto& [source, exit] : projection.statement_exits) {
-    if (unit_decrement_counted_while_target(context, *source) != counter)
-      continue;
-    found = true;
-    if (liveness.live_in.at(exit).contains(counter))
-      return true;
-  }
-  return !found;
+  return source_value_live_after(context, loop, counter);
 }
 
 bool emit_counted_while_body(LoweringContext& context, const V2Statement& loop,
@@ -41498,7 +41540,7 @@ bool emit_post_test_counted_while_body(LoweringContext& context, const V2Stateme
   emit_number_or_preload(context, "1", std::nullopt, loop.line);
   context.emitter.emit_op(0x11, "-", "counted while decrement", loop.line);
   emit_store(context, target, "set " + target);
-  context.emitter.emit_jump(0x57, "F x!=0", start_label, "post-test counted while " + target,
+  context.emitter.emit_jump(0x5e, "F x=0", start_label, "post-test counted while " + target,
                             loop.line);
   return true;
 }
@@ -44274,10 +44316,8 @@ bool lower_stack_resident_indexed_temp(LoweringContext& context,
       expression_contains_identifier(temp_expression, *temp.target)) {
     return false;
   }
-  const std::vector<V2Statement> tail(
-      statements.begin() + static_cast<std::vector<V2Statement>::difference_type>(start + 2U),
-      statements.end());
-  if (statements_read_identifier_before_write(context, tail, *temp.target))
+  if (!stack_carried_assignment_future_safe(context, statements, start, start + 1U,
+                                            *temp.target, temp.line, true))
     return false;
   if (consumer.target.index != nullptr &&
       expression_contains_identifier(*consumer.target.index, *temp.target)) {
@@ -45433,13 +45473,10 @@ bool lower_single_use_stack_temp(LoweringContext& context,
     return false;
   }
 
-  const std::vector<V2Statement> tail(
-      statements.begin() + static_cast<std::vector<V2Statement>::difference_type>(start + 2U),
-      statements.end());
   if (*consumer.target != *temp.target &&
-      statements_read_identifier_before_write(context, tail, *temp.target)) {
+      !stack_carried_assignment_future_safe(context, statements, start, start + 1U,
+                                            *temp.target, temp.line, true))
     return false;
-  }
 
   if (!lower_expression_to_x(context, temp_expression))
     return false;

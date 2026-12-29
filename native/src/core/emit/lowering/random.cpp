@@ -256,6 +256,13 @@ bool needs_quotient_guard(const Expression& dividend, std::optional<double> divi
       if (const auto d = numeric_value_of_expression(*dividend.right, context.constants))
         return needs_quotient_guard(*dividend.left, *d * *divisor, context);
     }
+    if (dividend.op == "*" && dividend.left && dividend.right) {
+      for (const auto& factor : {dividend.left, dividend.right}) {
+        if (const auto n = numeric_value_of_expression(*factor, context.constants); n && *n != 0)
+          return needs_quotient_guard(*(factor == dividend.left ? dividend.right : dividend.left),
+                                      *divisor / *n, context);
+      }
+    }
     return needs_part_guard(dividend, context);
   }
   if (divisor)
@@ -284,8 +291,8 @@ bool needs_part_guard(const Expression& e, const LoweringContext& context) {
     return false;
   for (const auto& factor : {e.left, e.right}) {
     const auto n = numeric_value_of_expression(*factor, context.constants);
-    if (n && std::abs(*n) >= 0.1)
-      return false;
+    if (n && *n != 0)
+      return needs_quotient_guard(*(factor == e.left ? e.right : e.left), 1.0 / *n, context);
   }
   return full_input_range(*e.left, context) && full_input_range(*e.right, context);
 }
@@ -365,7 +372,9 @@ void RandomBlockOrigins::enter(std::size_t index) {
       if (index > 0) {
         const auto& prev = statements_[index - 1];
         if (prev.kind == "v2_assign" && prev.target && prev.expr &&
-            reaching_.contains(*prev.target)) {
+            (reaching_.contains(*prev.target) ||
+             (prev.target->find('[') != std::string::npos &&
+              preceding_roll(context_.program, statements_, index)))) {
           context_.preceding_draw = &prev;
           if (auto roll = preceding_roll(context_.program, statements_, index)) {
             copied_draw_ = prev;

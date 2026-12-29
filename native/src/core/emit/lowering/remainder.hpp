@@ -14,11 +14,23 @@
 
 namespace mkpro::core::emit {
 
+inline bool latest_draw(const Expression& value, const LoweringContext& context) {
+  if (!context.preceding_draw || !context.preceding_draw->target)
+    return false;
+  const auto& target = *context.preceding_draw->target;
+  if (value.kind == "identifier")
+    return target == value.name;
+  if (value.kind != "indexed" || !value.index || value.index->kind != "identifier")
+    return false;
+  const auto store = parse_expression(target, context.preceding_draw->line);
+  return store.kind == "indexed" && store.base == value.base && store.field == value.field &&
+         store.index && store.index->kind == "identifier" && store.index->name == value.index->name;
+}
+
 inline std::optional<IntegerBounds> dividend_bounds(const Expression& value,
                                                     const LoweringContext& context) {
   const auto range = runtime_integer_bounds(value, context);
-  if (!range && value.kind == "identifier" && context.preceding_draw &&
-      context.preceding_draw->target == value.name) {
+  if (!range && latest_draw(value, context)) {
     const auto& previous = *context.preceding_draw;
     return runtime_integer_bounds(parse_expression(*previous.expr, previous.line), context);
   }
@@ -37,9 +49,7 @@ inline bool small_roll_remainder(const Expression& value, std::optional<double> 
   // draw in this operand or the immediately preceding assignment still
   // has the generator state that the short remainder sequence protects.
   static const std::set<std::string> draws{"random"};
-  const bool latest = value.kind == "identifier" && context.preceding_draw &&
-                      context.preceding_draw->target == value.name;
-  if (!latest && !expression_calls_any(value, draws))
+  if (!latest_draw(value, context) && !expression_calls_any(value, draws))
     return false;
   const auto range = dividend_bounds(value, context);
   return range && range->first >= 0 && range->second < 10 * static_cast<int>(*divisor);
@@ -92,7 +102,7 @@ bool emit_remainder(MachineEmitter& emitter, std::optional<double> divisor, bool
                     bool protect_random, LowerDivisor lower_divisor,
                     const std::function<void()>& recall_dividend = {}, bool guard = false) {
   if (scale && std::abs(*divisor) == 1) {
-    emitter.emit_op(0x35, "К {x}", "remainder modulo one");
+    emit_decimal_part(emitter, true, protect_random, guard, "remainder modulo one");
     return true;
   }
   const bool on_stack = !scale && !recall_dividend;
