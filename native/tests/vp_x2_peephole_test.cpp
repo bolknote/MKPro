@@ -368,6 +368,23 @@ void vp_x2_peephole_matches_typescript_contract() {
   }
 
   {
+    // The absolute value of zero is zero, but it enables automatic
+    // stack lift. Removing it turns the following 2 into an overwrite.
+    const std::vector<IrOp> program = {
+      plain(0x00, "0"),
+      plain(0x0e, "В↑"),
+      plain(0x31, "К |x|"),
+      plain(0x02, "2"),
+      plain(0x13, "/"),
+      plain(0x11, "-"),
+      halt(),
+    };
+    const auto result = run(program);
+    check_applied(result.applied, 0, "keep a stack lift separator before a digit");
+    check_ops_equal(result.ops, program, "keep both copies below the literal");
+  }
+
+  {
     // vp-x2-peephole removes a no-op К |x| for an exact non-negative integer display shape
     const std::vector<IrOp> program = {
       plain(0x02, "2"),

@@ -12,7 +12,7 @@ from mkpro_reference import Interpreter
 from mkpro_reference.runtime import Stop
 from mkpro_reference.decimal61 import Unsupported, binary, from_display, number
 from mkpro_reference.fuzz import (Worker, check, coverage_pairs, minimize, phase_cases, read_cases,
-                                  trial)
+                                  saved_case, trial)
 from mkpro_reference.generator import (Case, REQUIRED_RELATIONS, alternate_inputs, corpus, generate,
                                         pair_key, required_pairs, shape)
 from mkpro_reference.syntax import SourceError, parse
@@ -185,7 +185,10 @@ halt(a, ".", b)''', fields='a: counter 0..23 = 9\nb: counter 0..99 = 5')
         self.assertEqual(shape('r -= 15.8 * 2'), shape('r -= 3 * 5'))
         for case in cases:
             self.assertEqual(generate(26122762, case.index), case)
-            self.assertEqual(case.execute().stops[-1].kind, 'halt')
+            stops = case.execute().stops
+            self.assertEqual(stops[-1].kind, 'pause' if case.stop_limit else 'halt')
+            if case.stop_limit:
+                self.assertEqual(len(stops), case.stop_limit)
             alt = alternate_inputs(case)
             if alt:
                 self.assertEqual(case.source, alt.source)
@@ -199,6 +202,19 @@ halt(a, ".", b)''', fields='a: counter 0..23 = 9\nb: counter 0..99 = 5')
                             '"draws":[],"features":[],"expected":[999]}\n')
             self.assertEqual(read_cases(path)[0].execute().stops[-1].display, 3)
 
+    def test_stream_length_is_part_of_the_case(self):
+        case = Case(0, 'program Stream { loop { pause(1) } }', [], [], [], stop_limit=5)
+        row = trial(None, case, modes=())
+        self.assertEqual(row['errors'], [])
+        self.assertEqual(len(row['expected']), 5)
+        self.assertEqual(saved_case(row), case)
+        early = 'program Early {\npause(1)\nhalt(1)\n}'
+        for limit in (2, 5):
+            short = Case(0, early, [], [], [], stop_limit=limit)
+            self.assertIn('reference: incomplete pause stream', trial(None, short, modes=())['errors'])
+        self.assertIn('reference: missing final halt',
+                      trial(None, Case(0, 'program P { pause(1) }', [], [], []), modes=())['errors'])
+
     def test_exponents_and_masks(self):
         for expression in ('x ^ y', 'x ** y', 'pow(x, y)'):
             with self.subTest(expression=expression), self.assertRaisesRegex(Unsupported, 'exponent'):
@@ -206,6 +222,11 @@ halt(a, ".", b)''', fields='a: counter 0..23 = 9\nb: counter 0..99 = 5')
         self.assertEqual(run('halt(3 ^ 2)').stops[-1].display, 9)
         self.assertEqual(run('fn power() { return a[1] }\nhalt((-2) ^ power())',
                              fields='a: packed[1..2] = [3, 2]').stops[-1].display, -8)
+        bank = 'a: packed[1..2] = [3, 2]\ni: counter 1..2 = 1'
+        self.assertEqual(run('a[2] = 1\nhalt(read() ^ a[i])', -2,
+                             fields=bank).stops[-1].display, -8)
+        with self.assertRaises(Unsupported):
+            run('i = read()\na[i] = 1\nhalt(read() ^ a[1])', 2, -2, fields=bank)
         effects = run('fn cube(t) { return 3 }\nhalt(read() ^ cube(read()))', -2, 1)
         self.assertEqual([s.display for s in effects.stops], [None, None, -8])
         with self.assertRaises(Unsupported):
@@ -351,7 +372,8 @@ halt(a, ".", b)''', fields='a: counter 0..23 = 9\nb: counter 0..99 = 5')
 
     def test_pinned_oracle_answers(self):
         # Keep the actual programs stable across changes to the generator.
-        # These expectations are independent of the ROM and both compiler modes.
+        # Check the arithmetic independently of the compiler and interpreter.
+        rolls = [4, 6, 9, 1, 8, 9, 4, 6, 4, 1, 6, 7]
         expected = {
             0: [7, 10],                   # reduced indexed update
             1: ['1 5'],                   # display prefix clobbers unstored keyboard input
@@ -487,6 +509,23 @@ halt(a, ".", b)''', fields='a: counter 0..23 = 9\nb: counter 0..99 = 5')
             330031: [1, D('1.75')], **{i: [1] for i in range(330032, 330038)},
             330038: [D('1E-50')], 330039: [1], 330040: [1], 330041: [2],
             330042: [1], 330043: [1], 330044: [2], 330045: [0],
+            340000: [9], 340001: [1], 340002: [7, 3], 340003: [3, 3], 340004: [6],
+            340005: [2, 3], 340006: [4, 3], 340007: [7, 3], 340008: [7, 4],
+            340009: [7, 6], 340010: [7, 6], **{i: [0] for i in range(340011, 340021)},
+            340021: [7, 4], 340022: [7, 6], 340023: [7, 1], 340024: [7, -1],
+            340025: [7, D('0.66666666')], 340026: [7, 1], 340027: [7, 23],
+            340028: [7, 253, 3], 340029: [7, 2503, 2],
+            340030: [-8], 340031: [-8], 340032: [-8], 340033: [-1], 340034: [1],
+            340035: [0], 340036: [D('1E-51')], 340037: [0],
+            **{i: [1] for i in range(340038, 340044)}, 340044: [0], 340045: [1],
+            340046: rolls, 340047: [int(n > 4) for n in rolls], 340048: [int(n == 4) for n in rolls],
+            340049: [min(n, 5) for n in rolls], 340050: [max(n, 5) for n in rolls],
+            340051: [abs(n - 5) for n in rolls],
+            **{i: [n % 2 for n in rolls] for i in range(340052, 340055)},
+            340066: [1], 340067: [1], 340068: [0], 340069: [1],
+            340070: [1, 0], 340071: [0, 0], 340072: [1], 340073: [D('8.1E99')],
+            340074: [-1], 340075: [D('0.99999998')],
+            340076: [D('0.5'), D('0.5')], 340077: [1], 340078: [5], 340079: [3],
         }
         cases = [case for case in read_cases(REGRESSIONS) if not case.diagnostic]
         self.assertCountEqual([c.index for c in cases], expected.keys())
@@ -569,6 +608,13 @@ class ROMTest(unittest.TestCase):
                                        ('Widths', [], [111, D('1.02')]),
                                        ('FlagAnswer', [3], [7, 4]),
                                        ('FixedPower', [-2], [None, -8]),
+                                       ('Skip', [0, 3], [None, 7, 3]),
+                                       ('Skip', [2, 3, 5], [None, 7, None, None, 6]),
+                                       ('KeepAnswer', [3], [None, 3, 3]),
+                                       ('Manual', [3, 5], [7, 4, -2]),
+                                       ('Mixed', [1], [None, 1]),
+                                       ('Mixed', [2], [None, 1]),
+                                       ('SmallProduct', ['1E-50'], [None, 0, D('1E-51'), -1]),
                                        ('MaskExit', [1], [None, 0]),
                                        ('MaskExit', [0], [None, 3]),
                                        ('MaskChoice', [1], [None, 7, 0]),

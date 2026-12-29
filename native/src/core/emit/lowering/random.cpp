@@ -275,7 +275,9 @@ bool needs_part_guard(const Expression& e, const LoweringContext& context) {
   if (e.kind == "unary" && e.expr && e.op == "-")
     return needs_part_guard(*e.expr, context);
   if (e.kind == "call" && !context.rules.contains(e.callee)) {
-    if (e.callee == "abs" && e.args.size() == 1)
+    // frac retains its argument for |x| < 1. In particular digit_at()
+    // multiplies that fraction by ten before a second decimal split.
+    if ((e.callee == "abs" || e.callee == "frac") && e.args.size() == 1)
       return needs_part_guard(e.args.front(), context);
     if ((e.callee == "sqr" && e.args.size() == 1) ||
         (e.callee == "pow" && e.args.size() == 2 &&

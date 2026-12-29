@@ -39,6 +39,26 @@ inline void normalize_max_operand(MachineEmitter& emitter, bool maximum) {
   }
 }
 
+// Opposite signs branch with the left operand in X. Equal signs
+// continue with the original stack order, ready for subtraction.
+inline void emit_minmax_sign_check(MachineEmitter& emitter, const std::string& left_negative,
+                                   const std::string& right_negative) {
+  // Separate opposite signs without subtracting (9E99 - -9E99 would
+  // overflow). At each sign decision after the swap, X holds the left
+  // value, Y the right one. Select one of them without arithmetic.
+  const auto negative = emitter.fresh_label("minmax_negative");
+  const auto same = emitter.fresh_label("minmax_same_sign");
+  emitter.emit_jump(0x59, "F x>=0", negative, "right operand negative");
+  emitter.emit_op(0x14, "<->", "test left sign");
+  emitter.emit_jump(0x59, "F x>=0", left_negative, "opposite signs");
+  emitter.emit_jump(0x51, "БП", same, "nonnegative operands");
+  emitter.emit_label(negative, {.hidden = true});
+  emitter.emit_op(0x14, "<->", "test left sign");
+  emitter.emit_jump(0x5c, "F x<0", right_negative, "opposite signs");
+  emitter.emit_label(same, {.hidden = true});
+  emitter.emit_op(0x14, "<->", "restore operand order");
+}
+
 // X holds the left operand. Compare once and select the original numbers.
 // Reconstructing a as (a-b)+b loses a for e.g. max(1, -1000000000).
 // The subtract leaves b in X1. A digit or stable register can be reloaded
@@ -111,20 +131,7 @@ bool emit_minmax_selection(MachineEmitter& emitter, bool minimum, std::size_t st
   const auto done = emitter.fresh_label("minmax_done");
   const auto swapped = emitter.fresh_label("minmax_swap");
   if (!integral) {
-    // Separate opposite signs without subtracting (9E99 - -9E99 would
-    // overflow). At each sign decision after the swap, X holds the left
-    // value, Y the right one. Select one of them without arithmetic.
-    const auto negative = emitter.fresh_label("minmax_negative");
-    const auto same = emitter.fresh_label("minmax_same_sign");
-    emitter.emit_jump(0x59, "F x>=0", negative, "right operand negative");
-    emitter.emit_op(0x14, "<->", "test left sign");
-    emitter.emit_jump(0x59, "F x>=0", minimum ? done : swapped, "opposite signs");
-    emitter.emit_jump(0x51, "БП", same, "nonnegative operands");
-    emitter.emit_label(negative, {.hidden = true});
-    emitter.emit_op(0x14, "<->", "test left sign");
-    emitter.emit_jump(0x5c, "F x<0", minimum ? swapped : done, "opposite signs");
-    emitter.emit_label(same, {.hidden = true});
-    emitter.emit_op(0x14, "<->", "restore operand order");
+    emit_minmax_sign_check(emitter, minimum ? done : swapped, minimum ? swapped : done);
   }
   emitter.emit_op(0x11, "-", "min/max difference");
   if (!integral) {

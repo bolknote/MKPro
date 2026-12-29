@@ -10131,24 +10131,13 @@ void validate_entered_contracts_in_statement(const V2Program& program,
                                              const V2Statement& statement,
                                              std::vector<Diagnostic>& diagnostics) {
   (void)entered_assignment_phase(program, statement, diagnostics);
-  if (statement.kind != "v2_assign")
-    validate_other_entered_expression(statement.expr, statement.line, diagnostics);
-  for (const std::string& argument : statement.args)
-    validate_other_entered_expression(argument, statement.line, diagnostics);
-  if (statement.predicate.has_value()) {
-    validate_other_entered_expression(statement.predicate->left, statement.line, diagnostics);
-    validate_other_entered_expression(statement.predicate->right, statement.line, diagnostics);
-    validate_other_entered_expression(statement.predicate->collection, statement.line, diagnostics);
-    validate_other_entered_expression(statement.predicate->item, statement.line, diagnostics);
-  }
-  if (statement.items.has_value()) {
-    for (const DisplayItem& item : *statement.items) {
-      if (item.expr.has_value())
-        reject_nested_ranged_entered(*item.expr, item.line, diagnostics);
-    }
-  }
-  for (const V2RawInput& input : statement.inputs)
-    validate_other_entered_expression(input.expr, input.line, diagnostics);
+  // Single-value halt stores its operand in target. Use the same visitor as
+  // all other source checks, including subscripts, labels and display items.
+  core::visit_statement_expressions(statement, [&](const std::string& text, int line) {
+    if (statement.kind == "v2_assign" && statement.expr && &text == &*statement.expr)
+      return; // already checked as a potential direct manual assignment
+    validate_other_entered_expression(text, line, diagnostics);
+  });
 
   validate_entered_contracts_in_block(program, statement.body, diagnostics);
   validate_entered_contracts_in_block(program, statement.then_body, diagnostics);
@@ -23692,10 +23681,10 @@ bool lower_stack_carried_read_run(LoweringContext& context,
     return false;
   }
 
-  const std::vector<V2Statement> tail(
-      statements.begin() + static_cast<std::vector<V2Statement>::difference_type>(start + 2U),
-      statements.end());
-  if (statements_read_identifier_before_write(context, tail, *read.target))
+  // Keyboard reads define state just like assignments. A caller or a
+  // successor outside this block can still observe the value after return.
+  if (!stack_carried_assignment_future_safe(context, statements, start, start + 1U,
+                                            *read.target, read.line, true))
     return false;
 
   emit_keyboard_input(context, *read.target, read.line);
@@ -31188,7 +31177,10 @@ std::optional<bool> lower_compact_minmax(LoweringContext& context, const Express
       return true;
     }
   }
-  if (!hardware_minmax_equivalent(context, left, right, minimum))
+  // К max can freeze the next К СЧ even when its numeric result is
+  // correct. Let the regular builtin path emit the shifted comparison.
+  if (core::emit::roll_offset(left, right, context) || core::emit::roll_offset(right, left, context) ||
+      !hardware_minmax_equivalent(context, left, right, minimum))
     return std::nullopt;
   context.optimizations.push_back(OptimizationReport{
       .name = "range-proven-minmax",
@@ -54716,12 +54708,15 @@ inline_single_use_procedures(std::vector<MachineItem> items) {
         continue;
 
       std::set<std::string> local_labels{entry, result.items.at(end).name};
+      std::set<std::string> past_return;
       bool body_safe = true;
       std::optional<std::size_t> terminal_return;
       for (std::size_t index = start + 1U; index < end; ++index) {
         const MachineItem& item = result.items.at(index);
         if (item.kind == MachineItemKind::Label) {
           local_labels.insert(item.name);
+          if (terminal_return)
+            past_return.insert(item.name);
           continue;
         }
         if (item.raw || item.manual_interaction.has_value()) {
@@ -54745,7 +54740,11 @@ inline_single_use_procedures(std::vector<MachineItem> items) {
         const auto& item = result.items[index];
         const auto valid_edge = [&](const IrTarget& target, bool call) {
           const auto* label = std::get_if<std::string>(&target);
-          if (!label || *label == entry || *label == result.items[end].name)
+          // A tail jump to an adjacent helper can disappear. A branch to
+          // a label past the last В/О then falls through into the helper.
+          // Moving just this body would redirect it to the caller instead.
+          if (!label || *label == entry || *label == result.items[end].name ||
+              past_return.contains(*label))
             return false;
           return local_labels.contains(*label) != call;
         };

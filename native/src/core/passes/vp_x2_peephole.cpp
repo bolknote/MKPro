@@ -242,7 +242,10 @@ PassResult vp_x2_peephole(const std::vector<IrOp>& ops, const PassContext& conte
     if (entry && separator)
       remove.erase(*separator);
     separator.reset();
-    entry_open = entry || op.kind == IrKind::Stop;
+    // В↑ inhibits the next digit's automatic stack lift. A no-op
+    // between them still protects the second copy of X on the stack.
+    entry_open = entry || op.kind == IrKind::Stop ||
+                 (op.kind == IrKind::Plain && op.opcode == 0x0e);
   }
   if (remove.empty())
     return PassResult{.ops = ops, .applied = 0, .optimizations = {}};

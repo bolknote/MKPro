@@ -35,6 +35,11 @@ Try `loop { pause(int(random(1..9))) }` in place of the loop above. The
 integer draw needs no second truncation. The first seven rolls are
 4, 6, 9, 1, 8, 9 and 4.
 
+Try replacing the display in the loop below with `pause(min(n, 5))`.
+After a reset the first eight outputs are 4, 5, 5, 1, 5, 5, 4 and 5.
+For `pause(abs(n - 5))` they are 1, 1, 4, 4, 3, 4, 1 and 1.
+Check the entire sequence. A correct first roll can hide a stuck generator.
+
 To check parity, run the following loop from a cold start. The first eight
 screens read 0, 0, 1, 1, 0, 1, 0 and 0. Change the divisor to 10 to see
 the original rolls 4, 6, 9, 1, 8, 9, 4 and 6. To display 1 for an even
@@ -603,7 +608,9 @@ program Bonus {
 ### A fixed exponent in an array
 
 Enter `-2` at the input stop. The index is fixed at 1, so the compiler
-can use a cube even with a negative base. The result is `-8`.
+can use a cube even with a negative base. Updating the other slot
+leaves the exponent equal to 3. The result is `-8`. Try replacing
+`powers[i]` with `((powers[1] == 3) + 2)` for the same result.
 
 ```mkpro
 program FixedPower {
@@ -611,6 +618,7 @@ program FixedPower {
     powers: packed[1..2] = [3, 2]
     i: counter 1..2 = 1
   }
+  powers[2] = 1
   halt(read() ^ powers[i])
 }
 ```
@@ -888,6 +896,56 @@ program AskIfNeeded {
 }
 ```
 
+### A skipped input
+
+Run this twice. The first number selects the path.
+
+| First input | At the 7 | Further inputs | Result |
+|---|---|---|---|
+| 0 | Enter 3 and resume | None | 3 |
+| 2 | Press `С/П` | 3, then 5 | 6 |
+
+```mkpro
+program Skip {
+  state { x: packed }
+  x = read()
+  pause(7)
+  halt((x && read()) + read())
+}
+```
+
+### Keeping the answer in state
+
+Enter 3 at the input stop. The function returns 3 and updates `x`.
+Press `С/П` when the first 3 appears. The final display also reads 3.
+
+```mkpro
+program KeepAnswer {
+  state { x: packed = 2 }
+  fn ask() {
+    x = read()
+    return x
+  }
+  pause(ask())
+  halt(x)
+}
+```
+
+### Reading a manual entry
+
+Enter 3 on the first pause and 5 on the second. The displays are
+7, 4 and −2. Each `entered` uses the number already in X.
+
+```mkpro
+program Manual {
+  state { x: counter 0..9 }
+  pause(7)
+  x = entered(0, 9)
+  pause(x + 1)
+  halt(x - entered())
+}
+```
+
 ### One answer after either prompt
 
 Enter `1` or `0` to select a prompt. On the displayed `1` or `2`, enter `3`.
@@ -1017,6 +1075,24 @@ program MaskSlots {
   a[2] = bit_set(8.02, 7)
   loop { break }
   halt(a[i] == 8.1)
+}
+```
+
+### A number or a mask
+
+Enter 1 to select `7.1`, or 2 to select the mask with digits `0A`.
+Neither value equals `8.1`, so both runs display 1. Change the last
+line to `halt(x == bit_set(8.02, 7))`. The results are now 0 and 1.
+
+```mkpro
+program Mixed {
+  state { x: packed }
+  fn choose(t) {
+    if t == 1 { return 7.1 }
+    return bit_set(8.02, 7)
+  }
+  x = choose(read())
+  halt(x != 8.1)
 }
 ```
 
@@ -1434,6 +1510,25 @@ program SmallParts {
   x = read()
   pause(sign(int(x / 1E51)))
   halt(sign(frac(x / 1E51)))
+}
+```
+
+### A small product
+
+Enter `1E-50`. The integer part is 0. Scaling the fractional part
+back up before display gives `1E-51`. The last display is −1 because
+the cube still has a sign inside the expression.
+
+```mkpro
+program SmallProduct {
+  state {
+    x: packed
+    y: packed = 1E-51
+  }
+  x = read()
+  pause(int(x * y))
+  pause(frac(x * y) * 1E50)
+  halt(sign(-(x ^ 3)))
 }
 ```
 

@@ -144,7 +144,10 @@ def run_one(worker, case, modes):
     try:
         oracle = case.execute()
         row['expected'] = [asdict(stop) for stop in oracle.stops]
-        if not oracle.stops or oracle.stops[-1].kind != 'halt':
+        if case.stop_limit is not None:
+            if len(oracle.stops) != case.stop_limit or oracle.stops[-1].kind != 'pause':
+                raise ValueError('incomplete pause stream')
+        elif not oracle.stops or oracle.stops[-1].kind != 'halt':
             raise ValueError('missing final halt')
         if oracle.draw_count != len(case.draws):
             raise ValueError('unused draws')
@@ -164,7 +167,7 @@ def run_one(worker, case, modes):
 
 def saved_case(row):
     return Case(row['index'], row['source'], row['inputs'], row['draws'], row['features'],
-                row.get('variants', {}), row.get('diagnostic'))
+                row.get('variants', {}), row.get('diagnostic'), row.get('stop_limit'))
 
 
 def read_cases(path):

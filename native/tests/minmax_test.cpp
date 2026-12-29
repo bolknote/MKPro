@@ -136,9 +136,15 @@ void mathematical_and_hardware_minmax() {
                                     {"max0(a, a - 1)", 6},
                                     {"min(a, a % 4)", 2},
                                     {"max(a, abs(a - 1))", 6},
-                                    {"max(a, a - 1) == max(a, a - 1)", 1}}) {
+                                    {"max(a, a / 2) == max(a, a / 2)", 1}}) {
       require_rom_integer(expression(expr), {{"a", 6}}, expected, expr);
     }
+    // max(a, a - 1) is a. Both operands of the equality disappear
+    // and no physical register is needed to evaluate this expression.
+    const auto identity = expression("max(a, a - 1) == max(a, a - 1)");
+    require(!identity.registers.contains("a") && identity.steps.size() == 2,
+            "a self-comparison of dominated maxima should fold to a literal");
+    require_rom_integer(identity, {}, 1, "identical dominated maxima");
     require_rom_integer(expression("min(a, a + 1)"), {{"a", -2}}, -2,
                         "negative dependent argument");
   }

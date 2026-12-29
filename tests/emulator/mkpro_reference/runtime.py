@@ -17,12 +17,15 @@ def assigned_fields(body):
         if s[0] in ('set', 'raw'):
             targets = [s[2]] if s[0] == 'set' else [target for _, target in s[2]]
             for target in targets:
+                slot = None
+                if target[0] == 'index' and target[2][0] == 'number':
+                    slot = number(target[2][1])
                 while target[0] in ('member', 'index'):
                     target = target[1]
-                yield target[1]
+                yield target[1], slot
         elif s[0] in ('while', 'for'):
             if s[0] == 'for':
-                yield s[1]
+                yield s[1], None
             yield from assigned_fields(s[-1])
         elif s[0] == 'if':
             for branch in s[3:]:
@@ -114,7 +117,7 @@ class Interpreter:
         self.draw_count = 0
         self.written = set(assigned_fields(self.p.body))
         for params, body in self.p.functions.values():
-            self.written.update(set(assigned_fields(body)) - set(params))
+            self.written.update((key, slot) for key, slot in assigned_fields(body) if key not in params)
 
     def tick(self):
         self.remaining -= 1
@@ -206,14 +209,27 @@ class Interpreter:
             return self.fixed_exponent(body[0][1], fixed, (*active, e[1]))
         if e[0] == 'call' and e[1] in ('abs', 'int', 'sqr') and len(e[2]) == 1:
             return self.fixed_exponent(e[2][0], bindings, active)
+        slot = None
         if e[0] == 'index' and self.fixed_exponent(e[2], bindings, active):
+            selector = e[2]
+            if selector[0] == 'number':
+                slot = number(selector[1])
+            elif selector[0] == 'name' and selector[1] not in bindings:
+                # The fixed selector has already been evaluated. Never
+                # repeat an expression or guess an argument's binding.
+                slot = self.state.get(selector[1], self.constants.get(selector[1]))
             e = e[1]
         if e[0] != 'name' or e[1] in self.locals:
             return False
         key = e[1]
         if key in self.p.constants:
             return True
-        if key in self.written or key not in self.p.fields:
+        if key not in self.p.fields:
+            return False
+        # An unknown subscript may alias any element. A write to a
+        # distinct literal slot leaves a known exponent intact.
+        if any(name == key and (slot is None or write in (None, slot))
+               for name, write in self.written):
             return False
         kind, _, _, _, init = self.p.fields[key]
         if kind not in ('packed', 'counter', 'flag') or not init:

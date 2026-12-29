@@ -1626,6 +1626,9 @@ class ConstantFolder {
   }
 
   bool may_have_extended_order(const Expression& e) const {
+    if (e.callee == "pow" && e.args.size() == 2 && !functions_.contains(e.callee) &&
+        emit::integer_power_exponent(numeric_literal_value(e.args[1])).value_or(0) > 1)
+      return !integer_bounds(e.args.front(), constants_, ranges_);
     if (const auto* base = square_base(e))
       return !integer_bounds(*base, constants_, ranges_);
     if (e.kind != "binary" || (e.op != "*" && e.op != "/") || !e.left || !e.right)
@@ -1793,6 +1796,39 @@ class ConstantFolder {
     }
     if (args.size() != 2 || (name != "min" && name != "max"))
       return std::nullopt;
+    // A nonnegative shift cannot improve a minimum that already
+    // includes the unshifted value (dually for a maximum). Even if the
+    // addition rounds back to the original word, the ordering holds.
+    // Keep the entire inner call. Only drop bounded scalar arithmetic
+    // when intervening calls cannot change either field.
+    for (unsigned i : {0U, 1U}) {
+      const auto& kept = args[i];
+      const auto& shifted = args[1 - i];
+      if ((shifted.op != "+" && shifted.op != "-") || !shifted.left || !shifted.right)
+        continue;
+      for (bool reverse : {false, true}) {
+        if (reverse && shifted.op != "+")
+          continue;
+        const auto& base = reverse ? *shifted.right : *shifted.left;
+        const auto& step = reverse ? *shifted.left : *shifted.right;
+        if (base.kind != "identifier" || !scalar_read(base) || !scalar_read(step) ||
+            call_writes_.contains(base.name) || call_writes_.contains(step.name))
+          continue;
+        const auto same = [&](const Expression& e) {
+          return e.kind == "identifier" && e.name == base.name;
+        };
+        if (!same(kept) && !(kept.kind == "call" && kept.callee == name &&
+                             !functions_.contains(name) && kept.args.size() == 2 &&
+                             std::ranges::any_of(kept.args, same)))
+          continue;
+        const auto delta = scalar_bounds(step);
+        if (!delta || delta->first < -99999999 || delta->second > 99999999)
+          continue;
+        const bool positive = (name == "min") == (shifted.op == "+");
+        if (positive ? delta->first >= 0 : delta->second <= 0)
+          return kept;
+      }
+    }
     // The opposite extremum contains the outer operand. Only discard
     // repeatable, finite reads, never a call or a rounded intermediate.
     for (unsigned i : {0U, 1U}) {
@@ -2232,6 +2268,21 @@ class ConstantFolder {
           ++result_.applied;
         }
       }
+      // Compare magnitudes before squaring: neither extended-order square
+      // may survive a spill or the hardware maximum. Retain evaluation order.
+      if ((callee == "min" || callee == "max") && expression.args.size() == 2 &&
+          !functions_.contains("abs") && !functions_.contains("sqr")) {
+        const auto* a = square_base(expression.args[0]);
+        const auto* b = square_base(expression.args[1]);
+        if (a && b && scalar_read(*a) && scalar_read(*b) &&
+            (may_have_extended_order(expression.args[0]) ||
+             may_have_extended_order(expression.args[1]))) {
+          Expression choose{.kind = "call", .callee = callee,
+                            .args = {Expression{.kind = "call", .callee = "abs", .args = {*a}},
+                                     Expression{.kind = "call", .callee = "abs", .args = {*b}}}};
+          return folded(Expression{.kind = "call", .callee = "sqr", .args = {std::move(choose)}});
+        }
+      }
       if (callee == "int" && expression.args.size() == 1) {
         const auto& input = expression.args.front();
         // Preserve the single draw. For small nonnegative integers,
@@ -2410,8 +2461,48 @@ class ConstantFolder {
     if (expression.kind == "binary" && expression.left != nullptr && expression.right != nullptr) {
       // Only pair repeatable scalar reads, never two calls or a volatile
       // index. Integer bounds also rule out a rounded comparison at a tie.
+      if (!immutable_values_.empty() &&
+          (expression.op == "*" || is_comparison_operator(expression.op))) {
+        for (const bool swapped : {false, true}) {
+          auto& side = swapped ? expression.right : expression.left;
+          if (side->kind != "identifier")
+            continue;
+          const auto it = immutable_values_.find(side->name);
+          if (it == immutable_values_.end())
+            continue;
+          const auto n = numeric_literal_value(it->second);
+          if (!n)
+            continue;
+          const auto& other = swapped ? *expression.left : *expression.right;
+          // Carry a known decimal shift to the decimal-part guard and
+          // a read-only threshold to the RNG-safe comparison emitter.
+          if ((expression.op == "*" && *n != 0 && std::abs(*n) < 1) ||
+              (is_comparison_operator(expression.op) && roll_bounds(other))) {
+            side = std::make_shared<Expression>(it->second);
+            ++result_.applied;
+          }
+        }
+      }
       const auto& lhs = *expression.left;
       const auto& rhs = *expression.right;
+      if (expression.op == "*" && !functions_.contains("frac")) {
+        // Only terminating small quotients: frac(7/3)*3 is not 7%3.
+        // Leave the draw in place and use the exact integer remainder.
+        for (const bool swapped : {false, true}) {
+          const auto& factor = swapped ? lhs : rhs;
+          const auto& part = swapped ? rhs : lhs;
+          if (part.callee != "frac" || part.args.size() != 1 || part.args[0].op != "/")
+            continue;
+          const auto& q = part.args[0];
+          const auto d = numeric_index_value(factor);
+          if (!d || (*d != 2 && *d != 4 && *d != 5 && *d != 8 && *d != 10) ||
+              numeric_index_value(*q.right) != d)
+            continue;
+          const auto bounds = roll_bounds(*q.left);
+          if (bounds && bounds->first >= 0 && bounds->second <= 99)
+            return folded(binary_expression(*q.left, "%", factor));
+        }
+      }
       if (expression.op == "%" && rhs.kind == "number") {
         const auto d = numeric_literal_value(rhs);
         const auto range = roll_bounds(lhs);

@@ -383,6 +383,12 @@ With `x = 2`, enter `3` at `pause(7)`. Both `halt(x ^ 2 + read())` and
 prompt. A second `x = read()` requests a new answer even if the first
 value only selected a branch.
 
+When a function reads into a state field `x` and executes `return x`,
+the answer remains in `x` after the call. Display arguments take their
+values from left to right. Suppose `i = 2` and `inc()` increments `i`
+and returns its new value. Enter 5 at `pause(7)`. The next statement
+`pause(i, read(), inc())` displays `253`. A final `halt(i)` displays `3`.
+
 An input stays in its variable until the next write. With `x = read()`
 and input 7, `pause(!x)` displays 0 and a subsequent `halt(x)` displays 7.
 Replace the pause with `if x > 0 { x += 2 }` and the result is 9. Testing
@@ -691,7 +697,12 @@ writes `k`, its initial value alone cannot establish the index.
 
 An unchanged slot also supplies a known index. With
 `v: packed[1..2] = [2, 3]`, writing `a[v[1]] = 9` to `a: packed[0..1]`
-fails at compile time. The same check rejects `bit_mask(k + 26)` when
+fails at compile time. Even after `v[2] = 1` the index `v[1]` is still 2,
+so both reading and writing `a[v[1]]` fail. A write to `v[i]` with an
+unknown `i` can affect either slot.
+
+Assignments inside an uncalled function or a skipped `if 0` branch
+leave `k` unchanged. The check rejects `bit_mask(k + 26)` when
 `k` stays at 2. After an update the current value matters. For example,
 `i: counter 0..1 = 1` followed by `i++` gives a valid index 2 for
 `a: packed[2..3]`.
@@ -960,6 +971,12 @@ hits += (shot in fleet)
 score += (lives > 0 && !(pos in traps)) * 2
 bonus = 10 * (n != 0 && total / n > 3)
 ```
+
+A skipped conditional input leaves the prompt available for a required
+input in the same expression. After `pause(7)` with `x = 0`, enter 3.
+The statement `halt((x && read()) + read())` displays 3 immediately.
+With `x = 2`, press `С/П` at 7, then enter 3 and 5 at the next two
+stops. The result is 6. [Try both paths](../examples/README.md#a-skipped-input).
 
 An ordinary assignment `x = n` copies the number. Write `x = n != 0`
 to get `0` or `1`.
@@ -1534,6 +1551,10 @@ A fixed exponent can come from an array element or a function. With
 produces `-0.125`. A write through a variable index can change the exponent,
 so the compiler takes these writes into account too.
 
+After `a[2] = 1`, the exponent in `read() ^ ((a[1] == 3) + 2)` is
+still three. Entering −2 gives −8. A function used as an exponent
+evaluates every argument once, including any unused argument.
+
 With `fn power(t) { return 2 }`, the compiler also knows the value of
 `power(1)`. Entering −2 at `halt(read() ^ power(1))` gives 4. An
 argument that reads input or calls the generator retains that effect.
@@ -1669,6 +1690,18 @@ when testing parity. These can affect the next draw. The
 [two-pause example](../examples/README.md#random-integers) displays both
 the parity and the roll.
 
+In a loop immediately after `n = random(1..9)`, comparing `n > k` with
+an unchanged `k = 4` gives the same sequence as `n > 4`. Displaying
+`min(n, 5)` on every turn maps the first five rolls after reset
+(4, 6, 9, 1, 8) to 4, 5, 5, 1, 5. Displaying `max(n, 5)` gives
+5, 6, 9, 5, 8 and `abs(n - 5)` gives 1, 1, 4, 4, 3. Using the
+calculator instructions `К max` or `К |x|` after a roll can change
+the next result of `К СЧ`.
+
+For these rolls `frac(n / 2) * 2` and `n % 2` are equivalent. This
+depends on exact division. For example, `frac(7 / 3) * 3` gives
+`0.9999999` while `7 % 3` gives 1.
+
 The compiler calculates the width at compile time. `random(0..9)` emits the
 same code as `int(random(10))`. For `random(-2..2)` it evaluates
 `int(random(5)) - 2`. Ordinary `int(x)` takes one `К [x]` instruction.
@@ -1721,6 +1754,12 @@ the general manual-step idiom: `a = entered(); b = entered(); c = entered()`
 is entered as `A ПП B ПП C С/П`, with each `ПП` executing one more store and
 the final `С/П` continuing the program. Ordinary turn input should still use
 `read()`, which emits or fuses the visible input stop.
+
+In an expression `entered()` uses the value already typed into X.
+For `x = 2`, entering 3 at `pause(7)` before `halt(x - entered())` gives −1.
+After `x = entered(0, 9)` the same input gives 4 at `halt(x + 1)`.
+The digit 1 starts a new number. Both `halt(entered(0, 9))` and
+`x = 1 + entered(0, 9)` are invalid.
 
 `entered(min, max)` adds an inclusive integer input contract without emitting
 range-checking commands. Both bounds must be finite integer literals, and the
@@ -1784,7 +1823,9 @@ a mask on every reachable return path also yields a mask for comparison.
 If one path returns a number and another a mask, comparing the call
 to a mask first tests numeric equality. On a tie the compiler also checks
 the bits. This distinguishes both `7.1` and `8.0A` from `8.1` while
-evaluating the call once.
+evaluating the call once. This also applies to `!=`, to a stored result,
+and to an exact `match` label. In a two-slot array, a write to
+`a[3 - i]` preserves the mask in `a[i]` for either `i = 1` or `i = 2`.
 
 A loop that leaves a mask untouched preserves its comparison rule.
 An unreachable write inside `if 0` or a call from an unused function
@@ -1960,6 +2001,12 @@ is `1E-101`. Its integer part is zero and its fractional part is
 positive. The MK-61 instructions `К [x]` and `К {x}` misinterpret that
 exponent. The compiler accounts for small quotients when dividing
 keyboard input. For `x = 1E-99`, `halt(x % 100)` displays `1E-99`.
+
+With `x = 1E-50` and an unchanged field `y = 1E-51` the product
+`x * y` retains its sign inside an expression. Both `int(x * y)` and
+`digit_at(x * y, 1)` give 0, while `frac(x * y) * 1E50` gives `1E-51`.
+The sign of `-(x ^ 3)` is −1. Both `sqr(x) % 4.5` and
+`min(sqr(x), z)` are positive when you enter 2 for `z`.
 
 At `x = 1E-50`, both `sign((x / 1E51) % 1)` and
 `sign(min(sqr(x), 0.1))` give 1. Storing such a small intermediate

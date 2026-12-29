@@ -135,10 +135,13 @@ bool lower_remainder(ExpressionEmitApi& api, LoweringContext& context,
   // A guarded quotient needs X/Y/Z plus one slot for the divisor.
   // Keep the dividend in Z only if both stages leave room for it.
   const auto lower_right = [&] { return api.lower_expression_to_x(right); };
-  // A single re-entered digit needs no retained divisor. Leave the
-  // dividend in Z through the guard, since a spill can erase its order.
-  const bool digit = divisor && *divisor >= 1 && *divisor <= 9 && std::trunc(*divisor) == *divisor;
-  if ((!scale && guard && !digit) ||
+  // A literal or a stable register can be loaded again after the guard.
+  // Leave the dividend on the stack: a register spill can erase its order.
+  const bool reloadable = right.kind == "number" ||
+      (right.kind == "identifier" && context.register_index_by_name.contains(right.name) &&
+       !context.stack_only_state_fields.contains(right.name) &&
+       !context.deferred_values.contains(right.name));
+  if ((!scale && guard && !reloadable) ||
       (!divisor && (pure_numeric_stack_peak(right).value_or(4U) > 2U ||
                     BuiltinStackEffects(&context).clobbers_pending_operands(right, 1)))) {
     const std::string temporary = api.emitter.fresh_label("operand_stack");
@@ -1723,8 +1726,7 @@ bool lower_binary_expression_to_x(ExpressionEmitApi& api, LoweringContext& conte
     for (bool swapped : {false, true}) {
       const auto& test = swapped ? *expression.right : *expression.left;
       const auto& value = swapped ? *expression.left : *expression.right;
-      static const std::set<std::string> draws{"random"};
-      if (value.kind == "number" && (latest_draw(test, context) || expression_calls_any(test, draws))) {
+      if (value.kind == "number" && active_draw(test, context)) {
         // A singleton draw has a fixed result but its surrounding arithmetic
         // still sets Y for the next draw. Keep the existing singleton path.
         if (const auto range = dividend_bounds(test, context); range && range->first < range->second)
@@ -2055,6 +2057,44 @@ std::optional<bool> lower_calculator_builtin_call_to_x(ExpressionEmitApi& api,
     return std::nullopt;
 
   const std::string callee = lower_ascii(expression.callee);
+  // К max and К |x| can feed a fixed value into the next К СЧ.
+  // Branch on a small integral difference instead. The common shift
+  // and its inverse are exact within this range and leave Y untouched.
+  if ((callee == "abs" && expression.args.size() == 1) ||
+      ((callee == "min" || callee == "max") && expression.args.size() == 2)) {
+    const bool distance = callee == "abs";
+    const auto& input = expression.args.front();
+    if (!distance || (input.op == "-" && input.left && input.right)) {
+      const auto& a = distance ? *input.left : input;
+      const auto& b = distance ? *input.right : expression.args.back();
+      const bool reversed = a.kind == "number";
+      const auto& roll = reversed ? b : a;
+      const auto& bound = reversed ? a : b;
+      if (const auto d = roll_offset(roll, bound, context)) {
+        if (!api.lower_expression_to_x(roll) || !lower_binary_operand_above_x(api, context, bound))
+          return false;
+        auto& out = api.emitter;
+        out.emit_op(0x11, "-", "center roll");
+        if (distance) {
+          const auto done = out.fresh_label("distance");
+          out.emit_jump(0x5c, "F x<0", done, "nonnegative distance");
+          out.emit_op(0x0b, "/-/", "positive distance");
+          out.emit_label(done, {.hidden = true});
+        } else {
+          emit_minmax_zero(out, callee == "min");
+          out.emit_number(std::to_string(*d));
+          out.emit_op(0x10, "+", "restore roll offset");
+        }
+        out.current_x_variable.reset();
+        out.current_x_aliases.clear();
+        out.current_x_expression.reset();
+        out.current_x_known_zero = false;
+        context.current_x_memory_aliases.clear();
+        context.current_y_variable.reset();
+        return true;
+      }
+    }
+  }
   if (callee == "abs" && expression.args.size() == 1 &&
       roll_modulus(expression.args.front(), context))
     return api.lower_expression_to_x(expression.args.front());
@@ -2085,6 +2125,9 @@ std::optional<bool> lower_calculator_builtin_call_to_x(ExpressionEmitApi& api,
     api.emitter.current_x_variable.reset();
     api.emitter.current_x_aliases.clear();
     api.emitter.current_x_known_zero = false;
+    // The user may still be entering digits or an exponent, exactly as
+    // after read(). A following literal must start a new number.
+    api.emitter.machine_entry_open = true;
     context.optimizations.push_back(OptimizationReport{
         .name = "entered-current-x",
         .detail = "Consumed the current keyboard-entered X value without emitting another stop.",
@@ -2363,7 +2406,12 @@ std::optional<bool> lower_calculator_builtin_call_to_x(ExpressionEmitApi& api,
     for (const bool swapped : {false, true}) {
       const auto& square = swapped ? right : left;
       const auto& limit = swapped ? left : right;
-      if (limit.kind != "number" || numeric_value_of_expression(limit, {}).value_or(0) <= 0 ||
+      const bool stored = limit.kind == "identifier" &&
+          context.register_index_by_name.contains(limit.name) &&
+          !context.stack_only_state_fields.contains(limit.name) &&
+          !context.deferred_values.contains(limit.name) && expression_is_reorder_safe(square);
+      if ((!stored && (limit.kind != "number" ||
+                       numeric_value_of_expression(limit, {}).value_or(0) <= 0)) ||
           !needs_part_guard(square, context))
         continue;
       auto& emitter = api.emitter;
@@ -2376,7 +2424,45 @@ std::optional<bool> lower_calculator_builtin_call_to_x(ExpressionEmitApi& api,
       emitter.machine_entry_open = true;
       if (!lower_binary_operand_above_x(api, context, limit))
         return false;
-      emitter.emit_op(0x11, "-", "compare with positive bound");
+      const auto use_sign = emitter.fresh_label("bound_sign");
+      const auto opposite = emitter.fresh_label("bound_opposite");
+      const bool nonnegative = square.callee == "sqr" && !context.rules.contains("sqr");
+      if (stored) {
+        // With a zero bound, even the smallest hidden order is significant.
+        // Test its sign directly instead of exposing it to К max at a tie.
+        emitter.emit_jump(0x57, "F x!=0", use_sign, "zero bound");
+        if (nonnegative)
+          emitter.emit_jump(0x59, "F x>=0", use_sign, "negative bound");
+        else
+          emit_minmax_sign_check(emitter, opposite, opposite);
+      }
+      emitter.emit_op(0x11, "-", "compare with repeatable bound");
+      // A zero difference can be a rounded tie (0.99999999 - 1).
+      // Y still holds the unrounded operand and X1 holds the bound.
+      // Only here are their orders close enough for the hardware maximum.
+      const auto distinct = emitter.fresh_label("bound_distinct");
+      emitter.emit_jump(0x5e, "F x=0", distinct, "nonzero difference");
+      emitter.emit_op(0x0f, "F Вx", "restore bound at tie");
+      emitter.emit_op(0x10, "+", "drop zero");
+      if (callee == "min") {
+        emitter.emit_op(0x0b, "/-/", "negate bound");
+        emitter.emit_op(0x14, "<->", "select operand");
+        emitter.emit_op(0x0b, "/-/", "negate saved operand");
+      }
+      emitter.emit_op(0x36, "К max", "resolve rounded tie");
+      if (callee == "min")
+        emitter.emit_op(0x0b, "/-/", "restore minimum sign");
+      emitter.emit_jump(0x51, "БП", done, "keep tie result");
+      if (stored) {
+        if (!nonnegative) {
+          emitter.emit_label(opposite, {.hidden = true});
+          emitter.emit_op(0x14, "<->", "restore operand order");
+        }
+        emitter.emit_label(use_sign, {.hidden = true});
+        emitter.emit_op(0x0d, "Cx", "discard bound");
+        emitter.emit_op(0x10, "+", "test operand sign");
+      }
+      emitter.emit_label(distinct, {.hidden = true});
       emitter.emit_jump(callee == "min" ? 0x5c : 0x59, callee == "min" ? "F x<0" : "F x>=0",
                         take_limit, "select bound");
       emitter.emit_op(0x0d, "Cx", "discard comparison");
@@ -2386,6 +2472,8 @@ std::optional<bool> lower_calculator_builtin_call_to_x(ExpressionEmitApi& api,
       emitter.emit_op(0x0d, "Cx", "discard comparison");
       emitter.emit_op(0x10, "+", "drop saved operand");
       emitter.emit_op(0x0d, "Cx", "replace X");
+      emitter.current_x_variable.reset();
+      emitter.current_x_aliases.clear();
       if (!api.lower_expression_to_x(limit))
         return false;
       emitter.emit_label(done, {.hidden = true});

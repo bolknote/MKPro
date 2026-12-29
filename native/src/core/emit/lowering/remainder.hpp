@@ -3,6 +3,7 @@
 #include "mkpro/core/emit/lowering_context.hpp"
 #include "mkpro/core/integer_bounds.hpp"
 #include "mkpro/core/parser.hpp"
+#include "mkpro/core/state_banks.hpp"
 #include "mkpro/core/rule_cfg.hpp"
 #include "random.hpp"
 
@@ -37,6 +38,26 @@ inline std::optional<IntegerBounds> dividend_bounds(const Expression& value,
   return range;
 }
 
+// A sum of previously saved rolls is ordinary arithmetic. Only a
+// draw in this operand or the immediately preceding assignment still
+// has the generator state that we need to preserve.
+inline bool active_draw(const Expression& value, const LoweringContext& context) {
+  static const std::set<std::string> draws{"random"};
+  return latest_draw(value, context) || expression_calls_any(value, draws);
+}
+
+inline std::optional<int> roll_offset(const Expression& roll, const Expression& bound,
+                                      const LoweringContext& context) {
+  if (bound.kind != "number" || !active_draw(roll, context))
+    return std::nullopt;
+  const auto d = numeric_index_value(bound);
+  const auto range = dividend_bounds(roll, context);
+  if (d && *d >= 0 && *d <= 9 && range && range->first >= 0 && range->second <= 99 &&
+      range->first < *d && *d < range->second)
+    return d;
+  return std::nullopt;
+}
+
 // A second К {x}, К |x| or К ЗН on the integer roll can disturb the next
 // К СЧ, even when no К [x] is present. Use at most ten subtractions for
 // small rolls. Zero tests must retain this operation through lowering.
@@ -45,11 +66,7 @@ inline bool small_roll_remainder(const Expression& value, std::optional<double> 
   if (!divisor || *divisor < 2 || *divisor > 10 || std::trunc(*divisor) != *divisor ||
       !random_operand(context, value))
     return false;
-  // A sum of previously saved rolls is ordinary arithmetic. Only a
-  // draw in this operand or the immediately preceding assignment still
-  // has the generator state that the short remainder sequence protects.
-  static const std::set<std::string> draws{"random"};
-  if (!latest_draw(value, context) && !expression_calls_any(value, draws))
+  if (!active_draw(value, context))
     return false;
   const auto range = dividend_bounds(value, context);
   return range && range->first >= 0 && range->second < 10 * static_cast<int>(*divisor);
@@ -143,12 +160,18 @@ bool emit_remainder(MachineEmitter& emitter, std::optional<double> divisor, bool
   if (!scale && recall_dividend)
     restore();
   emitter.emit_op(0x13, "/", "remainder quotient");
-  if (!reload) {
+  // With the guarded dividend still in Z there is no room to carry a
+  // second value through the magnitude test. Only repeatable operands
+  // take this path. Simple recalls and single digits use reload below.
+  const bool reenter = !reload && on_stack && guard;
+  if (!reload && !reenter) {
     emitter.emit_op(0x0f, "F Вx", "restore divisor");
     emitter.emit_op(0x14, "<->", "restore quotient");
   }
   emit_decimal_part(emitter, scale, protect_random, guard,
                     scale ? "remainder fractional part" : "truncate quotient");
+  if (reenter && !lower_divisor())
+    return false;
   if (reload)
     emitter.emit_op(reload->opcode, reload->mnemonic, reload->comment, reload->source_line,
                     reload->raw);
