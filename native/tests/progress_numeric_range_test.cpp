@@ -307,9 +307,11 @@ void dense_progress_numeric_equivalence() {
     work.insert(capacity - 1U);
     require(work.pop_min() == capacity - 1U && work.empty(), "reuse after a complete drain");
   }
-  for (const bool interactive : {false, true}) {
+  // Include a loop carrying a computed coefficient through direct stores.
+  // Run each variant with and without the extra copy chain.
+  for (const auto& baseline : {fixture(false), fixture(true), fixture(false, true)}) {
     for (const bool with_copies : {false, true}) {
-      auto f = fixture(interactive);
+      auto f = baseline;
       if (with_copies) {
         // Both directions of a stack exchange, then a complete rotation.
         // Copies must remain independent as R7 changes on the backedge.

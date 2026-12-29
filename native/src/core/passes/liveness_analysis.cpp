@@ -26,6 +26,7 @@
 #include <string>
 #include <string_view>
 #include <tuple>
+#include <unordered_map>
 #include <vector>
 
 namespace mkpro::core::passes {
@@ -115,13 +116,13 @@ template<class Index, class Instruction>
 auto solve_live_sets(const RegisterValueSet& universe, const std::vector<RegisterEffects>& effects,
                      const std::vector<std::vector<Index>>& successors,
                      const std::vector<std::vector<Index>>& predecessors,
-                     Instruction instruction) {
+                     Instruction instruction, LivenessInfo* projection = nullptr) {
   const auto count = successors.size();
   std::vector<RegisterValueSet> live_in(count), live_out(count);
   using Mask = std::uint64_t;
   for (auto next = universe.begin(); next != universe.end();) {
     std::array<const std::string*, 64> names{};
-    std::map<std::string, Mask> bits;
+    std::map<std::string_view, Mask> bits;
     for (std::size_t i = 0; i < names.size() && next != universe.end(); ++i, ++next) {
       names[i] = &*next;
       bits.emplace(*next, Mask{1} << i);
@@ -167,9 +168,23 @@ auto solve_live_sets(const RegisterValueSet& universe, const std::vector<Registe
       for (; mask; mask &= mask - 1U)
         values.insert(values.end(), *names[static_cast<std::size_t>(std::countr_zero(mask))]);
     };
+    // Each batch represents a disjoint sorted slice of the universe. Union
+    // contexts in that representation instead of rebuilding a tree for
+    // every context and then merging its strings into the instruction sets.
+    std::vector<Mask> projected_in(projection ? effects.size() : 0U);
+    std::vector<Mask> projected_out(projected_in.size());
     for (std::size_t id = 0; id < count; ++id) {
       publish(in[id], live_in[id]);
       publish(out[id], live_out[id]);
+      if (projection) {
+        const auto at = instruction(id);
+        projected_in[at] |= in[id];
+        projected_out[at] |= out[id];
+      }
+    }
+    for (std::size_t at = 0; at < projected_in.size(); ++at) {
+      publish(projected_in[at], projection->live_in[at]);
+      publish(projected_out[at], projection->live_out[at]);
     }
   }
   return std::pair{std::move(live_in), std::move(live_out)};
@@ -958,38 +973,47 @@ std::optional<LivenessInfo> matched_call_liveness(const std::vector<IrOp>& ops,
     }
   }
 
+  constexpr std::size_t kMaximumStates = 8192U;
+  constexpr std::size_t kMaximumEdges = 65536U;
+  constexpr std::size_t kMaximumReturnDepth = 5U;
   struct ExecutionState {
     std::size_t instruction = 0;
-    std::vector<std::size_t> returns;
+    std::array<std::size_t, kMaximumReturnDepth> returns{};
+    std::size_t depth = 0;
     // Unreachable fragments are still analyzed. Their unmodeled caller prefix
     // returns conservatively to every call continuation, but calls made inside
     // the fragment retain their own matched suffix.
     bool unknown_prefix = false;
+    bool operator==(const ExecutionState&) const = default;
   };
-  using Key = std::tuple<std::size_t, std::vector<std::size_t>, bool>;
-  constexpr std::size_t kMaximumStates = 8192U;
-  constexpr std::size_t kMaximumEdges = 65536U;
-  constexpr std::size_t kMaximumReturnDepth = 5U;
-  std::map<Key, std::size_t> identities;
+  struct StateHash {
+    std::size_t operator()(const ExecutionState& state) const noexcept {
+      std::size_t hash = state.instruction * 2U + static_cast<std::size_t>(state.unknown_prefix);
+      for (std::size_t i = 0; i < state.depth; ++i)
+        hash = hash * 131U + state.returns[i];
+      return hash;
+    }
+  };
+  // Only lookup uses the hash table. IDs stay in CFG traversal order.
+  std::unordered_map<ExecutionState, std::size_t, StateHash> identities;
+  identities.reserve(std::min(ops.size(), kMaximumStates));
   std::vector<ExecutionState> states;
   std::vector<std::vector<std::size_t>> successors;
   std::vector<bool> covered(ops.size(), false);
   bool failed = false;
   std::size_t edge_count = 0;
   const auto intern = [&](ExecutionState state) -> std::optional<std::size_t> {
-    if (state.instruction >= ops.size() || state.returns.size() > kMaximumReturnDepth) {
+    if (state.instruction >= ops.size() || state.depth > kMaximumReturnDepth) {
       failed = true;
       return std::nullopt;
     }
-    const Key key{state.instruction, state.returns, state.unknown_prefix};
-    if (const auto existing = identities.find(key); existing != identities.end())
-      return existing->second;
+    const auto [existing, inserted] = identities.try_emplace(state, states.size());
+    if (!inserted) return existing->second;
     if (states.size() >= kMaximumStates) {
       failed = true;
       return std::nullopt;
     }
     const std::size_t id = states.size();
-    identities.emplace(key, id);
     covered.at(state.instruction) = true;
     states.push_back(std::move(state));
     successors.emplace_back();
@@ -1024,9 +1048,9 @@ std::optional<LivenessInfo> matched_call_liveness(const std::vector<IrOp>& ops,
       const IrOp& op = ops.at(state.instruction);
       if (op.kind == IrKind::Return) {
         ExecutionState target = state;
-        if (!target.returns.empty()) {
-          target.instruction = target.returns.back();
-          target.returns.pop_back();
+        if (target.depth != 0U) {
+          target.instruction = target.returns[--target.depth];
+          target.returns[target.depth] = 0; // Canonical unused suffix for equality.
           connect(from, std::move(target));
         } else if (state.unknown_prefix) {
           for (const std::size_t continuation : call_returns) {
@@ -1047,7 +1071,7 @@ std::optional<LivenessInfo> matched_call_liveness(const std::vector<IrOp>& ops,
         continue;
       }
       const bool call = op.kind == IrKind::Call || op.kind == IrKind::IndirectCall;
-      if (call && (state.returns.size() == kMaximumReturnDepth ||
+      if (call && (state.depth == kMaximumReturnDepth ||
                    graph.edges.at(state.instruction).empty())) {
         failed = true;
         continue;
@@ -1060,7 +1084,7 @@ std::optional<LivenessInfo> matched_call_liveness(const std::vector<IrOp>& ops,
         ExecutionState target = state;
         target.instruction = static_cast<std::size_t>(edge.target);
         if (call)
-          target.returns.push_back(state.instruction + 1U);
+          target.returns[target.depth++] = state.instruction + 1U;
         connect(from, std::move(target));
       }
     }
@@ -1085,12 +1109,11 @@ std::optional<LivenessInfo> matched_call_liveness(const std::vector<IrOp>& ops,
   for (std::size_t from = 0; from < states.size(); ++from)
     for (const std::size_t to : successors.at(from))
       predecessors.at(to).push_back(from);
-  auto [live_in, live_out] = solve_live_sets(universe, effects, successors, predecessors,
-      [&](std::size_t id) { return states[id].instruction; });
-
   LivenessInfo result;
   result.live_in.resize(ops.size());
   result.live_out.resize(ops.size());
+  auto [live_in, live_out] = solve_live_sets(universe, effects, successors, predecessors,
+      [&](std::size_t id) { return states[id].instruction; }, &result);
   result.includes_physical_register_universe = options.include_physical_register_universe;
   result.matched_call_contexts = true;
   std::vector<std::size_t> instructions;
@@ -1104,8 +1127,6 @@ std::optional<LivenessInfo> matched_call_liveness(const std::vector<IrOp>& ops,
   result.call_context_lifetimes.reserve(states.size());
   for (std::size_t id = 0; id < states.size(); ++id) {
     const std::size_t instruction = states.at(id).instruction;
-    result.live_in.at(instruction).insert(live_in.at(id).begin(), live_in.at(id).end());
-    result.live_out.at(instruction).insert(live_out.at(id).begin(), live_out.at(id).end());
     result.call_context_lifetimes.push_back(CallContextLifetime{
         .instruction = instruction,
         .live_in = std::move(live_in.at(id)),

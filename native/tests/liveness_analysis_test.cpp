@@ -552,6 +552,35 @@ void liveness_analysis_matches_typescript_contract() {
   }
 
   {
+    // Each context crosses a 64-bit batch boundary. Keep both sets distinct
+    // at a shared return even though DSE needs their complete union.
+    std::vector<IrOp> program{call_to("shared")};
+    for (int i = 0; i < 70; ++i) program.push_back(recall("left" + std::to_string(i)));
+    for (int i = 0; i < 70; ++i) program.push_back(store("right" + std::to_string(i)));
+    program.push_back(call_to("shared"));
+    for (int i = 0; i < 70; ++i) program.push_back(recall("right" + std::to_string(i)));
+    program.push_back(jump_to("done"));
+    program.push_back(label("shared"));
+    const auto shared_return = program.size();
+    program.push_back(ret());
+    program.push_back(label("done"));
+    program.push_back(halt());
+    const auto info = core::passes::compute_liveness(program,
+        {.include_physical_register_universe = false});
+    require(info.matched_call_contexts && info.live_in.at(shared_return).size() == 140U &&
+                info.live_in.at(shared_return) == info.live_out.at(shared_return),
+            "projected liveness dropped a context or a register batch");
+    std::size_t left = 0, right = 0;
+    for (const auto& context : info.call_context_lifetimes) {
+      if (context.instruction != shared_return) continue;
+      require(context.live_in == context.live_out && context.live_in.size() == 70U,
+              "individual caller received the projected union");
+      if (context.live_in.contains("left0")) ++left;
+      if (context.live_in.contains("right0")) ++right;
+    }
+    require(left == 1U && right == 1U, "caller identities collapsed at return");
+  }
+  {
     // The same helper runs in two disjoint caller phases. A union at its
     // return instruction is useful for DSE but is not an interference clique.
     const std::vector<IrOp> program = {

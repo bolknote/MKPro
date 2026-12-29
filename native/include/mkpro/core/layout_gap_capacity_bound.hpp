@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <numeric>
 #include <span>
+#include <stdexcept>
 #include <vector>
 
 namespace mkpro::core {
@@ -18,27 +19,25 @@ public:
   LayoutGapCapacityBound(std::span<const int> lengths, int maximum_gap) {
     const int total = std::accumulate(lengths.begin(), lengths.end(), 0);
     const int limit = std::min(std::max(0, maximum_gap), total);
-    suffix_fill_.assign(lengths.size() + 1U,
-                        std::vector<int>(static_cast<std::size_t>(limit) + 1U, 0));
-    suffix_eligible_cells_.assign(
-        lengths.size() + 1U,
-        std::vector<std::int64_t>(static_cast<std::size_t>(limit) + 1U, 0));
+    // Adjacent rows have a common width. Keep both tables contiguous even
+    // when the typical component has only one or two possible positions.
+    width_ = static_cast<std::size_t>(limit) + 1U;
+    if (lengths.size() >= suffix_eligible_cells_.max_size() / width_)
+      throw std::length_error("layout gap capacity table");
+    const auto cells = (lengths.size() + 1U) * width_;
+    suffix_fill_.resize(cells);
+    suffix_eligible_cells_.resize(cells);
     for (std::size_t index = lengths.size(); index > 0U; --index) {
       const int length = lengths[index - 1U];
-      auto& row = suffix_fill_.at(index - 1U);
-      const auto& suffix = suffix_fill_.at(index);
-      auto& eligible = suffix_eligible_cells_.at(index - 1U);
-      const auto& eligible_suffix = suffix_eligible_cells_.at(index);
-      for (int capacity = 0; capacity <= limit; ++capacity) {
-        const auto slot = static_cast<std::size_t>(capacity);
-        row.at(slot) = suffix.at(slot);
-        eligible.at(slot) = eligible_suffix.at(slot);
-        if (length <= capacity) {
-          eligible.at(slot) += length;
-          row.at(slot) = std::max(
-              row.at(slot),
-              length + suffix.at(static_cast<std::size_t>(capacity - length)));
-        }
+      const auto step = static_cast<std::size_t>(length);
+      const auto next = index * width_;
+      const auto base = next - width_;
+      for (std::size_t slot = 0; slot < width_; ++slot) {
+        const auto old = suffix_fill_[next + slot];
+        suffix_fill_[base + slot] = slot < step ? old :
+            std::max(old, length + suffix_fill_[next + slot - step]);
+        suffix_eligible_cells_[base + slot] = suffix_eligible_cells_[next + slot] +
+            (slot < step ? 0 : length);
       }
     }
   }
@@ -46,13 +45,13 @@ public:
   std::int64_t minimum_padding(std::size_t remaining_index,
                                std::span<const int> capacities,
                                std::span<const int> filled = {}) const {
-    const auto& suffix = suffix_fill_.at(remaining_index);
+    const auto suffix = row(suffix_fill_, remaining_index);
     std::int64_t padding = 0;
     for (std::size_t gap = 0; gap < capacities.size(); ++gap) {
       const int residual = capacities[gap] - (filled.empty() ? 0 : filled[gap]);
       const std::size_t slot = std::min(
           static_cast<std::size_t>(residual), suffix.size() - 1U);
-      padding += static_cast<std::int64_t>(residual) - suffix.at(slot);
+      padding += static_cast<std::int64_t>(residual) - suffix[slot];
     }
     return padding;
   }
@@ -64,15 +63,16 @@ public:
   std::int64_t minimum_single_use_padding(
       std::size_t remaining_index, std::span<const int> capacities,
       std::span<const int> filled = {}) const {
-    const auto& suffix = suffix_fill_.at(remaining_index);
-    const auto& eligible = suffix_eligible_cells_.at(remaining_index);
+    if (capacities.size() <= 1U) return minimum_padding(remaining_index, capacities, filled);
+    const auto suffix = row(suffix_fill_, remaining_index);
+    const auto eligible = row(suffix_eligible_cells_, remaining_index);
     const auto residual_at = [&](std::size_t gap) {
       return capacities[gap] - (filled.empty() ? 0 : filled[gap]);
     };
     const auto gap_bound = [&](int residual) -> std::int64_t {
       const auto slot = std::min(static_cast<std::size_t>(residual),
                                  suffix.size() - 1U);
-      return static_cast<std::int64_t>(residual) - suffix.at(slot);
+      return static_cast<std::int64_t>(residual) - suffix[slot];
     };
     std::int64_t independent = 0;
     for (std::size_t gap = 0; gap < capacities.size(); ++gap)
@@ -95,15 +95,22 @@ public:
       const auto slot = std::min(static_cast<std::size_t>(threshold),
                                  eligible.size() - 1U);
       const auto small_bound = std::max(small_independent,
-                                        small_capacity - eligible.at(slot));
+                                        small_capacity - eligible[slot]);
       result = std::max(result, independent - small_independent + small_bound);
     }
     return result;
   }
 
 private:
-  std::vector<std::vector<int>> suffix_fill_;
-  std::vector<std::vector<std::int64_t>> suffix_eligible_cells_;
+  template<class T>
+  std::span<const T> row(const std::vector<T>& table, std::size_t index) const {
+    if (index >= table.size() / width_) throw std::out_of_range("layout gap suffix");
+    return std::span<const T>(table).subspan(index * width_, width_);
+  }
+
+  std::size_t width_;
+  std::vector<int> suffix_fill_;
+  std::vector<std::int64_t> suffix_eligible_cells_;
 };
 
 } // namespace mkpro::core

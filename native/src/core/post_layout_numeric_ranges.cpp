@@ -1556,12 +1556,13 @@ static PostLayoutNumericRangeProof prove_numeric_ranges_on_graph(
       flow.execution_successors.size() != count)
     return result;
   PostLayoutSuccessors predecessors(count);
-  std::map<std::size_t, detail::InlineProofRow<std::size_t, 2>> contexts;
+  std::vector<detail::InlineProofRow<std::size_t, 2>> contexts(items.size());
   auto* screen = projection && complete_stack && !guarded && analysis_order &&
       analysis_order->size() == count ? projection->screen : nullptr;
   for (std::size_t i = 0; i < count; ++i) {
     if (guarded && !guarded->reachable.at(i))
       continue;
+    if (flow.execution_states[i].item_index >= items.size()) return result;
     contexts[flow.execution_states[i].item_index].push_back(i);
     for (const auto next : flow.execution_successors[i]) {
       if (next >= count)
@@ -1966,12 +1967,13 @@ static PostLayoutNumericRangeProof prove_numeric_ranges_on_graph(
   };
   // Many scalar queries (in particular, a set of stores) pull in the same
   // register and stack dependencies as a full-stack proof. Use the same
-  // ordered dense edges on small graphs. Sparse single-site demands and
-  // large products retain their lazy storage.
+  // ordered dense edges on small graphs, including scalar transports
+  // through short programs. Large products retain their lazy storage.
   const bool broad = complete_stack && requested_items.size() >= items.size() / 2U;
   const bool many_sites = count <= 2048U && requested_items.size() >= 4U &&
       requested_items.size() >= items.size() / 8U;
-  const bool dense = !force_sparse_numeric_for_testing && count <= 20000U && (broad || many_sites);
+  const bool dense = !force_sparse_numeric_for_testing && count <= 20000U &&
+      (broad || many_sites || (transport && !register_queries && count <= 1024U));
   // Four stack lanes, R0..Re and (expanded profiles only) direct Rf.
   const std::size_t stride = flow.address_space_model == AddressSpaceModel::Mk61SMiniExpanded
                                  ? 20U : 19U;
@@ -2434,8 +2436,8 @@ static PostLayoutNumericRangeProof prove_numeric_ranges_on_graph(
     return unknown;
   };
   for (const auto item : requested_items)
-    if (const auto found = contexts.find(item); found != contexts.end())
-      for (const auto state : found->second) {
+    if (item < contexts.size())
+      for (const auto state : contexts[item]) {
         for (int slot = 0; slot < (complete_stack ? 4 : 1); ++slot) (void)before(state, slot);
         if (register_queries) if (const auto query = register_queries->find(item); query != register_queries->end())
           for (int reg : query->second) (void)before(state, 4 + reg);
@@ -2467,12 +2469,12 @@ static PostLayoutNumericRangeProof prove_numeric_ranges_on_graph(
   }
   // A visit-expanded graph repeats the same register transport hundreds
   // of times. Compile pure copies once per opcode. Mixed memory effects,
-  // literal entry, selector mutation and guarded edges keep the full
-  // interpreter. We still insert the original dependency, pop the same
-  // instruction. A shared snapshot must detach on the first write.
+  // literal entry, selector mutation and guarded recalls keep the full
+  // interpreter. Discovery, ordering, work and widening still belong to
+  // individual lanes. A shared snapshot must detach on the first write.
   using Transfer = std::array<std::int8_t, 20>;
   std::vector<Transfer> copies;
-  if (ordered_dense && projection && transport && !guarded) {
+  if (dense && transport) {
     copies.resize(items.size());
     for (std::size_t at = 0; at < items.size(); ++at) {
       auto& table = copies[at];
@@ -2481,13 +2483,19 @@ static PostLayoutNumericRangeProof prove_numeric_ranges_on_graph(
       const int code = items[at].opcode;
       const int family = code & 0xf0;
       if (family == 0xb0 || family == 0xd0 ||
+          ((code == 0x4f || code == 0x6f) &&
+           flow.address_space_model != AddressSpaceModel::Mk61SMiniExpanded) ||
+          (family >= 0x70 && (code & 15) == 15) ||
           (code != 0x50 && !transports_untouched_registers(code, flow.address_space_model)))
         continue;
       constexpr std::array<int, 4> fl{0x5d, 0x5b, 0x58, 0x5a};
       for (std::size_t lane = 4; lane < stride; ++lane) {
         const auto reg = lane - 4U;
-        if ((family == 0x40 && reg == static_cast<std::size_t>(code & 15)) ||
-            (family >= 0x70 && reg == static_cast<std::size_t>(code & 15)) ||
+        if (family == 0x40 && reg == static_cast<std::size_t>(code & 15)) {
+          table[lane] = 0;
+          continue;
+        }
+        if ((family >= 0x70 && reg == static_cast<std::size_t>(code & 15)) ||
             (reg < fl.size() && code == fl[reg])) continue;
         table[lane] = static_cast<std::int8_t>(lane);
       }
@@ -2512,6 +2520,20 @@ static PostLayoutNumericRangeProof prove_numeric_ranges_on_graph(
       }
     }
   }
+  // Cache a lane, not a fact offset: a write may detach the source
+  // snapshot. The first demand still records its dependency even when
+  // the source is bottom, so subsequent changes wake the consumer.
+  constexpr auto no_source = std::numeric_limits<std::uint32_t>::max();
+  std::vector<std::uint32_t> copy_sources(copies.empty() ? 0U : dense_slots, no_source);
+  const auto adopt_copy = [&](const Key& target, std::size_t source, const Fact& incoming) {
+    const auto lane = dense_index(target);
+    if (!dense_facts.fresh(lane)) return false;
+    if (precise_memory_values && incoming.enclosure && incoming.range &&
+        meet_numeric_enclosures(incoming.range, incoming.enclosure) != incoming.enclosure)
+      return false;
+    if (dense_facts.adopt(lane, source)) visit_dependents(target, enqueue);
+    return true;
+  };
   std::size_t sampled = 0;
   std::size_t next_screen = 2;
   while (!work.empty() || !ordered_work.empty() || !dense_work.empty()) {
@@ -2557,112 +2579,115 @@ static PostLayoutNumericRangeProof prove_numeric_ranges_on_graph(
     const auto& previous = cached_value(key);
     if (is_top(previous))
       continue; // Only the entire reduced product at top is stable under joins.
-    evaluating = key;
     const auto [state, slot] = key;
-    const auto at = flow.execution_states[state].item_index;
     Fact value;
-    const bool is_main = transport ? main_states[state] : admitted_entries->main[state];
-    const bool input_boundary = transport && boundaries.input_boundary_states[state];
-    if (is_main || (!transport && admitted_entries->external[state]) || (input_boundary && slot < 4)) {
-      value = unknown;
-      if (input_boundary && slot == 0 &&
-          input_policy == NumericRangeInputPolicy::ValidatedOrdinaryDecimalInput &&
-          items[at].manual_interaction && items[at].manual_interaction->kind !=
-              ManualInteractionAnchorKind::PromptStop) {
-        value.ordinary_value = true;
-        value.mantissa = ordinary_mantissa();
-      }
-      if (is_main && slot >= 4 &&
-          flow.execution_states[state].return_stack.empty()) {
-        const auto reg = static_cast<std::size_t>(slot - 4);
-        if (const auto* preload = initial_words[reg]) {
-          const auto checked = checked_input_facts.find(reg);
-          value = checked != checked_input_facts.end() ? checked->second
-                                                       : decimal(preload->value);
+    const auto source = copy_sources.empty() ? no_source : copy_sources[dense_index(key)];
+    if (source != no_source) {
+      const auto& incoming = dense_facts.at(source);
+      if (adopt_copy(key, source, incoming)) continue;
+      value = incoming;
+    } else {
+      evaluating = key;
+      const auto at = flow.execution_states[state].item_index;
+      const bool is_main = transport ? main_states[state] : admitted_entries->main[state];
+      const bool input_boundary = transport && boundaries.input_boundary_states[state];
+      if (is_main || (!transport && admitted_entries->external[state]) || (input_boundary && slot < 4)) {
+        value = unknown;
+        if (input_boundary && slot == 0 &&
+            input_policy == NumericRangeInputPolicy::ValidatedOrdinaryDecimalInput &&
+            items[at].manual_interaction && items[at].manual_interaction->kind !=
+                ManualInteractionAnchorKind::PromptStop) {
+          value.ordinary_value = true;
+          value.mantissa = ordinary_mantissa();
         }
-      }
-    }
-    // Exact stable-register interpretation uses the machine's selector
-    // write-back, not the apparent decimal text or setup-only data role.
-    bool exact_stable = false;
-    // Entry-buffer value and automatic stack lift are independent facts.
-    // A fresh integer after clear/duplicate is known even with unproved lift.
-    // Reuse the context-specific entry interpreter for X only, never Y/Z/T.
-    if (stable.proved && slot == 0) {
-      const auto& word = stable.x_before_state.at(state);
-      if (word) {
-        value = stable_numeric_fact(*word, stable_before_x[state]);
-        exact_stable = true;
-      }
-    }
-    // Rf has direct storage on the expanded machine, but is never a stable
-    // selector. In particular it has no slot in the R7..Re word tables.
-    if (slot >= 11 && slot < 19) {
-      const auto reg = static_cast<std::size_t>(slot - 11);
-      auto& invariant_fact = invariant_register_facts[reg];
-      if (!invariant_fact) {
-        if (const auto invariant = invariant_high_preloads.find(slot - 4);
-            invariant != invariant_high_preloads.end()) {
-          auto fact = decimal(invariant->second);
-          // Numerically invariant does not mean canonical stored digits.
-          fact.canonical_small_integer = false; fact.integer_selector_word = false;
-          fact.mantissa = ordinary_mantissa(); fact.nonnegative_word = false;
-          invariant_fact = fact;
-        }
-      }
-      if (invariant_fact) {
-        value = *invariant_fact;
-        exact_stable = true;
-      }
-      if (stable.proved) {
-        auto& cached = stable_before_registers[at][reg];
-        if (cached) {
-          value = *cached;
-          exact_stable = true;
-        } else if (const auto found = stable.before_item.find(at); found != stable.before_item.end()) {
-          if (const auto& word = found->second[reg]) {
-            value = stable_numeric_fact(*word, cached);
-            exact_stable = true;
+        if (is_main && slot >= 4 &&
+            flow.execution_states[state].return_stack.empty()) {
+          const auto reg = static_cast<std::size_t>(slot - 4);
+          if (const auto* preload = initial_words[reg]) {
+            const auto checked = checked_input_facts.find(reg);
+            value = checked != checked_input_facts.end() ? checked->second
+                                                         : decimal(preload->value);
           }
         }
       }
-    }
-    if (!exact_stable && !(input_boundary && slot < 4 &&
-        input_policy == NumericRangeInputPolicy::ValidatedOrdinaryDecimalInput)) {
-      int copy_lane = -1;
-      if (!copies.empty() && !value.grounded && predecessors[state].size() == 1U) {
-        const auto predecessor = predecessors[state].front();
-        if (slot || !stable.proved || !stable.x_after_state[predecessor])
-          copy_lane = copies[flow.execution_states[predecessor].item_index]
-                            [static_cast<std::size_t>(slot)];
+      // Exact stable-register interpretation uses the machine's selector
+      // write-back, not the apparent decimal text or setup-only data role.
+      bool exact_stable = false;
+      // Entry-buffer value and automatic stack lift are independent facts.
+      // A fresh integer after clear/duplicate is known even with unproved lift.
+      // Reuse the context-specific entry interpreter for X only, never Y/Z/T.
+      if (stable.proved && slot == 0) {
+        const auto& word = stable.x_before_state.at(state);
+        if (word) {
+          value = stable_numeric_fact(*word, stable_before_x[state]);
+          exact_stable = true;
+        }
       }
-      if (copy_lane >= 0) {
-        const auto predecessor = predecessors[state].front();
-        const auto& incoming = before(predecessor, copy_lane);
-        // before() must run even for bottom: a later change must wake
-        // this lane. Only bypass the join when it is exactly an identity.
-        if (dense_facts.fresh(dense_index(key)) &&
-            (!precise_memory_values || !incoming.enclosure || !incoming.range ||
-             meet_numeric_enclosures(incoming.range, incoming.enclosure) == incoming.enclosure)) {
+      // Rf has direct storage on the expanded machine, but is never a stable
+      // selector. In particular it has no slot in the R7..Re word tables.
+      if (slot >= 11 && slot < 19) {
+        const auto reg = static_cast<std::size_t>(slot - 11);
+        auto& invariant_fact = invariant_register_facts[reg];
+        if (!invariant_fact) {
+          if (const auto invariant = invariant_high_preloads.find(slot - 4);
+              invariant != invariant_high_preloads.end()) {
+            auto fact = decimal(invariant->second);
+            // Numerically invariant does not mean canonical stored digits.
+            fact.canonical_small_integer = false; fact.integer_selector_word = false;
+            fact.mantissa = ordinary_mantissa(); fact.nonnegative_word = false;
+            invariant_fact = fact;
+          }
+        }
+        if (invariant_fact) {
+          value = *invariant_fact;
+          exact_stable = true;
+        }
+        if (stable.proved) {
+          auto& cached = stable_before_registers[at][reg];
+          if (cached) {
+            value = *cached;
+            exact_stable = true;
+          } else if (const auto found = stable.before_item.find(at); found != stable.before_item.end()) {
+            if (const auto& word = found->second[reg]) {
+              value = stable_numeric_fact(*word, cached);
+              exact_stable = true;
+            }
+          }
+        }
+      }
+      if (!exact_stable && !(input_boundary && slot < 4 &&
+          input_policy == NumericRangeInputPolicy::ValidatedOrdinaryDecimalInput)) {
+        int copy_lane = -1;
+        if (!copies.empty() && !value.grounded && predecessors[state].size() == 1U) {
+          const auto predecessor = predecessors[state].front();
+          if (slot || !stable.proved || !stable.x_after_state[predecessor])
+            copy_lane = copies[flow.execution_states[predecessor].item_index]
+                              [static_cast<std::size_t>(slot)];
+        }
+        if (copy_lane >= 0) {
+          const auto predecessor = predecessors[state].front();
+          const auto& incoming = before(predecessor, copy_lane);
+          const auto lane = dense_index(Key{predecessor, copy_lane});
+          copy_sources[dense_index(key)] = static_cast<std::uint32_t>(lane);
           evaluating.reset();
-          if (dense_facts.adopt(dense_index(key), dense_index(Key{predecessor, copy_lane})))
-            visit_dependents(key, enqueue);
-          continue;
-        }
-        value = incoming;
-      } else {
-        for (const auto predecessor : predecessors[state]) {
-          value = merge(value, after(predecessor, slot, state));
-          if (is_top(value)) break;
+          if (adopt_copy(key, lane, incoming)) continue;
+          value = incoming;
+        } else {
+          for (const auto predecessor : predecessors[state]) {
+            value = merge(value, after(predecessor, slot, state));
+            if (is_top(value)) break;
+          }
         }
       }
+      evaluating.reset();
     }
-    evaluating.reset();
     if (precise_memory_values && value.enclosure && value.range)
       value.enclosure = meet_numeric_enclosures(value.range, value.enclosure);
-    value = merge(previous, value);
-    if (value == previous)
-      continue;
+    if (previous.grounded) {
+      if (!value.grounded) continue;
+      value = merge(previous, value);
+    }
+    if (value == previous) continue;
     // A growing recurrence must not enumerate every integer. Widen to unknown,
     // never to an assumed machine limit or an invented iteration bound.
     // Losing only the word-representation certificate is not range growth.
@@ -2691,8 +2716,8 @@ static PostLayoutNumericRangeProof prove_numeric_ranges_on_graph(
       });
     }
     for (const auto item : requested_items)
-      if (const auto found = contexts.find(item); found != contexts.end())
-        for (const auto state : found->second)
+      if (item < contexts.size())
+        for (const auto state : contexts[item])
           if (widened.contains(Key{state, 0})) widened_queries->insert(item);
   }
   if(!result.exhausted && guarded && guarded->reachable.size()==count)
@@ -2702,10 +2727,9 @@ static PostLayoutNumericRangeProof prove_numeric_ranges_on_graph(
     for (std::size_t state = 0; state < count; ++state)
       if (canonical_memory_loads[state]) result.canonical_memory_load_states.insert(state);
   for (const auto item : requested_items) {
-    const auto found = contexts.find(item);
-    if (found == contexts.end())
-      continue;
-    for (const auto state : found->second) {
+    if (item >= contexts.size() || contexts[item].empty()) continue;
+    const auto& item_states = contexts[item];
+    for (const auto state : item_states) {
       if (register_queries && register_results) if (const auto query = register_queries->find(item); query != register_queries->end())
         for (int reg : query->second) {
           const auto& value = cached_value(Key{state, 4 + reg});
@@ -2734,13 +2758,13 @@ static PostLayoutNumericRangeProof prove_numeric_ranges_on_graph(
         if(fact.canonical_small_integer)result.canonical_small_integer_states.insert(state);
       }
     }
-    if (!projection && std::all_of(found->second.begin(), found->second.end(), [&](std::size_t state) {
+    if (!projection && std::all_of(item_states.begin(), item_states.end(), [&](std::size_t state) {
           const auto& fact = cached_value(Key{state, 0});
           return fact.grounded && fact.nonnegative_word;
         })) result.nonnegative_words_before.insert(item);
     Range range;
     bool first = true;
-    for (const auto state : found->second) {
+    for (const auto state : item_states) {
       const auto& fact = cached_value(Key{state, 0});
       const auto value = fact.grounded ? fact.range : Range{};
       range = first ? value : join(range, value);

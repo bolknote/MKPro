@@ -1574,15 +1574,26 @@ std::vector<Plan> discover_inline_coefficient_carriers(
   std::sort(reduction_items.begin(), reduction_items.end());
   reduction_items.erase(std::unique(reduction_items.begin(), reduction_items.end()),
                         reduction_items.end());
-  const auto numeric = reduction_items.empty() ? PostLayoutNumericRangeProof{}
-      : prove_post_layout_numeric_ranges(lower_ir_to_machine(ops), flow,
-            automatic_entry_lift, reduction_items, options.runtime_preloads,
-             kMaximumProofStates, NumericRangeInputPolicy::ValidatedRegisterTransport);
-  if (std::getenv("MKPRO_NATIVE_TRACE_FINITE_MODE_REPRESENTATION") && !webs.empty())
+  // Many webs fail the representation constraints, or only admit raw
+  // encodings. Ask for the same complete domain once, at its first use.
+  std::optional<PostLayoutNumericRangeProof> reduction_proof;
+  const auto reduction_ranges = [&]() -> const PostLayoutNumericRangeProof& {
+    if (!reduction_proof) {
+      if (reduction_items.empty()) reduction_proof.emplace();
+      else reduction_proof.emplace(prove_post_layout_numeric_ranges(
+          lower_ir_to_machine(ops), flow, automatic_entry_lift, reduction_items,
+          options.runtime_preloads, kMaximumProofStates,
+          NumericRangeInputPolicy::ValidatedRegisterTransport));
+    }
+    return *reduction_proof;
+  };
+  if (std::getenv("MKPRO_NATIVE_TRACE_FINITE_MODE_REPRESENTATION") && !webs.empty()) {
+    const auto& numeric = reduction_ranges();
     std::cerr << "[finite-mode-discovery] R" << register_name_for_index(reg)
               << " webs=" << webs.size() << " reductions=" << reduction_items.size()
               << " ranges=" << numeric.x_before.size()
               << " work=" << numeric.work << " exhausted=" << numeric.exhausted << '\n';
+  }
   for (const auto& web : webs) {
     std::map<std::size_t, Projection> observations;
     std::set<std::size_t> products;
@@ -1819,10 +1830,15 @@ std::vector<Plan> discover_inline_coefficient_carriers(
           plan.macros.emplace(read, std::move(transition));
         }
         for (const auto& [read, store] : web.normalizers) {
+          if (encoding.raw) {
+            ++plan.opaque_max_count;
+            continue;
+          }
+          const auto& numeric = reduction_ranges();
           const auto domain = numeric.x_before.find(machine[read]);
           // Exclude zero explicitly: Kmax does not implement the ordinary
           // real-number ordering at zero. Raw words need a different theorem.
-          bool absorbs = !encoding.raw && domain != numeric.x_before.end() &&
+          bool absorbs = domain != numeric.x_before.end() &&
                          domain->second.lower > 0;
           for (std::size_t row = 0; absorbs && row < values.size(); ++row) {
             const auto original = bound_ordinary_decimal(values[row]);
@@ -1834,7 +1850,7 @@ std::vector<Plan> discover_inline_coefficient_carriers(
                 domain->second.lower > encoded_value->upper;
           }
           std::set<int> negative_rows;
-          if (options.nonnegative_max_cuts && !absorbs && !encoding.raw &&
+          if (options.nonnegative_max_cuts && !absorbs &&
               numeric.nonnegative_words_before.contains(machine[read]))
             for (std::size_t row = 0; row < values.size(); ++row) {
               const auto old = exact_decimal(values[row]);

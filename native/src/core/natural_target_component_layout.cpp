@@ -2165,8 +2165,27 @@ std::optional<NaturalTargetLayoutOrder> compute_layout_order_for_targets(
       .bounded_deadline_rank = std::vector<int>(
           ranked_bounded.size(), std::numeric_limits<int>::max()),
   });
-  std::map<GapTotals, std::size_t> states;
-  states.emplace(GapTotals(gap_capacities.size(), 0), 0U);
+  // A fill vector is a mixed-radix number. Index compact products directly
+  // and keep a sparse index for large ones. The index is not the frontier:
+  // both use the same lexicographic traversal and deadline tie break.
+  constexpr std::size_t dense_limit = 4096U;
+  constexpr auto vacant = std::numeric_limits<std::size_t>::max();
+  std::size_t volume = 1U;
+  std::vector<std::size_t> strides(gap_capacities.size());
+  for (std::size_t gap = gap_capacities.size(); gap-- > 0U;) {
+    const auto radix = static_cast<std::size_t>(gap_capacities[gap]) + 1U;
+    if (!radix || radix > dense_limit / volume) {
+      volume = 0U;
+      break;
+    }
+    strides[gap] = volume;
+    volume *= radix;
+  }
+  std::vector<std::size_t> slots(volume, vacant);
+  std::map<GapTotals, std::size_t> sparse;
+  using Frontier = std::vector<std::pair<GapTotals, std::size_t>>;
+  Frontier states, next;
+  states.emplace_back(GapTotals(gap_capacities.size(), 0), 0U);
   const int total_gap_capacity =
       std::accumulate(gap_capacities.begin(), gap_capacities.end(), 0);
   const int minimum_required_fill =
@@ -2179,68 +2198,78 @@ std::optional<NaturalTargetLayoutOrder> compute_layout_order_for_targets(
   }
   for (std::size_t eligible_index = 0; eligible_index < eligible.size();
        ++eligible_index) {
-    std::map<GapTotals, std::size_t> next;
+    next.clear();
+    sparse.clear();
+    std::fill(slots.begin(), slots.end(), vacant);
     const int length = lengths.at(eligible.at(eligible_index));
     const int remaining_cells = suffix_segment_cells.at(eligible_index + 1U);
-    const auto retain = [&](GapTotals totals, const std::size_t assignment_node,
-                            const std::optional<std::pair<std::size_t, int>>&
-                                assignment) {
-      const int filled = std::accumulate(totals.begin(), totals.end(), 0);
+    const auto retain = [&](const GapTotals& totals, std::size_t code, int filled,
+                            std::size_t assignment_node, int gap) {
+      if (volume && slots[code] != vacant && ranked_bounded.empty()) return true;
       if (filled + remaining_cells < minimum_required_fill ||
           capacity_bound.minimum_single_use_padding(eligible_index + 1U,
                                                     gap_capacities, totals) >
               maximum_padding)
         return true;
 
-      std::vector<int> deadline_rank =
-          assignment_nodes.at(assignment_node).bounded_deadline_rank;
-      int rank_slot = -1;
-      if (assignment.has_value()) {
-        rank_slot = bounded_rank_slot_by_eligible.at(assignment->first);
-        if (rank_slot >= 0) {
-          deadline_rank.at(static_cast<std::size_t>(rank_slot)) =
-              assignment->second;
+      auto& position = volume ? slots[code] : sparse.try_emplace(totals, vacant).first->second;
+      const auto& parent_rank = assignment_nodes[assignment_node].bounded_deadline_rank;
+      const auto rank_slot = gap < 0 ? vacant :
+          static_cast<std::size_t>(bounded_rank_slot_by_eligible[eligible_index]);
+      if (position != vacant) {
+        const auto& best = assignment_nodes[next[position].second].bounded_deadline_rank;
+        // Compare the prospective update without allocating a rank vector
+        // for every losing path. On ties retain the first assignment.
+        std::size_t i = 0;
+        for (; i < best.size(); ++i) {
+          const int value = i == rank_slot ? gap : parent_rank[i];
+          if (value > best[i]) return true;
+          if (value < best[i]) break;
         }
-      }
-      const auto existing = next.find(totals);
-      if (existing != next.end() &&
-          (ranked_bounded.empty() ||
-           !(deadline_rank < assignment_nodes.at(existing->second)
-                                  .bounded_deadline_rank))) {
-        return true;
+        if (i == best.size()) return true;
       }
       std::size_t node = assignment_node;
-      if (assignment.has_value()) {
+      if (gap >= 0) {
+        auto rank = parent_rank;
+        if (rank_slot != vacant) rank.at(rank_slot) = gap;
         node = assignment_nodes.size();
         assignment_nodes.push_back(GapAssignmentNode{
             .parent = assignment_node,
-            .eligible_index = assignment->first,
-            .gap = assignment->second,
-            .bounded_deadline_rank = std::move(deadline_rank),
+            .eligible_index = eligible_index,
+            .gap = gap,
+            .bounded_deadline_rank = std::move(rank),
         });
       }
-      if (existing == next.end())
-        next.emplace(std::move(totals), node);
-      else
-        existing->second = node;
+      if (position == vacant) {
+        position = next.size();
+        next.emplace_back(totals, node);
+      } else {
+        next[position].second = node;
+      }
       return next.size() <= maximum_states;
     };
 
-    for (const auto& [totals, assignment_node] : states) {
-      if (!retain(totals, assignment_node, std::nullopt))
-        return std::nullopt;
+    for (auto& [totals, assignment_node] : states) {
+      std::size_t code = 0;
+      int filled = 0;
+      for (std::size_t gap = 0; gap < totals.size(); ++gap) {
+        filled += totals[gap];
+        if (volume) code += static_cast<std::size_t>(totals[gap]) * strides[gap];
+      }
+      if (!retain(totals, code, filled, assignment_node, -1)) return std::nullopt;
       for (std::size_t gap = 0; gap < gap_capacities.size(); ++gap) {
-        if (totals.at(gap) + length > gap_capacities.at(gap))
-          continue;
-        GapTotals extended_totals = totals;
-        extended_totals.at(gap) += length;
-        if (!retain(std::move(extended_totals), assignment_node,
-                    std::pair{eligible_index, static_cast<int>(gap)})) {
+        if (totals[gap] + length > gap_capacities[gap]) continue;
+        const auto delta = volume ? static_cast<std::size_t>(length) * strides[gap] : 0U;
+        totals[gap] += length;
+        if (!retain(totals, code + delta, filled + length, assignment_node, static_cast<int>(gap)))
           return std::nullopt;
-        }
+        totals[gap] -= length;
       }
     }
-    states = std::move(next);
+    std::sort(next.begin(), next.end(), [](const auto& a, const auto& b) {
+      return a.first < b.first;
+    });
+    states.swap(next);
     if (states.empty())
       return std::nullopt;
   }
@@ -4224,6 +4253,42 @@ SymbolicFlowEntries compute_symbolic_flow_entries(
       enqueue(id);
     }
   }
+  // Transfers are immutable and may already be shared across candidate
+  // layouts. Memoize joins of those very same ordered inputs as well.
+  // Both owners are retained: allocator reuse cannot turn a collision
+  // into a hit. Equal-but-distinct states just take the normal path.
+  struct Join {
+    passes::SharedX2State left, right, result;
+  };
+  struct LocalJoins {
+    std::weak_ptr<NaturalTargetFlowProofCache> owner;
+    std::array<Join, 256> slots{};
+  };
+  static thread_local LocalJoins joins;
+  const auto& owner = detail::active_flow_proof_cache;
+  const bool reuse = owner && owner->stats.capacity;
+  if (joins.owner.owner_before(owner) || owner.owner_before(joins.owner)) {
+    for (auto& slot : joins.slots) slot = {};
+    joins.owner = owner;
+  }
+  const auto merge_entry = [&](const passes::SharedX2State& left,
+                               const passes::SharedX2State& right) {
+    Join* cached = nullptr;
+    if (reuse) {
+      const auto a = reinterpret_cast<std::uintptr_t>(left.get()) >> 4U;
+      const auto b = reinterpret_cast<std::uintptr_t>(right.get()) >> 4U;
+      cached = &joins.slots[(a * 131U + b) % joins.slots.size()];
+      if (cached->left == left && cached->right == right) return cached->result;
+    }
+    auto result = left;
+    if (!passes::same_x2_value_dataflow_state(*left, *right)) {
+      auto joined = passes::join_x2_value_dataflow_states(left.get(), *right, true);
+      if (!passes::same_x2_value_dataflow_state(*left, joined))
+        result = std::make_shared<const passes::X2ValueDataflowState>(std::move(joined));
+    }
+    if (cached) *cached = {left, right, result};
+    return result;
+  };
   while (!pending.empty()) {
     const auto id = pending.front();
     pending.pop_front();
@@ -4251,10 +4316,10 @@ SymbolicFlowEntries compute_symbolic_flow_entries(
       if (!existing) {
         existing = output;
       } else {
-        if (existing == output || passes::same_x2_value_dataflow_state(*existing, *output)) continue;
-        auto joined = passes::join_x2_value_dataflow_states(existing.get(), *output, true);
-        if (passes::same_x2_value_dataflow_state(*existing, joined)) continue;
-        existing = std::make_shared<const passes::X2ValueDataflowState>(std::move(joined));
+        if (existing == output) continue;
+        auto joined = merge_entry(existing, output);
+        if (joined == existing) continue;
+        existing = std::move(joined);
       }
       enqueue(edge.id);
     }
