@@ -16,10 +16,12 @@ struct FiniteDomainProposal {
   std::size_t rows = 0;
   std::size_t work = 0;
   std::string reason;
+  std::size_t alternatives = 0;
+  bool exhausted = false;
 };
 
 FiniteDomainProposal finite_domain_superoptimizer(
     const std::vector<MachineItem>& items, const std::vector<PreloadReport>& preloads,
-    std::size_t budget = 100000);
+    std::size_t budget = finite_domain_default_work);
 
 } // namespace mkpro::core::passes

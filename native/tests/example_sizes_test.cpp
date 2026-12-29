@@ -200,6 +200,44 @@ void require_river_battle_shots(const CompileResult& result) {
   require(play_board_turn(calc, miss) == "-7,", "a seventh miss must end the game");
 }
 
+// The same source, feature, keyboard and setup contract, with a single
+// alternative disabled. Run each key from a fresh board, including mines.
+void require_arithmetic_counterfactual(const std::filesystem::path& path,
+                                       CompileOptions options, const CompileResult& winner,
+                                       int first_y, int last_y) {
+  options.disabled_optimization = "finite-domain-arithmetic";
+  const auto control = compile_source(read_file(path), options);
+  require(control.implemented && control.diagnostics.empty() &&
+              std::none_of(control.optimizations.begin(), control.optimizations.end(),
+                           [](const auto& report) { return report.name == "finite-domain-arithmetic"; }) &&
+              control.steps.size() > winner.steps.size() &&
+              control.setup_hex == winner.setup_hex && control.preloads == winner.preloads &&
+              control.feature_profile == winner.feature_profile &&
+              !control.manual_startup_sequence && !winner.manual_startup_sequence,
+          "arithmetic search must reduce the delivered main image alone: " + path.string());
+
+  const auto probe = [](const CompileResult& compiled, int cell) {
+    auto calc = start_board_game(compiled, "finite arithmetic A/B");
+    std::vector<std::string> seen{calc.display_text()};
+    calc.input_number(std::to_string(cell), true);
+    calc.press("С/П");
+    require(calc.run_until_stable(7500, 6).stopped, "arithmetic A/B did not stop");
+    seen.push_back(calc.display_text());
+    for (const auto* reg : {"x", "y", "z", "t", "x1", "0", "1", "2", "3", "4", "5",
+                            "6", "7", "8", "9", "a", "b", "c", "d", "e"})
+      seen.push_back(calc.read_register(reg));
+    return seen;
+  };
+  for (int y = first_y; y <= last_y; ++y) {
+    for (int x = 1; x <= 9; ++x) {
+      const auto cell = 10 * y + x;
+      const auto reference = probe(control, cell);
+      require(reference == probe(winner, cell),
+              "arithmetic A/B ROM mismatch at cell " + std::to_string(cell));
+    }
+  }
+}
+
 void require_mine_clues(const CompileResult& result, int first_y, int last_y) {
   auto calc = start_board_game(result, "Minesweeper");
   // Decode the four words independently of the compiler's address arithmetic.
@@ -533,6 +571,11 @@ void example_sizes_match_typescript_baselines() {
       require(has_optimization(measured, "finite-domain-arithmetic") && measured.setup_program &&
                   measured.setup_program->steps.size() == (name == "minesweeper-9x7" ? 75U : 79U),
               "arithmetic saving must survive publication without moving work to setup");
+      if (!size_only) {
+        const bool shorter_board = name == "minesweeper-9x7";
+        require_arithmetic_counterfactual(path, input, measured, shorter_board ? 0 : 1,
+                                          shorter_board ? 6 : 9);
+      }
     }
     if (name == "minesweeper-9x7")
       require_mine_clues(measured, 0, 6);

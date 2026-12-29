@@ -57,9 +57,18 @@ void emulator_clock_optimized_source_preserves_tick() {
               compiled.setup_program->steps.size() <= 28U,
           "the two independent countdowns must compact the delivered tick and installer");
 
-  require_clock_tick(compiled, 9, 5, 9, 6);
-  require_clock_tick(compiled, 12, 34, 12, 35);
-  require_clock_tick(compiled, 23, 59, 0, 0);
+  CompileOptions options;
+  options.disabled_optimization = "private-countdown-scheduling";
+  const auto original = compile_source(source, options);
+  require(original.implemented && original.diagnostics.empty() && original.setup_program &&
+              original.steps.size() > compiled.steps.size() &&
+              original.setup_program->steps.size() >= compiled.setup_program->steps.size(),
+          "scheduling must save main cells against the same source with only that pass off");
+  for (const auto* variant : {&original, &compiled}) {
+    require_clock_tick(*variant, 9, 5, 9, 6);
+    require_clock_tick(*variant, 12, 34, 12, 35);
+    require_clock_tick(*variant, 23, 59, 0, 0);
+  }
 }
 
 } // namespace mkpro::tests

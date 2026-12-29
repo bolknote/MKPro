@@ -1,10 +1,12 @@
 #include "mkpro/compiler.hpp"
 #include "mkpro/core/compiler_behavior_digest.hpp"
+#include "mkpro/core/optimization_controls.hpp"
 #include "mkpro/core/format.hpp"
 #include "mkpro/core/opcodes.hpp"
 #include "mkpro/core/result.hpp"
 #include "mkpro/version.hpp"
 
+#include <charconv>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -58,6 +60,9 @@ Output and execution model:
 
 Candidate search:
   --disable-candidate-search      Compile only the requested option set.
+  --disable-optimization NAME     Disable one alternative for a controlled comparison.
+  --finite-domain-work N          Arithmetic search work units (not program cells).
+                                  On exhaustion keep the entire original listing.
   --fast                          Enable bounded candidate search (default).
   --fast-threshold-ms N           Enable fast search and set per-candidate limit.
   --exhaustive-candidate-search   Disable the bounded cost filter.
@@ -652,6 +657,31 @@ void print_json_report(const mkpro::CompileResult& result) {
   print_json_runtime_cost(result.runtime_cost);
   std::cout << ",\n    \"sizeAttribution\": ";
   print_json_size_attribution(result.size_attribution, "      ");
+  if (!result.optimization_decisions.empty()) {
+    std::cout << ",\n    \"optimizationDecisions\": [";
+    bool first = true;
+    for (const auto& decision : result.optimization_decisions) {
+      if (!first) std::cout << ",";
+      first = false;
+      std::cout << "\n      {\"name\": ";
+      print_json_string(std::cout, decision.name);
+      std::cout << ", \"status\": ";
+      print_json_string(std::cout, decision.status);
+      std::cout << ", \"before\": " << decision.before << ", \"after\": " << decision.after
+                << ", \"saved\": " << (decision.before - decision.after)
+                << ", \"setupBefore\": " << decision.setup_before
+                << ", \"setupAfter\": " << decision.setup_after;
+      if (decision.limit) {
+        std::cout << ", \"work\": " << decision.work << ", \"limit\": " << *decision.limit
+                  << ", \"alternatives\": " << decision.alternatives
+                  << ", \"exhausted\": " << (decision.exhausted ? "true" : "false");
+      }
+      std::cout << ", \"reason\": ";
+      print_json_string(std::cout, decision.reason);
+      std::cout << "}";
+    }
+    std::cout << "\n    ]";
+  }
   std::cout << ",\n    \"candidates\": ";
   print_json_candidate_reports(result.candidates, "      ");
   std::cout << ",\n    \"machineFeaturesUsed\": ";
@@ -890,6 +920,19 @@ void print_human_analysis_report(const mkpro::CompileResult& result) {
             << ", considered: " << result.optimizer.considered
             << ", candidate: " << result.optimizer.candidate
             << ", planned: " << result.optimizer.planned << "\n";
+
+  if (!result.optimization_decisions.empty()) {
+    std::cout << "\n### Final optimization decisions\n";
+    for (const auto& d : result.optimization_decisions) {
+      std::cout << "- " << d.name << " [" << d.status << "] main=" << d.before
+                << " -> " << d.after << " saved=" << (d.before - d.after)
+                << " setup=" << d.setup_before << " -> " << d.setup_after;
+      if (d.limit)
+        std::cout << " work=" << d.work << "/" << *d.limit
+                  << " alternatives=" << d.alternatives << " exhausted=" << yes_no(d.exhausted);
+      std::cout << ": " << d.reason << "\n";
+    }
+  }
 
   std::cout << "\n### Capabilities\n";
   if (result.optimizer.capabilities.empty()) {
@@ -1278,6 +1321,27 @@ int run_compile_like(const std::string& command, std::vector<std::string> args) 
       options.ordinary_decimal_keyboard_input = true;
     } else if (arg == "--behavior-digest") {
       behavior_digest = true;
+    } else if (arg == "--disable-optimization") {
+      if (index + 1 >= args.size() || !options.disabled_optimization.empty() ||
+          !mkpro::known_optimization_switch(args[index + 1])) {
+        std::cerr << "specify exactly one --disable-optimization from:";
+        for (const auto& item : mkpro::optimization_switches) std::cerr << ' ' << item.name;
+        std::cerr << '\n';
+        return 64;
+      }
+      options.disabled_optimization = args[++index];
+    } else if (arg == "--finite-domain-work") {
+      if (index + 1 >= args.size()) {
+        std::cerr << "missing value for --finite-domain-work\n";
+        return 64;
+      }
+      const auto& text = args[++index];
+      const auto* end = text.data() + text.size();
+      const auto parsed = std::from_chars(text.data(), end, options.finite_domain_work_limit);
+      if (parsed.ec != std::errc{} || parsed.ptr != end) {
+        std::cerr << "invalid --finite-domain-work value: " << text << '\n';
+        return 64;
+      }
     } else if (arg == "--disable-candidate-search") {
       options.disable_candidate_search = true;
     } else if (arg == "--fast") {

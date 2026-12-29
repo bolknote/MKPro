@@ -868,6 +868,13 @@ target_link_libraries(mkpro_hardware_domains_tests PRIVATE mkpro_debug)
 mkpro_configure_target(mkpro_hardware_domains_tests)
 add_test(NAME mkpro.hardware_domains_compiler_and_rom COMMAND mkpro_hardware_domains_tests)
 
+add_executable(mkpro_optimization_impact tests/optimization_impact.cpp)
+target_link_libraries(mkpro_optimization_impact PRIVATE mkpro_debug)
+mkpro_configure_target(mkpro_optimization_impact)
+add_test(NAME mkpro.optimization_impact_replays_full_compilations
+  COMMAND mkpro_optimization_impact --check
+  WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/..")
+
 add_executable(mkpro_helper_entry_store_factoring_tests
   tests/helper_entry_store_factoring_test.cpp)
 target_link_libraries(mkpro_helper_entry_store_factoring_tests PRIVATE mkpro_debug)

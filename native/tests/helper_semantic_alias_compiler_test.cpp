@@ -143,10 +143,13 @@ CompileResult compile_alias_composition_fixture(const std::string& mutation,
   return compile_source(alias_composition_fixture_source(mutation, stop), options);
 }
 
-CompileResult compile_alias_composition_with_candidates(AliasStop stop = AliasStop::Halt) {
+CompileResult compile_alias_composition_with_candidates(
+    AliasStop stop = AliasStop::Halt,
+    std::size_t work_limit = CompileOptions{}.finite_domain_work_limit) {
   CompileOptions options;
   options.analysis = true;
   options.budget = 999;
+  options.finite_domain_work_limit = work_limit;
   options.fast_candidate_search = true;
   return compile_source(alias_composition_fixture_source("", stop), options);
 }
@@ -212,6 +215,13 @@ void helper_semantic_alias_compiler_composes_with_natural_target_layout() {
           "candidate search must not lose to the fixed helper composition");
   require(selected.steps.size() <= 89,
           "candidate search should retain the 89-cell helper composition or improve it");
+  const auto generous = compile_alias_composition_with_candidates(
+      AliasStop::Halt, 10 * CompileOptions{}.finite_domain_work_limit);
+  require(generous.implemented &&
+              std::equal(selected.steps.begin(), selected.steps.end(),
+                         generous.steps.begin(), generous.steps.end(),
+                         [](const auto& a, const auto& b) { return a.opcode == b.opcode; }),
+          "the normal work budget must preserve the full search's helper composition");
   require(has_optimization(selected, "fast-candidate-search"),
           "candidate search should report its bounded proof-gated comparison");
   require(has_optimization(selected, "helper-semantic-alias") ||

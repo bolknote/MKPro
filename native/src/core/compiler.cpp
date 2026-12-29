@@ -55,6 +55,7 @@
 #include "mkpro/core/natural_target_component_layout.hpp"
 #include "mkpro/core/passes/finite_mode_representation.hpp"
 #include "mkpro/core/passes/finite_domain.hpp"
+#include "mkpro/core/optimization_controls.hpp"
 #include "mkpro/core/passes/hardware_representations.hpp"
 #include "mkpro/core/passes/hardware_domains.hpp"
 #include "mkpro/core/selector_vacancy_layout.hpp"
@@ -55653,7 +55654,8 @@ static CompileResult compile_with_input_storage(
         sign_pack_state(*ast.v2, context.optimizations, options.sign_packed_state_plans,
                         options.sign_packed_state_plans.size() >= 2U ? "sign-pack-state-tuple"
                                                                      : "sign-pack-state");
-        core::passes::reduce_sign_projections(*ast.v2, options.sign_packed_state_plans);
+        if (options.disabled_optimization != "sign-projection")
+          core::passes::reduce_sign_projections(*ast.v2, options.sign_packed_state_plans);
       }
       if (options.normalize_private_countdowns) {
         const auto count = core::passes::normalize_private_countdowns(*ast.v2);
@@ -60063,6 +60065,7 @@ std::string reclaim_base_key(const CompileOptions& options) {
       << ";disable_aggressive_post_layout=" << options.disable_aggressive_post_layout
       << ";return_stack_script=" << options.return_stack_script
       << ";private_countdowns=" << options.normalize_private_countdowns
+      << ";disable_sign_projection=" << (options.disabled_optimization == "sign-projection")
       << ";disable_return_stack_script=" << options.disable_return_stack_script
       << ";disable_return_suffix_gadget=" << options.disable_return_suffix_gadget
       << ";defer_return_suffix_until_callee_hole="
@@ -85753,31 +85756,73 @@ static void consider_packed_bcd_layout(const std::string& source, const CompileO
   refresh_rejection_dependent_reports(result, options);
 }
 
+static std::size_t delivered_setup_size(const CompileResult& program) {
+  return program.setup_program ? program.setup_program->steps.size() : 0U;
+}
+
+static OptimizationDecision start_decision(const CompileResult& program, std::string name) {
+  const auto size = program.steps.size();
+  const auto setup = delivered_setup_size(program);
+  return {.name = std::move(name), .status = "skipped", .before = size, .after = size,
+          .setup_before = setup, .setup_after = setup};
+}
+
+static void selected_decision(OptimizationDecision& decision, const CompileResult& winner,
+                              std::string reason) {
+  decision.status = "selected";
+  decision.reason = std::move(reason);
+  decision.after = winner.steps.size();
+  decision.setup_after = delivered_setup_size(winner);
+}
+
+static const char* late_search_blocker(const CompileOptions& options, const CompileResult& result) {
+  if (!result.implemented || result.items.empty()) return "No completed input image.";
+  if (options.disable_candidate_search) return "Candidate search disabled.";
+  if (options.disable_aggressive_post_layout) return "Post-layout search disabled.";
+  if (result.manual_startup_sequence) return "Manual startup fixes the entry contract.";
+  if (result.feature_profile != FeatureProfile::Standard) return "Requires stock MK-61 memory.";
+  return nullptr;
+}
+
 // This is an edge out of the completed winner, not a pass inside each
 // register permutation. No program, budget or cache entry is modified until
 // the shorter image has passed the same final publication gate.
 static void consider_finite_domain_arithmetic(const std::string& source,
                                               const CompileOptions& options,
-                                              CompileResult& result) {
-  if (!result.implemented || options.disable_candidate_search ||
-      options.disable_aggressive_post_layout || result.manual_startup_sequence ||
-      result.feature_profile != FeatureProfile::Standard || result.items.empty())
+                                              CompileResult& result,
+                                              OptimizationDecision& decision) {
+  constexpr auto name = "finite-domain-arithmetic";
+  decision.limit = options.finite_domain_work_limit;
+  if (options.disabled_optimization == name) {
+    decision.status = "disabled";
+    decision.reason = "Disabled for comparison.";
     return;
-
+  }
+  if (const auto* reason = late_search_blocker(options, result)) {
+    decision.reason = reason;
+    return;
+  }
   const auto owner = result.layout_search_continuation &&
           result.layout_search_continuation->completed_options
       ? *result.layout_search_continuation->completed_options : options;
-  if (effective_optimizer_feature_profile(owner) != result.feature_profile) return;
-  auto proposal = core::passes::finite_domain_superoptimizer(result.items, result.preloads);
-  if (proposal.reason.empty()) return;
-  constexpr auto name = "finite-domain-arithmetic";
+  if (effective_optimizer_feature_profile(owner) != result.feature_profile) {
+    decision.reason = "Incompatible optimizer profile.";
+    return;
+  }
+  auto proposal = core::passes::finite_domain_superoptimizer(
+      result.items, result.preloads, options.finite_domain_work_limit);
+  decision.work = proposal.work;
+  decision.exhausted = proposal.exhausted;
+  decision.alternatives = proposal.alternatives;
   const auto before = result.steps.size();
   const auto reject = [&](const std::string& reason) {
+    decision.status = proposal.exhausted ? "exhausted" : "rejected";
+    decision.reason = reason;
     result.candidates.push_back({.site = name, .variant = "exact-decimal",
         .steps = static_cast<int>(before), .selected = false, .reason = reason});
     refresh_rejection_dependent_reports(result, options);
   };
-  if (!proposal.saved) {
+  if (proposal.exhausted || !proposal.saved) {
     reject(proposal.reason);
     return;
   }
@@ -85810,6 +85855,7 @@ static void consider_finite_domain_arithmetic(const std::string& source,
       .reason = proposal.reason + " Final main listing " + std::to_string(before) +
           " -> " + std::to_string(candidate->steps.size()) + "; saved " +
           std::to_string(proposal.saved) + " cell(s), setup unchanged."});
+  selected_decision(decision, *candidate, proposal.reason);
   candidate->layout_search_continuation.reset();
   remember_completed_optimizer_context(*candidate, owner,
       std::make_shared<const CompileResult>(std::move(result)));
@@ -85821,32 +85867,62 @@ static void consider_finite_domain_arithmetic(const std::string& source,
 // bootstrap through another optimizer or share it with a different layout.
 static void consider_hardware_representations(const std::string& source,
                                                const CompileOptions& options,
-                                               CompileResult& result) {
-  if (!result.implemented || options.disable_candidate_search ||
-      options.disable_aggressive_post_layout || result.manual_startup_sequence ||
-      result.feature_profile != FeatureProfile::Standard || result.items.empty()) return;
+                                               CompileResult& result,
+                                               std::vector<OptimizationDecision>& decisions) {
+  if (const auto* reason = late_search_blocker(options, result)) {
+    auto& skip = decisions.emplace_back(start_decision(result, "hardware-representations"));
+    skip.reason = reason;
+    return;
+  }
   const auto owner = result.layout_search_continuation &&
           result.layout_search_continuation->completed_options
       ? *result.layout_search_continuation->completed_options : options;
-  if (effective_optimizer_feature_profile(owner) != result.feature_profile) return;
+  if (effective_optimizer_feature_profile(owner) != result.feature_profile) {
+    auto& skip = decisions.emplace_back(start_decision(result, "hardware-representations"));
+    skip.reason = "Incompatible optimizer profile.";
+    return;
+  }
   const auto before = result.steps.size();
   auto plans = core::passes::hardware_representations(result, options);
   core::passes::append_domain_representations(result, options, plans);
+  if (plans.empty()) {
+    auto& skip = decisions.emplace_back(start_decision(result, "hardware-representations"));
+    skip.reason = "No proved shorter hardware representation for this image and startup mode.";
+    return;
+  }
   std::stable_sort(plans.begin(), plans.end(), [](const auto& a, const auto& b) {
     return a.saved > b.saved;
   });
   for (auto& plan : plans) {
+    auto& decision = decisions.emplace_back(start_decision(result, plan.name));
+    if (options.disabled_optimization == plan.name) {
+      decision.status = "disabled";
+      decision.reason = "Disabled for comparison.";
+      continue;
+    }
+    decision.status = "rejected";
     SelectedAbsoluteDarkLayout layout{.items = std::move(plan.items),
         .preloads = result.preloads, .optimizations = {{plan.name, plan.detail}}};
     auto candidate = materialize_proved_layout_result(source, result, owner, layout);
     if (!candidate || !candidate->implemented || candidate->manual_startup_sequence ||
-        !plan.saved || candidate->steps.size() + plan.saved != before) continue;
+        !plan.saved || candidate->steps.size() + plan.saved != before) {
+      decision.reason = "Final layout did not realize the proposed saving and entry contract.";
+      continue;
+    }
     core::emit::lowering::compact_delivered_setup(*candidate, options);
     if (candidate->preloads != result.preloads || candidate->setup_hex != result.setup_hex ||
-        candidate->manual_setup_inputs.size() != result.manual_setup_inputs.size()) continue;
+        candidate->manual_setup_inputs.size() != result.manual_setup_inputs.size()) {
+      decision.reason = "Setup or register preloads changed.";
+      continue;
+    }
     candidate->manual_startup_sequence = std::move(plan.startup);
-    if (candidate_needs_static_proof_gate(owner) &&
-        optimizer_static_gate_rejection_reason(owner, *candidate)) continue;
+    if (candidate_needs_static_proof_gate(owner)) {
+      if (const auto reason = optimizer_static_gate_rejection_reason(owner, *candidate)) {
+        decision.reason = *reason;
+        continue;
+      }
+    }
+    selected_decision(decision, *candidate, plan.detail);
     candidate->runtime_cost = runtime_cost_for_result(*candidate);
     candidate->candidates.push_back({.site = plan.name, .variant = "hardware-representation",
         .steps = static_cast<int>(candidate->steps.size()), .selected = true,
@@ -85861,42 +85937,74 @@ static void consider_hardware_representations(const std::string& source,
 }
 
 static void consider_private_countdowns(const std::string& source, const CompileOptions& options,
-                                        CompileResult& result) {
+                                        CompileResult& result,
+                                        std::vector<OptimizationDecision>& decisions) {
+  constexpr auto name = "private-countdown-scheduling";
+  auto& decision = decisions.emplace_back(start_decision(result, name));
+  if (options.disabled_optimization == name) {
+    decision.status = "disabled";
+    decision.reason = "Disabled for comparison.";
+    return;
+  }
   if (!result.implemented || !result.diagnostics.empty() || options.disable_candidate_search ||
-      options.normalize_private_countdowns || source.find("while") == std::string::npos) return;
+      options.normalize_private_countdowns || source.find("while") == std::string::npos) {
+    decision.reason = "No eligible countdown search root.";
+    return;
+  }
   // Do not pay for a second layout root solely because a program has loops.
   try {
     auto parsed = core::detail::parse_candidate_program(source);
-    if (!parsed.v2 || !core::passes::normalize_private_countdowns(*parsed.v2)) return;
+    if (!parsed.v2 || !core::passes::normalize_private_countdowns(*parsed.v2)) {
+      decision.reason = "No independent private countdown with a dead exit value.";
+      return;
+    }
   } catch (const ParseError&) {
-    return; // the selected profile may have used non-default parser options
+    decision.reason = "Alternative parser profile unavailable.";
+    return;
   }
   auto choice = options;
   choice.normalize_private_countdowns = true;
   auto candidate = compile_source_for_layout(source, choice);
+  decision.status = "rejected";
   if (!candidate.implemented || !candidate.diagnostics.empty() ||
-      candidate.steps.size() >= result.steps.size() ||
       candidate.feature_profile != result.feature_profile ||
       candidate.manual_setup_inputs.size() != result.manual_setup_inputs.size() ||
       candidate.manual_startup_sequence || result.manual_startup_sequence ||
-      (candidate.setup_program ? candidate.setup_program->steps.size() : 0U) >
-          (result.setup_program ? result.setup_program->steps.size() : 0U)) return;
-  candidate.candidates.push_back({.site = "private-countdown-scheduling",
-      .variant = "trailing-decrement", .steps = static_cast<int>(candidate.steps.size()),
-      .selected = true, .reason = "Smaller delivered layout with no increase in setup size."});
+      delivered_setup_size(candidate) > delivered_setup_size(result)) {
+    decision.reason = "Alternative does not preserve the profile, setup or entry contract.";
+    return;
+  }
+  if (candidate.steps.size() >= result.steps.size()) {
+    decision.reason = "Alternative uses " + std::to_string(candidate.steps.size()) +
+                      " cells; no net main saving.";
+    return;
+  }
+  // This is a new root, not a contraction of the previous image. Do not
+  // attribute any savings from superseded stages to the final artifact.
+  for (auto& prior : decisions) {
+    if (prior.status != "selected") continue;
+    prior.status = "superseded";
+    prior.reason += " Replaced by the countdown layout root.";
+    prior.after = prior.before;
+    prior.setup_after = prior.setup_before;
+  }
+  selected_decision(decision, candidate, "Smaller delivered layout with no increase in setup size.");
+  candidate.candidates.push_back({.site = name, .variant = "trailing-decrement",
+      .steps = static_cast<int>(candidate.steps.size()), .selected = true, .reason = decision.reason});
   result = std::move(candidate);
 }
 
-CompileResult compile_source(std::string source, const CompileOptions& options) {
-  core::detail::CompilationMemo compilation_memo;
-  // An intermediate layout may still shrink. Enforce the caller's budget
-  // once, after all profile searches, including a cached winning layout.
-  auto result = compile_source_for_layout(source, options);
+static CompileResult finish_optimization_search(const std::string& source,
+                                                 const CompileOptions& options,
+                                                 CompileResult result) {
+  std::vector<OptimizationDecision> decisions;
   consider_packed_bcd_layout(source, options, result);
   consider_finite_display_layout(source, options, result);
-  consider_finite_domain_arithmetic(source, options, result);
-  consider_hardware_representations(source, options, result);
-  consider_private_countdowns(source, options, result);
+  auto& arithmetic = decisions.emplace_back(start_decision(result, "finite-domain-arithmetic"));
+  consider_finite_domain_arithmetic(source, options, result, arithmetic);
+  consider_hardware_representations(source, options, result, decisions);
+  consider_private_countdowns(source, options, result, decisions);
+  if (options.analysis) result.optimization_decisions = std::move(decisions);
   // Layout replays can use a larger analysis budget. Report the same
   // caller budget that we enforce, including for a cached winning layout.
   result.budget = options.budget;
@@ -85912,6 +86020,33 @@ CompileResult compile_source(std::string source, const CompileOptions& options) 
     }
   }
   return result;
+}
+
+CompileResult compile_source(std::string source, const CompileOptions& options) {
+  if (!options.disabled_optimization.empty() &&
+      !known_optimization_switch(options.disabled_optimization))
+    throw std::invalid_argument("Unknown optimization: " + options.disabled_optimization);
+  core::detail::CompilationMemo compilation_memo;
+  return finish_optimization_search(source, options, compile_source_for_layout(source, options));
+}
+
+void compare_optimization_variants(const std::string& source, const CompileOptions& options,
+                                   const OptimizationComparison& visit) {
+  if (!options.disabled_optimization.empty())
+    throw std::invalid_argument("Impact measurements require an unmodified baseline.");
+  core::detail::CompilationMemo compilation_memo;
+  // Share only the immutable input to the late stages, never the winner
+  // chosen by them. Every trial runs all downstream stages and budget gates.
+  const auto root = compile_source_for_layout(source, options);
+  const auto enabled = finish_optimization_search(source, options, root);
+  for (const auto& entry : optimization_switches) {
+    auto control = options;
+    control.disabled_optimization = entry.name;
+    auto disabled = entry.affects_lowering
+        ? compile_source_for_layout(source, control) : root;
+    const auto alternative = finish_optimization_search(source, control, std::move(disabled));
+    visit(entry.name, enabled, alternative);
+  }
 }
 
 } // namespace mkpro

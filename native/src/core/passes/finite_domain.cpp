@@ -183,6 +183,17 @@ class Search {
     return it->second;
   }
 
+  // A binary pop and a unary operation differ below X, but neither
+  // depends on the arithmetic result there. Use the same transfer when
+  // pruning a last step as when executing it.
+  static State arithmetic_stack(State state, bool binary, int result) {
+    const auto [x, y, z, t, x1] = state.stack;
+    state.stack = binary ? std::array{result, z, t, t, x}
+                         : std::array{result, y, z, t, x};
+    state.entry = Entry::Lift;
+    return state;
+  }
+
   std::optional<State> step(State state, int op) {
     if (!work.charge(1)) return std::nullopt;
     const auto [x, y, z, t, x1] = state.stack;
@@ -202,9 +213,7 @@ class Search {
     } else if (alu(op)) {
       const auto result = evaluate(op, y, x);
       if (!result) return std::nullopt;
-      state.stack = op <= 0x13 ? std::array{*result, z, t, t, x}
-                               : std::array{*result, y, z, t, x};
-      state.entry = Entry::Lift;
+      state = arithmetic_stack(state, op <= 0x13, *result);
       state.touches_x2 |= opcode_by_code(op).x2_effect != X2Effect::Preserves;
     } else {
       return std::nullopt;
@@ -248,11 +257,33 @@ public:
     std::vector<Prefix> layer{{initial, {}}};
     std::set<State> seen{initial};
     const auto limit = std::min(max_window, program.size() - 1U);
+    // At the last depth there is no successor search: only an ALU
+    // instruction can win. Reject prefixes whose non-result lanes already
+    // disagree. Among survivors an identical operand tuple has the same
+    // result for every row and opcode. Its first visit either returns the
+    // winner or rules out that entire tuple. Never merge interior states.
+    std::set<int> final_unary;
+    std::set<std::pair<int, int>> final_binary;
     for (std::size_t length = 1; length <= limit; ++length) {
       std::vector<Prefix> next;
       for (const auto& [before, code] : layer) {
+        bool unary = true;
+        bool binary = true;
+        if (length == limit) {
+          const int x = before.stack[0], y = before.stack[1];
+          if (x < 0) continue;
+          const auto possible = [&](bool pop) {
+            return !(live & changed_lanes(goal, arithmetic_stack(before, pop, goal.stack[0])));
+          };
+          unary = possible(false) && final_unary.insert(x).second;
+          binary = !wide && y >= 0 && possible(true) && final_binary.emplace(y, x).second;
+          if (!unary && !binary) continue;
+        }
         for (int op : alphabet) {
-          if (length == limit && !alu(op)) break;
+          if (length == limit) {
+            if (!alu(op)) break;
+            if (!(op <= 0x13 ? binary : unary)) continue;
+          }
           const auto after = step(before, op);
           if (work.exhausted) return {};
           if (!after) continue;
@@ -781,7 +812,7 @@ FiniteDomainProposal finite_domain_superoptimizer(
     const std::vector<MachineItem>& items, const std::vector<PreloadReport>& preloads,
     std::size_t budget) {
   const auto candidates = windows(items);
-  if (candidates.empty()) return {};
+  if (candidates.empty()) return {.reason = "No eligible arithmetic window."};
   auto image = items;
   for (auto& item : image) {
     if (item.kind != MachineItemKind::Op || item.indirect_memory_targets) continue;
@@ -825,7 +856,8 @@ FiniteDomainProposal finite_domain_superoptimizer(
   constexpr auto policy = NumericRangeInputPolicy::ValidatedRegisterTransport;
   const auto ranges = prove_post_layout_numeric_ranges(
       ops, *graph, lift, queries, &preloads, 100000, policy);
-  if (ranges.exhausted) return {.reason = "Numeric proof budget exhausted."};
+  if (ranges.exhausted)
+    return {.reason = "Numeric proof budget exhausted; kept original.", .exhausted = true};
 
   std::map<std::size_t, Rows> domains;
   std::map<std::size_t, std::vector<int>> requests;
@@ -840,7 +872,8 @@ FiniteDomainProposal finite_domain_superoptimizer(
   if (domains.empty()) return {.reason = "No exhaustive small decimal input domain."};
   const auto memory = prove_post_layout_register_numeric_values(
       ops, *graph, lift, requests, &preloads, 100000, policy);
-  if (memory.exhausted) return {.reason = "Register proof budget exhausted."};
+  if (memory.exhausted)
+    return {.reason = "Register proof budget exhausted; kept original.", .exhausted = true};
 
   Work work{budget};
   std::vector<Rewrite> choices;
@@ -863,25 +896,34 @@ FiniteDomainProposal finite_domain_superoptimizer(
         if (!stack)
           stack = prove_post_layout_stack_numeric_values(
               ops, *graph, lift, queries, &preloads, 100000, policy);
+        if (stack->exhausted)
+          return {.work = work.used, .reason = "Stack proof budget exhausted; kept original.",
+                  .alternatives = choices.size(), .exhausted = true};
         ys = expand_second_operand(*stack, inputs[start], xs);
       }
       domains.at(start) = xs;
       searches.try_emplace(start, work, xs, available(memory, inputs[start]), ys);
     }
     auto sequence = searches.at(start).shorter(code, inputs[start].lift, mask);
-    if (work.exhausted) break;
+    // The limit applies to the whole search, not to each window. Publishing
+    // an earlier hit would make the result depend on the enumeration prefix.
+    if (work.exhausted)
+      return {.work = work.used, .reason = "Arithmetic search budget exhausted; kept original.",
+              .alternatives = choices.size(), .exhausted = true};
     if (sequence.code.empty()) continue;
     choices.push_back({window, inputs[start].address, std::move(sequence), domains.at(start).size()});
   }
   if (!choices.empty()) {
     if (auto result = select_schedule(image, *original, choices)) {
       result->work = work.used;
+      result->alternatives = choices.size();
       return std::move(*result);
     }
   }
-  return {.work = work.used, .reason = work.exhausted
-      ? "Arithmetic search budget exhausted; kept original."
-      : "No shorter compatible sequence with the same live effects."};
+  return {.work = work.used, .reason = choices.empty()
+      ? "No shorter sequence with the same live effects."
+      : "No combination preserved the final graph, address overlays and live effects.",
+      .alternatives = choices.size()};
 }
 
 } // namespace mkpro::core::passes

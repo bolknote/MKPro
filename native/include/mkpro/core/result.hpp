@@ -123,6 +123,24 @@ struct RuntimeCostReport {
   std::string reason;
 };
 
+inline constexpr std::size_t finite_domain_default_work = 100000;
+
+// Separate from candidate ranking: the decision trace belongs to this
+// invocation, not to the layout or the cache entry that supplied its input.
+struct OptimizationDecision {
+  std::string name;
+  std::string status;
+  std::string reason;
+  std::size_t before = 0;
+  std::size_t after = 0;
+  std::size_t setup_before = 0;
+  std::size_t setup_after = 0;
+  std::size_t work = 0;
+  std::optional<std::size_t> limit;
+  std::size_t alternatives = 0;
+  bool exhausted = false;
+};
+
 struct CandidateReport {
   std::string site;
   std::string variant;
@@ -591,6 +609,9 @@ struct CompileOptions {
   std::vector<SignPackedStatePlan> sign_packed_state_plans;
   std::vector<RegisterShare> forced_register_shares;
   std::vector<LogicalRegisterAssignment> forced_logical_register_assignments;
+  // Diagnostic controls. Neither changes the target's program memory budget.
+  std::string disabled_optimization;
+  std::size_t finite_domain_work_limit = finite_domain_default_work;
 };
 
 inline FeatureProfile effective_optimizer_feature_profile(const CompileOptions& options) {
@@ -637,6 +658,7 @@ struct CompileResult {
   // Immutable, compiler-private IR checkpoints. Copies/cache hits retain the
   // same continuation; public reports contain only closed selected artifacts.
   std::shared_ptr<const OptimizerLayoutContinuation> layout_search_continuation;
+  std::vector<OptimizationDecision> optimization_decisions;
 };
 
 CompileResult compile_source_stub(std::string source, const CompileOptions& options);

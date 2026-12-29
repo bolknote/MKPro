@@ -228,6 +228,20 @@ void finite_domain_contract() {
                                 label("square"), op(0x0e), op(0x12), call});
   calls.insert(calls.end(), root.begin(), root.end());
   smaller(calls, 2);
+  // Run the same closed graph twice, with a work limit that permits at
+  // least one whole solution but not the complete search. No prefix wins.
+  const auto full = finite_domain_superoptimizer(calls, registers);
+  require(full.work > 1 && full.alternatives >= 2 && !full.exhausted && full.saved == 2,
+          "the fixture needs independent early and late winners");
+  const auto exact_budget = finite_domain_superoptimizer(calls, registers, full.work);
+  require(!exact_budget.exhausted && exact_budget.saved == full.saved &&
+              exact_budget.work == full.work,
+          "consuming the last allowed unit is not exhaustion");
+  const auto interrupted = finite_domain_superoptimizer(calls, registers, full.work - 1);
+  require(interrupted.exhausted && interrupted.alternatives > 0 && !interrupted.saved &&
+              interrupted.items.empty() && interrupted.work < full.work &&
+              interrupted.reason.find("budget") != std::string::npos,
+          "the work cap must discard every earlier winner, not just the unfinished window");
   auto unknown = calls;
   (unknown.end() - 4)->indirect_flow_targets.reset();
   unchanged(unknown, "an unresolved indirect edge cannot license a local proof");
