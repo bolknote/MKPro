@@ -85945,8 +85945,12 @@ static void consider_private_countdowns(const std::string& source, const Compile
     decision.reason = "Disabled for comparison.";
     return;
   }
-  if (!result.implemented || !result.diagnostics.empty() || options.disable_candidate_search ||
-      options.normalize_private_countdowns || source.find("while") == std::string::npos) {
+  if (const auto failure = optimization_image_failure(result); !failure.empty()) {
+    decision.reason = "Cannot schedule from this layout: " + failure;
+    return;
+  }
+  if (options.disable_candidate_search || options.normalize_private_countdowns ||
+      source.find("while") == std::string::npos) {
     decision.reason = "No eligible countdown search root.";
     return;
   }
@@ -85965,8 +85969,11 @@ static void consider_private_countdowns(const std::string& source, const Compile
   choice.normalize_private_countdowns = true;
   auto candidate = compile_source_for_layout(source, choice);
   decision.status = "rejected";
-  if (!candidate.implemented || !candidate.diagnostics.empty() ||
-      candidate.feature_profile != result.feature_profile ||
+  if (const auto failure = optimization_image_failure(candidate); !failure.empty()) {
+    decision.reason = "Countdown layout failed: " + failure;
+    return;
+  }
+  if (candidate.feature_profile != result.feature_profile ||
       candidate.manual_setup_inputs.size() != result.manual_setup_inputs.size() ||
       candidate.manual_startup_sequence || result.manual_startup_sequence ||
       delivered_setup_size(candidate) > delivered_setup_size(result)) {

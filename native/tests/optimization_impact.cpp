@@ -27,17 +27,6 @@ std::string read_source(const fs::path& path) {
   return std::string(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
 }
 
-// The CLI can emit a complete listing with notes about rejected alternatives
-// or warnings. A diagnostic is fatal only at error severity, on either side.
-std::string measurement_failure(const CompileResult& result) {
-  for (const auto& diagnostic : result.diagnostics) {
-    if (diagnostic.severity == mkpro::DiagnosticSeverity::Error)
-      return "error[" + diagnostic.code + "]: " + diagnostic.message;
-  }
-  if (!result.implemented || result.steps.empty()) return "no executable listing";
-  return {};
-}
-
 int setup_size(const CompileResult& r) {
   return r.setup_program ? static_cast<int>(r.setup_program->steps.size()) : 0;
 }
@@ -63,16 +52,16 @@ void check_replay() {
     auto sample = original;
     sample.diagnostics = {{mkpro::DiagnosticSeverity::Note, "skipped", "Alternative not used"},
                           {mkpro::DiagnosticSeverity::Warning, "warning", "Check user input"}};
-    require(measurement_failure(sample).empty(), "Notes and warnings must allow comparison");
+    require(mkpro::optimization_image_failure(sample).empty(), "Notes and warnings must allow comparison");
     sample.diagnostics.push_back({mkpro::DiagnosticSeverity::Error, "setup", "Out of space"});
-    require(measurement_failure(sample) == "error[setup]: Out of space",
+    require(mkpro::optimization_image_failure(sample) == "error[setup]: Out of space",
             "A later error must reject even a populated listing");
     sample.diagnostics.clear();
     sample.implemented = false;
-    require(!measurement_failure(sample).empty(), "A partial compilation is not a control");
+    require(!mkpro::optimization_image_failure(sample).empty(), "A partial compilation is not a control");
     sample.implemented = true;
     sample.steps.clear();
-    require(!measurement_failure(sample).empty(), "An absent listing is not a zero-cell control");
+    require(!mkpro::optimization_image_failure(sample).empty(), "An absent listing is not a zero-cell control");
   }
   const auto& decision = arithmetic(original);
   require(original.implemented && decision.status == "selected" &&
@@ -119,7 +108,7 @@ void measure(const fs::path& path, const CompileOptions& base) {
   const auto sample = path.stem().string();
   mkpro::compare_optimization_variants(source, options,
       [&](std::string_view name, const CompileResult& enabled, const CompileResult& off) {
-        if (const auto failure = measurement_failure(enabled); !failure.empty())
+        if (const auto failure = mkpro::optimization_image_failure(enabled); !failure.empty())
           throw std::runtime_error(sample + ": baseline: " + failure);
         const auto cells = static_cast<int>(enabled.steps.size());
         const auto setup = setup_size(enabled);
@@ -130,7 +119,7 @@ void measure(const fs::path& path, const CompileOptions& base) {
             });
         std::cout << sample << '\t' << name << '\t' << cells << '\t' << setup << '\t'
                   << enabled.manual_startup_sequence.has_value() << '\t' << terminal_word;
-        if (!measurement_failure(off).empty()) {
+        if (!mkpro::optimization_image_failure(off).empty()) {
           std::cout << "\tNA\tNA\tNA\tNA\tNA\tno-control\n";
           return;
         }

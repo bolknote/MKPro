@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <array>
 #include <functional>
+#include <string>
 #include <string_view>
 
 namespace mkpro {
@@ -38,6 +39,17 @@ inline constexpr std::array optimization_switches{
 inline bool known_optimization_switch(std::string_view name) {
   return std::any_of(optimization_switches.begin(), optimization_switches.end(),
                      [name](const auto& entry) { return entry.name == name; });
+}
+
+// A rejected alternative can leave notes on a successful compilation.
+// Compare only complete images, treating diagnostics exactly as the CLI does.
+inline std::string optimization_image_failure(const CompileResult& result) {
+  for (const auto& diagnostic : result.diagnostics) {
+    if (diagnostic.severity == DiagnosticSeverity::Error)
+      return "error[" + diagnostic.code + "]: " + diagnostic.message;
+  }
+  if (!result.implemented || result.steps.empty()) return "no executable listing";
+  return {};
 }
 
 // Invoke the visitor synchronously with the delivered incumbent and one
