@@ -5,6 +5,7 @@
 
 namespace mkpro::core::emit {
 
+bool needs_extremum_guard(const Expression& expression, const LoweringContext& context);
 void collect_operand_origins(LoweringContext& context, const V2Program& program);
 std::optional<std::string> singleton_draw_result(const Expression& expression,
                                                  const V2Program* resumable = nullptr);

@@ -20,6 +20,8 @@ StableFlowSelectorRegisters available_stable_flow_selectors(
     const std::vector<IrOp>& ops, const std::set<std::string>& reserved,
     AddressSpaceModel model);
 
+bool clobbers_pending_dot(const std::vector<IrOp>& ops, std::size_t index);
+
 struct IndirectFlowOptions {
   bool relax_max_target_guard = false;
   // When true, sites whose target lies AFTER the site address (forward) are also

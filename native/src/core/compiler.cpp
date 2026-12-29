@@ -26963,6 +26963,12 @@ bool lower_current_x_preserving_operand_to_x(LoweringContext& context,
                                              const Expression& expression) {
   if (!preserves_pending_x(expression))
     return false;
+  if (expression.kind == "identifier" && x_holds_identifier(context, expression.name)) {
+    // An alias describes the same physical X. A normal recall would be
+    // elided, leaving an unrelated Y as the other comparison operand.
+    context.emitter.emit_op(0x0e, "В↑", "duplicate comparison operand");
+    return true;
+  }
   if (is_simple_stack_load(expression))
     return lower_expression_to_x(context, expression);
   const bool previous_expression_helper = context.emitting_expression_helper;
@@ -54672,7 +54678,12 @@ void close_keyboard_exponent_entry(std::vector<MachineItem>& items) {
       ++i;
       continue;
     }
-    if (item.kind == MachineItemKind::Op && !item.raw && !item.manual_interaction) {
+    if (item.kind == MachineItemKind::Op && !item.raw) {
+      // entered() accepts the same open exponent as read(). A manual
+      // protocol resumes with the value typed at its last step.
+      if (item.manual_interaction &&
+          item.manual_interaction->kind == ManualInteractionAnchorKind::ContinuousResume)
+        keyboard = true;
       if (item.opcode == 0x50 && item.stop_disposition == StopDisposition::Resumable) {
         keyboard = true;
         continue;
@@ -54687,6 +54698,8 @@ void close_keyboard_exponent_entry(std::vector<MachineItem>& items) {
       if (keyboard && item.opcode == 0x0b) {
         auto lift = MachineItem::op(0x0e, "В↑");
         lift.comment = "close keyboard exponent entry before sign change";
+        if (item.manual_interaction)
+          lift.manual_interaction = std::exchange(items[i].manual_interaction, std::nullopt);
         lift.roles.push_back("preserve-dependent-current-x");
         items.insert(items.begin() + static_cast<std::ptrdiff_t>(i), std::move(lift));
         ++i;

@@ -213,6 +213,11 @@ and `halt(1, x * 0.5 * 2)` displays `123`. For
 shows `123`. Both references read the same slot. A subscript containing
 `read()` requests a fresh value on each access.
 
+With the same declarations, `halt(1, x / 2 + x / 2)` and
+`halt(1, sum(v[1], v[1], -v[1]))` also show `123`. The range of the
+whole field determines its width. For odd `x` each half has a fractional
+part, yet their sum is an integer that fits in two places.
+
 For `packed` fields `a = 1` and `b = 2`, `halt(a, ".", b)` and
 `halt(a + 0, ".", b)` display `1,2`. Repeating `a` displays `1,1`.
 A bitwise row such as `bit_not(5 / 9)` after the point uses its video
@@ -403,6 +408,21 @@ If `ask(t)` starts with `y = read()` and returns `y + t`,
 `halt(ask(1))` immediately after `pause(7)` adds one to the answer.
 Enter 3 to get 4. Insert `y = 5` between the pause and the call and
 the function requests another input, even though it overwrites the 5.
+
+Change the first line of the function to `y = read() + 1`. Enter 3 at
+`pause(7)` to get 5 immediately from `halt(ask(1))`. This also works for
+`ask(id(1))` with `fn id(t) { return t }`. The first label in `read(), 3`
+of a `match x + 0` can take the same answer. The second label is tested
+only if the first misses.
+
+Suppose `inc()` increments `y` from 2 to 3 and returns 3. Consider
+`pause(7)` followed by `halt((x && inc()) + read())`. When `x = 0`,
+enter 3 at the pause. The call is skipped and the result is 3. When
+`x = 1`, press `С/П` at 7 and enter 3 at the next stop. The call has
+updated `y`, the logical result is 1 and the final result is 4.
+
+The sign in `-entered()` also applies to the whole number. Enter
+`1E-8` at `pause(7)` to see `-1E-8` at `halt(-entered())`.
 
 An input stays in its variable until the next write. With `x = read()`
 and input 7, `pause(!x)` displays 0 and a subsequent `halt(x)` displays 7.
@@ -711,12 +731,19 @@ adds no run-time checks.
 
 If the entire possible index range lies outside the array, compilation
 fails. For `a: packed[0..1]`, `a[k] = 9` is invalid with a
-`k: counter 2..4` or an unchanged `k: packed = 2`. If a statement
-writes `k`, its initial value alone cannot establish the index.
+`k: counter 2..4`. With `k: packed = 2`, the value at the access matters.
+Putting `k = 1` before the write makes the index valid. Putting it after
+the write leaves the error in place. Likewise, assigning `x = k` to a
+`flag` fails if `k` is known to be 2 at that point.
 
 A skipped call in `0 && fix()` or `1 || fix()` leaves `k` untouched.
 The same applies to a skipped constant `match` arm or the body of
 `for i in 2..1`. A write inside `fix()` matters only if the call can run.
+
+For example, `match 1` skips `2..4 => fix()`. A label `1..3` always
+matches, so a call to `fix()` in `otherwise` is skipped. In both cases
+the compiler can keep the known value of `k` if no executed statement
+changes it.
 
 The destination index is evaluated before the write. With
 `a: packed[0..1] = [1, 2]`, the assignment `a[a[1]] = 9` fails because
@@ -1081,6 +1108,10 @@ variable. See [loop and branch stores](../examples/README.md#loop-and-branch-sto
   and tests the bound again. A `while` loop re-evaluates its condition.
   A `loop` jumps to the start of its body.
 
+In `for i in 1..1 { if i == x { break } }`, the counter stays at 1
+when `x = 1`. When `x = 4`, the loop finishes the iteration and steps
+to 2. Even a single iteration can leave two different counter values.
+
 Both statements work inside `if`, `unless`, and `match` arms. Using either
 outside a loop is an error. A function cannot break or continue a loop in
 its caller.
@@ -1356,6 +1387,10 @@ marks it once. For a final query on
 [two marks](../examples/README.md#two-marks-on-a-small-board), the
 compiler can compare coordinates directly.
 
+This shortcut also applies inside `halt(1 + line_count(m, q))`. Mark
+0 and 1, then query 0 to get 3 or 11 to get 2. On an empty board
+`line_count(m, q)` itself gives 0.
+
 `neighbor_count` excludes the cell itself and all positions off the board.
 On `board f(0..1, 0..1)`, marking only cell `0` gives zero occupied
 neighbors for `0` and one for `11`. Adjacent coordinates differ by one
@@ -1616,6 +1651,11 @@ the dividend, so `-7 % 3` gives `-1` and `7 % -3` gives `1`.
 while `7 % 2` gives `1`. When the quotient is exact, the compiler
 can test `n % 2 == 0` using only the fractional part of the quotient.
 This saves the final multiplication.
+
+With `x: counter 1..5`, `x % 2` is either 0 or 1. The compiler can
+replace `(x % 2) > x` with 0. In `(read() % 2) > 1` the call to
+`read()` still requests input.
+
 Use `%` for parity. The `К ∧` instruction in `bit_and` acts on the seven
 mantissa digits after the leading digit. Both `bit_and(1, 1)` and
 `bit_and(0, 1)` give `8`. For an octal digit, use `int(n / mask) % 2`
@@ -1740,6 +1780,12 @@ On those five rolls `n - 4 > 0` gives 0, 1, 1, 0, 1. With an unchanged
 `k = 4`, `n % k` gives 0, 2, 1, 1, 0. Define
 `fn roll() { return random(1..9) }` and display `!!(roll() % 2)` in a
 loop to get 0, 0, 1, 1, 0. Each turn consumes exactly one draw.
+
+With an unchanged field `k: packed = 4`, `min(n, k)`, `max(n, k)` and
+`int(n / k)` preserve the same sequence as the literal 4. For `n` in
+`1..9` both `(n - 1) % 2` and `(n + 1) % 2` test for even rolls. The
+first five answers are 1, 1, 0, 0, 1. For a negative dividend remember
+that the remainder has the sign of the dividend.
 
 For these rolls `frac(n / 2) * 2` and `n % 2` are equivalent. This
 depends on exact division. For example, `frac(7 / 3) * 3` gives
@@ -1874,6 +1920,15 @@ If `x` holds that result, `x == x` gives 1 on either path. Mask digits
 also matter for keyboard input. Enter `8.1` at `y = read()` and
 `bit_set(8.02, 7) == y` gives 0 because the mask on the left is `8.0A`.
 
+Store this mask in `x` and use `x` as a label in `match y`. It also
+misses the keyboard value `8.1`. With `fn id(t) { return t }`,
+`x == id(x)` gives 1 even when different paths assign either a number
+or a mask to `x`.
+
+After `x = 1` and `y = 1`, `x == y` gives 1. If both variables receive
+the same number from the keyboard, `x -= y` inside `if x == y` leaves
+zero in `x`.
+
 A loop that leaves a mask untouched preserves its comparison rule.
 An unreachable write inside `if 0` or a call from an unused function
 does not affect it. If all slots hold masks, a read through any valid
@@ -1948,6 +2003,12 @@ Suppose `x` and `y` are in `1..5` and `r` stays at least 5 through
 every `match` arm and subsequent update. Then `min(min(r, x), y + y)`
 equals `min(x, y + y)`. In [this example](../examples/README.md#bounds-after-a-match)
 the compiler removes the calculation of `r` and keeps both inputs.
+
+With `x: counter 1..5` and `r: packed = 1`, adding `min(x, r)`
+always increases `r` by 1. In the [example with a pause](../examples/README.md#an-exact-value-across-a-pause)
+the compiler computes `r = 2.25` in advance. Both reads and the pause
+remain. An overwritten assignment can disappear if it has no effect
+on later computations and requires no input, draw or other side effect.
 
 `max0(a, b)` follows the MK-61 `К max` instruction. Its companion
 `min0(a, b)` computes `-max0(-a, -b)`. Both return zero if either argument
@@ -2054,11 +2115,20 @@ positive. The MK-61 instructions `К [x]` and `К {x}` misinterpret that
 exponent. The compiler accounts for small quotients when dividing
 keyboard input. For `x = 1E-99`, `halt(x % 100)` displays `1E-99`.
 
+Define `fn tenth(t) { return t / 10 }` and enter `1E-99` in `x`.
+Both `sign(tenth(tenth(x)))` and `sign(min(x / 10, 3))` give 1.
+The quotient `x / 10` has exponent −100. The two exponent digits
+compared by `К max` can make −100 look like 0, so the compiler keeps
+this quotient on the stack when selecting the minimum.
+
 With `x = 1E-50` and an unchanged field `y = 1E-51` the product
 `x * y` retains its sign inside an expression. Both `int(x * y)` and
 `digit_at(x * y, 1)` give 0, while `frac(x * y) * 1E50` gives `1E-51`.
 The sign of `-(x ^ 3)` is −1. Both `sqr(x) % 4.5` and
 `min(sqr(x), z)` are positive when you enter 2 for `z`.
+
+Negating the second factor keeps the sign of the fraction. With
+the same `x` and `y`, `sign(frac(x * -y))` gives −1.
 
 At `x = 1E-50`, both `sign((x / 1E51) % 1)` and
 `sign(min(sqr(x), 0.1))` give 1. Storing such a small intermediate

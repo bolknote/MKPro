@@ -64,8 +64,13 @@ DIALOGUE_RELATIONS = ('read-state', 'guard-fallback', 'display-snapshot', 'manua
 STORAGE_RELATIONS = ('input-gap', 'parameter-entry', 'clamp-key', 'width-scale', 'width-element',
                      'mask-self', 'mask-key', 'indirect-power', 'small-square', 'bounded-join',
                      'hidden-negation', 'digit-shift', 'computed-modulo', 'computed-clamp')
+CONTEXT_RELATIONS = ('alias-equality', 'parameter-expression', 'guarded-effect', 'selector-offset',
+                     'entered-negation', 'mask-variable-label', 'returned-alias', 'width-halves',
+                     'width-bank-cancel', 'nested-tenths', 'quotient-bound', 'signed-factor',
+                     'board-context', 'bounded-prompt', 'branch-restore')
 STREAM_RELATIONS = ('stream-threshold', 'stream-clamp', 'stream-distance', 'stream-parity',
-                    'stream-shift', 'stream-divisor', 'stream-call')
+                    'stream-shift', 'stream-divisor', 'stream-call', 'stream-field-bound',
+                    'stream-field-int', 'stream-offset')
 # Recorded once from a reset MK-61 ROM running loop { pause(random(1..9)) }.
 # These are outcomes, not the internal generator state or raw samples.
 COLD_ROLLS = ('469189464167449179393976116174779463999177771971'
@@ -73,7 +78,8 @@ COLD_ROLLS = ('469189464167449179393976116174779463999177771971'
 # bank-roll contributes a second independent variant.
 REQUIRED_RELATIONS = (*RANDOM_RELATIONS, 'bank-absolute', *FLOW_RELATIONS, *INTERACTIONS,
                       *VALUE_RELATIONS, *BOUNDARY_RELATIONS, *STATE_RELATIONS,
-                      *DIALOGUE_RELATIONS, *STREAM_RELATIONS, *STORAGE_RELATIONS)
+                      *DIALOGUE_RELATIONS, *STREAM_RELATIONS, *STORAGE_RELATIONS,
+                      *CONTEXT_RELATIONS)
 
 
 class Builder:
@@ -1181,6 +1187,97 @@ class Builder:
         case.variants[relation] = case.source.replace(original, other)
         return case
 
+    def context_pair(self, relation):
+        """Keep the observable trace when changing where an operand is evaluated."""
+        self.use(relation)
+        d, key = self.r.randint(1, 9), self.r.randint(1, 9)
+        self.fields['x'] = 'packed'
+        self.inputs = [key]
+        self.body = ['x = read()']
+        if relation == 'alias-equality':
+            self.fields.update(a='packed', b='packed')
+            self.body.extend(['a = x', 'b = x'])
+            original, other = 'halt(a == b)', 'halt(1)'
+        elif relation == 'parameter-expression':
+            self.functions['ask'] = 'fn ask(t) {\nx = read() + 1\nreturn x + t\n}'
+            self.body = [f'pause({key})']
+            original, other = f'halt(ask({d}))', f'halt(read() + 1 + {d})'
+        elif relation == 'guarded-effect':
+            self.inputs = [self.r.randrange(2), key]
+            self.fields['y'] = f'packed = {d}'
+            self.functions['inc'] = 'fn inc() {\ny++\nreturn y\n}'
+            self.body.append(f'pause({d})')
+            original = 'halt((x && inc()) + read())'
+            other = 'halt((x != 0 && inc()) + read())'
+        elif relation == 'selector-offset':
+            self.fields['x'] = f'packed = {key}'
+            self.body = [f'pause({d})']
+            original = f'match x + 0 {{\nread(), {d} => halt(1)\notherwise => halt(0)\n}}'
+            other = original.replace('x + 0', 'x')
+        elif relation == 'entered-negation':
+            self.inputs = [f'{key}E{self.pick([-1, 1]) * d}']
+            self.body = [f'pause({key})']
+            original, other = 'halt(-entered())', 'halt(-read())'
+        elif relation == 'mask-variable-label':
+            self.fields['y'] = 'packed'
+            self.inputs = [self.pick(['8.1', '8.2'])]
+            self.body = ['x = bit_set(8.02, 7)', 'y = read()']
+            original = f'match y {{\nx => halt({d})\notherwise => halt(0)\n}}'
+            other = f'if y == x {{ halt({d}) }}\nhalt(0)'
+        elif relation == 'returned-alias':
+            self.functions['id'] = 'fn id(z) { return z }'
+            self.functions['choose'] = (f'fn choose(t) {{\nif t == 1 {{ return {d}.1 }}\n'
+                                        'return bit_set(8.02, 7)\n}')
+            self.inputs = [self.pick([1, 2])]
+            self.body = ['x = choose(read())']
+            original, other = 'halt(x == id(x))', 'halt(x == x)'
+        elif relation == 'width-halves':
+            self.fields['x'] = 'counter 0..99'
+            self.inputs = [self.r.randint(0, 99)]
+            part = self.pick(['x / 2 + x / 2', 'x * 2 * 0.5', 'x + 0.5 - 0.5'])
+            original, other = f'halt({d}, {part})', f'halt({d}, x)'
+        elif relation == 'width-bank-cancel':
+            self.fields = {'v': f'counter[1..2] 0..99 = [{self.r.randint(0, 99)}, {key}]'}
+            self.inputs, self.body = [], []
+            original, other = f'halt({d}, sum(v[1], v[1], -v[1]))', f'halt({d}, v[1])'
+        elif relation in ('nested-tenths', 'quotient-bound', 'signed-factor'):
+            self.inputs = [f'{key}E-99']
+            if relation == 'nested-tenths':
+                self.functions['tenth'] = 'fn tenth(t) { return t / 10 }'
+                original, other = 'halt(sign(tenth(tenth(x))))', 'halt(sign(x))'
+            elif relation == 'quotient-bound':
+                original, other = f'halt(sign(min(x / 10, {d})))', 'halt(sign(x))'
+            else:
+                self.inputs = [f'{key}E-50']
+                self.fields['y'] = 'packed = 1E-51'
+                original, other = 'halt(sign(frac(x * -y)))', 'halt(-sign(x))'
+        elif relation == 'board-context':
+            self.boards = ['board f(0..1, 0..1)']
+            self.fields = dict(a='coord(f)', b='coord(f)', q='coord(f)', m='cells(f) = 0')
+            self.inputs = [self.pick([0, 1, 10, 11]) for _ in range(3)]
+            self.body = ['a = read()', 'b = read()', 'q = read()', 'm += a', 'm += b']
+            original = f'halt({d} + line_count(m, q))'
+            other = f'halt({d + 1} + (a != b && (q == a || q == b)))'
+        elif relation == 'bounded-prompt':
+            self.fields.update(x='counter 1..5', y='counter 1..5', r='packed = 1')
+            self.inputs = [self.digit(), self.digit()]
+            self.body.append('y = read()')
+            original = ('match 1 {\n1, 3 => r += min(x, r)\notherwise => r -= y\n}\n'
+                        'r += 0.25\npause(r)\nhalt(max(abs(x), r))')
+            other = 'pause(2.25)\nhalt(max(x, 2.25))'
+        elif relation == 'branch-restore':
+            self.fields['y'] = 'packed'
+            self.inputs = [key, key]
+            self.body.append('y = read()')
+            original = 'if x == y { x -= y } else { x += y }\nhalt(x)'
+            other = 'if x == y { halt(0) }\nhalt(x + y)'
+        else:
+            raise ValueError(relation)
+        self.body.append(original)
+        case = self.finish()
+        case.variants[relation] = case.source.replace(original, other)
+        return case
+
     def stream_pair(self, relation, *, full=False):
         self.use(relation)
         self.use('rom-series')
@@ -1190,7 +1287,16 @@ class Builder:
         self.draws = ['0.' + digit for digit in COLD_ROLLS[:limit]]
         k = self.r.randint(2, 8)
         draw = 'n = random(1..9)'
-        if relation == 'stream-shift':
+        if relation in ('stream-field-bound', 'stream-field-int'):
+            self.fields['k'] = f'packed = {k}'
+            op = self.pick(['min', 'max'])
+            original = 'int(n / k)' if relation == 'stream-field-int' else f'{op}(n, k)'
+            other = original.replace('k', str(k))
+        elif relation == 'stream-offset':
+            shift = self.r.randint(-1, 9)
+            original = f'(n {shift:+d}) % 2'
+            other = '1 - n % 2' if shift % 2 else 'n % 2'
+        elif relation == 'stream-shift':
             original, other = f'n - {k} > 0', f'n > {k}'
         elif relation == 'stream-divisor':
             self.fields['k'] = f'packed = {k}'
@@ -1223,6 +1329,8 @@ class Builder:
         return case
 
     def build(self):
+        if self.index % 41 == 40:
+            return self.context_pair(self.pick(CONTEXT_RELATIONS))
         if self.index % 37 == 36:
             return self.storage_pair(self.pick(STORAGE_RELATIONS))
         if self.index % 29 == 28:
@@ -1295,6 +1403,20 @@ def alternate_inputs(case):
     if case.variants and case.inputs:
         # Keep the preconditions of the relation (e.g. k == x in a
         # partial prompt, or the literal copy of the position y).
+        if tags & {'entered-negation', 'nested-tenths', 'quotient-bound', 'signed-factor'}:
+            return replace(case, inputs=[str(-Decimal(case.inputs[0]))])
+        if 'branch-restore' in tags:
+            return replace(case, inputs=[case.inputs[0], case.inputs[1] % 9 + 1])
+        if 'guarded-effect' in tags:
+            return replace(case, inputs=[1 - case.inputs[0], case.inputs[1]])
+        if 'board-context' in tags:
+            return replace(case, inputs=[*case.inputs[:2], 11 - case.inputs[2]])
+        if 'bounded-prompt' in tags:
+            return replace(case, inputs=[case.inputs[0] % 5 + 1, case.inputs[1]])
+        if 'mask-variable-label' in tags:
+            return replace(case, inputs=['8.2' if case.inputs[0] == '8.1' else '8.1'])
+        if 'returned-alias' in tags:
+            return replace(case, inputs=[3 - case.inputs[0]])
         if tags & set(STORAGE_RELATIONS):
             if 'small-square' in tags:
                 return replace(case, inputs=[11 - n for n in case.inputs])
@@ -1386,7 +1508,8 @@ def required_pairs(seed, quota, attempts=None):
     for _ in range(quota):
         for name in (*RANDOM_RELATIONS, *FLOW_RELATIONS, *INTERACTIONS,
                      *VALUE_RELATIONS, *BOUNDARY_RELATIONS, *STATE_RELATIONS,
-                     *DIALOGUE_RELATIONS, *STREAM_RELATIONS, *STORAGE_RELATIONS):
+                     *DIALOGUE_RELATIONS, *STREAM_RELATIONS, *STORAGE_RELATIONS,
+                     *CONTEXT_RELATIONS):
             for attempt in range(max(256, 8 * quota)):
                 builder = Builder(seed, index)
                 index += 1
@@ -1397,6 +1520,7 @@ def required_pairs(seed, quota, attempts=None):
                         builder.dialogue_pair(name) if name in DIALOGUE_RELATIONS else
                         builder.stream_pair(name) if name in STREAM_RELATIONS else
                         builder.storage_pair(name) if name in STORAGE_RELATIONS else
+                        builder.context_pair(name) if name in CONTEXT_RELATIONS else
                         builder.state_pair(name) if name in STATE_RELATIONS else
                         builder.boundary_pair(name))
                 if attempts is not None:

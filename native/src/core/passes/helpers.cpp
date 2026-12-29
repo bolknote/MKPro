@@ -17745,8 +17745,15 @@ std::vector<X2LiteralReplacement> compute_x2_literal_restore(const std::vector<I
             RedundantSync{true, false, false})) {
       mark_replaced_stack_lift_producers(ops, index, expression_run->end,
                                          replaced_stack_lift_producer_indexes);
-      replacements.push_back(
-          X2LiteralReplacement{index, expression_run->end, expression_run->display_value});
+      // A repeated difference on the equal path already sits in X. Drop
+      // the restore as well when the following transfer closes the run.
+      const auto* test = op_at(ops, index - 1);
+      const auto* next = op_at(ops, expression_run->end + 1);
+      const bool already_in_x = test && test->kind == IrKind::CondJump &&
+          test->opcode == 0x5e && next && (next->kind == IrKind::Jump || next->kind == IrKind::Stop) &&
+          state_ptr && x2_value_set_has_any_fact(&state_ptr->x, expression_run->x2_facts);
+      replacements.push_back(X2LiteralReplacement{
+          index, expression_run->end, expression_run->display_value, already_in_x});
       index = expression_run->end;
       continue;
     }

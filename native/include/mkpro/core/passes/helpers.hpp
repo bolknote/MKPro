@@ -217,6 +217,7 @@ struct X2LiteralReplacement {
   int start = 0;
   int end = 0;
   std::string display_value;
+  bool already_in_x = false;
 };
 
 enum class X2DataflowEdgeKind {

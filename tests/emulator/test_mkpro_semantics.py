@@ -14,8 +14,8 @@ from mkpro_reference.runtime import Stop
 from mkpro_reference.decimal61 import Unsupported, binary, from_display, number
 from mkpro_reference.fuzz import (Worker, check, coverage_pairs, minimize, phase_cases, read_cases,
                                   saved_case, trial)
-from mkpro_reference.generator import (Case, REQUIRED_RELATIONS, alternate_inputs, corpus, generate,
-                                        pair_key, required_pairs, shape)
+from mkpro_reference.generator import (Case, COLD_ROLLS, REQUIRED_RELATIONS, alternate_inputs,
+                                        corpus, generate, pair_key, required_pairs, shape)
 from mkpro_reference.syntax import SourceError, parse
 
 
@@ -377,7 +377,8 @@ halt(a, ".", b)''', fields='a: counter 0..23 = 9\nb: counter 0..99 = 5')
             marks = {a, b}
             # Every pair on this board shares a line and is adjacent.
             for index, value in [(350019, len(marks) if q in marks else 1),
-                                 (350021, len(marks - {q}))]:
+                                 (350021, len(marks - {q})),
+                                 (360018, 1 + (len(marks) if q in marks else 1))]:
                 case = replace(cases[index], inputs=[a, b, q])
                 with self.subTest(index=index, cells=case.inputs):
                     self.assertEqual([s.display for s in case.execute().stops],
@@ -388,10 +389,27 @@ halt(a, ".", b)''', fields='a: counter 0..23 = 9\nb: counter 0..99 = 5')
                 self.assertEqual([s.display for s in case.execute().stops],
                                  [None, None, min(x, 2 * y)])
 
+            flag = int(x < y)
+            r = 2 + int(x > y)
+            r -= min(r, x) if y in (1, 3) else 1
+            for index, expected in [
+                    (360019, [D('2.25'), max(x, D('2.25'))]),
+                    (360020, [min(x, D('3.5')), int(y == 1)]),
+                    (360021, [flag, int(flag == ((y - 1) % 4 + 1) // 2)]),
+                    (360022, [0 if x == max(y, 3) else max(y, 3) + y]),
+                    (360023, [0 if x == y else x + y]),
+                    (360046, [6 if x == 1 else 7]),
+                    (360047, [r + (D(x) / 4 if x % 2 else 0)])]:
+                case = replace(cases[index], inputs=[x, y])
+                with self.subTest(index=index, keys=case.inputs):
+                    self.assertEqual([s.display for s in case.execute().stops],
+                                     [None, None, *expected])
+
     def test_pinned_oracle_answers(self):
         # Keep the actual programs stable across changes to the generator.
         # Check the arithmetic independently of the compiler and interpreter.
         rolls = [4, 6, 9, 1, 8, 9, 4, 6, 4, 1, 6, 7]
+        series = list(map(int, COLD_ROLLS))
         expected = {
             0: [7, 10],                   # reduced indexed update
             1: ['1 5'],                   # display prefix clobbers unstored keyboard input
@@ -552,6 +570,19 @@ halt(a, ".", b)''', fields='a: counter 0..23 = 9\nb: counter 0..99 = 5')
             350022: [1], 350023: [0], 350027: [9], 350030: [9], 350032: [1],
             350033: [-4, 0], 350034: [0], 350035: [1], 350036: [7, 6], 350037: [7, 6],
             350038: [-3, 0], 350039: [2, D('0.25')],
+            360001: [1], 360004: [7, 5], 360005: [7, 4], 360006: [7, 1],
+            360007: [7, D('-1E-8')], 360008: [0], 360009: [1], 360010: [123],
+            360011: [123], 360012: [1], 360013: [1], 360014: [-1],
+            360015: [min(n, 4) for n in series], 360016: [n // 4 for n in series],
+            360017: [(n - 1) % 2 for n in series], 360018: [3],
+            360019: [D('2.25'), D('2.25')], 360020: [2, 0], 360021: [0, 0],
+            360022: [0], 360023: [0], 360024: [1], 360026: [4], 360029: [4],
+            360030: [7, 4], 360031: [7, 5], 360032: [7, 3], 360033: [7, 6],
+            360034: [7, 0], 360035: [7, -100000000], 360036: [1], 360037: [123],
+            360038: [123], 360039: [123], 360040: [D('1E-99')], 360041: [-1],
+            360042: [D('1E-99')], 360043: [max(n, 4) for n in series],
+            360044: [(n + 1) % 2 for n in series], 360045: [0],
+            360046: [7], 360047: [D('1.25')],
         }
         cases = [case for case in read_cases(REGRESSIONS) if not case.diagnostic]
         self.assertCountEqual([c.index for c in cases], expected.keys())
@@ -630,6 +661,13 @@ class ROMTest(unittest.TestCase):
         self.addCleanup(worker.close)
         for name, inputs, expected in [('SlotRoll', [], [4, 6, 9, 1, 8, 9, 4, 6]),
                                        ('AddAnswer', [3], [7, 5]),
+                                       ('AdjustAnswer', [3], [7, 5]),
+                                       ('SubtractInputs', [3, 3], [None, None, 0]),
+                                       ('SubtractInputs', [3, 2], [None, None, 5]),
+                                       ('FieldWidth', [2], [None, 102, 123]),
+                                       ('ExactScore', [4, 2], [None, None, D('2.25'), 4]),
+                                       ('SmallSign', ['1E-99'], [None, 1, 1]),
+                                       ('SmallSign', ['-1E-99'], [None, -1, -1]),
                                        ('AnswerChain', [3, 3], [7, 5, 7, None, 5]),
                                        ('Widths', [], [111, D('1.02')]),
                                        ('FlagAnswer', [3], [7, 4]),
@@ -904,11 +942,90 @@ class ROMTest(unittest.TestCase):
                 self.assertEqual(case.execute().stops[-1].display, answer)
                 self.assertFalse(trial(worker, case)['errors'])
 
+    def test_digit_bound_at_tiny_orders_and_adjacent_decimals(self):
+        worker = Worker(Path(os.environ['MKPRO_SEMANTIC_RUNNER']).resolve())
+        self.addCleanup(worker.close)
+        for formula, sign in [('min(x * y, -2)', -1), ('max(2, x * y)', 1)]:
+            source = ('program Digit {\nstate {\nx: packed\ny: packed\n}\n'
+                      'x = read()\ny = read()\nhalt(' + formula + ')\n}')
+            for x, y, expected in [('4E-50', '1E-50', '2'), ('1.9999999', '1', '2'),
+                                   ('2', '1', '2'), ('2.0000001', '1', '2.0000001')]:
+                with self.subTest(formula=formula, x=x):
+                    case = Case(0, source, [str(sign * D(x)), y], [], [])
+                    self.assertEqual(case.execute().stops[-1].display, sign * D(expected))
+                    self.assertEqual(trial(worker, case)['errors'], [])
+
+    def test_single_trip_exit_and_volatile_remainder(self):
+        worker = Worker(Path(os.environ['MKPRO_SEMANTIC_RUNNER']).resolve())
+        self.addCleanup(worker.close)
+        for key in (1, 4):
+            for end in (1, 2):
+                body = ('state {\nx: counter 1..5\ni: counter 0..5\nr: packed = 3\n}\n'
+                        'x = read()\nfor i in 1..' + str(end) + ' {\nif i == x { break }\n'
+                        'r = min(r, i)\n}\nr += max(0.5, r)\nhalt(10 * i + r)')
+                case = Case(0, 'program Range {\n' + body + '\n}', [key], [], [])
+                with self.subTest(key=key, end=end):
+                    answer = 16 if key == 1 else 10 * (end + 1) + 2
+                    self.assertEqual(case.execute().stops[-1].display, answer)
+                    self.assertEqual(trial(worker, case)['errors'], [])
+        case = Case(0, 'program Volatile {\nhalt((read() % 2) > 1)\n}', [5], [], [])
+        self.assertEqual(trial(worker, case)['errors'], [])
+
+    def test_evaluated_prefix_and_index_writes(self):
+        worker = Worker(Path(os.environ['MKPRO_SEMANTIC_RUNNER']).resolve())
+        self.addCleanup(worker.close)
+        for condition, changes in [('if 1 && 0 { fix() }', False),
+                                   ('unless 1 && 1 { fix() }', False),
+                                   ('if 1 || fix() { n++ }', False),
+                                   ('if fix() && 0 { n++ }', True),
+                                   ('if 1 && 1 { fix() }', True)]:
+            source = ('program Reach {\nstate {\na: packed[0..1] = [1, 2]\n'
+                      'k: packed = 2\nn: packed = 0\n}\nfn fix() {\nk = 1\nreturn 1\n}\n'
+                      + condition + '\na[k] = 9\nk = 1\nhalt(a[1])\n}')
+            case = Case(0, source, [], [], [], diagnostic=None if changes else "Index 'k' for 'a'")
+            with self.subTest(condition=condition):
+                if changes:
+                    self.assertEqual(case.execute().stops[-1].display, 9)
+                self.assertEqual(trial(worker, case)['errors'], [])
+
+    def test_unreachable_call_needs_no_prompt_flag(self):
+        worker = Worker(Path(os.environ['MKPRO_SEMANTIC_RUNNER']).resolve())
+        self.addCleanup(worker.close)
+        for action in ['y++', 'y = read()']:
+            source = ('program Skip {\nstate {\nx: packed = 0\ny: packed = 2\n}\n'
+                      'fn inc() {\n' + action + '\nreturn y\n}\npause(7)\n'
+                      'halt((x && inc()) + read())\n}')
+            case = Case(0, source, [3], [], [])
+            with self.subTest(action=action):
+                self.assertEqual([s.display for s in case.execute().stops], [7, 3])
+                row = trial(worker, case)
+                self.assertEqual(row['errors'], [])
+                for mode in ('normal', 'noSearch'):
+                    self.assertLessEqual(row[mode]['size'], 7)
+
+    def test_observable_prefix_before_a_pause(self):
+        worker = Worker(Path(os.environ['MKPRO_SEMANTIC_RUNNER']).resolve())
+        self.addCleanup(worker.close)
+        for action, keys, draws, answer in [('r = read()', [3], [], 2),
+                                           ('r = random(1..9)', [], ['0.4'], 2),
+                                           ('r = touch()', [], [], 4),
+                                           ('if read() { r++ }', [1], [], 2)]:
+            source = ('program Observe {\nstate {\ny: packed = 2\nr: packed = 1\n}\n'
+                      'fn touch() {\ny = 4\nreturn 1\n}\n' + action +
+                      '\nr = y\npause(r)\nhalt(max(r, y))\n}')
+            case = Case(0, source, keys, draws, [])
+            with self.subTest(action=action):
+                self.assertEqual([s.display for s in case.execute().stops[-2:]], [answer, answer])
+                self.assertEqual(trial(worker, case)['errors'], [])
+
     def test_live_writes_invalidate_initial_values(self):
         worker = Worker(Path(os.environ['MKPRO_SEMANTIC_RUNNER']).resolve())
         self.addCleanup(worker.close)
         for body, keys, answer in [
                 ('state { a: packed[0..1] = [1, 2] }\na[1] = 0\na[a[1]] = 9\nhalt(a[0])', [], 9),
+                ('state { i: counter 1..9 = 1 }\ni = i - 1\nhalt(max(i, 9))', [], 9),
+                ('state {\ni: counter 1..9 = 1\nj: counter 1..9 = 2\n}\n'
+                 'i--\nj = i\nhalt(max(j, 1))', [], 1),
                 ('state {\nk: counter 2..3 = 2\nx: flag\n}\nk--\nx = k\nhalt(x)', [], 1),
                 ('state {\na: packed[1..2] = [3, 4]\nb: packed[1..2] = [2, 1]\n}\n'
                  'b[1] = read()\na[b[1]] = 2\nhalt(a[1])', [1], 2)]:
@@ -921,8 +1038,12 @@ class ROMTest(unittest.TestCase):
         worker = Worker(Path(os.environ['MKPRO_SEMANTIC_RUNNER']).resolve())
         self.addCleanup(worker.close)
         # Normal and no-search budgets for compact equivalents.
-        limits = {330031: (25, 25), 350019: (27, 31), 350020: (13, 13), 350021: (26, 29),
-                  350038: (90, 100), 350039: (55, 66)}
+        limits = {330031: (25, 25), 340052: (15, 17), 350019: (27, 31), 350020: (13, 13),
+                  350021: (26, 29), 350033: (24, 26), 350038: (90, 100), 350039: (55, 66),
+                  360018: (27, 31),
+                  360019: (9, 10), 360020: (20, 20), 360021: (49, 49),
+                  360022: (25, 30), 360023: (12, 15), 360046: (41, 41),
+                  360047: (99, 99)}
         for case in read_cases(REGRESSIONS):
             with self.subTest(index=case.index):
                 row = trial(worker, case)

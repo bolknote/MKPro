@@ -301,6 +301,27 @@ bool needs_part_guard(const Expression& e, const LoweringContext& context) {
   return full_input_range(*e.left, context) && full_input_range(*e.right, context);
 }
 
+// К max and a spill lose order -100, one decade earlier than К {x}.
+// Distinguish the two consumers without lengthening ordinary decimal splits.
+bool needs_extremum_guard(const Expression& e, const LoweringContext& context) {
+  if (needs_part_guard(e, context))
+    return true;
+  if (e.kind == "unary" && e.expr && e.op == "-")
+    return needs_extremum_guard(*e.expr, context);
+  if (!e.left || !e.right)
+    return false;
+  if (e.op == "/")
+    return std::abs(numeric_value_of_expression(*e.right, context.constants).value_or(0)) > 1 &&
+           full_input_range(*e.left, context);
+  if (e.op == "*")
+    for (const auto& factor : {e.left, e.right}) {
+      const auto n = numeric_value_of_expression(*factor, context.constants);
+      if (n && *n != 0 && std::abs(*n) < 1)
+        return full_input_range(*(factor == e.left ? e.right : e.left), context);
+    }
+  return false;
+}
+
 void emit_decimal_part(MachineEmitter& emitter, bool fraction, bool protect_random, bool guard,
                        const std::string& comment, std::optional<int> line) {
   const auto ordinary = [&] {

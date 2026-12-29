@@ -18,6 +18,18 @@
 
 namespace mkpro::core::passes {
 
+// On MK-61 a direct test synchronizes X2 with X on fallthrough. The
+// indirect test preserves the old X2. A following dot observes this even
+// when the indirect selector and both destinations are otherwise exact.
+bool clobbers_pending_dot(const std::vector<IrOp>& ops, std::size_t index) {
+  if (ops[index].kind != IrKind::CondJump)
+    return false;
+  ++index;
+  while (index < ops.size() && ops[index].kind == IrKind::Label)
+    ++index;
+  return index < ops.size() && ops[index].kind == IrKind::Plain && ops[index].opcode == 0x0a;
+}
+
 namespace {
 
 constexpr std::array<std::string_view, 8> kStableRegisters = {
@@ -731,7 +743,7 @@ PassResult run_preloaded_indirect_flow(const std::vector<IrOp>& ops,
 
   for (std::size_t index = 0; index < ops.size(); ++index) {
     const IrOp& op = ops.at(index);
-    if (has_rewrite_barrier(op) ||
+    if (has_rewrite_barrier(op) || clobbers_pending_dot(ops, index) ||
         (op.kind != IrKind::Jump && op.kind != IrKind::Call && op.kind != IrKind::CondJump)) {
       continue;
     }
@@ -823,7 +835,7 @@ PassResult run_preloaded_indirect_flow(const std::vector<IrOp>& ops,
   int super_dark_applied = 0;
   for (std::size_t index = 0; index < ops.size(); ++index) {
     const IrOp& op = ops.at(index);
-    if (has_rewrite_barrier(op) ||
+    if (has_rewrite_barrier(op) || clobbers_pending_dot(ops, index) ||
         (op.kind != IrKind::Jump && op.kind != IrKind::Call && op.kind != IrKind::CondJump)) {
       result.push_back(op);
       continue;

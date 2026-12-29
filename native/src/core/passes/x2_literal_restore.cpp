@@ -53,6 +53,7 @@ PassResult x2_literal_restore(const std::vector<IrOp>& ops, const PassContext& c
   std::vector<IrOp> result;
   result.reserve(ops.size());
   int removed = 0;
+  int retained = 0;
   for (int index = 0; index < static_cast<int>(ops.size()); ++index) {
     const auto found = replacement_by_start.find(index);
     if (found == replacement_by_start.end()) {
@@ -60,14 +61,19 @@ PassResult x2_literal_restore(const std::vector<IrOp>& ops, const PassContext& c
       continue;
     }
     const X2LiteralReplacement& replacement = *found->second;
-    result.push_back(dot_restore_op(replacement.display_value, ops.at(static_cast<std::size_t>(index))));
+    if (replacement.already_in_x) {
+      ++retained;
+      ++removed;
+    } else {
+      result.push_back(dot_restore_op(replacement.display_value, ops.at(static_cast<std::size_t>(index))));
+    }
     removed += replacement.end - index;
     index = replacement.end;
   }
 
-  const std::string detail = "Replaced " + std::to_string(removed) + " repeated numeric literal cell" +
-                             (removed == 1 ? std::string{} : std::string{"s"}) +
-                             " with hidden X2 . restore(s).";
+  const std::string detail = "Saved " + std::to_string(removed) + " cell" +
+      (removed == 1 ? "" : "s") + " by reusing " +
+      (retained ? "X or hidden X2." : "hidden X2.");
   return PassResult{
       .ops = std::move(result),
       .applied = removed,

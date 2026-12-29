@@ -2099,36 +2099,71 @@ class ValueExpressions {
     if (e.kind != "call" || !user_functions_.contains(e.callee))
       return false;
     const auto it = std::ranges::find(program_.rules, e.callee, &V2Rule::name);
-    if (it == program_.rules.end() || it->body.size() != 2 || it->params.size() != e.args.size())
+    if (it == program_.rules.end() || it->body.size() < 2 || it->params.size() != e.args.size())
       return false;
     const auto& input = it->body.front();
     const auto& result = it->body.back();
-    if (input.kind != "v2_read" || !input.target || input.target->find('[') != std::string::npos ||
+    if (!input.target || !is_identifier_text(*input.target) ||
         std::ranges::find(it->params, *input.target) != it->params.end() ||
         result.kind != "v2_return" || !result.expr)
       return false;
+    // Keep an entry read in the caller's dialogue even when the answer
+    // is transformed before it is stored or returned. Only expand a
+    // straight-line computation on the same destination.
+    std::optional<Expression> transform;
+    if (input.kind == "v2_assign" && input.expr) {
+      transform = parse_expression(*input.expr, input.line);
+      const auto* first = &*transform;
+      while (first->left && first->op != "&&" && first->op != "||")
+        first = first->left.get();
+      if (first->kind != "call" || first->callee != "read" || !first->args.empty() ||
+          core::expression_calls_any(*transform, user_functions_))
+        return false;
+    } else if (input.kind != "v2_read") {
+      return false;
+    }
     auto formula = parse_expression(*result.expr, result.line);
     if (core::expression_calls_any(formula, observable_calls_))
       return false;
-    if (std::ranges::any_of(e.args, [](const auto& a) { return !core::expression_is_call_free(a); }))
+    for (std::size_t n = 1; n + 1 < it->body.size(); ++n) {
+      const auto& step = it->body[n];
+      if (step.kind != "v2_update" || step.target != input.target || !step.expr ||
+          !core::expression_is_call_free(parse_expression(*step.expr, step.line)))
+        return false;
+    }
+    if (std::ranges::any_of(e.args, [&](const auto& a) {
+          return core::expression_calls_any(a, effectful_functions_);
+        }))
       return false;
     for (auto& arg : e.args) {
-      bool aliases = false;
+      bool aliases = !core::expression_is_call_free(arg);
       core::visit_variable_names(arg, [&](const auto& name) { aliases |= name == *input.target; });
-      if (aliases)
+      if (aliases) {
+        value(arg, before, input.line);
         capture(arg, before, input.line);
+      }
     }
     substitute(formula, *it, e);
-    if (before.empty()) {
+    if (transform) {
+      substitute(*transform, *it, e);
+      value(*transform, before, input.line);
+      before.push_back(assign(*input.target, core::expression_source(*transform), input.line));
+    } else if (before.empty()) {
       before.push_back(input);
     } else {
-      // bind_prompt may move an expression input ahead of pure snapshots.
-      // Capture X first and defer the write to the real destination, so
-      // earlier operands and arguments still see its previous value.
+      // A private read can move to the prompt, ahead of the pure
+      // argument snapshots. Keep the actual write after the snapshots.
       const auto answer = temporary("packed", input.line);
       before.push_back(V2Statement{.kind = "v2_read", .target = answer, .line = input.line,
                                    .expression_input = true});
       before.push_back(assign(*input.target, answer, input.line));
+    }
+    for (std::size_t n = 1; n + 1 < it->body.size(); ++n) {
+      auto update = it->body[n];
+      auto rhs = parse_expression(*update.expr, update.line);
+      substitute(rhs, *it, e);
+      update.expr = core::expression_source(rhs);
+      before.push_back(std::move(update));
     }
     e = std::move(formula);
     return true;
@@ -2491,15 +2526,32 @@ class ValueExpressions {
   }
 
   std::optional<bool> known_condition(const V2Statement& s) const {
-    if ((s.kind != "v2_if" && s.kind != "v2_while") || !s.predicate ||
-        s.predicate->kind != "v2_compare")
+    return known_condition(s, named_constants_);
+  }
+
+  static std::optional<bool> known_condition(
+      const V2Statement& s, const std::map<std::string, Expression>& constants) {
+    if (s.kind == "v2_condition" && s.op && (*s.op == "&&" || *s.op == "||")) {
+      const bool decisive = *s.op == "||";
+      bool unknown = false;
+      for (const auto& operand : s.body) {
+        const auto result = known_condition(operand, constants);
+        if (result == decisive)
+          return decisive != s.negated;
+        unknown |= !result;
+      }
+      if (!unknown)
+        return !decisive != s.negated;
+    }
+    if ((s.kind != "v2_if" && s.kind != "v2_while" && s.kind != "v2_condition") ||
+        !s.predicate || s.predicate->kind != "v2_compare")
       return std::nullopt;
     const auto& p = *s.predicate;
     const auto test = parse_expression("(" + p.left + ") " + p.op + " (" + p.right + ")", s.line);
     if (!core::expression_is_call_free(test))
       return std::nullopt;
-    if (const auto literal = core::validation_literal(test, named_constants_))
-      if (const auto n = core::numeric_value_of_expression(*literal, named_constants_))
+    if (const auto literal = core::validation_literal(test, constants))
+      if (const auto n = core::numeric_value_of_expression(*literal, constants))
         return (*n != 0) != s.negated;
     return std::nullopt;
   }
@@ -2514,7 +2566,11 @@ class ValueExpressions {
       kill(step);
       if (step.is_loop_transfer() || step.kind == "v2_return" || step.kind == "v2_stop")
         return false;
-      const auto test = known_condition(step);
+      // Logical statements store their test on a child. Walk its
+      // evaluated prefix below even if the outcome is already fixed:
+      // a call in the prefix may still write to the index.
+      const bool logical = step.has_logical_condition() && step.body.size() == 1;
+      const auto test = known_condition(logical ? step.body.front() : step);
       if (step.kind == "v2_while") {
         if (test == false)
           continue;
@@ -2528,10 +2584,19 @@ class ValueExpressions {
             continue;
         }
       }
-      visit_reachable(step.body, kill);
+      if (step.kind == "v2_condition" && step.op &&
+          (*step.op == "&&" || *step.op == "||")) {
+        for (const auto& operand : step.body) {
+          visit_reachable({&operand, 1}, kill);
+          if (known_condition(operand) == (*step.op == "||"))
+            break;
+        }
+      } else {
+        visit_reachable(step.body, kill);
+      }
       const bool then_live = test != false && visit_reachable(step.then_body, kill);
       const bool else_live = test != true && visit_reachable(step.else_body, kill);
-      if (step.kind == "v2_if" && !then_live && !else_live)
+      if (step.is_if() && !then_live && !else_live)
         return false;
       // Only discard arms when the selector and labels are exact integers.
       // Decimal labels use a different comparison from MK-61 subtraction.
@@ -2545,8 +2610,12 @@ class ValueExpressions {
       auto selector = !step.cases.empty() && step.expr ? exact(*step.expr) : std::nullopt;
       bool selected = false;
       for (const auto& branch : step.cases) {
-        bool possible = !selector || !branch.ranges.empty();
+        bool possible = !selector;
         if (selector) {
+          selected = std::ranges::any_of(branch.ranges, [&](const auto& range) {
+            return range.min <= *selector && *selector <= range.max;
+          });
+          possible |= selected;
           for (const auto& label : branch.values) {
             const auto value = exact(label);
             possible |= !value || value == selector;
@@ -3220,6 +3289,51 @@ class ValueExpressions {
     facts_.integers.define(key, range);
   }
 
+  // An intermediate fraction need not make a display field fractional.
+  // For a small, single-input domain, prove the complete expression using
+  // MK-61 decimal evaluation, including all intermediate rounding. This
+  // proof supplies a width only and never rewrites executable arithmetic.
+  static std::optional<core::IntegerBounds> finite_display_bounds(
+      const Expression& formula, const std::map<std::string, Expression>& constants,
+      const core::BoundedFields& fields, int line) {
+    if (formula.kind != "binary" || !core::expression_is_call_free(formula))
+      return std::nullopt;
+    auto copy = parse_expression(core::expression_source(formula), line);
+    std::string input;
+    std::optional<core::IntegerBounds> domain;
+    bool supported = true;
+    std::vector<Expression*> reads;
+    core::visit_expression_nodes(copy, [&](Expression& part) {
+      if (part.kind == "number" || (part.kind == "identifier" && constants.contains(part.name)))
+        return;
+      if (part.kind != "identifier" && part.kind != "indexed") {
+        supported &= part.op == "+" || part.op == "-" || part.op == "/" || part.op == "*";
+        return;
+      }
+      const auto key = core::expression_source(part);
+      if (input.empty()) {
+        input = key;
+        domain = core::integer_bounds(part, constants, fields);
+      }
+      supported &= key == input;
+      reads.push_back(&part);
+      part = core::number_expression("0");
+    });
+    if (!supported || !domain || domain->second - domain->first > 255)
+      return std::nullopt;
+    core::IntegerBounds result{99999999, -99999999};
+    for (auto v = domain->first; v <= domain->second; ++v) {
+      for (auto* read : reads)
+        *read = core::number_expression(std::to_string(v));
+      const auto value = core::integer_bounds(copy, constants, {});
+      if (!value || value->first != value->second)
+        return std::nullopt;
+      result.first = std::min(result.first, value->first);
+      result.second = std::max(result.second, value->second);
+    }
+    return result;
+  }
+
   // Resolve widths while expressions still refer to declared fields. After
   // lifting a call or folding b+0, a temporary can look like an untyped digit.
   void resolve_display_fields(std::vector<DisplayItem>& items,
@@ -3246,7 +3360,9 @@ class ValueExpressions {
       }
       const auto literal = core::validation_literal(e, constants);
       const auto& checked = literal ? *literal : e;
-      const auto bounds = core::integer_bounds(checked, constants, fields);
+      auto bounds = core::integer_bounds(checked, constants, fields);
+      if (!bounds)
+        bounds = finite_display_bounds(checked, constants, fields, item.line);
       // The packer shifts the preceding fields by a power of ten and adds
       // this field. Even an implicit width requires unsigned integer digits.
       if (const auto number = core::numeric_value_of_expression(checked, constants)) {
@@ -3520,9 +3636,6 @@ class ValueExpressions {
     for (const auto& branch : s.cases) {
       ranges |= !branch.ranges.empty();
       for (const auto& text : branch.values) {
-        if (!mask_selector && !may_hold_hex(selector) && !may_contain_test(text) &&
-            text.find('(') == std::string::npos)
-          continue;
         const auto label = parse_expression(text, branch.line);
         mask_labels |= bit_test(label) || mixed_equality(original_selector, label);
         ordered |= mask_labels;
@@ -3591,6 +3704,13 @@ class ValueExpressions {
           compare_masks(lhs, label);
         value(lhs, test.body, branch.line);
         value(label, test.body, branch.line);
+        // Only the very first label is mandatory. Expose its read to
+        // bind_prompt before a pure selector temporary can overwrite X.
+        if (&branch == &s.cases.front() && tests.body.empty() && !test.body.empty() &&
+            test.body.front().kind == "v2_read") {
+          before.push_back(std::move(test.body.front()));
+          test.body.erase(test.body.begin());
+        }
         test.predicate = V2Predicate{.kind = "v2_compare",
                                      .left = core::expression_source(lhs),
                                      .op = "==",
@@ -3733,6 +3853,17 @@ class ValueExpressions {
           step.expr && !core::expression_calls_any(parse_expression(*step.expr, step.line),
                                                    effectful_functions_))
         continue;
+      if (step.kind == "v2_if" && step.predicate && step.then_body.size() == 1 &&
+          step.else_body.size() == 1 && step.then_body.front().target &&
+          step.then_body.front().target->starts_with("__mkpro_value_") &&
+          step.then_body.front().target == step.else_body.front().target) {
+        bool pure = true;
+        visit_calls(step, [&](const auto& name, const auto&) {
+          pure &= !effectful_functions_.contains(name);
+        });
+        if (pure)
+          continue;
+      }
       if (step.kind != "v2_logical_if" || step.body.size() != 1)
         return;
       auto* first = &step.body.front();
@@ -3740,9 +3871,25 @@ class ValueExpressions {
         first = &first->body.front();
       if (!first->body.empty()) // the mandatory first predicate owns the prompt
         return;
+      // A decisive, immutable first operand skips every guarded effect.
+      // Let the answer go directly to the next read, without a flag.
+      const auto& group = step.body.front();
+      if ((group.op == "&&" || group.op == "||") && !group.body.empty() &&
+          first == &group.body.front() &&
+          known_condition(*first, index_constants_) == (group.op == "||"))
+        continue;
       visit_statements(step.body, [&](V2Statement& test) {
-        if (test.kind == "v2_condition" && test.predicate &&
-            std::ranges::any_of(test.body, [](const auto& s) { return s.kind == "v2_read"; }))
+        if (test.kind != "v2_condition" || !test.predicate)
+          return;
+        // A guarded call may consume the prompt via a store or an input
+        // inside its body. A skipped call leaves the previous answer live.
+        bool consumes = std::ranges::any_of(test.body, [](const auto& s) {
+          return s.kind == "v2_read";
+        });
+        visit_calls(test, [&](const auto& name, const auto&) {
+          consumes |= user_functions_.contains(name) && effectful_functions_.contains(name);
+        });
+        if (consumes)
           guarded.push_back(&test);
       });
     }
@@ -3779,9 +3926,20 @@ class ValueExpressions {
     auto& stop = body.back();
     if (stop.kind != "v2_stop" || stop.items || !stop.target)
       return;
-    const auto query = parse_expression(*stop.target, stop.line);
-    if ((query.callee != "line_count" && query.callee != "neighbor_count") ||
-        user_functions_.contains(query.callee) || query.args.size() != 2 ||
+    auto output = parse_expression(*stop.target, stop.line);
+    Expression* found = nullptr;
+    bool safe = true;
+    core::visit_expression_nodes(output, [&](Expression& node) {
+      if (node.kind != "call")
+        return;
+      if (found || (node.callee != "line_count" && node.callee != "neighbor_count"))
+        safe = false;
+      found = &node;
+    });
+    if (!safe || !found)
+      return;
+    auto& query = *found;
+    if (user_functions_.contains(query.callee) || query.args.size() != 2 ||
         query.args[0].kind != "identifier" || query.args[1].kind != "identifier")
       return;
     const auto& set = query.args[0].name;
@@ -3809,21 +3967,30 @@ class ValueExpressions {
         return;
       marks.push_back(*write.expr);
     }
-    if (marks.empty() || !std::all_of(body.begin(), first, [&](const V2Statement& prior) {
+    if (!std::all_of(body.begin(), first, [&](const V2Statement& prior) {
           return prior.kind == "v2_read" && prior.target && *prior.target != set;
         }))
       return;
-    const auto& a = marks.back();
-    const auto& b = marks.front();
-    const bool line = query.callee == "line_count";
-    if (a == b)
-      stop.target = line ? "1" : a + " != " + point;
-    else if (line)
-      stop.target = "1 + (" + a + " != " + b + " && (" + point + " == " + a + " || " +
-                    point + " == " + b + "))";
-    else
-      stop.target = "(" + a + " != " + point + ") + (" + b + " != " + point + " && " +
-                    a + " != " + b + ")";
+    int references = 0;
+    core::visit_variable_names(output, [&](const auto& name) { references += name == set; });
+    if (references != 1)
+      return;
+    std::string replacement = "0";
+    if (!marks.empty()) {
+      const auto& a = marks.back();
+      const auto& b = marks.front();
+      const bool line = query.callee == "line_count";
+      if (a == b)
+        replacement = line ? "1" : a + " != " + point;
+      else if (line)
+        replacement = "1 + (" + a + " != " + b + " && (" + point + " == " + a + " || " +
+                      point + " == " + b + "))";
+      else
+        replacement = "(" + a + " != " + point + ") + (" + b + " != " + point + " && " +
+                      a + " != " + b + ")";
+    }
+    query = parse_expression(replacement, stop.line);
+    stop.target = core::expression_source(output);
     body.erase(first, body.end() - 1);
   }
 
@@ -3894,7 +4061,8 @@ public:
     // Validate only known constants, before boolean lowering creates synthetic
     // assignments. Runtime values remain the program's responsibility.
     const auto check_value = [&](const V2StateField& field, const std::string& text, int line,
-                                 const core::BoundedFields* ranges = nullptr) {
+                                 const core::BoundedFields* ranges = nullptr,
+                                 const std::map<std::string, Expression>* at = nullptr) {
       if ((field.type != "counter" && field.type != "flag") || text.starts_with("stack."))
         return;
       const auto expr = known_formula(parse_expression(text, line));
@@ -3902,7 +4070,7 @@ public:
         return;
       const int min = field.min.value_or(0);
       const int max = field.max.value_or(1);
-      const auto& values = ranges ? index_constants_ : constants;
+      const auto& values = at ? *at : constants;
       const auto range = ranges ? core::integer_bounds(expr, values, *ranges) : std::nullopt;
       if (invalid_static_integer(expr, values, min, max) ||
           (range && (range->first > max || range->second < min)))
@@ -4020,6 +4188,7 @@ public:
       for (const auto& formal : rule.params)
         index_constants_.erase(formal);
     }
+    const auto entry_values = index_constants_;
     std::vector<Expression> indexed_writes;
     const auto writes = [&](const V2Statement& s, const auto& self) -> void {
       visit_writes(s, [&](const std::string& target) {
@@ -4067,47 +4236,93 @@ public:
         }
       }
     } while (old_count != fixed_slots_.size());
+    // Validate straight-line uses with their incoming values. A later
+    // assignment cannot retroactively make an earlier subscript dynamic.
+    // In a nested scope use the invariants proved for the entire program.
     const auto check_assignments = [&](Statements& body) {
-      visit_statements(body, [&](V2Statement& s) {
-        core::visit_statement_expressions(s, [&](const std::string& text, int line) {
-          if (text.find_first_of("[(") == std::string::npos)
-            return;
-          core::visit_expression_nodes(parse_expression(text, line), [&](const Expression& node) {
-            validate_position(node, line, user_functions_, [&](const Expression& pos,
-                                                               int low, int high) {
-              const auto index = known_formula(pos);
-              return !core::expression_calls_any(index, user_functions_) &&
-                     invalid_static_integer(index, index_constants_, low, high);
-            });
-            if (node.kind != "indexed" || !node.index)
-              return;
-            const auto key = core::bank_member_key(node.base, node.field);
-            if (!banks.contains(key))
-              return;
-            const auto& bank = *banks.at(key)->bank;
-            const auto index = known_formula(*node.index);
-            if (core::expression_calls_any(index, user_functions_))
-              return;
-            const auto range = core::integer_bounds(index, index_constants_, index_bounds);
-            if (invalid_static_integer(index, index_constants_, bank.min, bank.max) ||
-                (range && (range->first > bank.max || range->second < bank.min)))
-              throw ParseError("Index '" + core::expression_source(*node.index) + "' for '" +
-                                   key + "' must be an integer in " + std::to_string(bank.min) +
-                                   ".." + std::to_string(bank.max), line);
-          });
+      auto incoming = &body == &program_.body ? entry_values : index_constants_;
+      const auto forget = [&](const std::string& target) {
+        if (!index_constants_.contains(target))
+          incoming.erase(target);
+      };
+      const auto forget_calls = [&](const V2Statement& step) {
+        visit_calls(step, [&](const auto& name, const auto&) {
+          if (const auto it = writes_.find(name); it != writes_.end())
+            for (const auto& target : it->second)
+              forget(target);
         });
-        if (s.items)
-          resolve_display_fields(*s.items, constants, bounded);
-        if (s.kind != "v2_assign" || !s.target || !s.expr)
-          return;
-        auto key = *s.target;
-        if (key.find('[') != std::string::npos) {
-          const auto target = parse_expression(key, s.line);
-          key = core::bank_member_key(target.base, target.field);
+      };
+      for (auto& statement : body) {
+        const auto region = std::span<V2Statement>(&statement, 1);
+        forget_calls(statement);
+        if (loop_statement(statement))
+          incoming = index_constants_;
+        visit_statements(region, [&](V2Statement& s) {
+          const auto& values = &statement == &s ? incoming : index_constants_;
+          core::visit_statement_expressions(s, [&](const std::string& text, int line) {
+            if (text.find_first_of("[(") == std::string::npos)
+              return;
+            core::visit_expression_nodes(parse_expression(text, line), [&](const Expression& node) {
+              validate_position(node, line, user_functions_, [&](const Expression& pos,
+                                                                 int low, int high) {
+                const auto index = known_formula(pos);
+                return !core::expression_calls_any(index, user_functions_) &&
+                       invalid_static_integer(index, values, low, high);
+              });
+              if (node.kind != "indexed" || !node.index)
+                return;
+              const auto key = core::bank_member_key(node.base, node.field);
+              if (!banks.contains(key))
+                return;
+              const auto& bank = *banks.at(key)->bank;
+              const auto index = known_formula(*node.index);
+              if (core::expression_calls_any(index, user_functions_))
+                return;
+              const auto range = core::integer_bounds(index, values, index_bounds);
+              if (invalid_static_integer(index, values, bank.min, bank.max) ||
+                  (range && (range->first > bank.max || range->second < bank.min)))
+                throw ParseError("Index '" + core::expression_source(*node.index) + "' for '" +
+                                     key + "' must be an integer in " + std::to_string(bank.min) +
+                                     ".." + std::to_string(bank.max), line);
+            });
+          });
+          if (s.items)
+            resolve_display_fields(*s.items, constants, bounded);
+          if (s.kind != "v2_assign" || !s.target || !s.expr)
+            return;
+          auto key = *s.target;
+          if (key.find('[') != std::string::npos) {
+            const auto target = parse_expression(key, s.line);
+            key = core::bank_member_key(target.base, target.field);
+          }
+          if (const auto it = bounded.find(key); it != bounded.end()) {
+            // A counter may temporarily leave its range during rollover,
+            // including i = i - 1 or a copy of such an intermediate value.
+            // Keep the constant check for counters and the point-of-use
+            // check for flags. Index validation above always uses the latter.
+            const auto& checked = it->second->type == "flag" ? values : index_constants_;
+            check_value(*it->second, *s.expr, s.line, &index_bounds, &checked);
+          }
+        });
+        std::optional<Expression> assigned;
+        if (statement.target && scalars.contains(*statement.target) && statement.expr &&
+            (statement.kind == "v2_assign" || statement.kind == "v2_update")) {
+          auto rhs = parse_expression(*statement.expr, statement.line);
+          if (statement.kind == "v2_update")
+            rhs = core::emit::binary_expression(
+                Expression{.kind = "identifier", .name = *statement.target},
+                statement.op->substr(0, 1), rhs);
+          if (core::expression_is_call_free(rhs))
+            assigned = core::validation_literal(rhs, incoming);
         }
-        if (const auto it = bounded.find(key); it != bounded.end())
-          check_value(*it->second, *s.expr, s.line, &index_bounds);
-      });
+        visit_reachable(region, [&](const V2Statement& step) {
+          if (&step != &statement)
+            forget_calls(step);
+          visit_writes(step, forget);
+        });
+        if (assigned)
+          incoming[*statement.target] = *assigned;
+      }
     };
     check_assignments(program_.body);
     for (auto& rule : program_.rules)

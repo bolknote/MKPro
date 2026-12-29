@@ -1446,8 +1446,8 @@ bool is_direct_branch_op(const IrOp& op) {
 // is additionally constrained to be raw-load-stable (see selector_for_target),
 // which guarantees the int-part actually delivered at runtime is the proven
 // target. Conversions through side-effecting registers 0..6 are never produced.
-bool is_convertible_post_layout_branch(const IrOp& op) {
-  return is_direct_branch_op(op);
+bool is_convertible_post_layout_branch(const std::vector<IrOp>& ops, std::size_t index) {
+  return is_direct_branch_op(ops[index]) && !passes::clobbers_pending_dot(ops, index);
 }
 
 bool is_indirect_branch_op(const IrOp& op) {
@@ -2612,8 +2612,8 @@ validate_rewrite_at(int index, const std::vector<IrOp>& ir, const std::vector<Ir
                     const passes::PassResult& pass, const std::vector<MachineItem>& items,
                     const CompileOptions& options) {
   const IrOp& rewritten = pass.ops.at(static_cast<std::size_t>(index));
-  const IrOp& original = numeric.at(static_cast<std::size_t>(index));
-  if (!is_indirect_branch_op(rewritten) || !is_convertible_post_layout_branch(original))
+  if (!is_indirect_branch_op(rewritten) ||
+      !is_convertible_post_layout_branch(numeric, static_cast<std::size_t>(index)))
     return std::nullopt;
   const std::optional<std::string>& label = target_labels.at(static_cast<std::size_t>(index));
   if (!label.has_value())
@@ -2694,8 +2694,8 @@ std::optional<RewriteStep> validate_rewrite_group(
   std::vector<int> protected_targets;
   for (const int index : indices) {
     const IrOp& rewritten = pass.ops.at(static_cast<std::size_t>(index));
-    const IrOp& original = numeric.at(static_cast<std::size_t>(index));
-    if (!is_indirect_branch_op(rewritten) || !is_convertible_post_layout_branch(original) ||
+    if (!is_indirect_branch_op(rewritten) ||
+        !is_convertible_post_layout_branch(numeric, static_cast<std::size_t>(index)) ||
         rewritten.register_name != register_name) {
       return std::nullopt;
     }
@@ -2782,7 +2782,7 @@ std::optional<RewriteStep> apply_existing_selector_exact_backward_rewrite(
 
   for (std::size_t index = 0; index < ir.size(); ++index) {
     const IrOp& original = ir.at(index);
-    if (passes::has_rewrite_barrier(original) || !is_convertible_post_layout_branch(original)) {
+    if (passes::has_rewrite_barrier(original) || !is_convertible_post_layout_branch(ir, index)) {
       continue;
     }
     std::optional<int> target_address;
@@ -2858,7 +2858,7 @@ std::optional<RewriteStep> apply_existing_selector_fixed_point_rewrite(
 
   for (std::size_t index = 0; index < ir.size(); ++index) {
     const IrOp& original = ir.at(index);
-    if (passes::has_rewrite_barrier(original) || !is_convertible_post_layout_branch(original) ||
+    if (passes::has_rewrite_barrier(original) || !is_convertible_post_layout_branch(ir, index) ||
         !target_labels.at(index).has_value()) {
       continue;
     }
@@ -2954,7 +2954,7 @@ std::optional<RewriteStep> validate_generated_selector_rewrite_group(
 
   std::optional<int> final_target;
   for (const int index : indices) {
-    if (!is_convertible_post_layout_branch(ir.at(static_cast<std::size_t>(index))))
+    if (!is_convertible_post_layout_branch(ir, static_cast<std::size_t>(index)))
       return std::nullopt;
     const std::optional<std::string>& label = target_labels.at(static_cast<std::size_t>(index));
     if (!label.has_value())
@@ -3069,7 +3069,7 @@ apply_forward_rewrite(const std::vector<IrOp>& ir,
   std::vector<std::pair<std::string, std::vector<int>>> groups;
   for (std::size_t index = 0; index < ir.size(); ++index) {
     const IrOp& op = ir.at(index);
-    if (passes::has_rewrite_barrier(op) || !is_convertible_post_layout_branch(op))
+    if (passes::has_rewrite_barrier(op) || !is_convertible_post_layout_branch(ir, index))
       continue;
     const std::optional<std::string>& label = target_labels.at(index);
     if (!label.has_value())
@@ -3153,7 +3153,7 @@ apply_borrowed_entry_phase_rewrite(const std::vector<IrOp>& ir,
     std::vector<std::pair<std::string, std::vector<int>>> groups;
     for (std::size_t index = 0; index < ir.size(); ++index) {
       const IrOp& op = ir.at(index);
-      if (passes::has_rewrite_barrier(op) || !is_convertible_post_layout_branch(op) ||
+      if (passes::has_rewrite_barrier(op) || !is_convertible_post_layout_branch(ir, index) ||
           !target_labels.at(index).has_value()) {
         continue;
       }

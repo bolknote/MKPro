@@ -1,5 +1,6 @@
 #include "mkpro/core/integer_bounds.hpp"
 
+#include "emit/lowering/random.hpp"
 #include "mkpro/core/constant_folder.hpp"
 #include "mkpro/core/emit/integer_power.hpp"
 #include "mkpro/core/emit/lowering/expr.hpp"
@@ -94,6 +95,17 @@ static const V2StateField* declared_field(const Expression& e, const BoundedFiel
     }
   }
   return nullptr;
+}
+
+// Repeated reads can cancel only when evaluating a subscript cannot
+// change either the bank or the address (including via read or a call).
+static bool same_stable_read(const Expression& a, const Expression& b) {
+  if (a.kind != b.kind)
+    return false;
+  if (a.kind == "identifier")
+    return a.name == b.name;
+  return a.kind == "indexed" && expression_is_call_free(a) &&
+         expression_source(a) == expression_source(b);
 }
 
 static IntegerBounds square_bounds(IntegerBounds a) {
@@ -231,7 +243,7 @@ std::optional<IntegerBounds> integer_bounds(const Expression& e,
     }
     if (name == "sum") {
       // Preserve exact prefix bounds without building a recursive tree.
-      // An immediately repeated scalar cancels only with its opposite.
+      // An immediately repeated read cancels only with its opposite.
       IntegerBounds result{0, 0}, previous{0, 0};
       const Expression* last = nullptr;
       for (const auto& term : e.args) {
@@ -239,8 +251,7 @@ std::optional<IntegerBounds> integer_bounds(const Expression& e,
         if (!part)
           return std::nullopt;
         const auto prefix = result;
-        if (last && last->kind == "identifier" && term.op == "-" && term.expr &&
-            term.expr->kind == "identifier" && last->name == term.expr->name) {
+        if (last && term.op == "-" && term.expr && same_stable_read(*last, *term.expr)) {
           result = previous;
         } else {
           result.first += part->first;
@@ -396,10 +407,7 @@ std::optional<IntegerBounds> integer_bounds(const Expression& e,
     // Both evaluations of a stable array element refer to the same
     // value. An effectful subscript (including read()) cannot be paired.
     const auto same_read = [&](const Expression& term) {
-      return (term.kind == "identifier" && e.right->kind == "identifier" &&
-              term.name == e.right->name) ||
-             (term.kind == "indexed" && e.right->kind == "indexed" &&
-              expression_is_call_free(term) && expression_source(term) == expression_source(*e.right));
+      return same_stable_read(term, *e.right);
     };
     // Equal pure products also cancel (two reads or draws never do).
     if (e.left->kind == e.right->kind &&
@@ -621,7 +629,13 @@ bool compact_minmax_order(const LoweringContext& context, const Expression& left
   const auto digit = [](const auto& bounds) {
     return bounds && bounds->first >= -9 && bounds->second <= 9;
   };
-  if (digit(a) || digit(b) || (a && b))
+  if (a && b)
+    return true;
+  // A division can leave order -100 in X. It aliases order 0 even
+  // with a one-digit bound, so the ordinary input argument no longer holds.
+  if (emit::needs_extremum_guard(left, context) || emit::needs_extremum_guard(right, context))
+    return false;
+  if (digit(a) || digit(b))
     return true;
   if (!context.program)
     return false;

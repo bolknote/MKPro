@@ -174,6 +174,16 @@ program Threshold {
 }
 ```
 
+Keeping `k` unchanged gives the following results on the same rolls.
+Start each run with a reset calculator.
+
+| Expression inside `pause` | First five screens |
+| --- | --- |
+| `min(n, k)` | 4, 4, 4, 1, 4 |
+| `max(n, k)` | 4, 6, 9, 4, 8 |
+| `int(n / k)` | 1, 1, 2, 0, 2 |
+| `(n - 1) % 2` | 1, 1, 0, 0, 1 |
+
 ## Array indices
 
 The following program displays 74. Writing to the scalar `slots_1`
@@ -752,6 +762,48 @@ Every update keeps `r` at least 5. Since `x` is at most 5, the inner
 minimum is always `x`. Both inputs are still needed. The compiler can
 produce the same result with `halt(min(x, y + y))` after the two reads.
 
+### An exact value across a pause
+
+Enter 4 and 2. The pause shows `2.25`. Press `С/П` to see 4.
+Try 1 and 5 to see `2.25` at both stops. Even though the first label
+always matches and `min(x, r)` is 1, the program still asks for `y`.
+
+```mkpro
+program ExactScore {
+  state {
+    x: counter 1..5
+    y: counter 1..5
+    r: packed = 1
+  }
+  x = read()
+  y = read()
+  match 1 {
+    1, 3 => r += min(x, r)
+    otherwise => r -= y
+  }
+  r += 0.25
+  pause(r)
+  halt(max(abs(x), r))
+}
+```
+
+### Subtracting equal inputs
+
+Enter 3 twice to get 0. Enter 3 and 2 to take the other branch and get 5.
+
+```mkpro
+program SubtractInputs {
+  state {
+    x: packed
+    y: packed
+  }
+  x = read()
+  y = read()
+  if x == y { x -= y } else { x += y }
+  halt(x)
+}
+```
+
 ## Repeated operands and keyboard input
 
 The four screens show `1`, `25`, `0` and `1237`. Here the compiler can
@@ -853,6 +905,24 @@ program AddAnswer {
   fn ask(p) { return read() + p }
   pause(7)
   halt(ask(2))
+}
+```
+
+### Using the first answer in a function
+
+Enter 3 at 7. The function stores 4 in `y` and returns 5. There is
+only one prompt, including when you replace `ask(1)` with `ask(id(1))`.
+
+```mkpro
+program AdjustAnswer {
+  state { y: packed }
+  fn id(t) { return t }
+  fn ask(t) {
+    y = read() + 1
+    return y + t
+  }
+  pause(7)
+  halt(ask(1))
 }
 ```
 
@@ -1524,6 +1594,22 @@ program RepeatField {
 }
 ```
 
+A field can contain fractions during evaluation and still take two
+digits. Enter 23 to see `123` at both stops. Enter 2 for `102` and
+then `123`.
+
+```mkpro
+program FieldWidth {
+  state {
+    x: counter 0..99
+    v: counter[1..2] 0..99 = [23, 2]
+  }
+  x = read()
+  pause(1, x / 2 + x / 2)
+  halt(1, sum(v[1], v[1], -v[1]))
+}
+```
+
 ### Letters between digits
 
 This program shows `1Е2`, then `01`, then `1`. Remove the quotes around
@@ -1578,6 +1664,19 @@ program SmallParts {
   x = read()
   pause(sign(int(x / 1E51)))
   halt(sign(frac(x / 1E51)))
+}
+```
+
+The sign can survive two calls. Enter `1E-99` to see 1 twice.
+Enter `-1E-99` to see −1 twice.
+
+```mkpro
+program SmallSign {
+  state { x: packed }
+  fn tenth(t) { return t / 10 }
+  x = read()
+  pause(sign(tenth(tenth(x))))
+  halt(sign(min(x / 10, 3)))
 }
 ```
 
@@ -1779,6 +1878,10 @@ program SquareMarks {
 | 0, 1 | 0 | 2 | 1 |
 | 0, 1 | 11 | 1 | 2 |
 | 1, 1 | 1 | 1 | 0 |
+
+Try `halt(1 + line_count(m, q))` for the three rows above. The
+answers are 3, 2 and 2. The compiler can still use the coordinates
+directly inside the addition.
 
 ## Raja Yoga
 

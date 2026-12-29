@@ -106,11 +106,12 @@ namespace {
 // right operand would otherwise force the left operand out of the stack,
 // materialize the right first. Do not commute calls, draws or input effects.
 bool materialize_bound_first(const Expression& left, const Expression& right,
-                             const LoweringContext& context) {
+                             const LoweringContext& context, bool extremum = false) {
   // A constant bound (including a unary minus) promises the stack-carried
   // input planner that the first operand consumes the current X first.
   return right.kind != "identifier" && !numeric_value_of_expression(right, context.constants) &&
-         needs_part_guard(left, context) && !needs_part_guard(right, context) &&
+         (extremum ? needs_extremum_guard(left, context) : needs_part_guard(left, context)) &&
+         !needs_extremum_guard(right, context) &&
          expression_effects(left).reorderable() && expression_effects(right).reorderable();
 }
 
@@ -2424,13 +2425,25 @@ std::optional<bool> lower_calculator_builtin_call_to_x(ExpressionEmitApi& api,
     const auto& right = expression.args[1];
     const bool left_zero = numeric_value_of_expression(left, context.constants) == 0.0;
     const bool right_zero = numeric_value_of_expression(right, context.constants) == 0.0;
+    // A distinct decimal cannot round to a tie against a digit 2..9:
+    // both adjacent decimals have the same order as the digit. For
+    // min(z, -d) and max(z, d) a tiny z can never win. Even a spilled
+    // copy is safe because it is only reloaded when z wins.
+    const auto dominant_digit = [&](const Expression& bound, const Expression& operand) {
+      const auto n = numeric_index_value(bound).value_or(0);
+      return (callee == "min" ? -9 <= n && n <= -2 : 2 <= n && n <= 9) &&
+             needs_extremum_guard(operand, context);
+    };
+    const bool direct_order = dominant_digit(right, left) || dominant_digit(left, right);
     // A square can have an internal order below -99. Comparison through
     // storage or К max loses it. Keep a second copy in Y while testing
     // the bound so the selected result never leaves the stack.
     for (const bool swapped : {false, true}) {
+      if (direct_order)
+        break;
       const auto& square = swapped ? right : left;
       const auto& limit = swapped ? left : right;
-      const bool materialize = materialize_bound_first(square, limit, context);
+      const bool materialize = materialize_bound_first(square, limit, context, true);
       const bool stored = materialize || (limit.kind == "identifier" &&
           context.register_index_by_name.contains(limit.name) &&
           !context.stack_only_state_fields.contains(limit.name) &&
@@ -2443,7 +2456,7 @@ std::optional<bool> lower_calculator_builtin_call_to_x(ExpressionEmitApi& api,
       // other operand is an arbitrary register. Its known sign avoids
       // the general two-sign dispatch and a spill. Prefer the compact
       // integer comparison when both operands permit it.
-      if (!needs_part_guard(square, context) &&
+      if (!needs_extremum_guard(square, context) &&
           !(stored && !materialize && nonnegative && !square_and_base(square, limit, context) &&
             !compact_minmax_order(context, square, limit) &&
             !exact_integer_order(context, square, limit)))
@@ -2572,7 +2585,8 @@ std::optional<bool> lower_calculator_builtin_call_to_x(ExpressionEmitApi& api,
       };
       if (!emit_minmax_selection(
               api.emitter, callee == "min", start, stable, isolate,
-              exact_integer_order(context, left, right), compact_minmax_order(context, left, right),
+              direct_order || exact_integer_order(context, left, right),
+              compact_minmax_order(context, left, right),
               [&] {
                 return isolate ? api.lower_expression_to_x(right)
                                : lower_binary_operand_above_x(api, context, right);
