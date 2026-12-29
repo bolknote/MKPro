@@ -181,6 +181,7 @@ struct XParamYStackProcLowering {
 };
 
 struct BankSelectorCacheEntry {
+  std::size_t next_item = 0;
   std::string key;
   std::set<std::string> deps;
   std::string base;

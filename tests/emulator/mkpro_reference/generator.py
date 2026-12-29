@@ -68,9 +68,13 @@ CONTEXT_RELATIONS = ('alias-equality', 'parameter-expression', 'guarded-effect',
                      'entered-negation', 'mask-variable-label', 'returned-alias', 'width-halves',
                      'width-bank-cancel', 'nested-tenths', 'quotient-bound', 'signed-factor',
                      'board-context', 'bounded-prompt', 'branch-restore')
+EFFECT_RELATIONS = ('indirect-store', 'indirect-flag', 'index-reload', 'read-prelude',
+                    'label-input', 'returned-product', 'signed-square', 'field-quotient',
+                    'field-prefix', 'empty-after-erase', 'resumed-comparison')
 STREAM_RELATIONS = ('stream-threshold', 'stream-clamp', 'stream-distance', 'stream-parity',
                     'stream-shift', 'stream-divisor', 'stream-call', 'stream-field-bound',
-                    'stream-field-int', 'stream-offset')
+                    'stream-field-int', 'stream-offset', 'stream-projection', 'stream-shift-clamp',
+                    'stream-field-distance', 'stream-remainder', 'stream-quotient')
 # Recorded once from a reset MK-61 ROM running loop { pause(random(1..9)) }.
 # These are outcomes, not the internal generator state or raw samples.
 COLD_ROLLS = ('469189464167449179393976116174779463999177771971'
@@ -79,7 +83,7 @@ COLD_ROLLS = ('469189464167449179393976116174779463999177771971'
 REQUIRED_RELATIONS = (*RANDOM_RELATIONS, 'bank-absolute', *FLOW_RELATIONS, *INTERACTIONS,
                       *VALUE_RELATIONS, *BOUNDARY_RELATIONS, *STATE_RELATIONS,
                       *DIALOGUE_RELATIONS, *STREAM_RELATIONS, *STORAGE_RELATIONS,
-                      *CONTEXT_RELATIONS)
+                      *CONTEXT_RELATIONS, *EFFECT_RELATIONS)
 
 
 class Builder:
@@ -1278,6 +1282,74 @@ class Builder:
         case.variants[relation] = case.source.replace(original, other)
         return case
 
+    def effect_pair(self, relation):
+        """Compare evaluation order, address lifetimes and decimal boundaries."""
+        self.use(relation)
+        d, key = self.r.randint(1, 9), self.r.randint(1, 9)
+        self.fields['x'] = 'packed'
+        self.inputs = [key]
+        self.body = ['x = read()']
+        if relation in ('indirect-store', 'indirect-flag', 'index-reload'):
+            self.fields = dict(i='counter 0..1', a=f'packed[0..1] = [{d}, {key}]', t='packed')
+            self.inputs = [self.r.randrange(2)]
+            self.body = ['i = read()']
+            if relation == 'index-reload':
+                self.functions['flip'] = 'fn flip() {\ni = 1 - i\nreturn i\n}'
+                original, other = 'halt(a[i] + flip() + a[i])', f'halt({d + key} + 1 - i)'
+            else:
+                op = self.pick(['=', '+=']) if relation == 'indirect-store' else '='
+                rhs = 'a[1 - i]' if relation == 'indirect-store' else f'i == {1 - self.inputs[0]}'
+                original, other = f'a[i] {op} {rhs}', f't = {rhs}\na[i] {op} t'
+                self.body.extend([original, 'halt(a[0] * 100 + a[1])'])
+                case = self.finish()
+                case.variants[relation] = case.source.replace(original, other)
+                return case
+        elif relation == 'read-prelude':
+            self.functions['ask'] = f'fn ask(t) {{\nx = {d} + read()\nreturn x + t\n}}'
+            self.body = [f'pause({key})']
+            original, other = f'halt(ask({d}))', f'halt({d} + read() + {d})'
+        elif relation == 'label-input':
+            self.fields['x'] = f'packed = {key}'
+            self.body = [f'pause({d})']
+            original = 'match x + 0 {\nread() + 1 => halt(3)\notherwise => halt(4)\n}'
+            other = 'if x == read() + 1 { halt(3) }\nhalt(4)'
+        elif relation == 'returned-product':
+            self.fields['y'] = 'packed'
+            self.functions['mul'] = 'fn mul(t) { return t * y }'
+            self.body.append('y = read()')
+            self.inputs = [f'{d}E-50', f'{key}E-50']
+            expr = self.pick(['sign(-mul(x))', 'sign(mul(x) / mul(x))'])
+            original, other = f'halt({expr})', 'halt(-1)' if '-' in expr else 'halt(1)'
+        elif relation == 'signed-square':
+            self.inputs = [f'{d}E-50']
+            original, other = f'halt(sign(max(-sqr(x), -{key})))', 'halt(-1)'
+        elif relation == 'field-quotient':
+            self.fields['k'] = 'packed = 0.5'
+            self.inputs = [f'0.9999999{d}']
+            original, other = 'halt(x / 0.5)', 'halt(x / k)'
+        elif relation == 'field-prefix':
+            self.fields['x'] = 'counter 0..256'
+            self.inputs = [self.r.randrange(1, 257)]
+            expr = self.pick(['sum(x / 2, x / 2)', 'x / 2 + x / 2'])
+            original, other = f'halt({d}, {expr})', f'halt({d}, x:03)'
+        elif relation == 'empty-after-erase':
+            self.boards = ['board f(0..1, 0..1)']
+            self.fields = dict(a='coord(f)', q='coord(f)', m='cells(f) = 0')
+            self.inputs = [self.pick([0, 1, 10, 11]) for _ in range(2)]
+            self.body = ['a = read()', 'q = read()']
+            test = self.pick(['q in m', 'neighbor_count(m, q)', 'line_count(m, q)'])
+            original, other = f'm += a\nm -= a\nhalt({test})', 'halt(0)'
+        elif relation == 'resumed-comparison':
+            self.fields['r'] = f'packed = {d}'
+            self.body.extend([f'if r > r {{ r += {key} }}', 'pause(x)', 'pause(0)'])
+            original, other = f'halt({d} < r)', 'halt(0)'
+        else:
+            raise ValueError(relation)
+        self.body.append(original)
+        case = self.finish()
+        case.variants[relation] = case.source.replace(original, other)
+        return case
+
     def stream_pair(self, relation, *, full=False):
         self.use(relation)
         self.use('rom-series')
@@ -1316,6 +1388,25 @@ class Builder:
         elif relation == 'stream-clamp':
             name = self.pick(['min', 'max'])
             original, other = f'{name}(n, {k})', f'{name}({k}, n)'
+        elif relation == 'stream-projection':
+            self.fields['k'] = 'packed = 2'
+            self.functions['div'] = 'fn div(t,u) { return int(t / u) }'
+            original, other = 'div(n, k)', 'int(n / 2)'
+        elif relation == 'stream-shift-clamp':
+            op = self.pick(['min', 'max'])
+            original, other = f'{op}(n + 1, {k+1})', f'{op}(n, {k}) + 1'
+        elif relation == 'stream-field-distance':
+            self.fields['k'] = f'packed = {k}'
+            op = self.pick(['sign', 'abs'])
+            original, other = f'{op}(n - k)', f'{op}(n - {k})'
+        elif relation == 'stream-remainder':
+            original, other = self.pick([('frac(n / 2)', '(n % 2) / 2'),
+                                         ('(n * 3) % 2', 'n % 2'),
+                                         ('grid_norm(n + 1, 2)', '1 + n % 2'),
+                                         ('(n + 1) % 3', '(1 + n) % 3')])
+        elif relation == 'stream-quotient':
+            self.fields['k'] = 'packed = 2'
+            original, other = 'int((n + 1) / k)', 'int((n + 1) / 2)'
         elif relation == 'stream-distance':
             original, other = f'abs(n - {k})', f'abs({k} - n)'
         elif relation == 'stream-parity':
@@ -1329,6 +1420,8 @@ class Builder:
         return case
 
     def build(self):
+        if self.index % 43 == 42:
+            return self.effect_pair(self.pick(EFFECT_RELATIONS))
         if self.index % 41 == 40:
             return self.context_pair(self.pick(CONTEXT_RELATIONS))
         if self.index % 37 == 36:
@@ -1405,6 +1498,14 @@ def alternate_inputs(case):
         # partial prompt, or the literal copy of the position y).
         if tags & {'entered-negation', 'nested-tenths', 'quotient-bound', 'signed-factor'}:
             return replace(case, inputs=[str(-Decimal(case.inputs[0]))])
+        if tags & {'indirect-store', 'indirect-flag', 'index-reload'}:
+            return replace(case, inputs=[1 - case.inputs[0]])
+        if 'returned-product' in tags:
+            return replace(case, inputs=[str(-Decimal(n)) for n in case.inputs])
+        if tags & {'signed-square', 'field-quotient'}:
+            return replace(case, inputs=[str(-Decimal(case.inputs[0])), *case.inputs[1:]])
+        if 'empty-after-erase' in tags:
+            return replace(case, inputs=[case.inputs[0], 11 - case.inputs[1]])
         if 'branch-restore' in tags:
             return replace(case, inputs=[case.inputs[0], case.inputs[1] % 9 + 1])
         if 'guarded-effect' in tags:
@@ -1509,7 +1610,7 @@ def required_pairs(seed, quota, attempts=None):
         for name in (*RANDOM_RELATIONS, *FLOW_RELATIONS, *INTERACTIONS,
                      *VALUE_RELATIONS, *BOUNDARY_RELATIONS, *STATE_RELATIONS,
                      *DIALOGUE_RELATIONS, *STREAM_RELATIONS, *STORAGE_RELATIONS,
-                     *CONTEXT_RELATIONS):
+                     *CONTEXT_RELATIONS, *EFFECT_RELATIONS):
             for attempt in range(max(256, 8 * quota)):
                 builder = Builder(seed, index)
                 index += 1
@@ -1520,6 +1621,7 @@ def required_pairs(seed, quota, attempts=None):
                         builder.dialogue_pair(name) if name in DIALOGUE_RELATIONS else
                         builder.stream_pair(name) if name in STREAM_RELATIONS else
                         builder.storage_pair(name) if name in STORAGE_RELATIONS else
+                        builder.effect_pair(name) if name in EFFECT_RELATIONS else
                         builder.context_pair(name) if name in CONTEXT_RELATIONS else
                         builder.state_pair(name) if name in STATE_RELATIONS else
                         builder.boundary_pair(name))

@@ -218,6 +218,11 @@ With the same declarations, `halt(1, x / 2 + x / 2)` and
 whole field determines its width. For odd `x` each half has a fractional
 part, yet their sum is an integer that fits in two places.
 
+For `x: counter 0..256` both `x / 2 + x / 2` and
+`sum(x / 2, x / 2)` take three digits. With `x = 23`,
+`halt(1, sum(x / 2, x / 2))` displays `1023`. The compiler checks
+that the intermediate results fit the eight-digit mantissa exactly.
+
 For `packed` fields `a = 1` and `b = 2`, `halt(a, ".", b)` and
 `halt(a + 0, ".", b)` display `1,2`. Repeating `a` displays `1,1`.
 A bitwise row such as `bit_not(5 / 9)` after the point uses its video
@@ -415,6 +420,11 @@ Change the first line of the function to `y = read() + 1`. Enter 3 at
 of a `match x + 0` can take the same answer. The second label is tested
 only if the first misses.
 
+Writing `y = 1 + read()` also uses the answer at the pause. The same
+holds for the first label `read() + 1`. With `x = 2`, entering 1 selects
+this arm. If a label calls a function that stores an answer in `x`,
+the comparison still uses the value of `x` on entry to `match`.
+
 Suppose `inc()` increments `y` from 2 to 3 and returns 3. Consider
 `pause(7)` followed by `halt((x && inc()) + read())`. When `x = 0`,
 enter 3 at the pause. The call is skipped and the result is 3. When
@@ -584,6 +594,11 @@ runtime arithmetic. The compiler emits no extra checks for them. If a
 counter resets to zero, include zero in its range as in
 [Game 100 Pig](../examples/game-100-pig.mkpro).
 
+With `x: counter 1..5`, every valid input makes `!x` zero immediately
+after `x = read()`. The compiler can omit `r += !x` while keeping the
+input stop. After `x--`, the original bound no longer applies. If the
+game allows zero at that point, include it in the declared range.
+
 For `x: flag`, the assignment `x = k` fails if `k: packed = 2` stays
 unchanged. It also fails for `k: counter 2..3` because every value
 in that range lies outside the domain of a flag.
@@ -735,6 +750,21 @@ fails. For `a: packed[0..1]`, `a[k] = 9` is invalid with a
 Putting `k = 1` before the write makes the index valid. Putting it after
 the write leaves the error in place. Likewise, assigning `x = k` to a
 `flag` fails if `k` is known to be 2 at that point.
+
+If one branch sets `k = 2` and the other sets `k = 3`, both paths lead
+outside `a[0..1]`. Change the second assignment to `k = 1` and the
+index may be valid. The program must then choose a valid path.
+
+The destination address is evaluated before the right side. In
+`a[k] = fix()`, the call is too late to correct an invalid index.
+In `a[i] = a[1 - i]`, reading a different slot preserves the original
+destination. If a function changes `i` between two reads, the second
+read uses its new value. See [two addresses in one array](../examples/README.md#two-addresses-in-one-array).
+
+With `a: packed[1..2] = [3, 5]`, `i: counter 1..2` and `x: counter 1..5`,
+the update `a[i] += 5 * x` puts a value between 8 and 30 in the selected
+slot. For `y: counter 1..5` this makes `min(max(i, a[i]), y)` equal to
+`y`. Changing the index invalidates this bound for the next read.
 
 A skipped call in `0 && fix()` or `1 || fix()` leaves `k` untouched.
 The same applies to a skipped constant `match` arm or the body of
@@ -1380,6 +1410,11 @@ point contributes one to the total. On `board f(0..9, 0..9)` with cells
 `1` and `2` marked, querying cell `1` gives `2` whether the coordinate
 is literal or entered at the keyboard. Diagonals stop at the board edge.
 
+Start with an empty set `m`. After `m += a` and `m -= a` it is empty
+again. For any valid cell `q`, the expressions `q in m`,
+`line_count(m, q)` and `neighbor_count(m, q)` all give zero. Reading
+the two coordinates still takes two inputs even if the answer is known.
+
 On a 2×2 board any two distinct cells are neighbors. Add `a` and `b`
 to an empty set. Then `line_count(m, q)` gives 2 if `a != b` and `q`
 is one of the marked cells. Otherwise it gives 1. Adding a cell twice
@@ -1768,6 +1803,12 @@ when testing parity. These can affect the next draw. The
 [two-pause example](../examples/README.md#random-integers) displays both
 the parity and the roll.
 
+For the first five rolls 4, 6, 9, 1, 8 after reset, the expression
+`int((n + 1) / 2)` gives 2, 3, 5, 1, 4. With an unchanged `k = 2`,
+`int((1 + n) / k)` gives the same sequence. The compiler accounts
+for effects on the next `К СЧ` when computing a remainder, sign
+or absolute value too. See [rounding a roll up](../examples/README.md#rounding-a-roll-up).
+
 In a loop immediately after `n = random(1..9)`, comparing `n > k` with
 an unchanged `k = 4` gives the same sequence as `n > 4`. Displaying
 `min(n, 5)` on every turn maps the first five rolls after reset
@@ -2107,6 +2148,17 @@ both prompts remain even when the second digit overwrites the first one.
 | `i > j \|\| i < j` | `i != j` |
 
 ### Intermediate values and the display
+
+Enter `x = 0.99999999`. The MK-61 gives `1.9999999` for `x / 0.5`
+and `2` for `x * 2`. Replacing division with multiplication by the
+reciprocal therefore requires an exactness proof. This matters even
+in `int(x / 0.5)`, which gives one.
+
+With `x = y = 1E-50` the product has exponent −100. The condition
+`if sqr(x) > 0` succeeds and the comparison used as a value gives 1.
+For `fn mul(t) { return t * y }`, the expressions `sign(-mul(x))` and
+`sign(mul(x) / mul(x))` give −1 and 1. The compiler can inline this
+formula to prevent the return instruction from clearing the product.
 
 For `x = 1E-50`, `sign(0 - sqr(x))` gives −1 and
 `sign(min(sqr(x), x))` gives 1. The intermediate quotient `x / 1E51`

@@ -399,11 +399,20 @@ halt(a, ".", b)''', fields='a: counter 0..23 = 9\nb: counter 0..99 = 5')
                     (360022, [0 if x == max(y, 3) else max(y, 3) + y]),
                     (360023, [0 if x == y else x + y]),
                     (360046, [6 if x == 1 else 7]),
-                    (360047, [r + (D(x) / 4 if x % 2 else 0)])]:
+                    (360047, [r + (D(x) / 4 if x % 2 else 0)]),
+                    (370068, [y - (x == 3) - D(x % 4) / 4]),
+                    (370069, [x * 3, 0, 0]),
+                    (370072, [D('0.25') + int(x == y == 3)])]:
                 case = replace(cases[index], inputs=[x, y])
                 with self.subTest(index=index, keys=case.inputs):
                     self.assertEqual([s.display for s in case.execute().stops],
                                      [None, None, *expected])
+
+            for i, initial in [(1, 3), (2, 5)]:
+                case = replace(cases[370071], inputs=[x, y, i])
+                with self.subTest(slot=i, keys=case.inputs):
+                    self.assertEqual([s.display for s in case.execute().stops],
+                                     [None, None, None, initial + 5 * x, 2])
 
     def test_pinned_oracle_answers(self):
         # Keep the actual programs stable across changes to the generator.
@@ -583,6 +592,26 @@ halt(a, ".", b)''', fields='a: counter 0..23 = 9\nb: counter 0..99 = 5')
             360042: [D('1E-99')], 360043: [max(n, 4) for n in series],
             360044: [(n + 1) % 2 for n in series], 360045: [0],
             360046: [7], 360047: [D('1.25')],
+            370001: [77], 370002: [44], 370003: [117], 370004: [40],
+            370005: [17], 370006: [41], 370007: [92], 370008: [12], 370009: [11],
+            370010: [97], 370011: [12], 370012: [7], 370023: [6],
+            370027: [7, 5], 370028: [7, 5], 370029: [7, 4], 370030: [7, 4],
+            370031: [7, 4], 370032: [7, 3], 370033: [7, 4], 370034: [7, 4],
+            370035: [7, 3], 370036: [1], 370037: [1], 370038: [-1], 370039: [1],
+            370040: [-1], 370041: [-1], 370042: [1], 370043: [D('1.9999999')],
+            370044: [1], 370045: [D('0.9999999')], 370046: [1023], 370047: [123],
+            370048: [123], 370049: [(n - 1) % 3 for n in series],
+            370050: [int(n % 3 == 1) for n in series], 370051: [int(n % 3 == 2) for n in series],
+            370052: [(n + 1) // 2 for n in series], 370053: [n // 2 for n in series],
+            370054: [n // 2 for n in series], 370055: [int(n > 4) for n in series],
+            370056: [(n > 4) - (n < 4) for n in series],
+            370057: [min(n + 1, 5) for n in series], 370058: [n // 4 for n in series],
+            370059: [n % 2 for n in series], 370060: [abs(n - 4) for n in series],
+            370061: [D(n % 2) / 2 for n in series], 370062: [n % 2 for n in series],
+            370063: [(n + 1) % 3 for n in series], 370064: [1 + n % 2 for n in series],
+            370065: [0], 370066: [0], 370067: [0], 370068: [D('2.25')],
+            370069: [6, 0, 0], 370070: [(n + 1) // 2 for n in series],
+            370071: [20, 2], 370072: [D('0.25')],
         }
         cases = [case for case in read_cases(REGRESSIONS) if not case.diagnostic]
         self.assertCountEqual([c.index for c in cases], expected.keys())
@@ -660,6 +689,17 @@ class ROMTest(unittest.TestCase):
         worker = Worker(Path(os.environ['MKPRO_SEMANTIC_RUNNER']).resolve())
         self.addCleanup(worker.close)
         for name, inputs, expected in [('SlotRoll', [], [4, 6, 9, 1, 8, 9, 4, 6]),
+                                       ('RoundRoll', [], [2, 3, 5, 1, 4]),
+                                       ('MirrorSlots', [0], [None, 77]),
+                                       ('MirrorSlots', [1], [None, 44]),
+                                       ('FlipSlots', [0], [None, 12]),
+                                       ('FlipSlots', [1], [None, 11]),
+                                       ('PromptLabel', [1], [7, 3]),
+                                       ('PromptLabel', [2], [7, 4]),
+                                       ('LastDigit', ['0.99999999'], [None, D('1.9999999'), 2]),
+                                       ('ProductSign', ['1E-50'] * 2, [None, None, -1, 1]),
+                                       ('HalfFields', [23], [None, 1023]),
+                                       ('ClearMark', [11, 0], [None, None, 0]),
                                        ('AddAnswer', [3], [7, 5]),
                                        ('AdjustAnswer', [3], [7, 5]),
                                        ('SubtractInputs', [3, 3], [None, None, 0]),
@@ -699,7 +739,7 @@ class ROMTest(unittest.TestCase):
                                        ('LiteralCells', [], ['1Е2', '01', '1'])]:
             with self.subTest(name=name):
                 source = re.search(r'program ' + name + r' \{.*?\n\}', readme, re.S)[0]
-                if name == 'SlotRoll':
+                if name in ('SlotRoll', 'RoundRoll'):
                     stops = [Stop('pause', D(n), draws=i + 1) for i, n in enumerate(expected)]
                 else:
                     stops = Interpreter(source, inputs).run().stops
@@ -1034,6 +1074,154 @@ class ROMTest(unittest.TestCase):
                 self.assertEqual(case.execute().stops[-1].display, answer)
                 self.assertFalse(trial(worker, case)['errors'])
 
+    def test_field_width_across_enumeration_limit(self):
+        worker = Worker(Path(os.environ['MKPRO_SEMANTIC_RUNNER']).resolve())
+        self.addCleanup(worker.close)
+        # 0..255 can be enumerated. The next domain needs a range proof.
+        for limit in [255, 256]:
+            header = ('program Width {\nstate {\nx: counter 0..'
+                      + str(limit) + '\n}\nx = read()\n')
+            for expr in ['x / 2 + x / 2', 'sum(x / 2, x / 2)']:
+                source = header + f'halt(1, {expr})\n}}'
+                for x in [0, 23, limit]:
+                    case = Case(0, source, [x], [], [])
+                    with self.subTest(limit=limit, expr=expr, x=x):
+                        self.assertEqual(case.execute().stops[-1].display, 1000 + x)
+                        self.assertEqual(trial(worker, case)['errors'], [])
+
+    def test_negated_counter_update(self):
+        worker = Worker(Path(os.environ['MKPRO_SEMANTIC_RUNNER']).resolve())
+        self.addCleanup(worker.close)
+        # Fresh case 50445. A guaranteed nonzero read makes the update
+        # redundant, while the two keyboard stops are still observable.
+        source = """program Trial {
+state {
+  x: counter 1..5
+  y: counter 1..5
+  r: packed = 4
+}
+fn f(t) { return t - y }
+x = read()
+y = read()
+r += !(x)
+match r {
+  1, 3 => r = min(y, r)
+  otherwise => r -= y
+}
+r += f(frac((f(4)) / 4))
+halt(r + (sum(max(f(4), sum(y, x)), f(4))))
+}
+"""
+        for x, y in [(4, 3), (1, 1), (5, 5)]:
+            case = Case(50445, source, [x, y], [], [])
+            answer = 8 - 3 * y + D(4 - y) / 4 + max(4 - y, y + x)
+            with self.subTest(x=x, y=y):
+                self.assertEqual([s.display for s in case.execute().stops], [None, None, answer])
+                row = trial(worker, case)
+                self.assertEqual(row['errors'], [])
+                for mode in ('normal', 'noSearch'):
+                    self.assertLessEqual(row[mode]['size'], 74)
+        for before in ['x--\n', 'x = x - 1\n']:
+            # A counter can roll over. Do not retain the nonzero proof
+            # after an update, even if its declared lower bound is one.
+            changed = ('program Changed {\nstate {\nx: counter 1..5\nr: packed = 4\n}\n'
+                       'x = read()\n' + before + 'r += !x\nhalt(r)\n}')
+            case = Case(0, changed, [1], [], [])
+            with self.subTest(before=before):
+                self.assertEqual(case.execute().stops[-1].display, 5)
+                self.assertEqual(trial(worker, case)['errors'], [])
+
+    def test_selected_slot_and_signed_joins(self):
+        worker = Worker(Path(os.environ['MKPRO_SEMANTIC_RUNNER']).resolve())
+        self.addCleanup(worker.close)
+        cases = {c.index: c for c in read_cases(REGRESSIONS)}
+        bank = cases[370071]
+        # After changing the index the old element's lower bound is lost.
+        source = bank.source.split('r += a[i]')[0] + 'i = 3 - i\nhalt(min(a[i], 9))\n}'
+        for i in [1, 2]:
+            case = replace(bank, inputs=[1, 2, i], source=source)
+            with self.subTest(slot=i):
+                self.assertEqual(case.execute().stops[-1].display, 5 if i == 1 else 3)
+                self.assertEqual(trial(worker, case)['errors'], [])
+        signed = cases[370072]
+        # A nonexhaustive match can leave r positive. The default may
+        # only eliminate this incoming value when it really exists.
+        for default, inputs, answer in [
+                (True, [3, 3], D('1.25')), (True, [2, 4], D('0.25')),
+                (False, [2, 4], D('11')), (False, [3, 3], D('1.25'))]:
+            source = signed.source
+            if not default:
+                source = source.replace('  otherwise => r -= r\n', '')
+            case = replace(signed, inputs=inputs, source=source)
+            with self.subTest(default=default, inputs=inputs):
+                self.assertEqual(case.execute().stops[-1].display, answer)
+                self.assertEqual(trial(worker, case)['errors'], [])
+
+    def test_address_across_calls_and_branches(self):
+        worker = Worker(Path(os.environ['MKPRO_SEMANTIC_RUNNER']).resolve())
+        self.addCleanup(worker.close)
+        header = ('program Address {\nstate {\na: packed[0..1] = [4, 7]\n'
+                  'i: counter 0..1\nk: packed = 2\n}\n'
+                  'fn other() { return a[1 - i] }\n'
+                  'fn proxy() { return other() }\n'
+                  'fn shift() {\ni = 1 - i\nreturn i\n}\n'
+                  'i = read()\n')
+        for i in [0, 1]:
+            for body, answer in [
+                    ('a[i] = proxy()', [77, 44][i]),
+                    ('a[i] = shift()', [17, 40][i]),
+                    ('if i { k = a[i] }\na[i] = 9', [97, 49][i]),
+                    ('k = a[i]\nif i { i = 0 }\na[i] = 9', 97),
+                    ('if i { k = 1 } else { k = 0 }\na[k] = 9', [97, 49][i])]:
+                source = header + body + '\nhalt(10 * a[0] + a[1])\n}'
+                case = Case(0, source, [i], [], [])
+                with self.subTest(body=body, i=i):
+                    self.assertEqual(case.execute().stops[-1].display, answer)
+                    self.assertEqual(trial(worker, case)['errors'], [])
+
+    def test_index_changes_between_accesses(self):
+        worker = Worker(Path(os.environ['MKPRO_SEMANTIC_RUNNER']).resolve())
+        self.addCleanup(worker.close)
+        header = ('program Address {\nstate {\na: packed[0..1] = [4, 7]\n'
+                  'i: counter 0..1\nt: packed\n}\n'
+                  'fn flip() {\ni = 1 - i\nreturn i\n}\n'
+                  'fn proxy() { return flip() }\ni = read()\n')
+        # Vary the source, intervening call and consumer independently.
+        for i, first, last, call, op in product(range(2), range(2), range(2),
+                                               ['flip()', 'proxy()'], ['read', '=', '+=']):
+            cells = [4, 7]
+            value = cells[i ^ first] + (1 - i)
+            pos = (1 - i) ^ last
+            left, right = [('a[i]', 'a[1 - i]')[k] for k in (first, last)]
+            source = header + f't = {left}\nt += {call}\n'
+            if op == 'read':
+                source += f'halt(t + {right})\n}}'
+                answer = value + cells[pos]
+            else:
+                source += f'{right} {op} t\nhalt(10 * a[0] + a[1])\n}}'
+                cells[pos] = value if op == '=' else cells[pos] + value
+                answer = 10 * cells[0] + cells[1]
+            with self.subTest(i=i, left=left, right=right, call=call, op=op):
+                case = Case(0, source, [i], [], [])
+                self.assertEqual(case.execute().stops[-1].display, answer)
+                self.assertEqual(trial(worker, case)['errors'], [])
+
+    def test_invalid_index_requires_all_reaching_paths(self):
+        worker = Worker(Path(os.environ['MKPRO_SEMANTIC_RUNNER']).resolve())
+        self.addCleanup(worker.close)
+        for body, error in [
+                ('if read() { k = 3 } else { k = 2 }', True),
+                ('if read() { k = 1 } else { k = 2 }', False),
+                ('if read() { k = 1 } else { halt(0) }', False),
+                ('if read() { k = 3 } else { halt(0) }', True)]:
+            source = ('program Join {\nstate {\na: packed[0..1] = [4, 7]\nk: packed = 2\n}\n'
+                      + body + '\na[k] = 9\nhalt(a[1])\n}')
+            case = Case(0, source, [1], [], [], diagnostic="Index 'k' for 'a'" if error else None)
+            with self.subTest(body=body):
+                if not error:
+                    self.assertEqual(case.execute().stops[-1].display, 9)
+                self.assertEqual(trial(worker, case)['errors'], [])
+
     def test_pinned_counterexamples(self):
         worker = Worker(Path(os.environ['MKPRO_SEMANTIC_RUNNER']).resolve())
         self.addCleanup(worker.close)
@@ -1043,7 +1231,9 @@ class ROMTest(unittest.TestCase):
                   360018: (27, 31),
                   360019: (9, 10), 360020: (20, 20), 360021: (49, 49),
                   360022: (25, 30), 360023: (12, 15), 360046: (41, 41),
-                  360047: (99, 99)}
+                  360047: (99, 99), 370001: (22, 22), 370002: (22, 22), 370003: (24, 24),
+                  370065: (5, 5), 370066: (5, 5), 370067: (5, 5),
+                  370068: (18, 18), 370071: (14, 14), 370072: (43, 43)}
         for case in read_cases(REGRESSIONS):
             with self.subTest(index=case.index):
                 row = trial(worker, case)

@@ -3968,5 +3968,539 @@
     "inputs": [1, 1],
     "draws": [],
     "features": ["bounded-remainder"]
+  },
+  {
+    "index": 370001,
+    "source": "program Probe {\n  state {\n    i: counter 0..1\n    a: packed[0..1] = [4, 7]\n  }\n  i = read()\n  a[i] = a[1 - i]\n  halt(a[0] * 10 + a[1])\n}\n",
+    "inputs": [0],
+    "draws": [],
+    "features": ["bank-address"]
+  },
+  {
+    "index": 370002,
+    "source": "program Probe {\n  state {\n    i: counter 0..1\n    a: packed[0..1] = [4, 7]\n  }\n  i = read()\n  a[i] = a[1 - i]\n  halt(a[0] * 10 + a[1])\n}\n",
+    "inputs": [1],
+    "draws": [],
+    "features": ["bank-address"]
+  },
+  {
+    "index": 370003,
+    "source": "program Probe {\n  state {\n    i: counter 0..1\n    a: packed[0..1] = [4, 7]\n  }\n  i = read()\n  a[i] += a[1 - i]\n  halt(a[0] * 10 + a[1])\n}\n",
+    "inputs": [0],
+    "draws": [],
+    "features": ["bank-address"]
+  },
+  {
+    "index": 370004,
+    "source": "program Probe {\n  state {\n    i: counter 0..1\n    a: packed[0..1] = [4, 7]\n  }\n  i = read()\n  a[i] = i == 0\n  halt(a[0] * 10 + a[1])\n}\n",
+    "inputs": [1],
+    "draws": [],
+    "features": ["bank-address"]
+  },
+  {
+    "index": 370005,
+    "source": "program Probe {\n  state {\n    i: counter 0..1\n    a: packed[0..1] = [4, 7]\n  }\n  i = read()\n  a[i] = !i\n  halt(a[0] * 10 + a[1])\n}\n",
+    "inputs": [0],
+    "draws": [],
+    "features": ["bank-address"]
+  },
+  {
+    "index": 370006,
+    "source": "program Probe {\n  state {\n    i: counter 0..1\n    a: packed[0..1] = [4, 7]\n  }\n  i = read()\n  a[i] = i != 0\n  halt(a[0] * 10 + a[1])\n}\n",
+    "inputs": [1],
+    "draws": [],
+    "features": ["bank-address"]
+  },
+  {
+    "index": 370007,
+    "source": "program Probe {\n  state {\n    i: counter 0..1\n    a: packed[0..1] = [4, 7]\n  }\n  fn write() {\n    a[i] = 9\n    return 2\n  }\n  i = read()\n  a[1 - i] = write()\n  halt(10*a[0]+a[1])\n}\n",
+    "inputs": [0],
+    "draws": [],
+    "features": ["bank-address"]
+  },
+  {
+    "index": 370008,
+    "source": "program Probe {\n  state {\n    i: counter 0..1\n    a: packed[0..1] = [4, 7]\n  }\n  fn flip() {\n    i = 1 - i\n    return i\n  }\n  i = read()\n  halt(a[i] + flip() + a[i])\n}\n",
+    "inputs": [0],
+    "draws": [],
+    "features": ["bank-reload"]
+  },
+  {
+    "index": 370009,
+    "source": "program Probe {\n  state {\n    i: counter 0..1\n    a: packed[0..1] = [4, 7]\n  }\n  fn flip() {\n    i = 1 - i\n    return i\n  }\n  i = read()\n  halt(a[i] + flip() + a[i])\n}\n",
+    "inputs": [1],
+    "draws": [],
+    "features": ["bank-reload"]
+  },
+  {
+    "index": 370010,
+    "source": "program Probe {\n  state {\n    i: counter 0..1\n    a: packed[0..1] = [4, 7]\n    t: packed\n  }\n  fn flip() {\n    i = 1 - i\n    return i\n  }\n  i = read()\n  t = a[i]\n  t += flip()\n  a[i] = 9\n  halt(a[0] * 10 + a[1])\n}\n",
+    "inputs": [1],
+    "draws": [],
+    "features": ["bank-reload"]
+  },
+  {
+    "index": 370011,
+    "source": "program Probe {\n  state {\n    i: counter 0..1\n    a: packed[0..1] = [4, 7]\n    t: packed\n  }\n  fn flip() {\n    i = 1 - i\n    return i\n  }\n  i = read()\n  t = a[i]\n  t += flip()\n  halt(t + a[i])\n}\n",
+    "inputs": [0],
+    "draws": [],
+    "features": ["bank-reload"]
+  },
+  {
+    "index": 370012,
+    "source": "program Probe {\n  state {\n    a: packed[0..1] = [4, 5]\n    score: packed = 7\n    k: packed = 2\n  }\n  k = 1\n  a[k] = 9\n  halt(score)\n}\n",
+    "inputs": [],
+    "draws": [],
+    "features": ["index-flow"]
+  },
+  {
+    "index": 370013,
+    "source": "program Probe {\n  state {\n    a: packed[0..1] = [4, 5]\n    score: packed = 7\n    k: packed = 2\n  }\n  a[k] = 9\n  k = 1\n  halt(score)\n}\n",
+    "inputs": [],
+    "draws": [],
+    "features": ["index-flow"],
+    "diagnostic": "Index"
+  },
+  {
+    "index": 370014,
+    "source": "program Probe {\n  state {\n    a: packed[0..1] = [4, 5]\n    score: packed = 7\n    k: packed = 2\n  }\n  if 1 { a[k] = 9 }\n  k = 1\n  halt(score)\n}\n",
+    "inputs": [],
+    "draws": [],
+    "features": ["index-flow"],
+    "diagnostic": "Index"
+  },
+  {
+    "index": 370015,
+    "source": "program Probe {\n  state {\n    a: packed[0..1] = [4, 5]\n    score: packed = 7\n    k: packed = 2\n  }\n  if read() { k = 2 } else { k = 2 }\n  a[k] = 9\n  halt(score)\n}\n",
+    "inputs": [1],
+    "draws": [],
+    "features": ["index-flow"],
+    "diagnostic": "Index"
+  },
+  {
+    "index": 370016,
+    "source": "program Probe {\n  state {\n    a: packed[0..1] = [4, 5]\n    score: packed = 7\n    k: packed = 2\n  }\n  if read() { k = 2 } else { k = 3 }\n  a[k] = 9\n  halt(score)\n}\n",
+    "inputs": [1],
+    "draws": [],
+    "features": ["index-flow"],
+    "diagnostic": "Index"
+  },
+  {
+    "index": 370017,
+    "source": "program Probe {\n  state {\n    a: packed[0..1] = [4, 5]\n    score: packed = 7\n    k: packed = 2\n  }\n  fn id(t) { return t }\n  k = id(2)\n  a[k] = 9\n  halt(score)\n}\n",
+    "inputs": [],
+    "draws": [],
+    "features": ["index-flow"],
+    "diagnostic": "Index"
+  },
+  {
+    "index": 370018,
+    "source": "program Probe {\n  state {\n    a: packed[0..1] = [4, 5]\n    score: packed = 7\n    k: packed = 2\n  }\n  fn id(t) { return t }\n  a[id(2)] = 9\n  halt(score)\n}\n",
+    "inputs": [],
+    "draws": [],
+    "features": ["index-flow"],
+    "diagnostic": "Index"
+  },
+  {
+    "index": 370019,
+    "source": "program Probe {\n  state {\n    a: packed[0..1] = [4, 5]\n    score: packed = 7\n    k: packed = 2\n  }\n  fn set() { k = 2 }\n  set()\n  a[k] = 9\n  halt(score)\n}\n",
+    "inputs": [],
+    "draws": [],
+    "features": ["index-flow"],
+    "diagnostic": "Index"
+  },
+  {
+    "index": 370020,
+    "source": "program Probe {\n  state {\n    a: packed[0..1] = [4, 5]\n    score: packed = 7\n    k: packed = 2\n    v: packed[0..1] = [2, 1]\n  }\n  k = v[0]\n  a[k] = 9\n  halt(score)\n}\n",
+    "inputs": [],
+    "draws": [],
+    "features": ["index-flow"],
+    "diagnostic": "Index"
+  },
+  {
+    "index": 370021,
+    "source": "program Probe {\n  state {\n    a: packed[0..1] = [4, 5]\n    score: packed = 7\n    k: packed = 2\n  }\n  fn allow() {\n    k = 1\n    return 1\n  }\n  a[k] = allow()\n  halt(score)\n}\n",
+    "inputs": [],
+    "draws": [],
+    "features": ["index-flow"],
+    "diagnostic": "Index"
+  },
+  {
+    "index": 370022,
+    "source": "program Probe {\n  state {\n    a: packed[0..1] = [4, 5]\n    score: packed = 7\n    k: packed = 2\n  }\n  fn allow() {\n    k = 1\n    return 1\n  }\n  score = a[k] + allow()\n  halt(score)\n}\n",
+    "inputs": [],
+    "draws": [],
+    "features": ["index-flow"],
+    "diagnostic": "Index"
+  },
+  {
+    "index": 370023,
+    "source": "program Probe {\n  state {\n    a: packed[0..1] = [4, 5]\n    score: packed = 7\n    k: packed = 2\n  }\n  fn allow() {\n    k = 1\n    return 1\n  }\n  score = allow() + a[k]\n  halt(score)\n}\n",
+    "inputs": [],
+    "draws": [],
+    "features": ["index-flow"]
+  },
+  {
+    "index": 370024,
+    "source": "program Probe {\n  state {\n    a: packed[0..1] = [4, 5]\n    score: packed = 7\n    k: packed = 2\n    i: packed\n  }\n  for i in 2..1 { k = 1 }\n  a[k] = 9\n  k = 1\n  halt(score)\n}\n",
+    "inputs": [],
+    "draws": [],
+    "features": ["index-flow"],
+    "diagnostic": "Index"
+  },
+  {
+    "index": 370025,
+    "source": "program Probe {\n  state {\n    a: packed[0..1] = [4, 5]\n    score: packed = 7\n    k: packed = 2\n    n: packed\n  }\n  fn id(t) { return t }\n  fn allow() {\n    k = 1\n    return 1\n  }\n  n = id(1) || allow()\n  a[k] = 9\n  halt(score)\n}\n",
+    "inputs": [],
+    "draws": [],
+    "features": ["index-flow"],
+    "diagnostic": "Index"
+  },
+  {
+    "index": 370026,
+    "source": "program Probe {\n  state {\n    a: packed[0..1] = [4, 5]\n    score: packed = 7\n    k: packed = 2\n    x: packed = 1\n  }\n  k = 2 ^ x\n  a[k] = 9\n  halt(score)\n}\n",
+    "inputs": [],
+    "draws": [],
+    "features": ["index-flow"],
+    "diagnostic": "Index"
+  },
+  {
+    "index": 370027,
+    "source": "program Probe {\n  state {\n    y: packed\n  }\n  fn ask(t) {\n    y = 1 + read()\n    return y + t\n  }\n  pause(7)\n  halt(ask(1))\n}\n",
+    "inputs": [3],
+    "draws": [],
+    "features": ["prompt-order"]
+  },
+  {
+    "index": 370028,
+    "source": "program Probe {\n  state {\n    y: packed\n  }\n  fn ask(t) {\n    y = read()\n    y++\n    return y + t\n  }\n  pause(7)\n  halt(ask(1))\n}\n",
+    "inputs": [3],
+    "draws": [],
+    "features": ["prompt-order"]
+  },
+  {
+    "index": 370029,
+    "source": "program Probe {\n  state {\n    y: packed\n    z: packed\n  }\n  fn ask(t) {\n    y = read()\n    z = y\n    return y + t\n  }\n  pause(7)\n  halt(ask(1))\n}\n",
+    "inputs": [3],
+    "draws": [],
+    "features": ["prompt-order"]
+  },
+  {
+    "index": 370030,
+    "source": "program Probe {\n  state {\n    y: packed\n    z: packed\n  }\n  fn ask(t) {\n    y = read()\n    z = y\n    z++\n    return y + t\n  }\n  pause(7)\n  halt(ask(1))\n}\n",
+    "inputs": [3],
+    "draws": [],
+    "features": ["prompt-order"]
+  },
+  {
+    "index": 370031,
+    "source": "program Probe {\n  state {\n    x: packed = 2\n  }\n  pause(7)\n  match x + 0 {\n    !read() => halt(3)\n    otherwise => halt(4)\n  }\n}\n",
+    "inputs": [1],
+    "draws": [],
+    "features": ["prompt-order"]
+  },
+  {
+    "index": 370032,
+    "source": "program Probe {\n  state {\n    x: packed = 2\n  }\n  pause(7)\n  match x + 0 {\n    read() + 1 => halt(3)\n    otherwise => halt(4)\n  }\n}\n",
+    "inputs": [1],
+    "draws": [],
+    "features": ["prompt-order"]
+  },
+  {
+    "index": 370033,
+    "source": "program Probe {\n  state {\n    x: packed = 2\n  }\n  fn save() {\n    x = read()\n    return x\n  }\n  pause(7)\n  match x {\n    save(), read() => halt(3)\n    otherwise => halt(4)\n  }\n}\n",
+    "inputs": [1, 0],
+    "draws": [],
+    "features": ["prompt-order"]
+  },
+  {
+    "index": 370034,
+    "source": "program Probe {\n  state {\n    x: packed = 2\n  }\n  fn save() {\n    x = read()\n    return x\n  }\n  pause(7)\n  match x {\n    save() => halt(3)\n    otherwise => halt(4)\n  }\n}\n",
+    "inputs": [1],
+    "draws": [],
+    "features": ["prompt-order"]
+  },
+  {
+    "index": 370035,
+    "source": "program Probe {\n  state {\n    x: packed = 2\n  }\n  pause(7)\n  match x {\n    read(), read() => halt(3)\n    otherwise => halt(4)\n  }\n}\n",
+    "inputs": [1, 2],
+    "draws": [],
+    "features": ["prompt-order"]
+  },
+  {
+    "index": 370036,
+    "source": "program Probe {\n  state {\n    x: packed\n  }\n  x = read()\n  if sqr(x) > 0 { halt(1) }\n  halt(0)\n}\n",
+    "inputs": ["1E-50"],
+    "draws": [],
+    "features": ["extended-order"]
+  },
+  {
+    "index": 370037,
+    "source": "program Probe {\n  state {\n    x: packed\n  }\n  x = read()\n  if (sqr(x) > 0) && 1 { halt(1) }\n  halt(0)\n}\n",
+    "inputs": ["1E-50"],
+    "draws": [],
+    "features": ["extended-order"]
+  },
+  {
+    "index": 370038,
+    "source": "program Probe {\n  state {\n    x: packed\n  }\n  x = read()\n  halt(sign(max(-sqr(x), -2)))\n}\n",
+    "inputs": ["1E-50"],
+    "draws": [],
+    "features": ["extended-order"]
+  },
+  {
+    "index": 370039,
+    "source": "program Probe {\n  state {\n    x: packed\n  }\n  x = read()\n  halt(sign(min(abs(x / 10), 1)))\n}\n",
+    "inputs": ["1E-99"],
+    "draws": [],
+    "features": ["extended-order"]
+  },
+  {
+    "index": 370040,
+    "source": "program Probe {\n  state {\n    x: packed\n    y: packed\n  }\n  fn mul(t) { return t * y }\n  x = read()\n  y = read()\n  halt(sign(-mul(x)))\n}\n",
+    "inputs": ["1E-50", "1E-50"],
+    "draws": [],
+    "features": ["extended-order"]
+  },
+  {
+    "index": 370041,
+    "source": "program Probe {\n  state {\n    x: packed\n    y: packed\n  }\n  fn mul(t) { return t * y }\n  x = read()\n  y = read()\n  halt(sign(0 - mul(x)))\n}\n",
+    "inputs": ["1E-50", "1E-50"],
+    "draws": [],
+    "features": ["extended-order"]
+  },
+  {
+    "index": 370042,
+    "source": "program Probe {\n  state {\n    x: packed\n    y: packed\n  }\n  fn mul(t) { return t * y }\n  x = read()\n  y = read()\n  halt(sign(mul(x) / mul(x)))\n}\n",
+    "inputs": ["1E-50", "1E-50"],
+    "draws": [],
+    "features": ["extended-order"]
+  },
+  {
+    "index": 370043,
+    "source": "program Probe {\n  state {\n    x: packed\n  }\n  x = read()\n  halt(x / 0.5)\n}\n",
+    "inputs": ["0.99999999"],
+    "draws": [],
+    "features": ["decimal-division"]
+  },
+  {
+    "index": 370044,
+    "source": "program Probe {\n  state {\n    x: packed\n  }\n  x = read()\n  halt(int(x / 0.5))\n}\n",
+    "inputs": ["0.99999999"],
+    "draws": [],
+    "features": ["decimal-division"]
+  },
+  {
+    "index": 370045,
+    "source": "program Probe {\n  state {\n    x: packed\n  }\n  x = read()\n  halt(frac(x / 0.5))\n}\n",
+    "inputs": ["0.99999999"],
+    "draws": [],
+    "features": ["decimal-division"]
+  },
+  {
+    "index": 370046,
+    "source": "program Probe {\n  state {\n    x: counter 0..256\n  }\n  x = read()\n  halt(1, x / 2 + x / 2)\n}\n",
+    "inputs": [23],
+    "draws": [],
+    "features": ["field-sum"]
+  },
+  {
+    "index": 370047,
+    "source": "program Probe {\n  state {\n    x: counter 0..99\n  }\n  x = read()\n  halt(1, sum(x / 2, x / 2))\n}\n",
+    "inputs": [23],
+    "draws": [],
+    "features": ["field-sum"]
+  },
+  {
+    "index": 370048,
+    "source": "program Probe {\n  state {\n    x: counter 0..99\n  }\n  x = read()\n  halt(1, sum(x, 0.5, -0.5))\n}\n",
+    "inputs": [23],
+    "draws": [],
+    "features": ["field-sum"]
+  },
+  {
+    "index": 370049,
+    "source": "program Probe {\n  state {\n    n: packed\n  }\n  loop {\n    n = random(1..9)\n    pause((n - 1) % 3)\n  }\n}\n",
+    "inputs": [],
+    "draws": ["0.4", "0.6", "0.9", "0.1", "0.8", "0.9", "0.4", "0.6", "0.4", "0.1", "0.6", "0.7", "0.4", "0.4", "0.9", "0.1", "0.7", "0.9", "0.3", "0.9", "0.3", "0.9", "0.7", "0.6", "0.1", "0.1", "0.6", "0.1", "0.7", "0.4", "0.7", "0.7", "0.9", "0.4", "0.6", "0.3", "0.9", "0.9", "0.9", "0.1", "0.7", "0.7", "0.7", "0.7", "0.1", "0.9", "0.7", "0.1", "0.9", "0.9", "0.4", "0.1", "0.4", "0.6", "0.4", "0.4", "0.6", "0.9", "0.4", "0.6", "0.1", "0.6", "0.9", "0.1", "0.7", "0.7", "0.7", "0.6", "0.4", "0.1", "0.4", "0.6", "0.4", "0.1", "0.6", "0.9", "0.4", "0.4", "0.7", "0.6", "0.4", "0.7", "0.9", "0.3", "0.9", "0.3", "0.9", "0.7", "0.6", "0.1", "0.1", "0.6", "0.1", "0.7", "0.4", "0.7"],
+    "features": ["roll-expression"],
+    "stop_limit": 96
+  },
+  {
+    "index": 370050,
+    "source": "program Probe {\n  state {\n    n: packed\n  }\n  loop {\n    n = random(1..9)\n    pause(n % 3 == 1)\n  }\n}\n",
+    "inputs": [],
+    "draws": ["0.4", "0.6", "0.9", "0.1", "0.8", "0.9", "0.4", "0.6", "0.4", "0.1", "0.6", "0.7", "0.4", "0.4", "0.9", "0.1", "0.7", "0.9", "0.3", "0.9", "0.3", "0.9", "0.7", "0.6", "0.1", "0.1", "0.6", "0.1", "0.7", "0.4", "0.7", "0.7", "0.9", "0.4", "0.6", "0.3", "0.9", "0.9", "0.9", "0.1", "0.7", "0.7", "0.7", "0.7", "0.1", "0.9", "0.7", "0.1", "0.9", "0.9", "0.4", "0.1", "0.4", "0.6", "0.4", "0.4", "0.6", "0.9", "0.4", "0.6", "0.1", "0.6", "0.9", "0.1", "0.7", "0.7", "0.7", "0.6", "0.4", "0.1", "0.4", "0.6", "0.4", "0.1", "0.6", "0.9", "0.4", "0.4", "0.7", "0.6", "0.4", "0.7", "0.9", "0.3", "0.9", "0.3", "0.9", "0.7", "0.6", "0.1", "0.1", "0.6", "0.1", "0.7", "0.4", "0.7"],
+    "features": ["roll-expression"],
+    "stop_limit": 96
+  },
+  {
+    "index": 370051,
+    "source": "program Probe {\n  state {\n    n: packed\n  }\n  loop {\n    n = random(1..9)\n    pause(n % 3 == 2)\n  }\n}\n",
+    "inputs": [],
+    "draws": ["0.4", "0.6", "0.9", "0.1", "0.8", "0.9", "0.4", "0.6", "0.4", "0.1", "0.6", "0.7", "0.4", "0.4", "0.9", "0.1", "0.7", "0.9", "0.3", "0.9", "0.3", "0.9", "0.7", "0.6", "0.1", "0.1", "0.6", "0.1", "0.7", "0.4", "0.7", "0.7", "0.9", "0.4", "0.6", "0.3", "0.9", "0.9", "0.9", "0.1", "0.7", "0.7", "0.7", "0.7", "0.1", "0.9", "0.7", "0.1", "0.9", "0.9", "0.4", "0.1", "0.4", "0.6", "0.4", "0.4", "0.6", "0.9", "0.4", "0.6", "0.1", "0.6", "0.9", "0.1", "0.7", "0.7", "0.7", "0.6", "0.4", "0.1", "0.4", "0.6", "0.4", "0.1", "0.6", "0.9", "0.4", "0.4", "0.7", "0.6", "0.4", "0.7", "0.9", "0.3", "0.9", "0.3", "0.9", "0.7", "0.6", "0.1", "0.1", "0.6", "0.1", "0.7", "0.4", "0.7"],
+    "features": ["roll-expression"],
+    "stop_limit": 96
+  },
+  {
+    "index": 370052,
+    "source": "program Probe {\n  state {\n    n: packed\n  }\n  loop {\n    n = random(1..9)\n    pause(int((n + 1) / 2))\n  }\n}\n",
+    "inputs": [],
+    "draws": ["0.4", "0.6", "0.9", "0.1", "0.8", "0.9", "0.4", "0.6", "0.4", "0.1", "0.6", "0.7", "0.4", "0.4", "0.9", "0.1", "0.7", "0.9", "0.3", "0.9", "0.3", "0.9", "0.7", "0.6", "0.1", "0.1", "0.6", "0.1", "0.7", "0.4", "0.7", "0.7", "0.9", "0.4", "0.6", "0.3", "0.9", "0.9", "0.9", "0.1", "0.7", "0.7", "0.7", "0.7", "0.1", "0.9", "0.7", "0.1", "0.9", "0.9", "0.4", "0.1", "0.4", "0.6", "0.4", "0.4", "0.6", "0.9", "0.4", "0.6", "0.1", "0.6", "0.9", "0.1", "0.7", "0.7", "0.7", "0.6", "0.4", "0.1", "0.4", "0.6", "0.4", "0.1", "0.6", "0.9", "0.4", "0.4", "0.7", "0.6", "0.4", "0.7", "0.9", "0.3", "0.9", "0.3", "0.9", "0.7", "0.6", "0.1", "0.1", "0.6", "0.1", "0.7", "0.4", "0.7"],
+    "features": ["roll-expression"],
+    "stop_limit": 96
+  },
+  {
+    "index": 370053,
+    "source": "program Probe {\n  state {\n    n: packed\n  }\n  loop {\n    n = random(1..9)\n    pause(int(n * 0.5))\n  }\n}\n",
+    "inputs": [],
+    "draws": ["0.4", "0.6", "0.9", "0.1", "0.8", "0.9", "0.4", "0.6", "0.4", "0.1", "0.6", "0.7", "0.4", "0.4", "0.9", "0.1", "0.7", "0.9", "0.3", "0.9", "0.3", "0.9", "0.7", "0.6", "0.1", "0.1", "0.6", "0.1", "0.7", "0.4", "0.7", "0.7", "0.9", "0.4", "0.6", "0.3", "0.9", "0.9", "0.9", "0.1", "0.7", "0.7", "0.7", "0.7", "0.1", "0.9", "0.7", "0.1", "0.9", "0.9", "0.4", "0.1", "0.4", "0.6", "0.4", "0.4", "0.6", "0.9", "0.4", "0.6", "0.1", "0.6", "0.9", "0.1", "0.7", "0.7", "0.7", "0.6", "0.4", "0.1", "0.4", "0.6", "0.4", "0.1", "0.6", "0.9", "0.4", "0.4", "0.7", "0.6", "0.4", "0.7", "0.9", "0.3", "0.9", "0.3", "0.9", "0.7", "0.6", "0.1", "0.1", "0.6", "0.1", "0.7", "0.4", "0.7"],
+    "features": ["roll-expression"],
+    "stop_limit": 96
+  },
+  {
+    "index": 370054,
+    "source": "program Probe {\n  state {\n    n: packed\n    k: packed = 4\n  }\n  loop {\n    n = random(1..9)\n    pause(int(n / (k / 2)))\n  }\n}\n",
+    "inputs": [],
+    "draws": ["0.4", "0.6", "0.9", "0.1", "0.8", "0.9", "0.4", "0.6", "0.4", "0.1", "0.6", "0.7", "0.4", "0.4", "0.9", "0.1", "0.7", "0.9", "0.3", "0.9", "0.3", "0.9", "0.7", "0.6", "0.1", "0.1", "0.6", "0.1", "0.7", "0.4", "0.7", "0.7", "0.9", "0.4", "0.6", "0.3", "0.9", "0.9", "0.9", "0.1", "0.7", "0.7", "0.7", "0.7", "0.1", "0.9", "0.7", "0.1", "0.9", "0.9", "0.4", "0.1", "0.4", "0.6", "0.4", "0.4", "0.6", "0.9", "0.4", "0.6", "0.1", "0.6", "0.9", "0.1", "0.7", "0.7", "0.7", "0.6", "0.4", "0.1", "0.4", "0.6", "0.4", "0.1", "0.6", "0.9", "0.4", "0.4", "0.7", "0.6", "0.4", "0.7", "0.9", "0.3", "0.9", "0.3", "0.9", "0.7", "0.6", "0.1", "0.1", "0.6", "0.1", "0.7", "0.4", "0.7"],
+    "features": ["roll-expression"],
+    "stop_limit": 96
+  },
+  {
+    "index": 370055,
+    "source": "program Probe {\n  state {\n    n: packed\n  }\n  loop {\n    n = random(1..9)\n    pause(n / 2 > 2)\n  }\n}\n",
+    "inputs": [],
+    "draws": ["0.4", "0.6", "0.9", "0.1", "0.8", "0.9", "0.4", "0.6", "0.4", "0.1", "0.6", "0.7", "0.4", "0.4", "0.9", "0.1", "0.7", "0.9", "0.3", "0.9", "0.3", "0.9", "0.7", "0.6", "0.1", "0.1", "0.6", "0.1", "0.7", "0.4", "0.7", "0.7", "0.9", "0.4", "0.6", "0.3", "0.9", "0.9", "0.9", "0.1", "0.7", "0.7", "0.7", "0.7", "0.1", "0.9", "0.7", "0.1", "0.9", "0.9", "0.4", "0.1", "0.4", "0.6", "0.4", "0.4", "0.6", "0.9", "0.4", "0.6", "0.1", "0.6", "0.9", "0.1", "0.7", "0.7", "0.7", "0.6", "0.4", "0.1", "0.4", "0.6", "0.4", "0.1", "0.6", "0.9", "0.4", "0.4", "0.7", "0.6", "0.4", "0.7", "0.9", "0.3", "0.9", "0.3", "0.9", "0.7", "0.6", "0.1", "0.1", "0.6", "0.1", "0.7", "0.4", "0.7"],
+    "features": ["roll-expression"],
+    "stop_limit": 96
+  },
+  {
+    "index": 370056,
+    "source": "program Probe {\n  state {\n    n: packed\n  }\n  loop {\n    n = random(1..9)\n    pause(sign(n - 4))\n  }\n}\n",
+    "inputs": [],
+    "draws": ["0.4", "0.6", "0.9", "0.1", "0.8", "0.9", "0.4", "0.6", "0.4", "0.1", "0.6", "0.7", "0.4", "0.4", "0.9", "0.1", "0.7", "0.9", "0.3", "0.9", "0.3", "0.9", "0.7", "0.6", "0.1", "0.1", "0.6", "0.1", "0.7", "0.4", "0.7", "0.7", "0.9", "0.4", "0.6", "0.3", "0.9", "0.9", "0.9", "0.1", "0.7", "0.7", "0.7", "0.7", "0.1", "0.9", "0.7", "0.1", "0.9", "0.9", "0.4", "0.1", "0.4", "0.6", "0.4", "0.4", "0.6", "0.9", "0.4", "0.6", "0.1", "0.6", "0.9", "0.1", "0.7", "0.7", "0.7", "0.6", "0.4", "0.1", "0.4", "0.6", "0.4", "0.1", "0.6", "0.9", "0.4", "0.4", "0.7", "0.6", "0.4", "0.7", "0.9", "0.3", "0.9", "0.3", "0.9", "0.7", "0.6", "0.1", "0.1", "0.6", "0.1", "0.7", "0.4", "0.7"],
+    "features": ["roll-expression"],
+    "stop_limit": 96
+  },
+  {
+    "index": 370057,
+    "source": "program Probe {\n  state {\n    n: packed\n  }\n  loop {\n    n = random(1..9)\n    pause(min(n + 1, 5))\n  }\n}\n",
+    "inputs": [],
+    "draws": ["0.4", "0.6", "0.9", "0.1", "0.8", "0.9", "0.4", "0.6", "0.4", "0.1", "0.6", "0.7", "0.4", "0.4", "0.9", "0.1", "0.7", "0.9", "0.3", "0.9", "0.3", "0.9", "0.7", "0.6", "0.1", "0.1", "0.6", "0.1", "0.7", "0.4", "0.7", "0.7", "0.9", "0.4", "0.6", "0.3", "0.9", "0.9", "0.9", "0.1", "0.7", "0.7", "0.7", "0.7", "0.1", "0.9", "0.7", "0.1", "0.9", "0.9", "0.4", "0.1", "0.4", "0.6", "0.4", "0.4", "0.6", "0.9", "0.4", "0.6", "0.1", "0.6", "0.9", "0.1", "0.7", "0.7", "0.7", "0.6", "0.4", "0.1", "0.4", "0.6", "0.4", "0.1", "0.6", "0.9", "0.4", "0.4", "0.7", "0.6", "0.4", "0.7", "0.9", "0.3", "0.9", "0.3", "0.9", "0.7", "0.6", "0.1", "0.1", "0.6", "0.1", "0.7", "0.4", "0.7"],
+    "features": ["roll-expression"],
+    "stop_limit": 96
+  },
+  {
+    "index": 370058,
+    "source": "program Probe {\n  state {\n    n: packed\n    k: packed = 4\n  }\n  fn div(t,u) { return int(t / u) }\n  loop {\n    n = random(1..9)\n    pause(div(n, k))\n  }\n}\n",
+    "inputs": [],
+    "draws": ["0.4", "0.6", "0.9", "0.1", "0.8", "0.9", "0.4", "0.6", "0.4", "0.1", "0.6", "0.7", "0.4", "0.4", "0.9", "0.1", "0.7", "0.9", "0.3", "0.9", "0.3", "0.9", "0.7", "0.6", "0.1", "0.1", "0.6", "0.1", "0.7", "0.4", "0.7", "0.7", "0.9", "0.4", "0.6", "0.3", "0.9", "0.9", "0.9", "0.1", "0.7", "0.7", "0.7", "0.7", "0.1", "0.9", "0.7", "0.1", "0.9", "0.9", "0.4", "0.1", "0.4", "0.6", "0.4", "0.4", "0.6", "0.9", "0.4", "0.6", "0.1", "0.6", "0.9", "0.1", "0.7", "0.7", "0.7", "0.6", "0.4", "0.1", "0.4", "0.6", "0.4", "0.1", "0.6", "0.9", "0.4", "0.4", "0.7", "0.6", "0.4", "0.7", "0.9", "0.3", "0.9", "0.3", "0.9", "0.7", "0.6", "0.1", "0.1", "0.6", "0.1", "0.7", "0.4", "0.7"],
+    "features": ["roll-expression"],
+    "stop_limit": 96
+  },
+  {
+    "index": 370059,
+    "source": "program Probe {\n  state {\n    n: packed\n    k: packed = 4\n  }\n  loop {\n    n = random(1..9)\n    pause((n + k) % 2)\n  }\n}\n",
+    "inputs": [],
+    "draws": ["0.4", "0.6", "0.9", "0.1", "0.8", "0.9", "0.4", "0.6", "0.4", "0.1", "0.6", "0.7", "0.4", "0.4", "0.9", "0.1", "0.7", "0.9", "0.3", "0.9", "0.3", "0.9", "0.7", "0.6", "0.1", "0.1", "0.6", "0.1", "0.7", "0.4", "0.7", "0.7", "0.9", "0.4", "0.6", "0.3", "0.9", "0.9", "0.9", "0.1", "0.7", "0.7", "0.7", "0.7", "0.1", "0.9", "0.7", "0.1", "0.9", "0.9", "0.4", "0.1", "0.4", "0.6", "0.4", "0.4", "0.6", "0.9", "0.4", "0.6", "0.1", "0.6", "0.9", "0.1", "0.7", "0.7", "0.7", "0.6", "0.4", "0.1", "0.4", "0.6", "0.4", "0.1", "0.6", "0.9", "0.4", "0.4", "0.7", "0.6", "0.4", "0.7", "0.9", "0.3", "0.9", "0.3", "0.9", "0.7", "0.6", "0.1", "0.1", "0.6", "0.1", "0.7", "0.4", "0.7"],
+    "features": ["roll-expression"],
+    "stop_limit": 96
+  },
+  {
+    "index": 370060,
+    "source": "program Probe {\n  state {\n    n: packed\n    k: packed = 4\n  }\n  loop {\n    n = random(1..9)\n    pause(abs(n - k))\n  }\n}\n",
+    "inputs": [],
+    "draws": ["0.4", "0.6", "0.9", "0.1", "0.8", "0.9", "0.4", "0.6", "0.4", "0.1", "0.6", "0.7", "0.4", "0.4", "0.9", "0.1", "0.7", "0.9", "0.3", "0.9", "0.3", "0.9", "0.7", "0.6", "0.1", "0.1", "0.6", "0.1", "0.7", "0.4", "0.7", "0.7", "0.9", "0.4", "0.6", "0.3", "0.9", "0.9", "0.9", "0.1", "0.7", "0.7", "0.7", "0.7", "0.1", "0.9", "0.7", "0.1", "0.9", "0.9", "0.4", "0.1", "0.4", "0.6", "0.4", "0.4", "0.6", "0.9", "0.4", "0.6", "0.1", "0.6", "0.9", "0.1", "0.7", "0.7", "0.7", "0.6", "0.4", "0.1", "0.4", "0.6", "0.4", "0.1", "0.6", "0.9", "0.4", "0.4", "0.7", "0.6", "0.4", "0.7", "0.9", "0.3", "0.9", "0.3", "0.9", "0.7", "0.6", "0.1", "0.1", "0.6", "0.1", "0.7", "0.4", "0.7"],
+    "features": ["roll-expression"],
+    "stop_limit": 96
+  },
+  {
+    "index": 370061,
+    "source": "program Probe {\n  state {\n    n: packed\n  }\n  loop {\n    n = random(1..9)\n    pause(frac(n / 2))\n  }\n}\n",
+    "inputs": [],
+    "draws": ["0.4", "0.6", "0.9", "0.1", "0.8", "0.9", "0.4", "0.6", "0.4", "0.1", "0.6", "0.7", "0.4", "0.4", "0.9", "0.1", "0.7", "0.9", "0.3", "0.9", "0.3", "0.9", "0.7", "0.6", "0.1", "0.1", "0.6", "0.1", "0.7", "0.4", "0.7", "0.7", "0.9", "0.4", "0.6", "0.3", "0.9", "0.9", "0.9", "0.1", "0.7", "0.7", "0.7", "0.7", "0.1", "0.9", "0.7", "0.1", "0.9", "0.9", "0.4", "0.1", "0.4", "0.6", "0.4", "0.4", "0.6", "0.9", "0.4", "0.6", "0.1", "0.6", "0.9", "0.1", "0.7", "0.7", "0.7", "0.6", "0.4", "0.1", "0.4", "0.6", "0.4", "0.1", "0.6", "0.9", "0.4", "0.4", "0.7", "0.6", "0.4", "0.7", "0.9", "0.3", "0.9", "0.3", "0.9", "0.7", "0.6", "0.1", "0.1", "0.6", "0.1", "0.7", "0.4", "0.7"],
+    "features": ["roll-expression"],
+    "stop_limit": 96
+  },
+  {
+    "index": 370062,
+    "source": "program Probe {\n  state {\n    n: packed\n  }\n  loop {\n    n = random(1..9)\n    pause((n * 3) % 2)\n  }\n}\n",
+    "inputs": [],
+    "draws": ["0.4", "0.6", "0.9", "0.1", "0.8", "0.9", "0.4", "0.6", "0.4", "0.1", "0.6", "0.7", "0.4", "0.4", "0.9", "0.1", "0.7", "0.9", "0.3", "0.9", "0.3", "0.9", "0.7", "0.6", "0.1", "0.1", "0.6", "0.1", "0.7", "0.4", "0.7", "0.7", "0.9", "0.4", "0.6", "0.3", "0.9", "0.9", "0.9", "0.1", "0.7", "0.7", "0.7", "0.7", "0.1", "0.9", "0.7", "0.1", "0.9", "0.9", "0.4", "0.1", "0.4", "0.6", "0.4", "0.4", "0.6", "0.9", "0.4", "0.6", "0.1", "0.6", "0.9", "0.1", "0.7", "0.7", "0.7", "0.6", "0.4", "0.1", "0.4", "0.6", "0.4", "0.1", "0.6", "0.9", "0.4", "0.4", "0.7", "0.6", "0.4", "0.7", "0.9", "0.3", "0.9", "0.3", "0.9", "0.7", "0.6", "0.1", "0.1", "0.6", "0.1", "0.7", "0.4", "0.7"],
+    "features": ["roll-expression"],
+    "stop_limit": 96
+  },
+  {
+    "index": 370063,
+    "source": "program Probe {\n  state {\n    n: packed\n  }\n  loop {\n    n = random(1..9)\n    pause((n + 1) % 3)\n  }\n}\n",
+    "inputs": [],
+    "draws": ["0.4", "0.6", "0.9", "0.1", "0.8", "0.9", "0.4", "0.6", "0.4", "0.1", "0.6", "0.7", "0.4", "0.4", "0.9", "0.1", "0.7", "0.9", "0.3", "0.9", "0.3", "0.9", "0.7", "0.6", "0.1", "0.1", "0.6", "0.1", "0.7", "0.4", "0.7", "0.7", "0.9", "0.4", "0.6", "0.3", "0.9", "0.9", "0.9", "0.1", "0.7", "0.7", "0.7", "0.7", "0.1", "0.9", "0.7", "0.1", "0.9", "0.9", "0.4", "0.1", "0.4", "0.6", "0.4", "0.4", "0.6", "0.9", "0.4", "0.6", "0.1", "0.6", "0.9", "0.1", "0.7", "0.7", "0.7", "0.6", "0.4", "0.1", "0.4", "0.6", "0.4", "0.1", "0.6", "0.9", "0.4", "0.4", "0.7", "0.6", "0.4", "0.7", "0.9", "0.3", "0.9", "0.3", "0.9", "0.7", "0.6", "0.1", "0.1", "0.6", "0.1", "0.7", "0.4", "0.7"],
+    "features": ["roll-expression"],
+    "stop_limit": 96
+  },
+  {
+    "index": 370064,
+    "source": "program Probe {\n  state {\n    n: packed\n  }\n  loop {\n    n = random(1..9)\n    pause(grid_norm(n + 1, 2))\n  }\n}\n",
+    "inputs": [],
+    "draws": ["0.4", "0.6", "0.9", "0.1", "0.8", "0.9", "0.4", "0.6", "0.4", "0.1", "0.6", "0.7", "0.4", "0.4", "0.9", "0.1", "0.7", "0.9", "0.3", "0.9", "0.3", "0.9", "0.7", "0.6", "0.1", "0.1", "0.6", "0.1", "0.7", "0.4", "0.7", "0.7", "0.9", "0.4", "0.6", "0.3", "0.9", "0.9", "0.9", "0.1", "0.7", "0.7", "0.7", "0.7", "0.1", "0.9", "0.7", "0.1", "0.9", "0.9", "0.4", "0.1", "0.4", "0.6", "0.4", "0.4", "0.6", "0.9", "0.4", "0.6", "0.1", "0.6", "0.9", "0.1", "0.7", "0.7", "0.7", "0.6", "0.4", "0.1", "0.4", "0.6", "0.4", "0.1", "0.6", "0.9", "0.4", "0.4", "0.7", "0.6", "0.4", "0.7", "0.9", "0.3", "0.9", "0.3", "0.9", "0.7", "0.6", "0.1", "0.1", "0.6", "0.1", "0.7", "0.4", "0.7"],
+    "features": ["roll-expression"],
+    "stop_limit": 96
+  },
+  {
+    "index": 370065,
+    "source": "program Probe {\n  board f(0..1, 0..1)\n  state {\n    a: coord(f)\n    q: coord(f)\n    m: cells(f) = 0\n  }\n  a=read()\n  q=read()\n  m+=a\n  m-=a\n  halt(line_count(m,q))\n}\n",
+    "inputs": [0, 11],
+    "draws": [],
+    "features": ["empty-board"]
+  },
+  {
+    "index": 370066,
+    "source": "program Probe {\n  board f(0..1, 0..1)\n  state {\n    a: coord(f)\n    q: coord(f)\n    m: cells(f) = 0\n  }\n  a=read()\n  q=read()\n  m+=a\n  m-=a\n  halt(neighbor_count(m,q))\n}\n",
+    "inputs": [0, 11],
+    "draws": [],
+    "features": ["empty-board"]
+  },
+  {
+    "index": 370067,
+    "source": "program Probe {\n  board f(0..1, 0..1)\n  state {\n    a: coord(f)\n    q: coord(f)\n    m: cells(f) = 0\n  }\n  a=read()\n  q=read()\n  m+=a\n  m-=a\n  halt(q in m)\n}\n",
+    "inputs": [0, 11],
+    "draws": [],
+    "features": ["empty-board"]
+  },
+  {
+    "index": 370068,
+    "source": "program Trial {\nstate {\n  x: counter 1..5\n  y: counter 1..5\n  r: packed = 3\n  m: packed = bit_or(bit_mask(3), bit_mask(7))\n}\nx = read()\ny = read()\nr = y - bit_has(m, x)\nr -= frac((grid_norm(x, 4)) / 4)\nhalt(min(y, min(y, r)))\n}\n",
+    "inputs": [3, 4],
+    "draws": [],
+    "features": ["bounded-mask"]
+  },
+  {
+    "index": 370069,
+    "source": "program Trial {\nstate {\n  x: counter 1..5\n  y: counter 1..5\n  r: packed = 2\n  n: packed = 0\n}\nfn tick(t) {\n  n++\n  return t + n\n}\nx = read()\ny = read()\nif r > r && tick(1) { r += 1 }\npause((x * 3))\npause(n)\nhalt((2 < r))\n}\n",
+    "inputs": [2, 4],
+    "draws": [],
+    "features": ["comparison-resume"]
+  },
+  {
+    "index": 370070,
+    "source": "program Probe {\n  state {\n    n: packed\n    k: packed = 2\n  }\n  loop {\n    n = random(1..9)\n    pause(int((n + 1) / k))\n  }\n}\n",
+    "inputs": [],
+    "draws": ["0.4", "0.6", "0.9", "0.1", "0.8", "0.9", "0.4", "0.6", "0.4", "0.1", "0.6", "0.7", "0.4", "0.4", "0.9", "0.1", "0.7", "0.9", "0.3", "0.9", "0.3", "0.9", "0.7", "0.6", "0.1", "0.1", "0.6", "0.1", "0.7", "0.4", "0.7", "0.7", "0.9", "0.4", "0.6", "0.3", "0.9", "0.9", "0.9", "0.1", "0.7", "0.7", "0.7", "0.7", "0.1", "0.9", "0.7", "0.1", "0.9", "0.9", "0.4", "0.1", "0.4", "0.6", "0.4", "0.4", "0.6", "0.9", "0.4", "0.6", "0.1", "0.6", "0.9", "0.1", "0.7", "0.7", "0.7", "0.6", "0.4", "0.1", "0.4", "0.6", "0.4", "0.1", "0.6", "0.9", "0.4", "0.4", "0.7", "0.6", "0.4", "0.7", "0.9", "0.3", "0.9", "0.3", "0.9", "0.7", "0.6", "0.1", "0.1", "0.6", "0.1", "0.7", "0.4", "0.7"],
+    "features": ["roll-expression"],
+    "stop_limit": 96
+  },
+  {
+    "index": 370071,
+    "source": "program Trial {\nstate {\n  x: counter 1..5\n  y: counter 1..5\n  r: packed = 1\n  a: packed[1..2] = [3, 5]\n  i: counter 1..2\n}\nx = read()\ny = read()\ni = read()\na[i] += (5 * x)\nr += a[i]\nr += min(max(i, a[i]), y)\npause(a[i])\nhalt(min(min(r, 2), a[i]))\n}\n",
+    "inputs": [3, 4, 2],
+    "draws": [],
+    "features": ["selected-element"]
+  },
+  {
+    "index": 370072,
+    "source": "program Trial {\nstate {\n  x: counter 1..5\n  y: counter 1..5\n  r: packed = 3\n}\nx = read()\ny = read()\nr -= (y == x)\nmatch x {\n  1, 3 => r -= max(x, r)\n  otherwise => r -= r\n}\nr = (r - 0.25)\nhalt(abs(max((y * r), r)))\n}\n",
+    "inputs": [1, 1],
+    "draws": [],
+    "features": ["signed-join"]
   }
 ]

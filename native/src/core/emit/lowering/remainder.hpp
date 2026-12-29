@@ -4,6 +4,7 @@
 #include "mkpro/core/integer_bounds.hpp"
 #include "mkpro/core/parser.hpp"
 #include "mkpro/core/state_banks.hpp"
+#include "mkpro/core/statement_expressions.hpp"
 #include "mkpro/core/rule_cfg.hpp"
 #include "random.hpp"
 
@@ -28,22 +29,49 @@ inline bool latest_draw(const Expression& value, const LoweringContext& context)
          store.index && store.index->kind == "identifier" && store.index->name == value.index->name;
 }
 
+// Track a draw through exact arithmetic, including commutative operands
+// reordered during scheduling. Project the reaching definition only for
+// analysis. The emitted expression still evaluates the draw exactly once.
+inline const Expression* draw_operand(const Expression& e) {
+  if (!e.left || !e.right)
+    return nullptr;
+  if (e.right->kind == "number" &&
+      (e.op == "+" || e.op == "-" || e.op == "*" || e.op == "%"))
+    return e.left.get();
+  if (e.left->kind == "number" && (e.op == "+" || e.op == "*"))
+    return e.right.get();
+  return nullptr;
+}
+
+inline bool active_draw(const Expression& value, const LoweringContext& context) {
+  static const std::set<std::string> draws{"random"};
+  if (expression_calls_any(value, draws))
+    return true;
+  if (context.preceding_draw)
+    for (auto* p = &value; p; p = draw_operand(*p))
+      if (latest_draw(*p, context))
+        return true;
+  return false;
+}
+
 inline std::optional<IntegerBounds> dividend_bounds(const Expression& value,
                                                     const LoweringContext& context) {
   const auto range = runtime_integer_bounds(value, context);
-  if (!range && latest_draw(value, context)) {
-    const auto& previous = *context.preceding_draw;
-    return runtime_integer_bounds(parse_expression(*previous.expr, previous.line), context);
+  if (range || !context.preceding_draw)
+    return range;
+  const auto& previous = *context.preceding_draw;
+  auto projected = value;
+  auto* node = &projected;
+  while (!latest_draw(*node, context)) {
+    const auto* operand = draw_operand(*node);
+    if (!operand)
+      return std::nullopt;
+    auto& child = operand == node->left.get() ? node->left : node->right;
+    child = std::make_shared<Expression>(*operand);
+    node = child.get();
   }
-  return range;
-}
-
-// A sum of previously saved rolls is ordinary arithmetic. Only a
-// draw in this operand or the immediately preceding assignment still
-// has the generator state that we need to preserve.
-inline bool active_draw(const Expression& value, const LoweringContext& context) {
-  static const std::set<std::string> draws{"random"};
-  return latest_draw(value, context) || expression_calls_any(value, draws);
+  *node = parse_expression(*previous.expr, previous.line);
+  return runtime_integer_bounds(projected, context);
 }
 
 inline std::optional<int> roll_offset(const Expression& roll, const Expression& bound,
@@ -59,7 +87,7 @@ inline std::optional<int> roll_offset(const Expression& roll, const Expression& 
 }
 
 // A second К {x}, К |x| or К ЗН on the integer roll can disturb the next
-// К СЧ, even when no К [x] is present. Use at most ten subtractions for
+// К СЧ, even when no К [x] is present. Use at most sixteen subtractions for
 // small rolls. Zero tests must retain this operation through lowering.
 inline bool small_roll_remainder(const Expression& value, std::optional<double> divisor,
                                  const LoweringContext& context) {
@@ -69,7 +97,7 @@ inline bool small_roll_remainder(const Expression& value, std::optional<double> 
   if (!active_draw(value, context))
     return false;
   const auto range = dividend_bounds(value, context);
-  return range && range->first >= 0 && range->second < 10 * static_cast<int>(*divisor);
+  return range && range->first >= 0 && range->second < 16 * static_cast<int>(*divisor);
 }
 
 inline void emit_small_roll_remainder(MachineEmitter& emitter, int divisor) {

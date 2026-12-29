@@ -359,6 +359,18 @@ std::optional<IntegerBounds> integer_bounds(const Expression& e,
   if (e.kind != "binary" || !e.left || !e.right)
     return std::nullopt;
   auto a = bounds(*e.left), b = bounds(*e.right);
+  // Two equal halves recover their common input over the full
+  // exact decimal domain, independently of any enumeration budget.
+  if (!a && !b && e.op == "+" && e.left->op == "/" && e.right->op == "/" &&
+      e.left->left && e.right->left && e.left->right && e.right->right &&
+      same_stable_read(*e.left->left, *e.right->left) &&
+      numeric_value_of_expression(*e.left->right, constants) == 2 &&
+      numeric_value_of_expression(*e.right->right, constants) == 2) {
+    if (const auto whole = bounds(*e.left->left);
+        whole && exact_decimal_division(std::max(std::abs(whole->first),
+                                                std::abs(whole->second)), 2))
+      return whole;
+  }
   // Division by a fractional literal can be integer scaling, as in b / 0.5.
   if (e.op == "/" && a && !b) {
     const Expression reciprocal{.kind = "call", .callee = "inv", .args = {*e.right}};

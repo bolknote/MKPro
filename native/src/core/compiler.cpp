@@ -13110,6 +13110,7 @@ void cache_bank_selector(LoweringContext& context, const std::string& selector,
                          const std::string& key, const std::string& base,
                          const std::string& index_text, const Expression& index, int offset) {
   context.bank_selector_cache[selector] = BankSelectorCacheEntry{
+      .next_item = context.emitter.items.size(),
       .key = key + ":" + index_text + ":" + std::to_string(offset),
       .deps = expression_identifier_deps(index),
       .base = base,
@@ -13252,6 +13253,38 @@ std::optional<PreparedIndexedSelector> prepare_indirect_index_selector(LoweringC
   const std::string index_text = expression_to_json(*expression.index);
   const std::string cache_key = key + ":" + index_text + ":" + std::to_string(offset);
   const bool cacheable = expression_pure_for_substitution(*expression.index);
+  // A selector is a fact about a particular path. A label can also be
+  // reached without executing its definition, and a call can change any
+  // index dependency, including through an inlined or deferred store.
+  const auto& items = context.emitter.items;
+  std::erase_if(context.bank_selector_cache, [&](const auto& entry) {
+    const auto& cached = entry.second;
+    if (cached.next_item > items.size())
+      return true;
+    // A forward edge from before the selector definition can bypass
+    // it. Branches entirely inside the live interval cannot. Kill at
+    // procedure entries and at calls with unknown effects.
+    for (auto i = cached.next_item; i < items.size(); ++i) {
+      const auto& item = items[i];
+      if (item.kind == MachineItemKind::Label) {
+        if (item.procedure_boundary || item.procedure_name)
+          return true;
+        for (std::size_t j = 0; j < cached.next_item; ++j) {
+          const auto& source = items[j];
+          if (source.kind == MachineItemKind::Address &&
+              source.target == IrTarget{item.name})
+            return true;
+        }
+      } else if (item.kind == MachineItemKind::Op &&
+                 (item.raw || item.indirect_flow_targets || item.opcode == 0x53 ||
+                  item.opcode == 0x52 ||
+                  (item.opcode >= 0x40 && item.opcode <= 0x4e && item.logical_register_name &&
+                   cached.deps.contains(*item.logical_register_name)))) {
+        return true;
+      }
+    }
+    return false;
+  });
   const auto cached_it = context.bank_selector_cache.find(selector);
   if (cacheable && cached_it != context.bank_selector_cache.end() &&
       cached_it->second.key == cache_key) {
@@ -27693,7 +27726,10 @@ bool lower_condition_difference(LoweringContext& context, const Expression& left
   // derivations and the established condition-specific instruction order.
   if (right.kind == "number" ||
       (right.kind == "identifier" && !expression_contains_identifier(left, right.name))) {
-    if (!lower_expression_to_x(context, left) || !lower_expression_to_x(context, right))
+    // A literal may itself be loaded from the immutable field on the
+    // other side. Require a second stack operand after resolving aliases.
+    if (!lower_expression_to_x(context, left) ||
+        !lower_current_x_preserving_operand_to_x(context, right))
       return false;
     context.emitter.emit_op(0x11, "-", "condition compare", source_line);
     return true;
@@ -27878,6 +27914,10 @@ bool lower_condition_false_branch(LoweringContext& context, const V2Predicate& p
   if (!lower_condition_difference(context, left, right, source_line))
     return false;
   if (negate) {
+    // At order -100 /-/ normalizes a nonzero stack value to zero.
+    // The branch only needs the sign, which К ЗН can still observe.
+    if (is_zero_expression(context, right) && core::emit::needs_extremum_guard(left, context))
+      context.emitter.emit_op(0x32, "К ЗН", "preserve extended sign", source_line);
     context.emitter.emit_op(0x0b, "/-/", "negate rounded difference", source_line);
     clear_current_x_facts(context);
   }

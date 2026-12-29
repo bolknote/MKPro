@@ -155,6 +155,26 @@ program DrawAndRead {
 }
 ```
 
+### Rounding a roll up
+
+After reset the first five rolls are 4, 6, 9, 1, 8. This loop displays
+2, 3, 5, 1, 4. Try replacing the expression with `int((n + 1) / 2)`.
+Each iteration still consumes one roll. Check several turns because
+an extra fractional part instruction can affect the *next* roll.
+
+```mkpro
+program RoundRoll {
+  state {
+    n: packed
+    k: packed = 2
+  }
+  loop {
+    n = random(1..9)
+    pause(int((1 + n) / k))
+  }
+}
+```
+
 ### Testing a roll once
 
 Run each variant from a cold start. The first five rolls are 4, 6, 9,
@@ -202,6 +222,41 @@ program Slots {
     slots_1: packed = 7
   }
   halt(10 * slots_1 + slots[1])
+}
+```
+
+### Two addresses in one array
+
+Enter 0 to copy the second slot into the first and see 77. Enter 1
+on a fresh run to copy in the other direction and see 44.
+
+```mkpro
+program MirrorSlots {
+  state {
+    i: counter 0..1
+    a: packed[0..1] = [4, 7]
+  }
+  i = read()
+  a[i] = a[1 - i]
+  halt(10 * a[0] + a[1])
+}
+```
+
+A call between two reads can change the address. With input 0 the
+next program computes `4 + 1 + 7`. With input 1 it computes `7 + 0 + 4`.
+
+```mkpro
+program FlipSlots {
+  state {
+    i: counter 0..1
+    a: packed[0..1] = [4, 7]
+  }
+  fn flip() {
+    i = 1 - i
+    return i
+  }
+  i = read()
+  halt(a[i] + flip() + a[i])
 }
 ```
 
@@ -282,6 +337,39 @@ statement after the declarations. Entering −2 still gives −8.
 - [4x4 tic-tac-toe](tic-tac-toe-4x4.mkpro) uses `max0(score, best_score)` to
   preserve the MK-61 rule that zero wins. Both `max0` and `min0` return zero
   if either input is zero.
+
+### The last decimal digit
+
+Enter `0.99999999`. The two screens show `1.9999999` and `2`.
+On the MK-61 the choice of operation affects the last digit and
+can even change the integer part.
+
+```mkpro
+program LastDigit {
+  state { x: packed }
+  x = read()
+  pause(x / 0.5)
+  halt(x * 2)
+}
+```
+
+For a product near the lower exponent limit, enter `1E-50` twice.
+The intermediate product has exponent −100. The two screens show
+−1 and 1, including when the product comes from a function.
+
+```mkpro
+program ProductSign {
+  state {
+    x: packed
+    y: packed
+  }
+  fn mul(t) { return t * y }
+  x = read()
+  y = read()
+  pause(sign(-mul(x)))
+  halt(sign(mul(x) / mul(x)))
+}
+```
 
 ### Compact arithmetic
 
@@ -398,6 +486,23 @@ program Offsets {
   i = random(1..9)
   pause(10 - (10 - i) + 24)
   halt(sum(i, 12, 12))
+}
+```
+
+### Reading inside the first label
+
+Enter 1 at the 7 prompt to select the first arm. The label evaluates
+to 2 and the next screen shows 3. Entering 2 selects the fallback
+and displays 4. The selector keeps the value it had before the read.
+
+```mkpro
+program PromptLabel {
+  state { x: packed = 2 }
+  pause(7)
+  match x + 0 {
+    read() + 1 => halt(3)
+    otherwise => halt(4)
+  }
 }
 ```
 
@@ -1577,6 +1682,21 @@ program Code {
 [Game 100 Pig](game-100-pig.mkpro) resets `roll_count` at each turn.
 Its range includes zero even though the first roll displays one.
 
+### Adding two halves
+
+Enter 23. The two halves are 11.5 each. The complete field is integral
+and reserves three digits for values up to 256, so the display reads
+`1023`. Replacing `sum(x / 2, x / 2)` with `x / 2 + x / 2` preserves
+the width.
+
+```mkpro
+program HalfFields {
+  state { x: counter 0..256 }
+  x = read()
+  halt(1, sum(x / 2, x / 2))
+}
+```
+
 ### Repeated fields and inferred widths
 
 The screens read `22`, `202` and `103`. The last field ranges from
@@ -1847,6 +1967,28 @@ right and 2 or 8 to move down or up. Each rejected move costs one life
 and leaves the player in place. The third mistake ends the game.
 At position 7 the last two rooms become the first two in the new view.
 The calculator draws six more wall heights from 1 through 4.
+
+### Removing the last mark
+
+Choose any two cells from 0, 1, 10 and 11. The two inputs are still
+read even though the result is always zero. Try `neighbor_count(m, q)`
+or `q in m` in place of `line_count(m, q)`.
+
+```mkpro
+program ClearMark {
+  board f(0..1, 0..1)
+  state {
+    a: coord(f)
+    q: coord(f)
+    m: cells(f) = 0
+  }
+  a = read()
+  q = read()
+  m += a
+  m -= a
+  halt(line_count(m, q))
+}
+```
 
 ### Two marks on a small board
 

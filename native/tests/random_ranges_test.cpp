@@ -32,6 +32,36 @@ void check_single_draw(const std::vector<int>& codes) {
           "integer draws must truncate with x - frac(x)");
 }
 
+// After a pause the same X, Y, Z, T and draw count can still conceal
+// different generator states. On a private copy, keep the loop's return
+// edge and stop immediately after the next К СЧ, before scaling the draw.
+std::vector<std::string> next_random_samples(const CompileResult& result) {
+  emulator::MK61 calc;
+  auto codes = opcodes(result.steps);
+  check_draw_effect(codes);
+  require(!result.setup_program && calc.load_program(codes).diagnostics.empty(),
+          "load a single-draw loop");
+  for (const auto& preload : result.preloads)
+    calc.set_register(preload.register_name, preload.value);
+  const auto draw = std::find(codes.begin(), codes.end(), 0x3b);
+  require(draw != codes.end() && draw + 1 != codes.end(), "draw has a successor");
+  *(draw + 1) = 0x50;
+  calc.press("В/О");
+  std::vector<std::string> samples;
+  for (int i = 1; i <= 4; ++i) {
+    calc.press("С/П");
+    require(calc.run_until_stable(2000, 6).stopped && calc.random_draws() == i,
+            "original must advance by one draw");
+    auto probe = calc.fork();
+    require(probe.load_program(codes, false).diagnostics.empty(), "install sample stop");
+    probe.press("С/П");
+    require(probe.run_until_stable(2000, 6).stopped && probe.random_draws() == i + 1,
+            "observe one more draw without changing the original");
+    samples.push_back(probe.display_text());
+  }
+  return samples;
+}
+
 CompileResult formula(const std::string& expr) {
   return compile_probe("program Roll { halt(" + expr + ") }");
 }
@@ -96,6 +126,11 @@ void emulator_random_origins() {
   };
   const auto direct = compile("loop { pause(random(1..9)) }");
   const auto expected = sequence(direct);
+  const auto samples = next_random_samples(direct);
+  for (const std::string expr : {"sign(x - 4)", "min(x + 1, 5)", "int((x + 1) / 2)"}) {
+    const auto transformed = compile("loop {\nx = random(1..9)\npause(" + expr + ")\n}");
+    require(next_random_samples(transformed) == samples, "preserve raw draws after " + expr);
+  }
   require(expected ==
               std::vector<std::string>{"4,", "6,", "9,", "1,", "8,", "9,", "4,", "6,", "4,", "1,"},
           "the sequence should advance from a cold start");

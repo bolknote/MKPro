@@ -1751,12 +1751,6 @@ bool lower_binary_expression_to_x(ExpressionEmitApi& api, LoweringContext& conte
     for (bool swapped : {false, true}) {
       const auto& test = swapped ? *expression.right : *expression.left;
       const auto& value = swapped ? *expression.left : *expression.right;
-      if (value.kind == "number" && active_draw(test, context)) {
-        // A singleton draw has a fixed result but its surrounding arithmetic
-        // still sets Y for the next draw. Keep the existing singleton path.
-        if (const auto range = dividend_bounds(test, context); range && range->first < range->second)
-          return lower_draw_comparison(api, context, test, value, expression.op, swapped);
-      }
       if (const auto modulus = roll_modulus(test, context)) {
         const auto& op = expression.op;
         // The small-roll proof guarantees a nonnegative remainder. In
@@ -1773,6 +1767,12 @@ bool lower_binary_expression_to_x(ExpressionEmitApi& api, LoweringContext& conte
           if (op == "==" || op == (swapped ? "<=" : ">="))
             return lower_roll_test(api, context, test, *modulus, false);
         }
+      }
+      if (value.kind == "number" && active_draw(test, context)) {
+        // A singleton draw has a fixed result but its surrounding arithmetic
+        // still sets Y for the next draw. Keep the existing singleton path.
+        if (const auto range = dividend_bounds(test, context); range && range->first < range->second)
+          return lower_draw_comparison(api, context, test, value, expression.op, swapped);
       }
     }
   }
@@ -2082,6 +2082,41 @@ std::optional<bool> lower_calculator_builtin_call_to_x(ExpressionEmitApi& api,
     return std::nullopt;
 
   const std::string callee = lower_ascii(expression.callee);
+  // The MK-61's К [x], К {x}, К |x| and К ЗН can all lock the
+  // next К СЧ even if the visible stack and draw counts agree.
+  if (callee == "frac" && expression.args.size() == 1) {
+    const auto& quotient = expression.args.front();
+    if (quotient.op == "/" && quotient.left && quotient.right) {
+      const auto d = numeric_value_of_expression(*quotient.right, context.constants);
+      if (const auto range = dividend_bounds(*quotient.left, context);
+          range && small_roll_remainder(*quotient.left, d, context) &&
+          exact_decimal_division(range->second, *d))
+        return api.lower_expression_to_x(binary_expression(
+            binary_expression(*quotient.left, "%", *quotient.right), "/", *quotient.right));
+    }
+  }
+  if (callee == "sign" && expression.args.size() == 1 &&
+      active_draw(expression.args.front(), context) &&
+      dividend_bounds(expression.args.front(), context)) {
+    if (!api.lower_expression_to_x(expression.args.front()))
+      return false;
+    auto& out = api.emitter;
+    const auto positive = out.fresh_label("roll_positive");
+    const auto done = out.fresh_label("roll_sign_done");
+    out.emit_jump(0x57, "F x!=0", done, "zero sign");
+    out.emit_jump(0x5c, "F x<0", positive, "positive sign");
+    out.emit_op(0x0d, "Cx", "replace roll");
+    out.emit_number("1");
+    out.emit_op(0x0b, "/-/", "negative sign");
+    out.emit_jump(0x51, "БП", done, "done");
+    out.emit_label(positive, {.hidden = true});
+    out.emit_op(0x0d, "Cx", "replace roll");
+    out.emit_number("1");
+    out.emit_label(done, {.hidden = true});
+    context.current_x_memory_aliases.clear();
+    context.current_y_variable.reset();
+    return true;
+  }
   // К max and К |x| can feed a fixed value into the next К СЧ.
   // Branch on a small integral difference instead. The common shift
   // and its inverse are exact within this range and leave Y untouched.

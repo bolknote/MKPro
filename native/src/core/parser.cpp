@@ -1761,7 +1761,8 @@ void bind_state_banks(V2Program& program, const std::map<std::string, Expression
 // The backend allocates by name. Give overlapping bindings distinct names
 // and record which state each call (including nested calls) can modify.
 NamesByFunction bind_parameters(V2Program& program, const std::vector<SourceLine>& lines,
-                                const std::map<std::string, std::string>& source_names) {
+                                const std::map<std::string, std::string>& source_names,
+                                NamesByFunction& bank_accesses) {
   if (program.rules.empty())
     return {};
   NamesByFunction owners, calls, writes;
@@ -1825,6 +1826,8 @@ NamesByFunction bind_parameters(V2Program& program, const std::vector<SourceLine
       core::visit_statement_expressions(s, [&](const std::string& text, int line) {
         const auto expr = parse_expression(text, line);
         core::visit_expression_nodes(expr, [&](const Expression& node) {
+          if (rule && node.kind == "indexed")
+            bank_accesses[rule->name].insert(core::bank_member_key(node.base, node.field));
           if (node.kind != "call")
             return;
           check_call(node.callee, node.args.size(), true, line);
@@ -1869,6 +1872,8 @@ NamesByFunction bind_parameters(V2Program& program, const std::vector<SourceLine
     for (const auto& fn : reachable) {
       if (auto found = writes.find(fn); fn != rule.name && found != writes.end())
         writes[rule.name].insert(found->second.begin(), found->second.end());
+      if (auto found = bank_accesses.find(fn); fn != rule.name && found != bank_accesses.end())
+        bank_accesses[rule.name].insert(found->second.begin(), found->second.end());
     }
     std::map<std::string, std::string> local;
     for (auto& param : rule.params) {
@@ -1920,6 +1925,7 @@ class ValueExpressions {
   std::set<std::string> effectful_functions_;
   std::set<std::string> observable_calls_;
   NamesByFunction writes_;
+  NamesByFunction bank_accesses_;
   std::set<std::string> user_functions_;
   std::size_t next_ = 0;
 
@@ -2107,17 +2113,18 @@ class ValueExpressions {
         std::ranges::find(it->params, *input.target) != it->params.end() ||
         result.kind != "v2_return" || !result.expr)
       return false;
-    // Keep an entry read in the caller's dialogue even when the answer
-    // is transformed before it is stored or returned. Only expand a
-    // straight-line computation on the same destination.
+    // A read belongs to the prompt when it is on the unconditional
+    // evaluation path. Its position inside an arithmetic tree is irrelevant.
+    // Keep the writes and parameter snapshots in their original order.
+    std::set<std::string> destinations{*input.target};
     std::optional<Expression> transform;
     if (input.kind == "v2_assign" && input.expr) {
       transform = parse_expression(*input.expr, input.line);
-      const auto* first = &*transform;
-      while (first->left && first->op != "&&" && first->op != "||")
-        first = first->left.get();
-      if (first->kind != "call" || first->callee != "read" || !first->args.empty() ||
-          core::expression_calls_any(*transform, user_functions_))
+      auto forbidden = observable_calls_;
+      forbidden.erase("read");
+      if (core::expression_calls_any(*transform, forbidden) ||
+          !core::expression_calls_any(*transform, std::set<std::string>{"read"}) ||
+          contains_test(*transform))
         return false;
     } else if (input.kind != "v2_read") {
       return false;
@@ -2127,9 +2134,14 @@ class ValueExpressions {
       return false;
     for (std::size_t n = 1; n + 1 < it->body.size(); ++n) {
       const auto& step = it->body[n];
-      if (step.kind != "v2_update" || step.target != input.target || !step.expr ||
-          !core::expression_is_call_free(parse_expression(*step.expr, step.line)))
+      if ((step.kind != "v2_update" && step.kind != "v2_assign") ||
+          !step.target || !is_identifier_text(*step.target) ||
+          std::ranges::find(it->params, *step.target) != it->params.end() || !step.expr)
         return false;
+      const auto rhs = parse_expression(*step.expr, step.line);
+      if (!core::expression_is_call_free(rhs) || contains_test(rhs))
+        return false;
+      destinations.insert(*step.target);
     }
     if (std::ranges::any_of(e.args, [&](const auto& a) {
           return core::expression_calls_any(a, effectful_functions_);
@@ -2137,7 +2149,7 @@ class ValueExpressions {
       return false;
     for (auto& arg : e.args) {
       bool aliases = !core::expression_is_call_free(arg);
-      core::visit_variable_names(arg, [&](const auto& name) { aliases |= name == *input.target; });
+      core::visit_variable_names(arg, [&](const auto& name) { aliases |= destinations.contains(name); });
       if (aliases) {
         value(arg, before, input.line);
         capture(arg, before, input.line);
@@ -3133,6 +3145,15 @@ class ValueExpressions {
         node = std::move(operand);
         changed = true;
       }
+      // Resolve an unambiguous scalar truth value before constructing
+      // branches. Do not elide the read which established the range.
+      if (&node == &e && node.op == "!" && node.expr && node.expr->kind == "identifier") {
+        if (const auto* bound = facts_.integers.find(node.expr->name);
+            bound && (bound->first > 0 || bound->second < 0 || bound->first == bound->second)) {
+          node = core::number_expression(bound->first == 0 ? "1" : "0");
+          changed = true;
+        }
+      }
       // Keep a pure remainder formula visible to both ! and !!. Testing
       // an opaque result instead can introduce a second К {x} before К СЧ.
       if (node.op == "!" && node.expr && !user_functions_.empty()) {
@@ -3279,6 +3300,11 @@ class ValueExpressions {
     facts_.forget_aliases(key);
     if (s.kind != "v2_assign" || !s.expr) {
       facts_.invalidate(key);
+      if (s.kind == "v2_read" && location.kind == "identifier") {
+        const auto field = std::ranges::find(program_.state, key, &V2StateField::name);
+        if (field != program_.state.end() && field->type == "counter" && field->min && field->max)
+          facts_.integers.define(key, core::IntegerBounds{*field->min, *field->max});
+      }
       return;
     }
     const auto value = analysis_formula(program_, parse_expression(*s.expr, s.line), user_functions_);
@@ -3342,8 +3368,17 @@ class ValueExpressions {
     for (auto& item : items) {
       if (item.kind != "source" || (!item.width && items.size() == 1))
         continue;
-      const auto e = item.expr ? analysis_formula(program_, *item.expr, user_functions_)
-                               : Expression{.kind = "identifier", .name = item.name};
+      auto e = item.expr ? analysis_formula(program_, *item.expr, user_functions_)
+                         : Expression{.kind = "identifier", .name = item.name};
+      // Share the left-to-right arithmetic proof with infix addition.
+      // Keep calls in the executable tree, including every argument effect.
+      if (e.callee == "sum" && !user_functions_.contains(e.callee) &&
+          !e.args.empty() && e.args.size() <= 64 && !core::integer_bounds(e, constants, fields)) {
+        auto sum = e.args.front();
+        for (std::size_t i = 1; i < e.args.size(); ++i)
+          sum = core::emit::binary_expression(std::move(sum), "+", e.args[i]);
+        e = std::move(sum);
+      }
       if (core::expression_calls_any(e, observable_calls_))
         continue;
       // The one-digit floor display splices a bitwise row into the
@@ -3470,9 +3505,21 @@ class ValueExpressions {
     const bool may_index = indexed && s.expr->find('[') != std::string::npos;
     bool indirect_rhs = false;
     if (may_write || may_index) {
-      const auto rhs = parse_expression(*s.expr, s.line);
+      auto rhs = parse_expression(*s.expr, s.line);
       if (may_write)
         collect_writes(rhs, modified);
+      // Two read-only addresses commute. Read the other element first
+      // so the old destination and the store share one selector. Never
+      // move a call or an input ahead of the destination read.
+      if (s.kind == "v2_update" && (s.op == "+=" || s.op == "-=") && target.index &&
+          target.index->kind == "identifier" && rhs.index && rhs.base == target.base &&
+          rhs.field == target.field && !core::numeric_index_value(*rhs.index) &&
+          core::expression_is_call_free(*rhs.index) &&
+          core::expression_source(*rhs.index) != target.index->name) {
+        capture(rhs, before, s.line);
+        s.expr = rhs.name;
+        return;
+      }
       // A second indirect access can displace the old value in Y and reuse
       // the bank's address register. A plain assignment reading only its
       // own element can reuse that address, e.g. a[f(i)] = abs(a[f(i)]).
@@ -3708,8 +3755,18 @@ class ValueExpressions {
         // bind_prompt before a pure selector temporary can overwrite X.
         if (&branch == &s.cases.front() && tests.body.empty() && !test.body.empty() &&
             test.body.front().kind == "v2_read") {
-          before.push_back(std::move(test.body.front()));
-          test.body.erase(test.body.begin());
+          auto& input = test.body.front();
+          if (!input.expression_input && !before.empty() && input.target) {
+            // Moving a read into x before a selector snapshot of x would
+            // change the selector. Move just the input, never its store.
+            const auto answer = temporary("packed", branch.line);
+            before.push_back(V2Statement{.kind = "v2_read", .target = answer,
+                                         .line = branch.line, .expression_input = true});
+            input = assign(*input.target, answer, branch.line);
+          } else {
+            before.push_back(std::move(input));
+            test.body.erase(test.body.begin());
+          }
         }
         test.predicate = V2Predicate{.kind = "v2_compare",
                                      .left = core::expression_source(lhs),
@@ -3798,6 +3855,33 @@ class ValueExpressions {
       rewrite(*s.target, before, s.line);
     if (s.expr)
       rewrite(*s.expr, before, s.line, s.kind == "v2_assign" && is_identifier_text(*s.target));
+    // The bank has a single physical address register. A different
+    // lookup (including one in a callee) can overwrite it. compound()
+    // already snapshots a mutable or effectful destination subscript.
+    // Complete a competing RHS before preparing the final address.
+    if (s.kind == "v2_assign" && s.target && s.expr && s.target->find('[') != std::string::npos &&
+        s.expr->find_first_of("[(") != std::string::npos) {
+      const auto target = parse_expression(*s.target, s.line);
+      if (target.index && !core::numeric_index_value(*target.index)) {
+        auto rhs = parse_expression(*s.expr, s.line);
+        bool competing = false;
+        const auto key = core::bank_member_key(target.base, target.field);
+        core::visit_expression_nodes(rhs, [&](const Expression& node) {
+          if (node.kind == "call") {
+            const auto used = bank_accesses_.find(node.callee);
+            competing |= used != bank_accesses_.end() && used->second.contains(key);
+          }
+          if (node.index && node.base == target.base && node.field == target.field &&
+              !core::numeric_index_value(*node.index) &&
+              core::expression_source(*node.index) != core::expression_source(*target.index))
+            competing = true;
+        });
+        if (competing) {
+          capture(rhs, before, s.line);
+          s.expr = rhs.name;
+        }
+      }
+    }
     if (s.kind == "v2_match") {
       auto joined = action(s.otherwise);
       for (auto& branch : s.cases)
@@ -3869,8 +3953,18 @@ class ValueExpressions {
       auto* first = &step.body.front();
       while (!first->predicate && !first->body.empty())
         first = &first->body.front();
-      if (!first->body.empty()) // the mandatory first predicate owns the prompt
-        return;
+      if (!first->body.empty()) {
+        // Only the leftmost predicate is mandatory. Extract its private
+        // answer before a pure match selector or argument snapshot.
+        auto& prelude = first->body;
+        if (at == start || !guarded.empty() || prelude.front().kind != "v2_read" ||
+            !prelude.front().expression_input)
+          return;
+        auto input = std::move(prelude.front());
+        prelude.erase(prelude.begin());
+        next.insert(next.begin() + static_cast<std::ptrdiff_t>(at), std::move(input));
+        break;
+      }
       // A decisive, immutable first operand skips every guarded effect.
       // Let the answer go directly to the next read, without a flag.
       const auto& group = step.body.front();
@@ -3930,6 +4024,11 @@ class ValueExpressions {
     Expression* found = nullptr;
     bool safe = true;
     core::visit_expression_nodes(output, [&](Expression& node) {
+      if (node.op == "in" && node.left && node.right) {
+        safe &= !found;
+        found = &node;
+        return;
+      }
       if (node.kind != "call")
         return;
       if (found || (node.callee != "line_count" && node.callee != "neighbor_count"))
@@ -3939,17 +4038,25 @@ class ValueExpressions {
     if (!safe || !found)
       return;
     auto& query = *found;
-    if (user_functions_.contains(query.callee) || query.args.size() != 2 ||
-        query.args[0].kind != "identifier" || query.args[1].kind != "identifier")
+    const bool membership = query.op == "in";
+    if (!membership && (user_functions_.contains(query.callee) || query.args.size() != 2))
       return;
-    const auto& set = query.args[0].name;
-    const auto& point = query.args[1].name;
+    const auto& cells = membership ? *query.right : query.args[0];
+    const auto& probe = membership ? *query.left : query.args[1];
+    if (cells.kind != "identifier" || probe.kind != "identifier")
+      return;
+    const auto& set = cells.name;
+    const auto& point = probe.name;
     const auto field = std::ranges::find(program_.state, set, &V2StateField::name);
     if (field == program_.state.end() || field->type != "cells" || !field->domain ||
         field->initial != "0" || field->bank)
       return;
     const auto board = std::ranges::find(program_.boards, *field->domain, &V2Board::name);
-    if (board == program_.boards.end() || board->width != 2 || board->height != 2)
+    // Keep an invalid board live until the backend can diagnose its
+    // coordinate encoding, even for an obviously empty set.
+    if (board == program_.boards.end() ||
+        (board->width > 1 && board->height > 1 &&
+         (board->x_min < 0 || board->y_min < 0 || board->x_max > 9 || board->y_max > 9)))
       return;
     const auto coordinate = [&](const std::string& name) {
       auto f = std::ranges::find(program_.state, name, &V2StateField::name);
@@ -3959,13 +4066,26 @@ class ValueExpressions {
     if (!coordinate(point))
       return;
     auto first = body.end() - 1;
+    while (first != body.begin() && (first - 1)->target == set)
+      --first;
+    // Replay set updates in source order. Distinct coordinate names
+    // can alias, so a deletion is conclusive only for the sole mark.
     std::vector<std::string> marks;
-    while (first != body.begin() && (first - 1)->target == set) {
-      const auto& write = *--first;
-      if (write.kind != "v2_update" || write.op != "+=" || !write.expr ||
-          !coordinate(*write.expr) || marks.size() == 2)
+    for (auto it = first; it != body.end() - 1; ++it) {
+      if (it->kind != "v2_update" || !it->expr || !coordinate(*it->expr))
         return;
-      marks.push_back(*write.expr);
+      if (it->op == "-=") {
+        if (std::ranges::any_of(marks, [&](const auto& name) { return name != *it->expr; }))
+          return;
+        marks.clear();
+      } else if (it->op == "+=") {
+        if (std::ranges::find(marks, *it->expr) == marks.end())
+          marks.push_back(*it->expr);
+        if (marks.size() > 2)
+          return;
+      } else {
+        return;
+      }
     }
     if (!std::all_of(body.begin(), first, [&](const V2Statement& prior) {
           return prior.kind == "v2_read" && prior.target && *prior.target != set;
@@ -3977,6 +4097,8 @@ class ValueExpressions {
       return;
     std::string replacement = "0";
     if (!marks.empty()) {
+      if (membership || board->width != 2 || board->height != 2)
+        return;
       const auto& a = marks.back();
       const auto& b = marks.front();
       const bool line = query.callee == "line_count";
@@ -4042,7 +4164,7 @@ public:
 
   void run(const std::map<std::string, Expression>& constants,
            const std::map<std::string, std::string>& source_names, const SourceCheck& check) {
-    writes_ = bind_parameters(program_, lines_, source_names);
+    writes_ = bind_parameters(program_, lines_, source_names, bank_accesses_);
     for (const auto& rule : program_.rules)
       observable_calls_.insert(rule.name);
     user_functions_ = observable_calls_;
@@ -4236,97 +4358,190 @@ public:
         }
       }
     } while (old_count != fixed_slots_.size());
-    // Validate straight-line uses with their incoming values. A later
-    // assignment cannot retroactively make an earlier subscript dynamic.
-    // In a nested scope use the invariants proved for the entire program.
-    const auto check_assignments = [&](Statements& body) {
-      auto incoming = &body == &program_.body ? entry_values : index_constants_;
-      const auto forget = [&](const std::string& target) {
-        if (!index_constants_.contains(target))
-          incoming.erase(target);
-      };
-      const auto forget_calls = [&](const V2Statement& step) {
-        visit_calls(step, [&](const auto& name, const auto&) {
-          if (const auto it = writes_.find(name); it != writes_.end())
-            for (const auto& target : it->second)
-              forget(target);
+    // Each environment records values reaching this evaluation point.
+    // Keep distinct arms until a use has been checked on *all* live paths.
+    // If a join becomes large, retain only the common facts.
+    using Values = std::map<std::string, Expression>;
+    using Paths = std::vector<Values>;
+    const auto join = [&](Paths& paths, Paths more) {
+      for (auto& path : more)
+        paths.push_back(std::move(path));
+      if (paths.size() <= 8)
+        return;
+      auto common = std::move(paths.front());
+      for (std::size_t n = 1; n < paths.size(); ++n)
+        std::erase_if(common, [&](const auto& pair) {
+          const auto it = paths[n].find(pair.first);
+          return it == paths[n].end() ||
+                 core::expression_source(it->second) != core::expression_source(pair.second);
+        });
+      paths = {std::move(common)};
+    };
+    const auto kill = [&](Paths& paths, const std::string& name) {
+      if (!index_constants_.contains(name))
+        for (auto& values : paths)
+          values.erase(name);
+    };
+    const auto forget_call = [&](Paths& paths, const std::string& name) {
+      if (const auto it = writes_.find(name); it != writes_.end())
+        for (const auto& target : it->second)
+          kill(paths, target);
+    };
+    const auto evaluate = [&](const Expression& node, int line, Paths& paths,
+                              const auto& self) -> void {
+      for (const auto* part : {&node.index, &node.expr, &node.left})
+        if (*part)
+          self(**part, line, paths, self);
+      if (node.right) {
+        if ((node.op == "&&" || node.op == "||") && node.left) {
+          const auto lhs = known_formula(*node.left);
+          Paths taken, skipped;
+          for (const auto& env : paths) {
+            const auto v = core::validation_literal(lhs, env);
+            const auto n = v ? core::numeric_value_of_expression(*v, env) : std::nullopt;
+            if (!n || (*n != 0) == (node.op == "||"))
+              skipped.push_back(env);
+            if (!n || (*n != 0) != (node.op == "||"))
+              taken.push_back(env);
+          }
+          if (!taken.empty())
+            self(*node.right, line, taken, self);
+          join(taken, std::move(skipped));
+          paths = std::move(taken);
+        } else {
+          self(*node.right, line, paths, self);
+        }
+      }
+      for (const auto& arg : node.args)
+        self(arg, line, paths, self);
+      // Effects of a call occur after its arguments. In particular a
+      // call in the RHS cannot change a preceding address calculation.
+      if (node.kind == "call")
+        forget_call(paths, node.callee);
+      const auto outside = [&](const Expression& pos, int low, int high) {
+        const auto index = known_formula(pos);
+        if (core::expression_calls_any(index, user_functions_))
+          return false;
+        return std::ranges::all_of(paths, [&](const auto& values) {
+          const auto range = core::integer_bounds(index, values, index_bounds);
+          return invalid_static_integer(index, values, low, high) ||
+                 (range && (range->first > high || range->second < low));
         });
       };
-      for (auto& statement : body) {
-        const auto region = std::span<V2Statement>(&statement, 1);
-        forget_calls(statement);
-        if (loop_statement(statement))
-          incoming = index_constants_;
-        visit_statements(region, [&](V2Statement& s) {
-          const auto& values = &statement == &s ? incoming : index_constants_;
-          core::visit_statement_expressions(s, [&](const std::string& text, int line) {
-            if (text.find_first_of("[(") == std::string::npos)
-              return;
-            core::visit_expression_nodes(parse_expression(text, line), [&](const Expression& node) {
-              validate_position(node, line, user_functions_, [&](const Expression& pos,
-                                                                 int low, int high) {
-                const auto index = known_formula(pos);
-                return !core::expression_calls_any(index, user_functions_) &&
-                       invalid_static_integer(index, values, low, high);
-              });
-              if (node.kind != "indexed" || !node.index)
-                return;
-              const auto key = core::bank_member_key(node.base, node.field);
-              if (!banks.contains(key))
-                return;
-              const auto& bank = *banks.at(key)->bank;
-              const auto index = known_formula(*node.index);
-              if (core::expression_calls_any(index, user_functions_))
-                return;
-              const auto range = core::integer_bounds(index, values, index_bounds);
-              if (invalid_static_integer(index, values, bank.min, bank.max) ||
-                  (range && (range->first > bank.max || range->second < bank.min)))
-                throw ParseError("Index '" + core::expression_source(*node.index) + "' for '" +
-                                     key + "' must be an integer in " + std::to_string(bank.min) +
-                                     ".." + std::to_string(bank.max), line);
-            });
-          });
-          if (s.items)
-            resolve_display_fields(*s.items, constants, bounded);
-          if (s.kind != "v2_assign" || !s.target || !s.expr)
-            return;
+      validate_position(node, line, user_functions_, outside);
+      if (node.kind != "indexed" || !node.index)
+        return;
+      const auto key = core::bank_member_key(node.base, node.field);
+      if (const auto it = banks.find(key); it != banks.end()) {
+        const auto& bank = *it->second->bank;
+        if (outside(*node.index, bank.min, bank.max))
+          throw ParseError("Index '" + core::expression_source(*node.index) + "' for '" +
+                               key + "' must be an integer in " + std::to_string(bank.min) +
+                               ".." + std::to_string(bank.max), line);
+      }
+    };
+    const auto check_block = [&](std::span<V2Statement> body, Paths paths,
+                                 const auto& self) -> Paths {
+      for (auto& s : body) {
+        const bool unreachable = paths.empty();
+        if (unreachable)
+          paths = {index_constants_};
+        const bool loop = loop_statement(s);
+        const bool empty = loop && std::ranges::all_of(paths, [&](const auto& values) {
+          return known_condition(s, values) == false;
+        });
+        // Loop-carried values cannot use the first iteration's constants.
+        // On a proved zero-trip loop only the header is evaluated.
+        if (loop && !empty)
+          paths = {index_constants_};
+        core::visit_statement_expressions(s, [&](const std::string& text, int line) {
+          if (text.find_first_of("[(") != std::string::npos)
+            evaluate(parse_expression(text, line), line, paths, evaluate);
+        });
+        if (s.items)
+          resolve_display_fields(*s.items, constants, bounded);
+        if (s.kind == "v2_assign" && s.target && s.expr) {
           auto key = *s.target;
           if (key.find('[') != std::string::npos) {
             const auto target = parse_expression(key, s.line);
             key = core::bank_member_key(target.base, target.field);
           }
           if (const auto it = bounded.find(key); it != bounded.end()) {
-            // A counter may temporarily leave its range during rollover,
-            // including i = i - 1 or a copy of such an intermediate value.
-            // Keep the constant check for counters and the point-of-use
-            // check for flags. Index validation above always uses the latter.
-            const auto& checked = it->second->type == "flag" ? values : index_constants_;
-            check_value(*it->second, *s.expr, s.line, &index_bounds, &checked);
+            // Counters can cross their limits during rollover.
+            const auto& env = it->second->type == "flag" && paths.size() == 1
+                                  ? paths.front() : index_constants_;
+            check_value(*it->second, *s.expr, s.line, &index_bounds, &env);
           }
-        });
-        std::optional<Expression> assigned;
-        if (statement.target && scalars.contains(*statement.target) && statement.expr &&
-            (statement.kind == "v2_assign" || statement.kind == "v2_update")) {
-          auto rhs = parse_expression(*statement.expr, statement.line);
-          if (statement.kind == "v2_update")
-            rhs = core::emit::binary_expression(
-                Expression{.kind = "identifier", .name = *statement.target},
-                statement.op->substr(0, 1), rhs);
-          if (core::expression_is_call_free(rhs))
-            assigned = core::validation_literal(rhs, incoming);
         }
-        visit_reachable(region, [&](const V2Statement& step) {
-          if (&step != &statement)
-            forget_calls(step);
-          visit_writes(step, forget);
-        });
-        if (assigned)
-          incoming[*statement.target] = *assigned;
+        if (s.kind == "v2_invoke" && s.name) {
+          forget_call(paths, *s.name);
+          // A scalar store at a straight-line procedure exit establishes
+          // its value even when there was no known value at the call site.
+          const auto rule = std::ranges::find(program_.rules, *s.name, &V2Rule::name);
+          if (rule != program_.rules.end() && rule->body.size() == 1 && rule->params.empty()) {
+            const auto& store = rule->body.front();
+            if (store.kind == "v2_assign" && store.target && store.expr &&
+                scalars.contains(*store.target)) {
+              if (auto literal = core::validation_literal(
+                      known_formula(parse_expression(*store.expr, store.line)), index_constants_))
+                for (auto& env : paths)
+                  env[*store.target] = *literal;
+            }
+          }
+        }
+        if (s.target && scalars.contains(*s.target) && s.expr &&
+            (s.kind == "v2_assign" || s.kind == "v2_update")) {
+          auto rhs = known_formula(parse_expression(*s.expr, s.line));
+          if (s.kind == "v2_update")
+            rhs = core::emit::binary_expression(Expression{.kind = "identifier", .name = *s.target},
+                                                 s.op->substr(0, 1), rhs);
+          for (auto& env : paths) {
+            auto assigned = core::expression_calls_any(rhs, user_functions_)
+                                ? std::nullopt : core::validation_literal(rhs, env);
+            if (assigned)
+              env[*s.target] = *assigned;
+            else
+              env.erase(*s.target);
+          }
+        } else {
+          visit_writes(s, [&](const auto& target) { kill(paths, target); });
+        }
+        if (s.kind == "v2_if") {
+          Paths yes, no;
+          for (const auto& env : paths) {
+            const auto test = known_condition(s, env);
+            if (test != false)
+              yes.push_back(env);
+            if (test != true)
+              no.push_back(env);
+          }
+          paths = self(s.then_body, std::move(yes), self);
+          join(paths, self(s.else_body, std::move(no), self));
+        } else if (s.kind == "v2_block") {
+          paths = self(s.body, std::move(paths), self);
+        } else if (!s.body.empty() || !s.cases.empty() || !s.then_body.empty() ||
+                   !s.else_body.empty() || s.otherwise) {
+          for (auto* nested : {&s.body, &s.then_body, &s.else_body})
+            self(*nested, Paths{index_constants_}, self);
+          for (auto& branch : s.cases)
+            if (branch.action)
+              self({branch.action.get(), 1}, Paths{index_constants_}, self);
+          if (s.otherwise)
+            self({s.otherwise.get(), 1}, Paths{index_constants_}, self);
+          if (!empty)
+            visit_reachable({&s, 1}, [&](const auto& step) {
+              visit_calls(step, [&](const auto& name, const auto&) { forget_call(paths, name); });
+              visit_writes(step, [&](const auto& name) { kill(paths, name); });
+            });
+        }
+        if (unreachable || s.is_loop_transfer() || s.kind == "v2_return" || s.kind == "v2_stop")
+          paths.clear();
       }
+      return paths;
     };
-    check_assignments(program_.body);
+    check_block(program_.body, Paths{entry_values}, check_block);
     for (auto& rule : program_.rules)
-      check_assignments(rule.body);
+      check_block(rule.body, Paths{index_constants_}, check_block);
 
     observable_calls_.insert({"random", "read", "entered"});
     // Prove purity from leaves towards callers. Test the original body:

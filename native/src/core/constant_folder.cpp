@@ -1000,6 +1000,13 @@ std::optional<Expression> fold_linear_expression(const Expression& expression,
   std::optional<Expression> rebuilt = build_linear_expression(*form);
   if (!rebuilt.has_value() || expression_key(*rebuilt) == expression_key(expression))
     return std::nullopt;
+  // The ROM truncates division but may round a product that shifts
+  // its mantissa. An exact reciprocal alone does not justify replacing
+  // division. Prove the original input and scaled result both fit.
+  if (expression.op == "/" && rebuilt->op != "/" &&
+      (!exact_integer_magnitude(*expression.left, fields) ||
+       !exact_integer_magnitude(*rebuilt, fields)))
+    return std::nullopt;
   // Moving a literal across an intact operand preserves all rounding points.
   // In e.g. 3 + 2 * x this keeps the two digit entries apart without В↑.
   if (expression.op == "+" && rebuilt->op == "+" &&
@@ -1420,6 +1427,7 @@ class ConstantFolder {
     // Keep ordinary min/max visible to algebraic identities such as
     // min(i, max(i, j)) = i before selecting the shorter hardware form.
     if (mode_ == ConstantFoldMode::Full) {
+      fold_selected_element(program.body);
       fold_single_pass_extrema(program.body);
       fold_terminal_extrema(program.body);
       fold_prompt_region(program.body);
@@ -1427,8 +1435,11 @@ class ConstantFolder {
     for (const auto& name : written_)
       if (!invariant_.contains(name))
         ranges_.erase(name);
-    for (auto& rule : program.rules)
+    for (auto& rule : program.rules) {
+      folding_rule_ = &rule;
       fold_statements(rule.body);
+    }
+    folding_rule_ = nullptr;
     return result_;
   }
 
@@ -1452,7 +1463,7 @@ class ConstantFolder {
   bool evaluating_constant_ = false;
   bool validating_ = false;
   ReachingValues<IntegerBounds> rolls_;
-  static std::string roll_key(const Expression& e) {
+  static std::string location_key(const Expression& e) {
     if (e.kind == "identifier")
       return e.name;
     if (e.kind == "indexed" && e.index)
@@ -1460,6 +1471,7 @@ class ConstantFolder {
     return {};
   }
   const V2Program* program_ = nullptr;
+  const V2Rule* folding_rule_ = nullptr;
   std::set<std::string> functions_;
   std::set<std::string> scalar_predicates_;
   std::map<std::string, Expression> literal_returns_;
@@ -1664,7 +1676,7 @@ class ConstantFolder {
   }
 
   std::optional<IntegerBounds> roll_bounds(const Expression& e) const {
-    if (const auto* fact = rolls_.find(roll_key(e)))
+    if (const auto* fact = rolls_.find(location_key(e)))
       return *fact;
     const auto* value = &e;
     // Inspect a chain of nullary return formulas without changing the
@@ -1683,13 +1695,29 @@ class ConstantFolder {
     return integer_bounds(*value, constants_, ranges_);
   }
 
+  // Knowing that an expression depends on a roll suffices to expose
+  // immutable operands. Never use the source roll's interval as the
+  // range of the enclosing arithmetic.
+  bool depends_on_roll(const Expression& e) const {
+    if (roll_bounds(e))
+      return true;
+    if (rolls_.empty() || e.kind != "binary")
+      return false;
+    bool found = false;
+    visit_expression_nodes(e, [&](const Expression& part) {
+      if (part.kind == "identifier" || part.kind == "indexed")
+        found |= rolls_.find(location_key(part)) != nullptr;
+    });
+    return found;
+  }
+
   // Calls (including singleton random ranges), indexed reads and partial
   // operations can have effects even if their result has a known range.
   std::optional<IntegerBounds> scalar_bounds(const Expression& e) const {
     // All range-based rewrites must see the same fact, whether the draw
     // lives in a scalar, a fixed bank slot or that slot's lowered name.
     if (!rolls_.empty())
-      if (const auto* fact = rolls_.find(roll_key(e)))
+      if (const auto* fact = rolls_.find(location_key(e)))
         return *fact;
     if (ranges_.empty())
       return std::nullopt;
@@ -1810,6 +1838,17 @@ class ConstantFolder {
     }
     if (args.size() != 2 || (name != "min" && name != "max"))
       return std::nullopt;
+    // Idempotence needs only a stable duplicate, not a bound for the
+    // other operand. Preserve the latter exactly once.
+    for (unsigned i : {0U, 1U}) {
+      const auto& x = args[i];
+      const auto& inner = args[1 - i];
+      if (scalar_read(x) && inner.callee == name && inner.args.size() == 2 &&
+          !expression_calls_any(inner, functions_) &&
+          (expression_key(x) == expression_key(inner.args[0]) ||
+           expression_key(x) == expression_key(inner.args[1])))
+        return inner;
+    }
     // A nonnegative shift cannot improve a minimum that already
     // includes the unshifted value (dually for a maximum). Even if the
     // addition rounds back to the original word, the ordering holds.
@@ -2107,6 +2146,47 @@ class ConstantFolder {
 
   std::optional<Expression> fold_macro(const std::string& name,
                                        const std::vector<Expression>& args) {
+    // Restrict an immutable mask to the proved domain of its bit index.
+    // Read decimal nibbles directly. No floating conversion of the mask.
+    if (name == "bit_has" && args.size() == 2 && args[0].kind == "identifier" &&
+        args[1].kind == "identifier" && !written_.contains(args[0].name)) {
+      const auto it = fields_.find(args[0].name);
+      const auto domain = scalar_bounds(args[1]);
+      if (domain && domain->first >= 0 && domain->second < 28 && it != fields_.end() &&
+          it->second->initial && !it->second->initial_stack && !it->second->bank) {
+        const auto mask = parse_expression(*it->second->initial, it->second->line);
+        const auto bits = [&](const Expression& e, const auto& self) -> std::optional<unsigned> {
+          if (e.kind == "number") {
+            if (const auto n = decimal_from_expression(e)) {
+              const auto digits = decimal_mantissa_digits(*n);
+              if (digits.front() != 8 || n->scale > 7 || n->num < 0)
+                return std::nullopt;
+              unsigned word = 0;
+              for (unsigned i = 1; i < 8; ++i)
+                word |= static_cast<unsigned>(digits[i]) << (4 * (i - 1));
+              return word;
+            }
+          }
+          if (e.callee == "bit_or" && !functions_.contains(e.callee) && e.args.size() == 2) {
+            const auto a = self(e.args[0], self), b = self(e.args[1], self);
+            if (a && b)
+              return *a | *b;
+          }
+          return std::nullopt;
+        };
+        if (auto word = bits(mask, bits)) {
+          int only = -1;
+          for (int i = static_cast<int>(domain->first); i <= domain->second; ++i)
+            if (*word & (1U << i)) {
+              if (only >= 0)
+                return std::nullopt;
+              only = i;
+            }
+          if (only >= 0)
+            return binary_expression(args[1], "==", number_expression(std::to_string(only)));
+        }
+      }
+    }
     // One bit occupies a decimal nibble after the leading 8. Build the
     // exact digits directly, including leading zeroes for the far bits.
     if ((name == "bit_mask" && args.size() == 1) || (name == "bit_has" && args.size() == 2)) {
@@ -2212,6 +2292,29 @@ class ConstantFolder {
           !functions_.contains(expression.callee) && expression.args.size() == 1 &&
           (expression.callee == "abs" || expression.callee == "sign")) {
         const auto& input = expression.args.front();
+        // Move the negation past both the extremum and the sign
+        // before a negative tiny operand is spilled for К max.
+        if ((input.callee == "min" || input.callee == "max") && input.args.size() == 2 &&
+            !functions_.contains("min") && !functions_.contains("max")) {
+          auto positive = [&](const Expression& arg) -> std::optional<Expression> {
+            if (const auto* operand = negated_operand(arg))
+              return *operand;
+            if (numeric_literal_value(arg).value_or(1) < 0)
+              return negate_number_expression(arg);
+            return std::nullopt;
+          };
+          const auto a = positive(input.args[0]), b = positive(input.args[1]);
+          if (a && b && (may_have_extended_order(*a) || may_have_extended_order(*b))) {
+            Expression opposite{.kind = "call", .callee = input.callee == "min" ? "max" : "min",
+                                .args = {*a, *b}};
+            auto magnitude = fold_expression(Expression{.kind = "call", .callee = expression.callee,
+                                                         .args = {std::move(opposite)}});
+            if (expression.callee == "abs")
+              return folded(std::move(magnitude));
+            return folded(Expression{.kind = "unary", .op = "-",
+                                     .expr = std::make_shared<Expression>(std::move(magnitude))});
+          }
+        }
         // For real x, min(x²,x) has the sign of x and max(x²,x)
         // has the sign of x². Decide this before a comparison spills a
         // hidden-order square to a register. Never duplicate a call.
@@ -2244,6 +2347,55 @@ class ConstantFolder {
           it != literal_returns_.end() && expression.args.empty())
         return folded(it->second);
       if (functions_.contains(expression.callee)) {
+        // В/О rounds an extended product/quotient to zero even with
+        // no intervening store. Inline scalar, effect-free projections
+        // before selecting calls, spills or the consumer's sign guard.
+        const auto projection = return_formulas_.find(expression.callee);
+        if (projection != return_formulas_.end() &&
+            projection->second.params.size() == expression.args.size() &&
+            std::ranges::all_of(expression.args, [&](const auto& a) { return scalar_read(a); })) {
+          const auto& formula = projection->second;
+          const auto& result = formula.value;
+          // Leave a square of a forwarded parameter in call form.
+          // Stack-entry lowering recognizes this unary transform and
+          // emits x² directly in X, without a return or parameter stores.
+          if (folding_rule_ && formula.params.size() == 1 && result.op == "*" &&
+              result.left && result.right && result.left->kind == "identifier" &&
+              result.right->kind == "identifier" && result.left->name == formula.params.front() &&
+              result.right->name == formula.params.front() &&
+              expression.args.front().kind == "identifier" &&
+              std::ranges::find(folding_rule_->params, expression.args.front().name) !=
+                  folding_rule_->params.end())
+            return expression;
+          const auto replace = [&](const Expression& part) {
+            if (part.kind == "identifier")
+              for (std::size_t n = 0; n < formula.params.size(); ++n)
+                if (part.name == formula.params[n])
+                  return expression.args[n];
+            return part;
+          };
+          // Preserve the reaching roll through a single-return integer
+          // projection. Re-enter builtin folding with scalar actuals only.
+          if ((result.callee == "int" || result.callee == "frac") &&
+              !functions_.contains(result.callee) && result.args.size() == 1) {
+            const auto& input = result.args.front();
+            if (input.op == "/" && input.left && input.right) {
+              auto value = replace(*input.left), divisor = replace(*input.right);
+              if (roll_bounds(value) && scalar_read(divisor) && scalar_read(value))
+                return folded(fold_expression(Expression{
+                    .kind = "call", .callee = result.callee,
+                    .args = {binary_expression(value, "/", divisor)}}));
+            }
+          }
+          if ((result.op == "*" || result.op == "/") && result.left && result.right) {
+            auto left = replace(*result.left), right = replace(*result.right);
+            if (scalar_read(left) && scalar_read(right)) {
+              auto expanded = binary_expression(left, result.op, right);
+              if (may_have_extended_order(expanded))
+                return folded(std::move(expanded));
+            }
+          }
+        }
         // Keep a decimal shift in the expression stack. A call boundary
         // can normalize an extended order to zero before the next shift.
         // Only a single use of the sole parameter is substituted.
@@ -2329,6 +2481,14 @@ class ConstantFolder {
                             .args = {Expression{.kind = "call", .callee = "abs", .args = {*a}},
                                      Expression{.kind = "call", .callee = "abs", .args = {*b}}}};
           return folded(Expression{.kind = "call", .callee = "sqr", .args = {std::move(choose)}});
+        }
+      }
+      if ((callee == "int" || callee == "frac") && expression.args.size() == 1) {
+        auto& input = expression.args.front();
+        if (input.op == "/" && input.left && input.right && depends_on_roll(*input.left)) {
+          unsigned budget = 32;
+          if (auto d = immutable_number(*input.right, budget); d && input.right->kind != "number")
+            input.right = std::make_shared<Expression>(folded(*d));
         }
       }
       if (callee == "int" && expression.args.size() == 1) {
@@ -2447,6 +2607,23 @@ class ConstantFolder {
           }
         }
       }
+      // Fractional turns are invariant under wrapping by a whole
+      // period when both quotients have exact terminating decimals.
+      if (callee == "frac" && expression.args.size() == 1) {
+        auto& q = expression.args.front();
+        if (q.op == "/" && q.left && q.right && q.left->callee == "grid_norm" &&
+            !functions_.contains("grid_norm") && q.left->args.size() == 2) {
+          const auto& x = q.left->args[0];
+          const auto period = numeric_index_value(q.left->args[1]);
+          const auto range = scalar_bounds(x);
+          if (period && *period >= 2 && *period <= 100 && numeric_index_value(*q.right) == period &&
+              range && range->first >= 1 && range->second <= 999999 &&
+              exact_decimal_division(std::max<long long>(*period, range->second), *period)) {
+            q.left = std::make_shared<Expression>(x);
+            ++result_.applied;
+          }
+        }
+      }
       // A ranged draw is already integral. Even a redundant К |x| or
       // the long int() sequence can change Y before the next К СЧ.
       if (!validating_ && !evaluating_constant_ &&
@@ -2511,7 +2688,7 @@ class ConstantFolder {
       // index. Integer bounds also rule out a rounded comparison at a tie.
       if (!immutable_values_.empty() &&
           (expression.op == "*" || expression.op == "%" || expression.op == "/" ||
-           is_comparison_operator(expression.op))) {
+           expression.op == "+" || expression.op == "-" || is_comparison_operator(expression.op))) {
         for (const bool swapped : {false, true}) {
           auto& side = swapped ? expression.right : expression.left;
           const bool negative = side->op == "-" && side->expr;
@@ -2529,8 +2706,9 @@ class ConstantFolder {
           // a read-only threshold to the RNG-safe comparison emitter.
           if ((expression.op == "*" && *n != 0 && std::abs(*n) < 1) ||
               ((is_comparison_operator(expression.op) ||
-                ((expression.op == "%" || expression.op == "/") && swapped)) &&
-               roll_bounds(other))) {
+                ((expression.op == "%" || expression.op == "/" || expression.op == "+" ||
+                  expression.op == "-" || expression.op == "*") && swapped)) &&
+               depends_on_roll(other))) {
             const auto value = negative ? negate_number_expression(it->second)
                                         : std::optional<Expression>(it->second);
             if (!value)
@@ -2563,6 +2741,15 @@ class ConstantFolder {
             parity = subtract_expression(number_expression("1"), std::move(parity));
           return folded(std::move(parity));
         }
+      }
+      // Compare on the integer lattice for exact, terminating scaled rolls.
+      if (is_comparison_operator(expression.op) && lhs.op == "/" && lhs.left && lhs.right) {
+        const auto range = roll_bounds(*lhs.left);
+        const auto d = numeric_index_value(*lhs.right), k = numeric_index_value(rhs);
+        if (range && range->first >= 0 && range->second <= 99 && k && *k >= 0 && *k <= 9 &&
+            d && *d >= 2 && *d <= 10 && exact_decimal_division(range->second, *d))
+          return folded(binary_expression(*lhs.left, expression.op,
+                                          number_expression(std::to_string(*d * *k))));
       }
       // Preserve a direct comparison with a small roll. Both the shift and
       // its inverse must be exact; К ЗН after a draw changes the next К СЧ.
@@ -2799,8 +2986,11 @@ class ConstantFolder {
     if (op == "-") {
       if (is_numeric_value(right, 0))
         return left;
-      if (is_numeric_value(left, 0))
+      if (is_numeric_value(left, 0)) {
+        if (may_have_extended_order(right))
+          return std::nullopt;
         return unary_expression("-", right);
+      }
       Expression expression = subtract_expression(left, right);
       if (std::optional<Expression> signed_expr = fold_signed_add_sub_expression(expression);
           signed_expr.has_value() &&
@@ -3093,14 +3283,21 @@ class ConstantFolder {
     ++result_.applied;
   }
 
-  // A small fixed-point interval is sufficient for proving dominance
-  // through positive accumulations. Keep a bound on decimal places too:
+  // Use signed fixed-point intervals for exact arithmetic, including
+  // negative values after a subtraction. Bound decimal places too:
   // dropping an operation that rounds can change a later comparison.
   struct ExactRange {
     long long low, high, unit = 1; // endpoints in units of 1/unit
 
     bool fits() const {
-      return low >= 0 && high <= 9'999'999 && unit <= 1'000'000;
+      return low >= -9'999'999 && low <= high && high <= 9'999'999 && unit <= 1'000'000;
+    }
+
+    bool include(ExactRange other) {
+      align(other);
+      low = std::min(low, other.low);
+      high = std::max(high, other.high);
+      return fits();
     }
 
     void align(ExactRange& b) {
@@ -3123,7 +3320,7 @@ class ConstantFolder {
       return std::nullopt;
     if (e.kind == "number") {
       const auto n = decimal_from_expression(e);
-      if (!n || n->num < 0 || n->num > 9'999'999 || n->scale > 6)
+      if (!n || n->num < -9'999'999 || n->num > 9'999'999 || n->scale > 6)
         return std::nullopt;
       const auto value = static_cast<long long>(n->num);
       long long unit = 1;
@@ -3131,8 +3328,9 @@ class ConstantFolder {
         unit *= 10;
       return ExactRange{value, value, unit};
     }
-    if (e.kind == "identifier") {
-      if (const auto it = env.find(e.name); it != env.end())
+    if (e.kind == "identifier" ||
+        (e.kind == "indexed" && e.index && e.index->kind == "identifier")) {
+      if (const auto it = env.find(location_key(e)); it != env.end())
         return it->second;
     }
     std::vector<ExactRange> args;
@@ -3164,9 +3362,12 @@ class ConstantFolder {
       const auto& a = args.front();
       if (a.low == a.high)
         return ExactRange{a.low % a.unit, a.low % a.unit, a.unit};
-      return ExactRange{0, a.unit - 1, a.unit};
+      return ExactRange{a.low < 0 ? 1 - a.unit : 0, a.high > 0 ? a.unit - 1 : 0, a.unit};
     }
     if (e.callee == "abs" && args.size() == 1) {
+      auto a = args.front();
+      if (a.low < 0)
+        return ExactRange{std::max(0LL, -a.high), std::max(-a.low, a.high), a.unit};
       if (simplify) {
         auto operand = std::move(e.args.front());
         e = std::move(operand);
@@ -3184,7 +3385,9 @@ class ConstantFolder {
     auto a = args.front(), b = args.back();
     ExactRange result{};
     if (e.op == "*") {
-      result = {a.low * b.low, a.high * b.high, a.unit * b.unit};
+      const auto [low, high] = std::minmax(
+          {a.low * b.low, a.low * b.high, a.high * b.low, a.high * b.high});
+      result = {low, high, a.unit * b.unit};
     } else if (e.op == "/" && b.unit == 1 && b.low == b.high &&
                b.low > 0 && 100 % b.low == 0) {
       const auto scale = 10 % b.low == 0 ? 10 : 100;
@@ -3195,9 +3398,22 @@ class ConstantFolder {
         return std::nullopt;
       if (e.op == "+" || e.callee == "sum")
         result = {a.low + b.low, a.high + b.high, a.unit};
-      else if (e.op == "-")
+      else if (e.op == "-") {
         result = {a.low - b.high, a.high - b.low, a.unit};
-      else if (e.callee == "min" || e.callee == "max") {
+        // The same pure operand denotes the same value in this region.
+        // Interval subtraction alone would lose x - x and x - max(x,y).
+        if (expression_key(*e.left) == expression_key(*e.right)) {
+          result = {0, 0, a.unit};
+        } else if (e.right->args.size() == 2 && !functions_.contains(e.right->callee) &&
+                   std::ranges::any_of(e.right->args, [&](const auto& operand) {
+                     return expression_key(*e.left) == expression_key(operand);
+                   })) {
+          if (e.right->callee == "max")
+            result.high = std::min(0LL, result.high);
+          if (e.right->callee == "min")
+            result.low = std::max(0LL, result.low);
+        }
+      } else if (e.callee == "min" || e.callee == "max") {
         const bool minimum = e.callee == "min";
         const auto choose = [minimum](auto x, auto y) {
           return minimum ? std::min(x, y) : std::max(x, y);
@@ -3207,7 +3423,8 @@ class ConstantFolder {
           if (a.high <= b.low || b.high <= a.low) {
             auto selected = e.args[minimum == (a.high <= b.low) ? 0 : 1];
             e = std::move(selected);
-          } else if (a.low > 0 && b.low > 0 && !functions_.contains(e.callee + "0")) {
+          } else if ((a.low > 0 || a.high < 0) && (b.low > 0 || b.high < 0) &&
+                     !functions_.contains(e.callee + "0")) {
             e.callee += "0";
           }
         }
@@ -3261,6 +3478,107 @@ class ConstantFolder {
     return false;
   }
 
+  // Track a selected bank slot like a scalar while its index stays
+  // unchanged. The entry value covers every reachable initializer.
+  // Stop before a different (possibly aliasing) store or an opaque call.
+  void fold_selected_element(std::vector<V2Statement>& body) {
+    if (body.empty() || !program_ || body.back().kind != "v2_stop" ||
+        body.back().items || !body.back().target)
+      return;
+    auto first = std::ranges::find_if(body, [](const auto& s) { return s.kind != "v2_read"; });
+    if (first == body.end() || !first->target || first->target->find('[') == std::string::npos ||
+        (first->kind != "v2_assign" && first->kind != "v2_update"))
+      return;
+    const auto slot = parse_expression(*first->target, first->line);
+    if (!slot.index || slot.index->kind != "identifier")
+      return;
+    const auto bank = bank_member_key(slot.base, slot.field);
+    const auto it = std::ranges::find_if(program_->state, [&](const auto& field) {
+      return field.bank && state_bank_key(field) == bank;
+    });
+    if (it == program_->state.end() || it->type != "packed" || !it->initial || it->initial_stack)
+      return;
+
+    int budget = 128;
+    auto env = initial_bounds(budget);
+    auto start = body.begin();
+    if (!read_bounds(start, first, env))
+      return;
+    const auto index = env.find(slot.index->name);
+    const auto& bounds = *it->bank;
+    if (index == env.end() || index->second.unit != 1 || index->second.low < bounds.min ||
+        index->second.high > bounds.max)
+      return;
+    const auto values = indexed_initializer_list_values(*it->initial, bounds.max - bounds.min + 1);
+    const auto key = location_key(slot);
+    for (auto i = index->second.low; i <= index->second.high; ++i) {
+      const auto& text = values ? values->at(static_cast<std::size_t>(i - bounds.min)) : *it->initial;
+      if (text.starts_with("stack."))
+        return;
+      auto initial = parse_expression(text, it->line);
+      if (initial.kind != "number")
+        return;
+      auto range = exact_range(initial, env, budget);
+      if (!range)
+        return;
+      auto [cell, added] = env.emplace(key, *range);
+      if (!added && !cell->second.include(*range))
+        return;
+    }
+    for (auto step = first; step != body.end(); ++step) {
+      const bool stop = step->kind == "v2_stop";
+      if (step->kind == "v2_show") {
+        if (!step->items || step->items->size() != 1 || step->items->front().kind != "source")
+          return;
+        auto item = parse_expression(step->items->front().name, step->line);
+        if (!expression_is_call_free(item) || !exact_range(item, env, budget))
+          return;
+        continue;
+      }
+      const bool update = step->kind == "v2_update";
+      if (!step->target || (!stop && (!step->expr || (!update && step->kind != "v2_assign"))) ||
+          (update && step->op != "+=" && step->op != "-="))
+        return;
+      auto& text = stop ? *step->target : *step->expr;
+      auto e = parse_expression(text, step->line);
+      if (expression_calls_any(e, functions_))
+        return;
+      const auto original = expression_key(e);
+      auto range = exact_range(e, env, budget, true);
+      if (!range)
+        return;
+      if (expression_key(e) != original) {
+        text = expression_to_source(e);
+        ++result_.applied;
+      }
+      if (stop || *step->target == slot.index->name)
+        return;
+      const auto dest = parse_expression(*step->target, step->line);
+      const auto name = location_key(dest);
+      if (name != key && !fields_.contains(name) && !name.starts_with("__display_expr_"))
+        return;
+      if (update) {
+        auto sum = binary_expression(dest, step->op == "+=" ? "+" : "-", e);
+        range = exact_range(sum, env, budget);
+        if (!range)
+          return;
+      }
+      env[name] = *range;
+    }
+  }
+
+  void simplify_extrema(V2Statement& s, const Bounds& state, int& budget) {
+    if (!s.expr || (s.expr->find("min(") == std::string::npos &&
+                    s.expr->find("max(") == std::string::npos))
+      return;
+    auto e = parse_expression(*s.expr, s.line);
+    const auto key = expression_key(e);
+    if (exact_range(e, state, budget, true) && expression_key(e) != key) {
+      s.expr = expression_to_source(e);
+      ++result_.applied;
+    }
+  }
+
   // On a single iteration an initial guarded break leaves the entry
   // values intact. Join that exit with normal completion (including the
   // step). First prove that the body cannot change the loop counter.
@@ -3292,38 +3610,22 @@ class ConstantFolder {
         return;
     if (!store_bounds(loop->else_body.front(), normal, budget))
       return;
-    const auto simplify = [&](V2Statement& s, const Bounds& state) {
-      if (!s.expr || (s.expr->find("min(") == std::string::npos &&
-                      s.expr->find("max(") == std::string::npos))
-        return;
-      auto e = parse_expression(*s.expr, s.line);
-      const auto key = expression_key(e);
-      if (exact_range(e, state, budget, true) && expression_key(e) != key) {
-        s.expr = expression_to_source(e);
-        ++result_.applied;
-      }
-    };
     auto taken = env;
     for (auto it = first; it != loop->then_body.end(); ++it) {
       auto next = taken;
       if (!store_bounds(*it, next, budget))
         return;
-      simplify(*it, taken);
+      simplify_extrema(*it, taken, budget);
       taken = std::move(next);
     }
-    for (auto& [name, a] : env) {
-      auto b = normal.at(name);
-      a.align(b);
-      a.low = std::min(a.low, b.low);
-      a.high = std::max(a.high, b.high);
-      if (!a.fits())
+    for (auto& [name, a] : env)
+      if (!a.include(normal.at(name)))
         return;
-    }
     for (auto it = loop + 1; it != body.end(); ++it) {
       auto next = env;
       if (!store_bounds(*it, next, budget))
         break;
-      simplify(*it, env);
+      simplify_extrema(*it, env, budget);
       env = std::move(next);
     }
   }
@@ -3454,6 +3756,72 @@ class ConstantFolder {
     ++result_.applied;
   }
 
+  // A fixed-point interval forgets the relation between y and y - d.
+  // Keep the direction as well when a counter is copied and then moved
+  // monotonically. Restrict the proof to exact decimal shifts and retain
+  // every store and input (ordinary liveness can remove dead stores).
+  bool fold_ordered_extremum(std::vector<V2Statement>& body, StatementIterator start,
+                              const Bounds& env) {
+    auto output = parse_expression(*body.back().target, body.back().line);
+    if ((output.callee != "min" && output.callee != "max") ||
+        functions_.contains(output.callee) || output.args.size() != 2 ||
+        output.args[0].kind != "identifier" || output.args[1].kind != "identifier")
+      return false;
+    for (unsigned side : {0U, 1U}) {
+      const auto& base = output.args[side].name;
+      const auto& target = output.args[1 - side].name;
+      if (base == target || !env.contains(base) || !fields_.contains(target))
+        continue;
+      auto total = env.at(base);
+      total.high = std::max(-total.low, total.high);
+      int budget = 128;
+      std::string direction;
+      bool established = false;
+      auto stable = env;
+      auto it = start;
+      for (; it != body.end() - 1; ++it) {
+        if (!it->expr || it->target != target ||
+            (it->kind != "v2_assign" && it->kind != "v2_update"))
+          break;
+        stable.erase(target);
+        auto term = parse_expression(*it->expr, it->line);
+        auto op = it->op.value_or("");
+        if (it->kind == "v2_assign") {
+          if (term.kind == "identifier" && term.name == base) {
+            established = true;
+            continue;
+          }
+          if (!term.left || !term.right || term.left->kind != "identifier" ||
+              (term.left->name != base && !(established && term.left->name == target)))
+            break;
+          op = term.op + "=";
+          auto rhs = *term.right;
+          term = std::move(rhs);
+        } else if (!established) {
+          break;
+        }
+        if ((op != "+=" && op != "-=") || (!direction.empty() && op != direction))
+          break;
+        auto delta = exact_range(term, stable, budget);
+        if (!delta || delta->low < 0)
+          break;
+        total.align(*delta);
+        total.high += delta->high;
+        if (!total.fits())
+          break;
+        direction = op;
+        established = true;
+      }
+      if (it == body.end() - 1 && established) {
+        const bool take_updated = (output.callee == "min") == (direction == "-=");
+        body.back().target = take_updated ? target : base;
+        ++result_.applied;
+        return true;
+      }
+    }
+    return false;
+  }
+
   // Propagate facts from entry through straight-line definitions and
   // simple match joins. When a terminal extremum no longer observes any
   // written value, the pure region feeding it is dead. Keep all inputs.
@@ -3475,6 +3843,8 @@ class ConstantFolder {
     auto start = body.begin();
     if (!read_bounds(start, body.end() - 1, env))
       return;
+    if (fold_ordered_extremum(body, start, env))
+      return;
     for (auto it = start; it != body.end() - 1; ++it) {
       if (it->kind != "v2_match") {
         if (!store(*it, env))
@@ -3483,22 +3853,26 @@ class ConstantFolder {
       }
       if (!it->expr || !env.contains(*it->expr))
         return;
-      // Include the incoming state even without a default. Overestimating
-      // the range loses an optimization but never drops a reachable arm.
+      // An exhaustive match has no edge from the incoming state to
+      // the join. Keep that edge only when the default arm is missing.
       auto joined = env;
+      bool seeded = !it->otherwise;
       const auto merge = [&](const V2StatementPtr& action) {
         auto arm = env;
         if (!action || !store(*action, arm))
           return false;
-        auto b = arm.at(*action->target);
-        auto a = joined.find(*action->target);
-        if (a == joined.end())
-          return false;
-        auto& current = a->second;
-        current.align(b);
-        current.low = std::min(current.low, b.low);
-        current.high = std::max(current.high, b.high);
-        return current.fits();
+        // First prove the update on its original operands. A shorter
+        // machine extremum can hide a relation such as r - max(r, x).
+        simplify_extrema(*action, env, budget);
+        if (!seeded) {
+          joined = std::move(arm);
+          seeded = true;
+          return true;
+        }
+        for (auto& [name, current] : joined)
+          if (!arm.contains(name) || !current.include(arm.at(name)))
+            return false;
+        return true;
       };
       for (const auto& branch : it->cases) {
         for (const auto& label : branch.values)
@@ -3517,10 +3891,11 @@ class ConstantFolder {
       return;
     bool live = false;
     visit_variable_names(formula, [&](const auto& name) { live |= written.contains(name); });
-    if (live || expression_calls_any(formula, functions_))
+    if (expression_calls_any(formula, functions_))
       return;
     output = expression_to_source(formula);
-    body.erase(start, body.end() - 1);
+    if (!live)
+      body.erase(start, body.end() - 1);
     ++result_.applied;
   }
 
@@ -3558,9 +3933,9 @@ class ConstantFolder {
             std::optional<IntegerBounds> range;
             if (roll)
               range = integer_bounds(rhs, constants_, ranges_);
-            else if (const auto* source = rolls_.find(roll_key(rhs)))
+            else if (const auto* source = rolls_.find(location_key(rhs)))
               range = *source;
-            rolls_.define(roll_key(location), range);
+            rolls_.define(location_key(location), range);
           }
           if (scalar && !expression_calls_any(rhs, functions_)) {
             if (const auto range = integer_bounds(rhs, constants_, ranges_);

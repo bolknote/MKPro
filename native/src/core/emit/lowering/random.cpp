@@ -308,6 +308,9 @@ bool needs_extremum_guard(const Expression& e, const LoweringContext& context) {
     return true;
   if (e.kind == "unary" && e.expr && e.op == "-")
     return needs_extremum_guard(*e.expr, context);
+  if (e.kind == "call" && !context.rules.contains(e.callee) && e.args.size() == 1 &&
+      (e.callee == "abs" || e.callee == "frac"))
+    return needs_extremum_guard(e.args.front(), context);
   if (!e.left || !e.right)
     return false;
   if (e.op == "/")

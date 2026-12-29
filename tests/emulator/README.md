@@ -63,12 +63,18 @@ and gives each phase its own directory.
 | `metamorphic` | Equivalent program variants | At least `--quota` pairs per relation (default 8) |
 | `fresh` | Random programs with distinct shapes | Exactly `--count` new shapes after exclusions |
 
-With `--quota 8` the second phase checks 1,184 pairs across 148
-relations. One template contributes two pairs, giving 1,176 base programs.
+With `--quota 8` the second phase checks 1,312 pairs across 164
+relations. One template contributes two pairs, giving 1,304 base programs.
 These checks include changing where a keyboard answer is consumed,
 reusing equal operands, comparing two forms of a displayed field, and
 replacing a fixed bound or divisor in a loop of random draws. For a
 stream the comparison covers every pause and the cumulative draw count.
+The corpus also compares two addresses in one array with a temporary
+copy, a read inside a label with a conditional read, an extended product
+with its expected sign, and two half fields with a fixed-width field.
+Series include shifted and scaled rolls, divisors passed through a
+function, and unchanged fields used as thresholds. Pinned 96-roll
+traces check both variants against the reset ROM sequence.
 
 Only the third phase uses `--exclude`. A reused template still receives
 its mandatory checks. Any failure or shortfall in `under_quota` makes
