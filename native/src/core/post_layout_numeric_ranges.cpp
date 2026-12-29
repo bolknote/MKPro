@@ -1412,13 +1412,16 @@ std::optional<ProgressReplay> progress_replay_input(
                   ? PostLayoutExecutionEdgeKind::DirectTarget : edge.kind);
     }
   }
-  if (key.equations.size() + (2U * runs.size() + 1U) * sizeof(std::uint64_t) > max_bytes)
-    return std::nullopt;
   for (const auto& run : runs) {
     key.put(run.stride);
     key.put(run.length);
+    if (key.equations.size() > max_bytes) return std::nullopt;
   }
-  key.put(runs.size());
+  // The number of records must remain readable from the end without
+  // parsing records whose widths depend on that very count.
+  const auto run_count = static_cast<std::uint64_t>(runs.size());
+  key.equations.append(reinterpret_cast<const char*>(&run_count), sizeof(run_count));
+  if (key.equations.size() >= max_bytes) return std::nullopt;
   key.equations.push_back('C'); // complete transfer, never a screening snapshot
   return lookup;
 }

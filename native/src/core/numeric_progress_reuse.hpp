@@ -16,10 +16,16 @@ struct ProgressTransferKey {
   std::vector<PreloadReport> preloads;
   std::string equations;
 
+  // Unsigned base-128 is prefix free. Small ordinals and flags no longer
+  // spend eight bytes apiece out of the replay key's fixed byte budget.
   template<class T>
   void put(T value) {
-    const auto bits = static_cast<std::uint64_t>(value);
-    equations.append(reinterpret_cast<const char*>(&bits), sizeof(bits));
+    auto bits = static_cast<std::uint64_t>(value);
+    while (bits >= 0x80U) {
+      equations.push_back(static_cast<char>((bits & 0x7fU) | 0x80U));
+      bits >>= 7U;
+    }
+    equations.push_back(static_cast<char>(bits));
   }
   void word(const std::string& value) {
     put(value.size());

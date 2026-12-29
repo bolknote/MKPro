@@ -18029,13 +18029,16 @@ static SharedX2State cached_x2_edge_transfer(
     SharedX2State before;
     SharedX2State after;
   };
+  // A loop revisits one producer with several successive memory states.
+  // Keep the same total number of entries but allow those states to coexist.
+  using Ways = std::array<std::unique_ptr<Transfer>, 4>;
   struct Local {
     std::weak_ptr<mkpro::core::detail::PostLayoutProofCache> owner;
-    std::array<std::unique_ptr<Transfer>, 1024> slots{};
+    std::array<Ways, 256> sets{};
   };
   static thread_local Local cache;
   if (cache.owner.owner_before(owner) || owner.owner_before(cache.owner)) {
-    for (auto& slot : cache.slots) slot.reset();
+    for (auto& set : cache.sets) for (auto& entry : set) entry.reset();
     cache.owner = owner;
   }
   auto index = static_cast<std::size_t>(producer_index.value_or(-1)) * 131U +
@@ -18044,17 +18047,24 @@ static SharedX2State cached_x2_edge_transfer(
   if (input.memory) index += input.memory->size() * 59U;
   if (!input.x.empty()) index ^= std::hash<std::string>{}(*input.x.begin());
   if (!input.x2.empty()) index += std::hash<std::string>{}(*input.x2.begin());
-  auto& slot = cache.slots[index % cache.slots.size()];
-  if (slot && slot->producer == producer_index && slot->edge == edge &&
-      slot->options.track_register_memory == options.track_register_memory &&
-      slot->options.target_starts_with_vp == options.target_starts_with_vp &&
-      slot->op == op && (slot->before.get() == &input || *slot->before == input))
-    return slot->after;
+  auto& set = cache.sets[index % cache.sets.size()];
+  for (auto it = set.begin(); it != set.end() && *it; ++it) {
+    const auto& entry = **it;
+    if (entry.producer == producer_index && entry.edge == edge &&
+        entry.options.track_register_memory == options.track_register_memory &&
+        entry.options.target_starts_with_vp == options.target_starts_with_vp &&
+        entry.op == op && (entry.before.get() == &input || *entry.before == input)) {
+      std::rotate(set.begin(), it, it + 1);
+      return set.front()->after;
+    }
+  }
 
   auto result = compute();
   // Never retain a reference to a caller's mutable worklist entry.
-  slot = std::make_unique<Transfer>(Transfer{op, edge, options, producer_index,
+  auto replacement = std::make_unique<Transfer>(Transfer{op, edge, options, producer_index,
       owned_input ? owned_input : std::make_shared<const X2ValueDataflowState>(input), result});
+  std::move_backward(set.begin(), set.end() - 1, set.end());
+  set.front() = std::move(replacement);
   return result;
 }
 

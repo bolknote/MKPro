@@ -1,6 +1,7 @@
 #include "mkpro/core/natural_target_component_layout.hpp"
 
 #include "mkpro/core/detail/layout_jobs.hpp"
+#include "mkpro/core/detail/natural_target_flow_proof_scope.hpp"
 #include "mkpro/core/emit/machine_emitter.hpp"
 #include "mkpro/core/emit/lowering/proc_raw_setup.hpp"
 #include "mkpro/core/indirect_addressing.hpp"
@@ -914,6 +915,52 @@ bool reason_contains(const core::NaturalTargetComponentLayoutPlan& plan,
 void vacant_stable_home_is_a_layout_resource();
 
 void natural_target_component_layout_is_generic_and_proof_gated() {
+  {
+    std::weak_ptr<core::NaturalTargetFlowProofCache> lifetime;
+    {
+      const auto cache = core::make_natural_target_flow_proof_cache(8);
+      const core::detail::FlowProofCacheScope session(cache);
+      lifetime = cache;
+      const auto sample = fixture(3, 3, true);
+      auto graph = core::build_post_layout_control_flow(sample.items);
+      require(graph.proved, "layout replay fixture must have a proved CFG");
+      core::NaturalTargetComponentLayoutOptions options;
+      const auto solve = [&] {
+        return core::optimize_natural_target_component_layout(
+            sample.items, sample.preloads, graph, options);
+      };
+      const auto hits = [&] { return core::natural_target_flow_proof_cache_stats(cache).layout_hits; };
+      const auto implicit = solve();
+      const auto initial = hits();
+      options.flow_proof_cache = cache;
+      const auto explicit_owner = solve();
+      require(hits() == initial + 1U &&
+              core::same_layout_search_items(implicit.items, explicit_owner.items) &&
+              core::same_layout_search_preloads(implicit.preloads, explicit_owner.preloads) &&
+              implicit.plan.final_control_flow == explicit_owner.plan.final_control_flow &&
+              implicit.plan.x2_reconvergence_flows == explicit_owner.plan.x2_reconvergence_flows,
+              "an explicitly forwarded owner must reuse the complete scoped result");
+      --options.maximum_subset_states;
+      (void)solve();
+      ++options.maximum_subset_states;
+      ++graph.explored_states;
+      (void)solve();
+      --graph.explored_states;
+      options.flow_proof_cache = core::make_natural_target_flow_proof_cache(8);
+      (void)solve();
+      require(hits() == initial + 1U,
+              "a different budget, graph or owner must not hit the scoped layout memo");
+      options.flow_proof_cache = cache;
+      options.memoize_layout_geometry = false;
+      const auto fresh = solve();
+      require(hits() == initial + 1U &&
+              core::same_layout_search_items(implicit.items, fresh.items) &&
+              implicit.plan.final_control_flow == fresh.plan.final_control_flow &&
+              implicit.plan.x2_reconvergence_flows == fresh.plan.x2_reconvergence_flows,
+              "uncached geometry must reproduce the selected program and proof");
+    }
+    require(lifetime.expired(), "a stored layout key must not keep its owner alive");
+  }
   vacant_stable_home_is_a_layout_resource();
 
   const auto tail_fixture = [] {

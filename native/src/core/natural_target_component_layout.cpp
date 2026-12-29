@@ -1991,8 +1991,9 @@ std::optional<std::vector<Cell>> convert_direct_flows(
 
 // Cache only the pure geometry problem. Command payloads, origins, selector
 // writeback, and CFG/stack proofs belong to each candidate and are never reused.
-// Lifetime is one natural-layout invocation; reaching the memory cap disables
-// new insertions, not candidate exploration.
+// The per-call table retains the original insertion limit. A small second
+// level can also reuse completed gap solutions across different programs
+// within the same compilation, including infeasible placements.
 struct LayoutOrderCache {
   using PlacementKey = std::tuple<std::size_t, int, int, int>;
   using Key = std::tuple<std::size_t, std::size_t, int, int,
@@ -2000,6 +2001,47 @@ struct LayoutOrderCache {
                          std::vector<PlacementKey>>;
   std::size_t maximum_entries = 0;
   std::map<Key, std::optional<NaturalTargetLayoutOrder>> entries;
+
+  using Solution = std::optional<NaturalTargetLayoutOrder>;
+  using Entry = std::pair<Key, Solution>;
+  using Slot = std::unique_ptr<Entry>;
+
+  static Slot* shared_slot(const Key& key) {
+    const auto& owner = detail::active_flow_proof_cache;
+    const auto& [main, limit, padding, bound, lengths, fixed, bounded] = key;
+    if (!owner || !owner->stats.capacity || lengths.size() > 128U ||
+        fixed.size() + bounded.size() > 128U) return nullptr;
+
+    // Searches can nest on a worker. There is no waiting, and a collision
+    // only replaces a slot; the full ordered key decides every hit.
+    struct Local {
+      std::weak_ptr<NaturalTargetFlowProofCache> owner;
+      std::array<Slot, 4096> slots{};
+    };
+    static thread_local Local table;
+    if (table.owner.owner_before(owner) || owner.owner_before(table.owner)) {
+      for (auto& slot : table.slots) slot.reset();
+      table.owner = owner;
+    }
+    std::size_t hash = main;
+    const auto mix = [&](std::size_t part) {
+      hash ^= part + 0x9e3779b9U + (hash << 6) + (hash >> 2);
+    };
+    mix(limit);
+    mix(static_cast<std::size_t>(padding));
+    mix(static_cast<std::size_t>(bound));
+    for (const int n : lengths) mix(static_cast<std::size_t>(n));
+    for (const auto* constraints : {&fixed, &bounded}) {
+      mix(constraints->size());
+      for (const auto& [segment, offset, target, maximum] : *constraints) {
+        mix(segment);
+        mix(static_cast<std::size_t>(offset));
+        mix(static_cast<std::size_t>(target));
+        mix(static_cast<std::size_t>(maximum));
+      }
+    }
+    return &table.slots[hash % table.slots.size()];
+  }
 };
 
 std::optional<NaturalTargetLayoutOrder> compute_layout_order_for_targets(
@@ -2418,9 +2460,12 @@ std::optional<NaturalTargetLayoutOrder> layout_order_for_lengths(
   const auto found = gap_layout_cache.entries.find(key);
   if (found != gap_layout_cache.entries.end())
     return found->second;
-  auto result = compute_layout_order_for_targets(
+  auto* slot = LayoutOrderCache::shared_slot(key);
+  const bool hit = slot && *slot && (*slot)->first == key;
+  auto result = hit ? (*slot)->second : compute_layout_order_for_targets(
       std::get<4>(key), main_segment, placements, maximum_states, maximum_padding,
       bounded_placements, maximum_bounded_target);
+  if (slot && !hit) *slot = std::make_unique<LayoutOrderCache::Entry>(key, result);
   if (gap_layout_cache.entries.size() < gap_layout_cache.maximum_entries)
     gap_layout_cache.entries.emplace(std::move(key), result);
   return result;
@@ -3883,6 +3928,9 @@ struct FlowEffectProofResult {
   std::string reason;
   std::optional<std::size_t> failure_command;
   int x2_reconvergence_flows = 0;
+  // A closed path already proves safety. Whether X == X2 also held on
+  // entry only affects the tie-break for a candidate that reaches ranking.
+  std::vector<std::size_t> displaced_tie_breaks;
 };
 struct FlowEffectProofMemo {
   std::mutex mutex;
@@ -4229,6 +4277,22 @@ const SymbolicFlowEntries& ensure_symbolic_flow_entries(
   return source.symbolic_entries;
 }
 
+bool symbolic_entry_has_x2_equal_x(
+    std::size_t command, PreparedFlowSource& prepared,
+    const ConvertedFlowEffectProofContext& proof_context) {
+  const auto& index = ensure_flow_index(prepared, *proof_context.program);
+  if (command >= index.at_command.size() || index.at_command[command].empty())
+    return false;
+  const auto& entries = ensure_symbolic_flow_entries(prepared, proof_context);
+  for (const auto id : index.at_command[command]) {
+    const auto& entry = entries[id];
+    if (!entry || entry->x.size() != 1U || entry->x2.size() != 1U ||
+        *entry->x.begin() != *entry->x2.begin())
+      return false;
+  }
+  return true;
+}
+
 bool converted_flow_effects_equivalent_uncached(
     const std::vector<MachineItem>& original_items,
     const std::vector<NaturalTargetAnchorCandidate>& anchors,
@@ -4238,7 +4302,8 @@ bool converted_flow_effects_equivalent_uncached(
     const std::vector<int>& released_registers,
     std::string* failure_reason = nullptr,
     std::size_t* failure_command = nullptr,
-    int* x2_reconvergence_flows = nullptr) {
+    int* x2_reconvergence_flows = nullptr,
+    std::vector<std::size_t>* displaced_tie_breaks = nullptr) {
   const auto& trace = prepared.trace;
   if (x2_reconvergence_flows != nullptr)
     *x2_reconvergence_flows = 0;
@@ -4278,20 +4343,6 @@ bool converted_flow_effects_equivalent_uncached(
 
   for (const DisplacedIndirectFlowRewrite& flow : displaced_flows)
     converted_opcode_by_command.emplace(flow.command_origin, flow.direct_opcode);
-
-  const auto symbolic_entry_has_x2_equal_x = [&](std::size_t command) {
-    const auto& index = flow_index();
-    if (command >= index.at_command.size() || index.at_command[command].empty())
-      return false;
-    const auto& entries = ensure_symbolic_flow_entries(prepared, proof_context);
-    for (const auto id : index.at_command[command]) {
-      const auto& entry = entries[id];
-      if (!entry || entry->x.size() != 1U || entry->x2.size() != 1U ||
-          *entry->x.begin() != *entry->x2.begin())
-        return false;
-    }
-    return true;
-  };
 
   const auto paired_x2_reconverges_after_fallthrough =
       [&](std::size_t command) {
@@ -4632,7 +4683,7 @@ bool converted_flow_effects_equivalent_uncached(
           x2_difference_reconverges(flow.original_command_item, true);
       const bool value_equal_at_entry =
           !same_fallthrough_effect && !equal_at_entry && !used_x2_reconvergence &&
-          symbolic_entry_has_x2_equal_x(flow.original_command_item);
+          symbolic_entry_has_x2_equal_x(flow.original_command_item, prepared, proof_context);
       const bool paired_reconvergence =
           !same_fallthrough_effect && !equal_at_entry && !used_x2_reconvergence &&
           !value_equal_at_entry && paired_x2_reconverges_after_fallthrough(
@@ -4700,16 +4751,26 @@ bool converted_flow_effects_equivalent_uncached(
       const bool same_fallthrough = effects_known &&
                                     before.conditional_x2_effect->fallthrough ==
                                         after.conditional_x2_effect->fallthrough;
-      const bool equal_at_entry =
-          !same_fallthrough &&
-          (entry_has_x2_equal_x(displaced.command_origin) ||
-           symbolic_entry_has_x2_equal_x(displaced.command_origin));
-      used_x2_reconvergence =
-          !same_fallthrough && !equal_at_entry &&
-          x2_difference_reconverges(displaced.command_origin, true);
-      x2_equivalent = same_jump &&
-                      (same_fallthrough || equal_at_entry ||
-                       used_x2_reconvergence);
+      // Try the return-sensitive kill proof before constructing the
+      // symbolic fixed point. Ranking still prefers equality at entry
+      // when both arguments hold, independent of which was found first.
+      x2_equivalent = same_jump && (same_fallthrough ||
+          entry_has_x2_equal_x(displaced.command_origin));
+      if (same_jump && !x2_equivalent) {
+        const auto command = displaced.command_origin;
+        const bool closed = x2_difference_reconverges(command, true);
+        if (!closed) {
+          x2_equivalent = symbolic_entry_has_x2_equal_x(command, prepared, proof_context);
+        } else {
+          x2_equivalent = true;
+          if (displaced_tie_breaks) {
+            displaced_tie_breaks->push_back(command);
+          } else if (x2_reconvergence_flows) {
+            used_x2_reconvergence =
+                !symbolic_entry_has_x2_equal_x(command, prepared, proof_context);
+          }
+        }
+      }
     }
     if (before.stack_effect != after.stack_effect || !x2_equivalent ||
         before.takes_address == after.takes_address) {
@@ -4750,7 +4811,12 @@ bool converted_flow_effects_equivalent(
   const auto publish = [&](const FlowEffectProofResult& result) {
     if (!result.equivalent && failure_reason) *failure_reason = result.reason;
     if (result.failure_command && failure_command) *failure_command = *result.failure_command;
-    if (x2_reconvergence_flows) *x2_reconvergence_flows = result.x2_reconvergence_flows;
+    if (x2_reconvergence_flows) {
+      *x2_reconvergence_flows = result.x2_reconvergence_flows;
+      for (const auto command : result.displaced_tie_breaks)
+        if (!symbolic_entry_has_x2_equal_x(command, prepared, proof_context))
+          ++*x2_reconvergence_flows;
+    }
     return result.equivalent;
   };
   std::optional<FlowEffectProofResult> cached;
@@ -4769,7 +4835,8 @@ bool converted_flow_effects_equivalent(
   std::size_t failed = std::numeric_limits<std::size_t>::max();
   result.equivalent = converted_flow_effects_equivalent_uncached(
       original_items, anchors, flows, displaced_flows, prepared, proof_context,
-      released_registers, &result.reason, &failed, &result.x2_reconvergence_flows);
+      released_registers, &result.reason, &failed, &result.x2_reconvergence_flows,
+      &result.displaced_tie_breaks);
   if (failed != std::numeric_limits<std::size_t>::max()) result.failure_command = failed;
   {
     const std::lock_guard lock(memo.mutex);
@@ -6471,11 +6538,13 @@ deferred_selector_allocation_impl(
         shortened.push_back({source, *target, register_name(pick->second->reg), old.opcode});
       }
     }
-    auto local_effects = effects; // Only the selected trace handle is mutable.
     if (!valid || replacements.empty()) return std::nullopt;
-    const bool effects_proved = converted_flow_effects_equivalent(
-        items, anchors, shortened, expanded, *trace, local_effects, released);
-    if (!effects_proved && !release_home) return std::nullopt;
+    const auto prove_effects = [&] {
+      auto local_effects = effects; // Only the selected trace handle is mutable.
+      return converted_flow_effects_equivalent(
+          items, anchors, shortened, expanded, *trace, local_effects, released);
+    };
+    if (!release_home && !prove_effects()) return std::nullopt;
     DeferredNaturalTargetSelectorAllocation candidate;
     for (const auto& [target, carrier] : selected) {
       (void)target;
@@ -6509,7 +6578,7 @@ deferred_selector_allocation_impl(
     const auto final_flow = build_post_layout_control_flow(candidate.items, control_options);
     if (!final_flow.proved || (typed_resume_transport &&
         !prove_post_layout_input_boundaries(candidate.items,final_flow).proved)) return std::nullopt;
-    if (!effects_proved) {
+    if (release_home) {
       // Releasing an entire stable family can change X2 on a conditional
       // fallthrough. A recall saves the equal old X; a genuinely fresh digit
       // synchronizes X2. Establish that on BOTH graphs, without assuming
@@ -6559,8 +6628,11 @@ deferred_selector_allocation_impl(
         }
         return true;
       };
-      if (!immediate_join(items, control_flow, false) ||
-          !immediate_join(candidate.items, final_flow, true)) return std::nullopt;
+      // For a full release both proofs are sufficient independently.
+      // Prefer the local one; fall back to the full proof on either miss.
+      if (!(immediate_join(items, control_flow, false) &&
+            immediate_join(candidate.items, final_flow, true)) && !prove_effects())
+        return std::nullopt;
     }
     for (const auto& [source, change] : replacements) {
       const auto final_source = new_by_origin.at(source);
@@ -8239,22 +8311,28 @@ NaturalTargetComponentLayoutResult optimize_natural_target_component_layout(
   const auto compute = [&] {
     return compute_natural_target_component_layout(items, preloads, control_flow, options);
   };
-  // Only share completed transactions in the implicit compilation scope.
-  // Never retain an explicit cache handle in its own keys. Eager and
-  // differential clients keep executing the requested independent proof.
+  // Passing the active owner explicitly is equivalent to inheriting it.
+  // Never publish into a different session or retain a cache in its own key.
   const auto cache = detail::active_flow_proof_cache;
-  if (!cache || options.flow_proof_cache || !options.memoize_layout_geometry ||
+  if (!cache || (options.flow_proof_cache && options.flow_proof_cache != cache) ||
+      !options.memoize_layout_geometry ||
       !options.memoize_flow_effects || options.eager_symbolic_flow_analysis ||
       !control_flow.proved || items.size() > 512U || control_flow.execution_states.size() > 2048U ||
       cache->stats.capacity == 0U)
     return compute();
 
+  std::optional<NaturalTargetComponentLayoutOptions> normalized;
+  if (options.flow_proof_cache) {
+    normalized.emplace(options);
+    normalized->flow_proof_cache.reset();
+  }
+  const auto& key_options = normalized ? *normalized : options;
   using Layout = NaturalTargetFlowProofCache::Layout;
   std::size_t signature = control_flow.execution_states.size();
   for (const auto& item : items)
     signature = signature * 16777619U + static_cast<std::size_t>(item.opcode);
   const auto matches = [&](const std::shared_ptr<const Layout>& entry) {
-    return entry->signature == signature && entry->options == options &&
+    return entry->signature == signature && entry->options == key_options &&
         same_layout_search_preloads(entry->input.preloads, preloads) &&
         same_layout_search_items(entry->input.items, items) && entry->flow == control_flow;
   };
@@ -8276,7 +8354,7 @@ NaturalTargetComponentLayoutResult optimize_natural_target_component_layout(
   auto result = compute();
   if (result.plan.final_control_flow.execution_states.size() <= 2048U) {
     auto entry = std::make_shared<const Layout>(Layout{
-        signature, {items, preloads, {}}, control_flow, options, result});
+        signature, {items, preloads, {}}, control_flow, key_options, result});
     std::shared_ptr<const Layout> retired;
     const std::lock_guard lock(cache->mutex);
     auto& layouts = cache->layouts;

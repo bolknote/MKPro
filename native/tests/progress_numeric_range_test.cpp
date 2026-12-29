@@ -185,6 +185,23 @@ void shared_progress_numeric_proofs() {
 }
 
 void relocated_progress_numeric_proofs() {
+  {
+    detail::ProgressTransferKey small, wide, other;
+    small.put(127U);
+    small.put(0U);
+    wide.put(128U);
+    other.put(0U);
+    other.put(1U);
+    require(small.equations.size() == 2U && wide.equations.size() == 2U &&
+            small != wide && other != wide,
+            "compact transfer keys must retain integer boundaries");
+    detail::ProgressTransferKey left, right;
+    left.put(-1);
+    right.put(255U);
+    left.word(std::string("a\0", 2));
+    right.word(std::string("a\0", 2));
+    require(left != right, "transfer keys must preserve all bits of signed values");
+  }
   auto memo = detail::make_progress_reuse();
   constexpr auto ordinary = NumericRangeInputPolicy::ValidatedOrdinaryDecimalInput;
   constexpr auto transport = NumericRangeInputPolicy::ValidatedRegisterTransport;
