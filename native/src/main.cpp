@@ -60,7 +60,7 @@ Output and execution model:
 
 Candidate search:
   --disable-candidate-search      Compile only the requested option set.
-  --disable-optimization NAME     Disable one alternative for a controlled comparison.
+  --disable-optimization A[,B]    Disable one or two distinct alternatives for comparison.
   --finite-domain-work N          Arithmetic search work units (not program cells).
                                   On exhaustion keep the entire original listing.
   --fast                          Enable bounded candidate search (default).
@@ -1323,8 +1323,8 @@ int run_compile_like(const std::string& command, std::vector<std::string> args) 
       behavior_digest = true;
     } else if (arg == "--disable-optimization") {
       if (index + 1 >= args.size() || !options.disabled_optimization.empty() ||
-          !mkpro::known_optimization_switch(args[index + 1])) {
-        std::cerr << "specify exactly one --disable-optimization from:";
+          !mkpro::valid_optimization_selection(args[index + 1])) {
+        std::cerr << "specify one or two distinct comma-separated --disable-optimization names from:";
         for (const auto& item : mkpro::optimization_switches) std::cerr << ' ' << item.name;
         std::cerr << '\n';
         return 64;

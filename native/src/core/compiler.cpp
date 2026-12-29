@@ -55653,7 +55653,7 @@ static CompileResult compile_with_input_storage(
         sign_pack_state(*ast.v2, context.optimizations, options.sign_packed_state_plans,
                         options.sign_packed_state_plans.size() >= 2U ? "sign-pack-state-tuple"
                                                                      : "sign-pack-state");
-        if (options.disabled_optimization != "sign-projection")
+        if (!optimization_disabled(options, "sign-projection"))
           core::passes::reduce_sign_projections(*ast.v2, options.sign_packed_state_plans);
       }
       if (options.normalize_private_countdowns) {
@@ -60064,7 +60064,7 @@ std::string reclaim_base_key(const CompileOptions& options) {
       << ";disable_aggressive_post_layout=" << options.disable_aggressive_post_layout
       << ";return_stack_script=" << options.return_stack_script
       << ";private_countdowns=" << options.normalize_private_countdowns
-      << ";disable_sign_projection=" << (options.disabled_optimization == "sign-projection")
+      << ";disable_sign_projection=" << optimization_disabled(options, "sign-projection")
       << ";disable_return_stack_script=" << options.disable_return_stack_script
       << ";disable_return_suffix_gadget=" << options.disable_return_suffix_gadget
       << ";defer_return_suffix_until_callee_hole="
@@ -85792,7 +85792,7 @@ static void consider_finite_domain_arithmetic(const std::string& source,
                                               OptimizationDecision& decision) {
   constexpr auto name = "finite-domain-arithmetic";
   decision.limit = options.finite_domain_work_limit;
-  if (options.disabled_optimization == name) {
+  if (optimization_disabled(options, name)) {
     decision.status = "disabled";
     decision.reason = "Disabled for comparison.";
     return;
@@ -85864,14 +85864,13 @@ static void consider_finite_domain_arithmetic(const std::string& source,
 
 // These alternatives may change the entry contract. Never move a manual
 // bootstrap through another optimizer or share it with a different layout.
-static void consider_hardware_representations(const std::string& source,
-                                               const CompileOptions& options,
-                                               CompileResult& result,
-                                               std::vector<OptimizationDecision>& decisions) {
+static std::optional<CompileResult> hardware_alternative(
+    const std::string& source, const CompileOptions& options, const CompileResult& result,
+    std::vector<OptimizationDecision>& decisions) {
   if (const auto* reason = late_search_blocker(options, result)) {
     auto& skip = decisions.emplace_back(start_decision(result, "hardware-representations"));
     skip.reason = reason;
-    return;
+    return std::nullopt;
   }
   const auto owner = result.layout_search_continuation &&
           result.layout_search_continuation->completed_options
@@ -85879,7 +85878,7 @@ static void consider_hardware_representations(const std::string& source,
   if (effective_optimizer_feature_profile(owner) != result.feature_profile) {
     auto& skip = decisions.emplace_back(start_decision(result, "hardware-representations"));
     skip.reason = "Incompatible optimizer profile.";
-    return;
+    return std::nullopt;
   }
   const auto before = result.steps.size();
   auto plans = core::passes::hardware_representations(result, options);
@@ -85887,14 +85886,14 @@ static void consider_hardware_representations(const std::string& source,
   if (plans.empty()) {
     auto& skip = decisions.emplace_back(start_decision(result, "hardware-representations"));
     skip.reason = "No proved shorter hardware representation for this image and startup mode.";
-    return;
+    return std::nullopt;
   }
   std::stable_sort(plans.begin(), plans.end(), [](const auto& a, const auto& b) {
     return a.saved > b.saved;
   });
   for (auto& plan : plans) {
     auto& decision = decisions.emplace_back(start_decision(result, plan.name));
-    if (options.disabled_optimization == plan.name) {
+    if (optimization_disabled(options, plan.name)) {
       decision.status = "disabled";
       decision.reason = "Disabled for comparison.";
       continue;
@@ -85928,11 +85927,46 @@ static void consider_hardware_representations(const std::string& source,
         .reason = plan.detail + " Net saving: " + std::to_string(plan.saved) + " cell(s)."});
     candidate->layout_search_continuation.reset();
     remember_completed_optimizer_context(*candidate, owner,
-        std::make_shared<const CompileResult>(std::move(result)));
-    result = std::move(*candidate);
-    refresh_rejection_dependent_reports(result, options);
-    return;
+        std::make_shared<const CompileResult>(result));
+    refresh_rejection_dependent_reports(*candidate, options);
+    return std::move(*candidate);
   }
+  return std::nullopt;
+}
+
+// A representation can expose an arithmetic window, or arithmetic can
+// change the proof of a predicate. Run the second pass on the delivered
+// first image, not its old facts. Preserve the old order as a competitor.
+static void consider_composed_images(const std::string& source, const CompileOptions& options,
+                                     CompileResult& result,
+                                     std::vector<OptimizationDecision>& decisions) {
+  const auto arithmetic = [&](CompileResult& image, std::vector<OptimizationDecision>& log) {
+    auto& step = log.emplace_back(start_decision(image, "finite-domain-arithmetic"));
+    consider_finite_domain_arithmetic(source, options, image, step);
+    return step.status == "selected";
+  };
+
+  std::vector<OptimizationDecision> early;
+  auto hardware = hardware_alternative(source, options, result, early);
+  if (arithmetic(result, decisions)) {
+    if (auto late = hardware_alternative(source, options, result, decisions))
+      result = std::move(*late);
+  } else if (!hardware) {
+    // Neither changed the input. Do not repeat either proof.
+    decisions.insert(decisions.end(), early.begin(), early.end());
+  }
+  if (!hardware) return;
+  arithmetic(*hardware, early);
+  // When the images coincide report the order that measures arithmetic
+  // against the same starting point as the arithmetic-off control.
+  const bool identical = hardware->hex == result.hex && hardware->setup_hex == result.setup_hex &&
+      hardware->preloads == result.preloads && !hardware->manual_startup_sequence &&
+      !result.manual_startup_sequence;
+  if (!identical && !core::runtime_cost_candidate_is_better(
+          hardware->steps.size(), hardware->runtime_cost, result.steps.size(), result.runtime_cost))
+    return;
+  result = std::move(*hardware);
+  decisions = std::move(early);
 }
 
 static void consider_private_countdowns(const std::string& source, const CompileOptions& options,
@@ -85940,7 +85974,7 @@ static void consider_private_countdowns(const std::string& source, const Compile
                                         std::vector<OptimizationDecision>& decisions) {
   constexpr auto name = "private-countdown-scheduling";
   auto& decision = decisions.emplace_back(start_decision(result, name));
-  if (options.disabled_optimization == name) {
+  if (optimization_disabled(options, name)) {
     decision.status = "disabled";
     decision.reason = "Disabled for comparison.";
     return;
@@ -86006,9 +86040,7 @@ static CompileResult finish_optimization_search(const std::string& source,
   std::vector<OptimizationDecision> decisions;
   consider_packed_bcd_layout(source, options, result);
   consider_finite_display_layout(source, options, result);
-  auto& arithmetic = decisions.emplace_back(start_decision(result, "finite-domain-arithmetic"));
-  consider_finite_domain_arithmetic(source, options, result, arithmetic);
-  consider_hardware_representations(source, options, result, decisions);
+  consider_composed_images(source, options, result, decisions);
   consider_private_countdowns(source, options, result, decisions);
   if (options.analysis) result.optimization_decisions = std::move(decisions);
   // Layout replays can use a larger analysis budget. Report the same
@@ -86030,14 +86062,15 @@ static CompileResult finish_optimization_search(const std::string& source,
 
 CompileResult compile_source(std::string source, const CompileOptions& options) {
   if (!options.disabled_optimization.empty() &&
-      !known_optimization_switch(options.disabled_optimization))
+      !valid_optimization_selection(options.disabled_optimization))
     throw std::invalid_argument("Unknown optimization: " + options.disabled_optimization);
   core::detail::CompilationMemo compilation_memo;
   return finish_optimization_search(source, options, compile_source_for_layout(source, options));
 }
 
 void compare_optimization_variants(const std::string& source, const CompileOptions& options,
-                                   const OptimizationComparison& visit) {
+                                   const OptimizationComparison& visit,
+                                   const OptimizationPairComparison& visit_pair) {
   if (!options.disabled_optimization.empty())
     throw std::invalid_argument("Impact measurements require an unmodified baseline.");
   core::detail::CompilationMemo compilation_memo;
@@ -86045,13 +86078,38 @@ void compare_optimization_variants(const std::string& source, const CompileOptio
   // chosen by them. Every trial runs all downstream stages and budget gates.
   const auto root = compile_source_for_layout(source, options);
   const auto enabled = finish_optimization_search(source, options, root);
-  for (const auto& entry : optimization_switches) {
+  // Lowering roots depend only on switches marked affects_lowering.
+  // Never reuse a finished image as the starting point of another trial.
+  std::map<std::size_t, CompileResult> roots;
+  std::vector<CompileResult> singles;
+  if (visit_pair) singles.reserve(optimization_switches.size());
+  for (std::size_t i = 0; i < optimization_switches.size(); ++i) {
+    const auto& entry = optimization_switches[i];
     auto control = options;
     control.disabled_optimization = entry.name;
-    auto disabled = entry.affects_lowering
-        ? compile_source_for_layout(source, control) : root;
-    const auto alternative = finish_optimization_search(source, control, std::move(disabled));
-    visit(entry.name, enabled, alternative);
+    if (entry.affects_lowering)
+      roots.emplace(i, compile_source_for_layout(source, control));
+    auto alternative = finish_optimization_search(
+        source, control, entry.affects_lowering ? roots.at(i) : root);
+    if (visit) visit(entry.name, enabled, alternative);
+    if (visit_pair) singles.push_back(std::move(alternative));
+  }
+  if (!visit_pair) return;
+  for (std::size_t i = 0; i < singles.size(); ++i) {
+    for (std::size_t j = i + 1U; j < singles.size(); ++j) {
+      const auto& a = optimization_switches[i];
+      const auto& b = optimization_switches[j];
+      auto control = options;
+      control.disabled_optimization = a.name;
+      control.disabled_optimization += ',';
+      control.disabled_optimization += b.name;
+      const auto& base = a.affects_lowering ? roots.at(i) :
+                         b.affects_lowering ? roots.at(j) : root;
+      const auto neither = finish_optimization_search(source, control,
+          a.affects_lowering && b.affects_lowering ? compile_source_for_layout(source, control)
+                                                   : base);
+      visit_pair(a.name, b.name, enabled, singles[i], singles[j], neither);
+    }
   }
 }
 

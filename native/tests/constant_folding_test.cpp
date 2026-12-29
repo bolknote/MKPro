@@ -7,6 +7,7 @@
 
 #include "test_support.hpp"
 
+#include <algorithm>
 #include <array>
 #include <string>
 #include <utility>
@@ -215,6 +216,53 @@ void finite_domain_contract() {
   };
   const auto label = [](const char* name) { return MachineItem::label(name); };
   const auto target = [](const char* name) { return MachineItem::address(std::string(name)); };
+
+  // The leaf returns a canonical sign; only one edge determines its
+  // exact value. The original store, including its provenance, must stay.
+  const auto predicate = [&](int reg, bool positive) {
+    std::vector<MachineItem> code{op(0x51), target("main"), label("leaf"),
+        op(0x32), op(0x52), label("main"), op(reg), op(0x53), target("leaf")};
+    if (positive)
+      code.insert(code.end(), {op(0x57), target("end"), op(0x59), target("end")});
+    else
+      code.insert(code.end(), {op(0x5e), target("end")});
+    code.insert(code.end(), {label("literal"), op(positive ? 1 : 0), op(0x40)});
+    code.back().comment = "save incoming";
+    code.insert(code.end(), {label("end"), op(0x68), op(0x68), op(0x68),
+                             op(0x68), op(0x10), op(0x50)});
+    code.back().stop_disposition = StopDisposition::Terminal;
+    return code;
+  };
+  using core::passes::finite_predicate_stores;
+  for (const int reg : {0x61, 0x68}) {
+    for (const bool use_positive_edge : {false, true}) {
+      const auto code = predicate(reg, use_positive_edge);
+      const auto projected = finite_predicate_stores(code);
+      require(projected.saved == 1 && projected.items.size() + 1U == code.size(),
+              "project a singleton through matched call, return and branch");
+      require(std::any_of(projected.items.begin(), projected.items.end(),
+                          [](const auto& m) { return m.comment == "save incoming"; }),
+              "forwarding must preserve the store and its metadata");
+      require(observe(code) == observe(projected.items),
+              "both branch outcomes, full ROM stack, stored value and resumed VP must agree");
+    }
+  }
+  auto opaque_input = predicate(0x61, false);
+  opaque_input[3] = op(0x54);
+  require(!finite_predicate_stores(opaque_input).saved,
+          "a tested input zero need not be a canonical decimal word");
+  auto bypassed = predicate(0x61, false);
+  bypassed.insert(bypassed.begin() + 6, {op(0x59), target("literal")});
+  require(!finite_predicate_stores(bypassed).saved, "an alternate entry can carry unknown X");
+  auto wrong_word = predicate(0x68, true);
+  wrong_word[14] = op(2);
+  require(!finite_predicate_stores(wrong_word).saved, "the stored word must match the singleton");
+  auto observable = predicate(0x61, false);
+  observable.erase(observable.end() - 6, observable.end() - 1);
+  require(!finite_predicate_stores(observable).saved, "a stop can observe the displaced Y");
+  auto exponent = predicate(0x61, false);
+  exponent.insert(exponent.end() - 6, {op(0x0c), op(2)});
+  require(!finite_predicate_stores(exponent).saved, "VP observes the old entry shadow");
 
   // Both disjoint reductions depend on kills inside a common indirect
   // callee. The two return addresses move by different amounts; R8 must

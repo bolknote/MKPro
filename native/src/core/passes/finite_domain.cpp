@@ -681,6 +681,7 @@ struct Rewrite {
   int address;
   Sequence sequence;
   std::size_t rows;
+  bool retain_store = false;
 
   std::size_t saving() const { return window.length - sequence.code.size(); }
 };
@@ -738,22 +739,30 @@ std::optional<FiniteDomainProposal> compose(const std::vector<MachineItem>& imag
     while (cursor < start) candidate.push_back(image[cursor++]);
     before.push_back({edit.address, static_cast<int>(length)});
     after.push_back({edit.address - removed, static_cast<int>(edit.sequence.code.size())});
-    for (const int op : edit.sequence.code) {
-      auto inst = MachineItem::op(op, opcode_by_code(op).name);
-      inst.procedure_name = image[start].procedure_name;
-      inst.hidden = image[start].hidden;
-      inst.source_line = image[start].source_line;
-      inst.comment = "finite-domain arithmetic";
-      candidate.push_back(std::move(inst));
+    if (edit.retain_store) {
+      candidate.push_back(image[start + length - 1U]);
+    } else {
+      for (const int op : edit.sequence.code) {
+        auto inst = MachineItem::op(op, opcode_by_code(op).name);
+        inst.procedure_name = image[start].procedure_name;
+        inst.hidden = image[start].hidden;
+        inst.source_line = image[start].source_line;
+        inst.comment = "finite-domain arithmetic";
+        candidate.push_back(std::move(inst));
+      }
     }
     exits.emplace_back(candidate.size() - 1U, edit.sequence.changed);
     removed += static_cast<int>(edit.saving());
     cursor = start + length;
     proposal.rows = std::max(proposal.rows, edit.rows);
     if (!proposal.reason.empty()) proposal.reason += "; ";
-    proposal.reason += "At " + format_address(edit.address) + ", " + std::to_string(length) +
-        " -> " + std::to_string(edit.sequence.code.size()) + " cells over " +
-        std::to_string(edit.rows) + " exhaustive decimal rows";
+    proposal.reason += "At " + format_address(edit.address) + ", ";
+    if (edit.retain_store)
+      proposal.reason += "forwarded the unique incoming word to the store";
+    else
+      proposal.reason += std::to_string(length) + " -> " +
+          std::to_string(edit.sequence.code.size()) + " cells over " +
+          std::to_string(edit.rows) + " exhaustive decimal rows";
   }
   while (cursor < image.size()) candidate.push_back(image[cursor++]);
   const auto contracted = contract(original.flow, before);
@@ -806,13 +815,72 @@ std::optional<FiniteDomainProposal> select_schedule(
       .chosen = {static_cast<std::size_t>(best - choices.begin())}});
 }
 
-} // namespace
+// A word is either a canonical one-digit number, another ordinary
+// magnitude, or an opaque representation. A comparison alone cannot turn
+// an arbitrary input word (including a noncanonical zero) into a literal.
+using Words = unsigned;
+constexpr Words digit_word(int n) { return 1U << n; }
+constexpr Words negative_word = 1U << 10;
+constexpr Words larger_word = 1U << 11;
+constexpr Words opaque_word = larger_word << 1;
+constexpr Words numeric_words = opaque_word - 1U;
 
-FiniteDomainProposal finite_domain_superoptimizer(
-    const std::vector<MachineItem>& items, const std::vector<PreloadReport>& preloads,
-    std::size_t budget) {
-  const auto candidates = windows(items);
-  if (candidates.empty()) return {.reason = "No eligible arithmetic window."};
+Words transfer_words(const MachineItem& item, Words in, bool lift,
+                     PostLayoutExecutionEdgeKind edge) {
+  if (item.kind != MachineItemKind::Op || item.raw || item.manual_interaction ||
+      item.compiler_scheduled || item.formal_opcode) return opaque_word;
+  const auto op = item.opcode;
+  if (op == 0x32) return negative_word | digit_word(0) | digit_word(1);
+  if (op == 0x11) return numeric_words;
+  if (op >= 0 && op <= 9 && lift) return digit_word(op);
+  if ((op >= 0x40 && op <= 0x4e) || (op >= 0x51 && op <= 0x54)) return in;
+
+  // Direct tests fall through on true. Filter only normalized words,
+  // transporting opaque inputs along both continuations.
+  if (edge != PostLayoutExecutionEdgeKind::DirectTarget &&
+      edge != PostLayoutExecutionEdgeKind::Fallthrough) return opaque_word;
+  Words yes;
+  switch (op) {
+    case 0x57: yes = numeric_words ^ digit_word(0); break;
+    case 0x5e: yes = digit_word(0); break;
+    case 0x59: yes = numeric_words ^ negative_word; break;
+    case 0x5c: yes = negative_word; break;
+    default: return opaque_word;
+  }
+  return in & (opaque_word | (edge == PostLayoutExecutionEdgeKind::Fallthrough
+      ? yes : numeric_words ^ yes));
+}
+
+// Keep call strings distinct until the final per-instruction union. A
+// backedge can only add words; no conclusion is used before convergence.
+std::vector<Words> incoming_words(const Image& image) {
+  const auto& graph = image.flow;
+  const auto& ops = image.bytes.items;
+  std::vector<Words> before(graph.execution_states.size()), at(ops.size());
+  std::vector<bool> external(ops.size()), queued(before.size());
+  std::deque<std::size_t> pending;
+  for (const auto& entry : graph.external_entries) external[entry.entry.item_index] = true;
+  const auto merge = [&](std::size_t id, Words additions) {
+    if (!(additions & ~before[id])) return;
+    before[id] |= additions;
+    if (!queued[id]) pending.push_back(id);
+    queued[id] = true;
+  };
+  for (std::size_t id = 0; id < before.size(); ++id)
+    if (id == 0 || external[graph.execution_states[id].item_index]) merge(id, opaque_word);
+  while (!pending.empty()) {
+    const auto id = pending.front();
+    pending.pop_front();
+    queued[id] = false;
+    const auto i = graph.execution_states[id].item_index;
+    at[i] |= before[id];
+    for (const auto& edge : graph.execution_edges[id])
+      merge(edge.target_state, transfer_words(ops[i], before[id], image.lift[id], edge.kind));
+  }
+  return at;
+}
+
+std::vector<MachineItem> with_memory_aliases(const std::vector<MachineItem>& items) {
   auto image = items;
   for (auto& item : image) {
     if (item.kind != MachineItemKind::Op || item.indirect_memory_targets) continue;
@@ -824,6 +892,59 @@ FiniteDomainProposal finite_domain_superoptimizer(
       for (int reg = 0; reg < 15; ++reg) item.indirect_memory_targets->push_back(reg);
     }
   }
+  return image;
+}
+
+} // namespace
+
+FiniteDomainProposal finite_predicate_stores(const std::vector<MachineItem>& items) {
+  std::vector<std::size_t> sites;
+  for (std::size_t i = 1; i + 1U < items.size(); ++i) {
+    const auto& load = items[i];
+    const auto& store = items[i + 1U];
+    if (load.opcode >= 0 && load.opcode <= 9 && store.opcode >= 0x40 &&
+        store.opcode <= 0x4e && plain(load) && plain(store) &&
+        load.procedure_name == store.procedure_name && load.hidden == store.hidden)
+      sites.push_back(i);
+  }
+  if (sites.empty()) return {};
+  const auto image = with_memory_aliases(items);
+  const auto original = prepare(image);
+  if (!original) return {};
+  const auto words = incoming_words(*original);
+  const auto live = continuation_liveness(*original);
+  struct Site {
+    int address = -1;
+    bool lift = true;
+  };
+  std::vector<Site> inputs(items.size());
+  for (std::size_t id = 0; id < original->flow.execution_states.size(); ++id) {
+    const auto& state = original->flow.execution_states[id];
+    auto& input = inputs[state.item_index];
+    input.address = state.address;
+    input.lift &= original->lift[id];
+  }
+  std::vector<Rewrite> choices;
+  // A direct store closes digit entry. Only its X and destination are
+  // proved equal here; every other lane must die in the final graph.
+  constexpr auto displaced = all_live ^ x_bit;
+  for (const auto at : sites) {
+    const auto& input = inputs[at];
+    if (!input.lift || input.address < std::max(1, original->pinned_through) ||
+        words[at] != digit_word(items[at].opcode) || (live[at + 1U] & displaced)) continue;
+    choices.push_back({{at, 2}, input.address, {{items[at + 1U].opcode}, displaced}, 1, true});
+  }
+  if (!choices.empty())
+    if (auto result = select_schedule(image, *original, choices)) return std::move(*result);
+  return {};
+}
+
+FiniteDomainProposal finite_domain_superoptimizer(
+    const std::vector<MachineItem>& items, const std::vector<PreloadReport>& preloads,
+    std::size_t budget) {
+  const auto candidates = windows(items);
+  if (candidates.empty()) return {.reason = "No eligible arithmetic window."};
+  auto image = with_memory_aliases(items);
   const auto original = prepare(image);
   if (!original) return {.reason = "No closed control graph for arithmetic relocation."};
   const auto* graph = &original->flow;

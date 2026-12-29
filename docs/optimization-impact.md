@@ -45,3 +45,32 @@ are independent and their failures are identified in the reason.
 `report.optimizationDecisions`. Before/after counts refer to that stage.
 A replaced root has status `superseded`, not a second cumulative saving.
 Use the paired runner for the net impact after all competing alternatives.
+
+## Pair measurements
+
+```sh
+build/native/native/mkpro_optimization_impact --pairs > build/impact-pairs.tsv
+build/native/native/mkpro-native explain examples/minesweeper-9x7.mkpro --disable-optimization finite-domain-arithmetic,finite-word-predicate
+```
+
+For each unordered pair A,B, all unrelated alternatives stay enabled.
+The four arms report main cells, setup cells and manual startup separately:
+`on`, `no_a`, `no_b`, `neither`. The joint saving is `neither - on`.
+Interaction is `no_a + no_b - on - neither`: positive means the combined
+saving exceeds the sum of the isolated savings, negative means overlap.
+Zero includes independent savings and no change. Status describes main
+cells only. If a listing is unavailable, its sizes and all derived deltas
+are `NA`. Compare startup contracts before interpreting a saving.
+
+Repeated trials share a lowering root only when the disabled lowering
+switches coincide. Every trial redoes the late layout decisions. The
+ordinary compiler does not run the pair matrix. It compares arithmetic
+followed by a hardware representation against the reverse order, rebuilding
+the proofs on the intermediate image. A selected manual startup is never
+passed through another layout rewrite.
+
+The finite-word pass propagates possible normalized words through matched
+control-flow edges. A digit before a store is redundant only when every
+incoming context proves that very word in X and the displaced stack and
+entry state are dead on the delivered graph. An unvalidated input is not a
+canonical word just because it passed a comparison.

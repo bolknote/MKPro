@@ -4,6 +4,7 @@
 #include "mkpro/core/emit/machine_emitter.hpp"
 #include "mkpro/core/format.hpp"
 #include "mkpro/core/opcodes.hpp"
+#include "mkpro/core/optimization_controls.hpp"
 #include "mkpro/core/runtime_cost.hpp"
 
 #include <algorithm>
@@ -692,7 +693,7 @@ std::optional<CompileResult> synthesize(const Observations& trace, const Compile
   const bool allow_ms = options.allow_ms && options.feature_profile == FeatureProfile::Standard;
   if (const auto form = affine_opening(trace)) {
     ordinary.emplace_back(*form);
-    if (allow_ms && options.disabled_optimization != "ms-affine-origin") {
+    if (allow_ms && !optimization_disabled(options, "ms-affine-origin")) {
       Slots weights{};
       for (const auto& [weight, slot] : form->terms)
         weights.at(static_cast<std::size_t>(slot)) = weight;
@@ -701,7 +702,7 @@ std::optional<CompileResult> synthesize(const Observations& trace, const Compile
   }
   for (auto projection : literal_openings(trace)) {
     ordinary.emplace_back(projection);
-    if (allow_ms && options.disabled_optimization != "ms-entry-literal") {
+    if (allow_ms && !optimization_disabled(options, "ms-entry-literal")) {
       projection.in_ms = true;
       timed.emplace_back(projection);
     }
@@ -803,9 +804,9 @@ std::optional<CompileResult> synthesize(const Observations& trace, const Compile
         // The direct form does not need a compatible projected address.
         // Keep it when all shorter placements fail, including setup capacity.
         for (bool share : {false, true}) {
-          if (share && options.disabled_optimization == "joint-literal-mask-allocation") continue;
+          if (share && optimization_disabled(options, "joint-literal-mask-allocation")) continue;
           for (int reg = base.table_top; reg >= std::max(7, base.table_begin); --reg) {
-            if (options.disabled_optimization == "joint-data-address-allocation") break;
+            if (optimization_disabled(options, "joint-data-address-allocation")) break;
             auto layout = base;
             if (layout.bind(encoding, trace.width, reg, share))
               consider(std::move(layout), encoding, seed);

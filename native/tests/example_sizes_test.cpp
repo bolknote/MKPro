@@ -1,6 +1,7 @@
 #include "control_flow_test_support.hpp"
 #include "example_input_contract.hpp"
 #include "mkpro/compiler.hpp"
+#include "mkpro/core/optimization_controls.hpp"
 #include "mkpro/core/opcodes.hpp"
 #include "mkpro/core/post_layout_control_flow.hpp"
 #include "mkpro/emulator/mk61.hpp"
@@ -200,21 +201,32 @@ void require_river_battle_shots(const CompileResult& result) {
   require(play_board_turn(calc, miss) == "-7,", "a seventh miss must end the game");
 }
 
-// The same source, feature, keyboard and setup contract, with a single
-// alternative disabled. Run each key from a fresh board, including mines.
-void require_arithmetic_counterfactual(const std::filesystem::path& path,
-                                       CompileOptions options, const CompileResult& winner,
-                                       int first_y, int last_y) {
-  options.disabled_optimization = "finite-domain-arithmetic";
-  const auto control = compile_source(read_file(path), options);
-  require(control.implemented && control.diagnostics.empty() &&
-              std::none_of(control.optimizations.begin(), control.optimizations.end(),
-                           [](const auto& report) { return report.name == "finite-domain-arithmetic"; }) &&
-              control.steps.size() > winner.steps.size() &&
-              control.setup_hex == winner.setup_hex && control.preloads == winner.preloads &&
-              control.feature_profile == winner.feature_profile &&
-              !control.manual_startup_sequence && !winner.manual_startup_sequence,
-          "arithmetic search must reduce the delivered main image alone: " + path.string());
+// Hold source, input contract, setup and initial board fixed. Neither
+// marginal saving is evidence that the composed image plays correctly.
+void require_board_composition(const std::filesystem::path& path,
+                               CompileOptions options, const CompileResult& winner,
+                               int first_y, int last_y) {
+  const auto source = read_file(path);
+  const auto control = [&](const std::string& disable) {
+    options.disabled_optimization = disable;
+    auto image = compile_source(source, options);
+    require(image.implemented && image.diagnostics.empty() &&
+                image.setup_hex == winner.setup_hex && image.preloads == winner.preloads &&
+                image.feature_profile == winner.feature_profile &&
+                !image.manual_startup_sequence && !winner.manual_startup_sequence,
+            "a composition may not change setup, preloads or startup: " + path.string());
+    for (const auto& report : image.optimizations)
+      require(!mkpro::optimization_disabled(options, report.name),
+              "disabled optimization was still reported: " + report.name);
+    return image;
+  };
+  const auto arithmetic_only = control("finite-word-predicate");
+  const auto predicate_only = control("finite-domain-arithmetic");
+  const auto neither = control("finite-domain-arithmetic,finite-word-predicate");
+  require(arithmetic_only.steps.size() == winner.steps.size() + 1U &&
+              predicate_only.steps.size() == winner.steps.size() + 2U &&
+              neither.steps.size() == winner.steps.size() + 3U,
+          "measure each saving and their combination on the final main listing");
 
   const auto probe = [](const CompileResult& compiled, int cell) {
     auto calc = start_board_game(compiled, "finite arithmetic A/B");
@@ -231,9 +243,10 @@ void require_arithmetic_counterfactual(const std::filesystem::path& path,
   for (int y = first_y; y <= last_y; ++y) {
     for (int x = 1; x <= 9; ++x) {
       const auto cell = 10 * y + x;
-      const auto reference = probe(control, cell);
-      require(reference == probe(winner, cell),
-              "arithmetic A/B ROM mismatch at cell " + std::to_string(cell));
+      const auto reference = probe(neither, cell);
+      for (const auto* variant : {&arithmetic_only, &predicate_only, &winner})
+        require(reference == probe(*variant, cell),
+                "combined arithmetic and predicate ROM mismatch at " + std::to_string(cell));
     }
   }
 }
@@ -485,8 +498,8 @@ void example_sizes_match_typescript_baselines() {
       {"jack-pot", 94},
       {"labyrinth777", 102},
       {"lunar", 43},
-      {"minesweeper-9x7", 64},
-      {"minesweeper-9x9", 68},
+      {"minesweeper-9x7", 63},
+      {"minesweeper-9x9", 67},
       {"nekromant", 104},
       {"podvodnaya-lodka-lazarev", 105},
       {"raja-yoga", 97},
@@ -573,8 +586,8 @@ void example_sizes_match_typescript_baselines() {
               "arithmetic saving must survive publication without moving work to setup");
       if (!size_only) {
         const bool shorter_board = name == "minesweeper-9x7";
-        require_arithmetic_counterfactual(path, input, measured, shorter_board ? 0 : 1,
-                                          shorter_board ? 6 : 9);
+        require_board_composition(path, input, measured, shorter_board ? 0 : 1,
+                                  shorter_board ? 6 : 9);
       }
     }
     if (name == "minesweeper-9x7")

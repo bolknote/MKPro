@@ -1,4 +1,5 @@
 #include "mkpro/core/passes/hardware_domains.hpp"
+#include "mkpro/core/passes/finite_domain.hpp"
 
 #include "mkpro/core/opcodes.hpp"
 #include "mkpro/core/post_layout_control_flow.hpp"
@@ -305,7 +306,12 @@ void append_domain_representations(const CompileResult& program, const CompileOp
                                    std::vector<HardwareRewrite>& candidates) {
   const auto& items = program.items;
   if (program.feature_profile != FeatureProfile::Standard || items.empty() ||
-      program.manual_startup_sequence || !direct_region(items)) return;
+      program.manual_startup_sequence) return;
+  auto projection = finite_predicate_stores(items);
+  if (projection.saved)
+    candidates.push_back({"finite-word-predicate", std::move(projection.reason),
+                          std::move(projection.items), projection.saved, {}});
+  if (!direct_region(items)) return;
   const auto first = command(items, 0);
   if (first >= items.size()) return;
   if (!options.return_stack_script &&
